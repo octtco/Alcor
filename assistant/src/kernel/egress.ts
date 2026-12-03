@@ -1,4 +1,4 @@
-import type { DataClass, EgressTarget } from "../types.ts";
+import type { DataClass, EgressTarget, ModelRoleSlot } from "../types.ts";
 
 export interface EgressDecision {
   allowed: boolean;
@@ -32,6 +32,17 @@ export function resolveEffectiveDataClass(classes: readonly DataClass[]): DataCl
     }
   }
   return highest;
+}
+
+export function evaluateCrossProviderEgress(params: {
+  dataClass: DataClass;
+  slot: ModelRoleSlot;
+  companionVendor: string;
+  targetVendor: string;
+  allowCrossProviderRestricted?: boolean;
+}): boolean {
+  return params.dataClass !== "restricted" || params.slot === "companion" ||
+    params.companionVendor === params.targetVendor || params.allowCrossProviderRestricted === true;
 }
 
 /**

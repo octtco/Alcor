@@ -1,25 +1,22 @@
 import type {
-  BudgetSummary,
-  DataClass,
-  ModelProvider,
-  ModelStreamChunk,
-  ModelStreamRequest,
-  ModelUsage,
-  StoredDataClass,
+  BudgetPool, BudgetSummary, DataClass, ModelInputMessage, ModelProvider, ModelRoleSlot,
+  ModelStreamChunk, ModelStreamRequest, ModelUsage, StoredDataClass, TurnOutcomeSignal,
 } from "../types.ts";
 import { BudgetExceededError, BudgetLedger } from "./budget.ts";
 import type { KernelDatabase } from "./db.ts";
-import { detectInlineSecretPattern, evaluateEgressPolicy } from "./egress.ts";
+import { detectInlineSecretPattern, evaluateCrossProviderEgress, evaluateEgressPolicy, resolveEffectiveDataClass } from "./egress.ts";
 
 export class EgressBlockedError extends Error {
   public readonly code = "EGRESS_BLOCKED";
-  constructor(
-    message: string,
-    public readonly effectiveDataClass: DataClass
-  ) {
+  constructor(message: string, public readonly effectiveDataClass: DataClass) {
     super(message);
     this.name = "EgressBlockedError";
   }
+}
+
+export interface SlotConfig {
+  provider: ModelProvider;
+  allowCrossProviderRestricted?: boolean;
 }
 
 export interface KernelGatewayOptions {
@@ -34,228 +31,181 @@ function toStoredDataClass(dc: DataClass): StoredDataClass {
   return dc === "secret" ? "restricted" : dc;
 }
 
-/**
- * Single controlled gateway in `src/kernel/` through which ALL model calls must flow:
- * 1. Enforces Data Egress Matrix (source tags + inline secret defense-in-depth).
- * 2. Enforces `maxOutputTokens` hard cap.
- * 3. Atomically reserves budget in SQLite before dispatch and settles/releases on completion/error.
- * 4. Appends structured entries to `audit_events`.
- *
- * Note: In Slice 01 (single Bun process), this is a code-convention and test-enforced logical boundary,
- * not an OS-level sandbox against untrusted arbitrary code.
- */
+/** Keep only the latest task request; never forward unrelated conversation history across vendors. */
+export function minimizeWorkerContext(messages: readonly ModelInputMessage[]): ModelInputMessage[] {
+  const users = messages.filter((message) => message.role === "user");
+  return users.slice(-1).map((message) => ({ ...message }));
+}
+
+/** All model calls pass through this controlled egress, budget, and provenance boundary. */
 export class KernelGateway {
-  private readonly db: KernelDatabase;
-  private readonly budget: BudgetLedger;
-  private provider: ModelProvider;
+  private readonly slots = new Map<ModelRoleSlot, SlotConfig>();
   private readonly maxOutputTokensCap: number;
   private readonly defaultReserveUsd: number;
 
-  constructor(options: KernelGatewayOptions) {
-    this.db = options.db;
-    this.budget = options.budget;
-    this.provider = options.provider;
+  constructor(private readonly options: KernelGatewayOptions) {
+    this.slots.set("companion", { provider: options.provider });
     this.maxOutputTokensCap = Math.max(64, options.maxOutputTokensCap);
     this.defaultReserveUsd = options.defaultReserveUsd ?? 0.05;
   }
 
-  public setProvider(provider: ModelProvider): void {
-    this.provider = provider;
+  public setSlotConfig(slot: ModelRoleSlot, config: SlotConfig | null): void {
+    if (slot === "companion" && !config) throw new Error("Companion provider cannot be removed.");
+    if (config) this.slots.set(slot, config);
+    else this.slots.delete(slot);
   }
 
-  public getProviderInfo(): { name: string; model: string; isMock: boolean } {
+  public getSlotInfo(slot: ModelRoleSlot): { name: string; model: string; isMock: boolean; inherited: boolean; allowCrossProviderRestricted: boolean } {
+    const configured = this.slots.get(slot);
+    const selected = configured ?? this.slots.get("companion")!;
     return {
-      name: this.provider.name,
-      model: this.provider.model,
-      isMock: this.provider.isMock,
+      name: selected.provider.name, model: selected.provider.model, isMock: selected.provider.isMock,
+      inherited: !configured, allowCrossProviderRestricted: selected.allowCrossProviderRestricted === true,
     };
   }
 
+  public setProvider(provider: ModelProvider): void {
+    this.setSlotConfig("companion", { provider });
+  }
+
+  public getProviderInfo(): { name: string; model: string; isMock: boolean } {
+    const { name, model, isMock } = this.getSlotInfo("companion");
+    return { name, model, isMock };
+  }
+
   public getBudgetSummary(): BudgetSummary {
-    return this.budget.getSummary();
+    return this.options.budget.getSummary();
   }
 
   public async *streamModel(request: ModelStreamRequest): AsyncGenerator<ModelStreamChunk, void, unknown> {
-    // 1. Data Egress Policy Check (source classification + inline secret defense-in-depth)
+    const startedAt = performance.now();
+    const slot = request.roleSlot ?? "companion";
+    const selected = this.slots.get(slot) ?? this.slots.get("companion")!;
+    const provider = selected.provider;
     const inputClasses: DataClass[] = [
-      ...request.messages.map((m) => m.dataClass),
+      ...request.messages.map((message) => message.dataClass),
       ...(request.items ?? []).map((item) => item.dataClass),
+      ...(request.contextDataClasses ?? []),
     ];
-    const textsToInspect = [
-      request.instructions,
-      ...request.messages.map((m) => m.content),
-      ...(request.items ?? []).map((item) =>
-        item.type === "message"
-          ? item.content
-          : item.type === "function_call"
-            ? item.argumentsJson
-            : item.output
-      ),
-    ];
-    const hasInlineSecret = detectInlineSecretPattern(textsToInspect);
-    if (hasInlineSecret) {
-      inputClasses.push("secret");
-    }
-
-    const egress = evaluateEgressPolicy(inputClasses, "openai_model", {
-      allowRestrictedModelEgress: request.allowRestrictedModelEgress,
-    });
-
-    if (!egress.allowed) {
-      this.db.appendAuditEvent({
-        eventType: "gateway.egress_blocked",
-        sessionId: request.sessionId,
-        actor: "kernel",
-        dataClass: toStoredDataClass(egress.effectiveDataClass),
-        payload: {
-          target: egress.target,
-          effectiveDataClass: egress.effectiveDataClass,
-          detectedInlineSecret: hasInlineSecret,
-          reason: egress.reason ?? "Egress blocked",
-        },
-      });
-      throw new EgressBlockedError(egress.reason ?? "Model egress blocked by Kernel policy.", egress.effectiveDataClass);
-    }
-
-    // 2. Clamp maxOutputTokens to Kernel cap
-    const maxOutputTokens = Math.min(Math.max(16, request.maxOutputTokens), this.maxOutputTokensCap);
-
-    // 3. Atomic SQLite Budget Reservation
-    const reserveUsd = request.estimatedReserveUsd ?? (this.provider.isMock ? 0 : this.defaultReserveUsd);
-    let reservationId: string;
-    try {
-      const reservation = this.budget.reserve({
-        sessionId: request.sessionId,
-        provider: this.provider.name,
-        model: this.provider.model,
-        reserveUsd,
-      });
-      reservationId = reservation.id;
-    } catch (err) {
-      if (err instanceof BudgetExceededError) {
-        this.db.appendAuditEvent({
-          eventType: "gateway.budget_blocked",
-          sessionId: request.sessionId,
-          actor: "kernel",
-          dataClass: "public",
-          payload: {
-            provider: this.provider.name,
-            model: this.provider.model,
-            reserveUsd,
-            reason: err.message,
-          },
-        });
-      }
-      throw err;
-    }
-
-    this.db.appendAuditEvent({
-      eventType: "gateway.model_started",
-      sessionId: request.sessionId,
-      actor: "kernel",
-      dataClass: toStoredDataClass(egress.effectiveDataClass),
-      payload: {
-        reservationId,
-        provider: this.provider.name,
-        model: this.provider.model,
-        isMock: this.provider.isMock,
-        messageCount: request.messages.length,
-        maxOutputTokens,
-        reserveUsd,
-      },
-    });
-
-    let settled = false;
+    const texts = [request.instructions, ...request.messages.map((message) => message.content),
+      ...(request.items ?? []).map((item) => item.type === "message" ? item.content
+        : item.type === "function_call" ? item.argumentsJson : item.output)];
+    if (detectInlineSecretPattern(texts)) inputClasses.push("secret");
+    const dataClass = resolveEffectiveDataClass(inputClasses);
+    const storedClass = toStoredDataClass(dataClass);
+    const crossProvider = provider.name !== this.slots.get("companion")!.provider.name;
+    const pool: BudgetPool = request.pool ?? "foreground";
+    let reservationId: string | null = null;
+    let usage: ModelUsage = { inputTokens: 0, cachedTokens: 0, outputTokens: 0, estimatedCostUsd: 0 };
+    let outcome: TurnOutcomeSignal = "normal";
+    let completed = false;
     let partialChars = 0;
+    let responseId: string | undefined;
 
     try {
-      const stream = this.provider.stream({
-        instructions: request.instructions,
-        messages: request.messages.map((m) => ({ role: m.role, content: m.content })),
-        items: request.items?.map((item) => {
-          if (item.type === "message") {
-            return { type: "message" as const, role: item.role, content: item.content };
-          }
-          if (item.type === "function_call") {
-            return {
-              type: "function_call" as const,
-              callId: item.callId,
-              name: item.name,
-              argumentsJson: item.argumentsJson,
-            };
-          }
-          return {
-            type: "function_call_output" as const,
-            callId: item.callId,
-            output: item.output,
-          };
-        }),
-        tools: request.tools,
-        maxOutputTokens,
-        signal: request.signal,
+      const egress = evaluateEgressPolicy(inputClasses, "openai_model", {
+        allowRestrictedModelEgress: request.allowRestrictedModelEgress,
       });
-
-      for await (const chunk of stream) {
-        if (chunk.type === "delta") {
-          partialChars += chunk.text.length;
-          yield chunk;
-        } else if (chunk.type === "completed") {
-          this.budget.settle(reservationId, chunk.usage);
-          settled = true;
-          this.db.appendAuditEvent({
-            eventType: "gateway.model_completed",
-            sessionId: request.sessionId,
-            actor: "kernel",
-            dataClass: toStoredDataClass(egress.effectiveDataClass),
-            payload: {
-              reservationId,
-              provider: this.provider.name,
-              model: this.provider.model,
-              responseId: chunk.responseId ?? null,
-              usage: chunk.usage,
-            },
-          });
-          yield chunk;
-        }
+      const crossBlocked = !evaluateCrossProviderEgress({
+        dataClass, slot, companionVendor: this.slots.get("companion")!.provider.name,
+        targetVendor: provider.name, allowCrossProviderRestricted: selected.allowCrossProviderRestricted,
+      });
+      if (!egress.allowed || crossBlocked) {
+        const reason = crossBlocked
+          ? `Restricted data cannot leave the companion provider for ${slot} without slot authorization.`
+          : egress.reason ?? "Model egress blocked by Kernel policy.";
+        this.options.db.appendAuditEvent({
+          eventType: "gateway.egress_blocked", sessionId: request.sessionId, actor: "kernel", dataClass: storedClass,
+          payload: { target: egress.target, effectiveDataClass: dataClass, detectedInlineSecret: dataClass === "secret", reason },
+        });
+        throw new EgressBlockedError(reason, dataClass);
       }
 
-      if (!settled) {
-        this.budget.release(reservationId);
-        settled = true;
+      const session = this.options.db.getSession(request.sessionId);
+      if (!session) throw new Error(`Session not found: ${request.sessionId}`);
+      const locked = session.kind === "work" || session.channel.startsWith("eval");
+      if (locked) this.options.db.lockSessionModel(session.id, slot, provider.name, provider.model);
+
+      const maxOutputTokens = Math.min(Math.max(16, request.maxOutputTokens), this.maxOutputTokensCap);
+      const reserveUsd = request.estimatedReserveUsd ?? (provider.isMock ? 0 : this.defaultReserveUsd);
+      try {
+        const reservation = this.options.budget.reserve({
+          sessionId: request.sessionId, provider: provider.name, model: provider.model,
+          reserveUsd, pool, roleSlot: slot,
+        });
+        reservationId = reservation.id;
+      } catch (err) {
+        if (err instanceof BudgetExceededError) this.options.db.appendAuditEvent({
+          eventType: "gateway.budget_blocked", sessionId: request.sessionId, actor: "kernel", dataClass: "public",
+          payload: { provider: provider.name, model: provider.model, reserveUsd, reason: err.message },
+        });
+        throw err;
+      }
+      this.options.db.appendAuditEvent({
+        eventType: "gateway.model_started", sessionId: request.sessionId, actor: "kernel", dataClass: storedClass,
+        payload: { reservationId, provider: provider.name, model: provider.model, isMock: provider.isMock,
+          messageCount: request.messages.length, maxOutputTokens, reserveUsd, roleSlot: slot, pool },
+      });
+
+      const messages = crossProvider && slot !== "companion" ? minimizeWorkerContext(request.messages) : request.messages;
+      const lastUserItem = request.items?.findLastIndex((item) => item.type === "message" && item.role === "user") ?? -1;
+      const selectedItems = crossProvider && slot !== "companion"
+        ? lastUserItem >= 0 ? request.items?.slice(lastUserItem) : undefined
+        : request.items;
+      const items = selectedItems?.map((item) => {
+        if (item.type === "message") return { type: "message" as const, role: item.role, content: item.content };
+        if (item.type === "function_call") return { type: "function_call" as const,
+          callId: item.callId, name: item.name, argumentsJson: item.argumentsJson };
+        return { type: "function_call_output" as const, callId: item.callId, output: item.output };
+      });
+      for await (const chunk of provider.stream({
+        instructions: request.instructions, messages: messages.map((message) => ({ role: message.role, content: message.content })),
+        items, tools: request.tools, maxOutputTokens, signal: request.signal,
+      })) {
+        if (chunk.type === "delta") partialChars += chunk.text.length;
+        if (chunk.type === "completed") {
+          usage = chunk.usage;
+          responseId = chunk.responseId;
+          this.options.budget.settle(reservationId, usage);
+          completed = true;
+          this.options.db.appendAuditEvent({
+            eventType: "gateway.model_completed", sessionId: request.sessionId, actor: "kernel", dataClass: storedClass,
+            payload: { reservationId, provider: provider.name, model: provider.model, responseId: responseId ?? null, usage },
+          });
+        }
+        yield chunk;
       }
     } catch (err) {
-      if (!settled) {
-        // Estimate conservative partial cost on mid-stream abort if non-mock and tokens were generated
-        if (!this.provider.isMock && partialChars > 0) {
-          const approxOutTokens = Math.max(1, Math.ceil(partialChars / 3));
-          const partialUsage: ModelUsage = {
-            inputTokens: 0,
-            cachedTokens: 0,
-            outputTokens: approxOutTokens,
-            estimatedCostUsd: Number(((approxOutTokens / 1_000_000) * 8).toFixed(6)),
-          };
-          this.budget.settle(reservationId, partialUsage);
-        } else {
-          this.budget.release(reservationId);
-        }
-        settled = true;
-      }
-
-      const isAbort = request.signal?.aborted || (err instanceof Error && err.name === "AbortError");
-      this.db.appendAuditEvent({
-        eventType: isAbort ? "gateway.model_aborted" : "gateway.model_error",
-        sessionId: request.sessionId,
-        actor: "kernel",
-        dataClass: "public",
-        payload: {
-          reservationId,
-          provider: this.provider.name,
-          model: this.provider.model,
-          partialChars,
-          error: err instanceof Error ? err.message : String(err),
-        },
+      outcome = request.signal?.aborted || (err instanceof Error && err.name === "AbortError") ? "aborted" : "error";
+      this.options.db.appendAuditEvent({
+        eventType: outcome === "aborted" ? "gateway.model_aborted" : "gateway.model_error",
+        sessionId: request.sessionId, actor: "kernel", dataClass: "public",
+        payload: { reservationId, provider: provider.name, model: provider.model, partialChars,
+          error: err instanceof Error ? err.name : "UnknownError" },
       });
       throw err;
+    } finally {
+      if (!completed && reservationId) {
+        if (!provider.isMock && partialChars > 0) {
+          const outputTokens = Math.max(1, Math.ceil(partialChars / 3));
+          usage = { inputTokens: 0, cachedTokens: 0, outputTokens,
+            estimatedCostUsd: Number(((outputTokens / 1_000_000) * 8).toFixed(6)) };
+          this.options.budget.settle(reservationId, usage);
+        } else this.options.budget.release(reservationId);
+        if (outcome === "normal") outcome = "aborted";
+      }
+      const previewText = (request.queryPreview ?? request.messages.at(-1)?.content ?? "").slice(0, 160);
+      const preview = dataClass === "restricted" || dataClass === "secret" || detectInlineSecretPattern([previewText])
+        ? null : previewText;
+      this.options.db.insertTurnTrace({
+        sessionId: this.options.db.getSession(request.sessionId) ? request.sessionId : null,
+        messageId: request.messageId ?? null, roleSlot: slot, provider: provider.name, model: provider.model,
+        identityHashes: request.identityHashes ?? {}, recalledMemoryIds: request.recalledMemoryIds ?? [],
+        queryPreview: preview, dataClass: storedClass, inputTokens: usage.inputTokens,
+        cachedTokens: usage.cachedTokens, outputTokens: usage.outputTokens, costUsd: usage.estimatedCostUsd,
+        latencyMs: Math.max(0, Math.round(performance.now() - startedAt)), outcomeSignal: outcome,
+        metadata: { pool, crossProvider, reservationId, responseId: responseId ?? null },
+      });
     }
   }
 }

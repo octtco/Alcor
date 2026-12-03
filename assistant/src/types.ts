@@ -8,6 +8,99 @@ export type MessageRole = "user" | "assistant" | "system";
 export type MessageStatus = "streaming" | "committed" | "interrupted" | "error";
 export type AuditActor = "kernel" | "agent" | "user" | "system";
 export type BudgetStatus = "reserved" | "settled" | "released" | "stale_recovered";
+export type ModelRoleSlot = "companion" | "worker" | "utility";
+export type BudgetPool = "foreground" | "background_research";
+export type TurnOutcomeSignal = "normal" | "retried" | "aborted" | "user_corrected" | "tool_failed" | "error";
+export type WakeKind = "event_driven" | "free_wake" | "proactive_check" | "consolidation" | "research_cycle";
+export type WakeDecision = "silent" | "note_recorded" | "style_updated" | "soul_proposed" | "moment_posted" | "chat_outreach" | "lab_started" | "skipped_paused" | "skipped_quiet_hours" | "skipped_backoff" | "skipped_budget" | "skipped_cap";
+export type MemorySubject = "user" | "agent";
+
+export interface IdentityRevisionRecord {
+  id: string;
+  docKey: "SOUL.md" | "STYLE.md" | "USER.md" | "AGENTS.md";
+  version: number;
+  snapshotFilename: string;
+  contentHash: string;
+  parentHash: string | null;
+  diffText: string;
+  actor: "system_seed" | "user_editor" | "user_ui" | "agent_auto" | "agent_proposal" | "rollback";
+  rationale: string | null;
+  triggerRefs: string[];
+  status: "active" | "superseded" | "pending_approval" | "rejected";
+  approvalId: string | null;
+  createdAt: string;
+  resolvedAt: string | null;
+}
+
+export interface SpaceRecord {
+  id: string;
+  title: string;
+  subtitle: string;
+  icon: string;
+  status: "active" | "paused" | "archived";
+  boundRepoPath: string | null;
+  briefMarkdown: string;
+  checklist: unknown[];
+  statusFields: Record<string, unknown>;
+  revision: number;
+  dataClass: StoredDataClass;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SideChatRecord {
+  sessionId: string;
+  parentSessionId: string;
+  anchorMessageId: string | null;
+  spaceId: string | null;
+  topic: string;
+  status: "active" | "distilled" | "archived";
+  distilledSummary: string | null;
+  distilledRefs: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MomentRecord {
+  id: string;
+  category: "thought" | "whim" | "discovery" | "follow_up" | "lesson";
+  title: string;
+  content: string;
+  originRefs: string[];
+  semanticTokens: string;
+  reaction: "none" | "resonated" | "indifferent";
+  linkedSideChatId: string | null;
+  linkedSpaceId: string | null;
+  dataClass: StoredDataClass;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EvolutionLedgerRecord {
+  id: string;
+  groupId: string | null;
+  kind: "baseline_eval" | "ablation_suite" | "targeted_experiment" | "open_discovery" | "simplification_test";
+  targetModule: string | null;
+  hypothesis: string | null;
+  competingCauses: string[];
+  triggerEvidenceIds: string[];
+  baselineHash: string | null;
+  candidatePatchHash: string | null;
+  candidatePatchPath: string | null;
+  modelFingerprint: Record<string, unknown>;
+  datasetVersion: string | null;
+  unitSummary: Record<string, unknown>;
+  replaySummary: Record<string, unknown>;
+  liveEvalSummary: Record<string, unknown>;
+  complexityDelta: Record<string, unknown>;
+  verdict: "improved" | "regressed" | "inconclusive" | "no_gain" | null;
+  decision: "baseline_recorded" | "candidate_pending" | "promoted" | "rejected" | "cooldown_tombstone" | "rolled_back";
+  approvalId: string | null;
+  cooldownUntil: string | null;
+  notes: string | null;
+  createdAt: string;
+  resolvedAt: string | null;
+}
 
 export interface SessionRecord {
   id: string;
@@ -18,6 +111,11 @@ export interface SessionRecord {
   dataClass: StoredDataClass;
   revision: number;
   taskSpecJson: string | null;
+  lockedSlot: ModelRoleSlot | null;
+  lockedProvider: string | null;
+  lockedModel: string | null;
+  spaceId: string | null;
+  isPrimary: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -70,6 +168,8 @@ export interface BudgetLedgerRecord {
   provider: string;
   model: string;
   status: BudgetStatus;
+  pool: BudgetPool;
+  roleSlot: ModelRoleSlot;
   reservedUsd: number;
   actualUsd: number;
   inputTokens: number;
@@ -77,6 +177,17 @@ export interface BudgetLedgerRecord {
   outputTokens: number;
   createdAt: string;
   settledAt: string | null;
+}
+
+export interface BudgetPoolSummary {
+  dailyLimitUsd: number;
+  settledUsd: number;
+  reservedUsd: number;
+  remainingUsd: number;
+  totalInputTokens: number;
+  totalCachedTokens: number;
+  totalOutputTokens: number;
+  promptCacheHitRate: number;
 }
 
 export interface BudgetSummary {
@@ -89,6 +200,42 @@ export interface BudgetSummary {
   totalInputTokens: number;
   totalCachedTokens: number;
   totalOutputTokens: number;
+  promptCacheHitRate: number;
+  researchPool: BudgetPoolSummary;
+}
+
+export interface TurnTraceRecord {
+  id: string;
+  sessionId: string | null;
+  messageId: string | null;
+  roleSlot: ModelRoleSlot;
+  provider: string;
+  model: string;
+  identityHashes: Record<string, string>;
+  recalledMemoryIds: string[];
+  queryPreview: string | null;
+  dataClass: StoredDataClass;
+  inputTokens: number;
+  cachedTokens: number;
+  outputTokens: number;
+  costUsd: number;
+  latencyMs: number;
+  outcomeSignal: TurnOutcomeSignal;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface WakeTraceRecord {
+  id: string;
+  wakeKind: WakeKind;
+  decision: WakeDecision;
+  channelTopic: string | null;
+  backoffLevel: number;
+  seedRefs: string[];
+  reason: string | null;
+  outputRef: string | null;
+  costUsd: number;
+  createdAt: string;
 }
 
 export interface BackupInfo {
@@ -187,6 +334,13 @@ export interface ModelUsage {
 
 export interface ModelStreamRequest {
   sessionId: string;
+  messageId?: string;
+  roleSlot?: ModelRoleSlot;
+  pool?: BudgetPool;
+  identityHashes?: Record<string, string>;
+  recalledMemoryIds?: string[];
+  contextDataClasses?: DataClass[];
+  queryPreview?: string;
   instructions: string;
   messages: ModelInputMessage[];
   items?: ModelConversationItem[];
@@ -203,22 +357,24 @@ export type ModelStreamChunk =
   | { type: "tool_call"; call: ModelToolCall }
   | { type: "completed"; text: string; toolCalls?: ModelToolCall[]; usage: ModelUsage; responseId?: string };
 
+export interface ModelProviderRequest {
+  instructions: string;
+  messages: Array<{ role: "user" | "assistant"; content: string }>;
+  items?: Array<
+    | { type: "message"; role: "user" | "assistant"; content: string }
+    | { type: "function_call"; callId: string; name: string; argumentsJson: string }
+    | { type: "function_call_output"; callId: string; output: string }
+  >;
+  tools?: ToolDescriptor[];
+  maxOutputTokens: number;
+  signal?: AbortSignal;
+}
+
 export interface ModelProvider {
   readonly name: string;
   readonly model: string;
   readonly isMock: boolean;
-  stream(request: {
-    instructions: string;
-    messages: Array<{ role: "user" | "assistant"; content: string }>;
-    items?: Array<
-      | { type: "message"; role: "user" | "assistant"; content: string }
-      | { type: "function_call"; callId: string; name: string; argumentsJson: string }
-      | { type: "function_call_output"; callId: string; output: string }
-    >;
-    tools?: ToolDescriptor[];
-    maxOutputTokens: number;
-    signal?: AbortSignal;
-  }): AsyncGenerator<ModelStreamChunk, void, unknown>;
+  stream(request: ModelProviderRequest): AsyncGenerator<ModelStreamChunk, void, unknown>;
 }
 
 export interface ToolExecutionRecord {

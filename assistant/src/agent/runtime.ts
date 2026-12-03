@@ -1,4 +1,7 @@
 import { BudgetExceededError } from "../kernel/budget.ts";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { classifyLocalSensitivity } from "../kernel/classifier.ts";
 import type { KernelDatabase } from "../kernel/db.ts";
 import { EgressBlockedError, type KernelGateway } from "../kernel/gateway.ts";
@@ -30,7 +33,7 @@ export interface RuntimeOptions {
   contextAugmenter?: (params: {
     session: SessionRecord;
     userQuery: string;
-  }) => string | null;
+  }) => { text: string; recalledMemoryIds: string[]; dataClass: StoredDataClass } | null;
   onTurnCompleted?: (params: {
     session: SessionRecord;
     userMessage: MessageRecord;
@@ -281,12 +284,16 @@ export class AssistantRuntime {
     const { session, userMessage } = params;
     const persona = this.personaStore.getActive();
     let instructions = this.personaStore.compileSystemInstructions(persona, session.kind);
+    let recalledMemoryIds: string[] = [];
+    const contextDataClasses: StoredDataClass[] = [];
 
     // Optional decoupled memory/task_lesson augmentation (never alters security policy)
     if (this.contextAugmenter) {
       const extra = this.contextAugmenter({ session, userQuery: userMessage.content });
       if (extra) {
-        instructions = `${instructions}\n\n${extra}`;
+        instructions = `${instructions}\n\n${extra.text}`;
+        recalledMemoryIds = extra.recalledMemoryIds;
+        contextDataClasses.push(extra.dataClass);
       }
     }
 
@@ -298,9 +305,10 @@ export class AssistantRuntime {
       dataClass: m.dataClass,
     }));
 
-    const responseDataClass: StoredDataClass = modelMessages.some((m) => m.dataClass === "restricted")
+    const contextClasses = [...modelMessages.map((m) => m.dataClass), ...contextDataClasses];
+    const responseDataClass: StoredDataClass = contextClasses.includes("restricted")
       ? "restricted"
-      : modelMessages.some((m) => m.dataClass === "personal")
+      : contextClasses.includes("personal")
         ? "personal"
         : "public";
 
@@ -346,6 +354,10 @@ export class AssistantRuntime {
 
         const stream = this.gateway.streamModel({
           sessionId: session.id,
+          messageId: assistantMessage.id,
+          identityHashes: this.readIdentityHashes(),
+          recalledMemoryIds,
+          contextDataClasses,
           instructions,
           messages: modelMessages,
           items,
@@ -529,6 +541,21 @@ export class AssistantRuntime {
         this.activeControllers.delete(session.id);
       }
     }
+  }
+
+  private readIdentityHashes(): Record<string, string> {
+    const hashes: Record<string, string> = {};
+    const identityDir = path.join(this.db.dataDir, "identity");
+    for (const name of ["SOUL.md", "STYLE.md", "USER.md", "AGENTS.md"]) {
+      const filename = path.join(identityDir, name);
+      try {
+        const stat = fs.lstatSync(filename);
+        if (stat.isFile()) hashes[name] = createHash("sha256").update(fs.readFileSync(filename)).digest("hex");
+      } catch {
+        // Step 0 can run before the Step 1 identity files have been seeded.
+      }
+    }
+    return hashes;
   }
 }
 

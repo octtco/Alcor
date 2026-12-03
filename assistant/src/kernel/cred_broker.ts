@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 
-export type ManagedSecretName = "OPENAI_API_KEY" | "TELEGRAM_BOT_TOKEN";
+export type ManagedSecretName = "OPENAI_API_KEY" | "GEMINI_API_KEY" | "ANTHROPIC_API_KEY" | "CUSTOM_RELAY_API_KEY" | "TELEGRAM_BOT_TOKEN";
+export type ProviderSecretName = Exclude<ManagedSecretName, "TELEGRAM_BOT_TOKEN">;
 
 export interface CredentialLookupResult {
   present: boolean;
@@ -17,7 +18,9 @@ export interface SecretStoreBackend {
 }
 
 const KEYCHAIN_SERVICE = "personal-agent.assistant";
-const MANAGED_SECRETS = new Set<ManagedSecretName>(["OPENAI_API_KEY", "TELEGRAM_BOT_TOKEN"]);
+const MANAGED_SECRETS = new Set<ManagedSecretName>([
+  "OPENAI_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "CUSTOM_RELAY_API_KEY", "TELEGRAM_BOT_TOKEN",
+]);
 
 export function maskSecret(value: string | null): string | null {
   if (!value) return null;
@@ -157,6 +160,14 @@ export class CredentialBroker {
 
   public getOpenAIApiKey(): string | null {
     return this.getSecret("OPENAI_API_KEY");
+  }
+
+  public getProviderApiKey(name: ProviderSecretName): string | null {
+    return this.getSecret(name);
+  }
+
+  public getProviderSecretStatus(name: ProviderSecretName): CredentialLookupResult {
+    return this.getSecretStatus(name);
   }
 
   public getTelegramBotToken(): string | null {

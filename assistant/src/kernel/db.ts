@@ -7,10 +7,14 @@ import type {
   MessageRecord,
   MessageRole,
   MessageStatus,
+  ModelRoleSlot,
   SessionKind,
   SessionRecord,
   SessionStatus,
   StoredDataClass,
+  TurnOutcomeSignal,
+  TurnTraceRecord,
+  WakeTraceRecord,
 } from "../types.ts";
 import { runVacuumBackup } from "./backup.ts";
 
@@ -29,6 +33,11 @@ interface RawSessionRow {
   data_class: StoredDataClass;
   revision: number;
   task_spec_json: string | null;
+  locked_slot: ModelRoleSlot | null;
+  locked_provider: string | null;
+  locked_model: string | null;
+  space_id: string | null;
+  is_primary: number;
   created_at: string;
   updated_at: string;
 }
@@ -55,6 +64,20 @@ interface RawAuditRow {
   created_at: string;
 }
 
+interface RawTurnTraceRow {
+  id: string; session_id: string | null; message_id: string | null; role_slot: ModelRoleSlot;
+  provider: string; model: string; identity_hashes_json: string; recalled_memory_ids_json: string;
+  query_preview: string | null; data_class: StoredDataClass; input_tokens: number;
+  cached_tokens: number; output_tokens: number; cost_usd: number; latency_ms: number;
+  outcome_signal: TurnOutcomeSignal; metadata_json: string; created_at: string;
+}
+
+interface RawWakeTraceRow {
+  id: string; wake_kind: WakeTraceRecord["wakeKind"]; decision: WakeTraceRecord["decision"];
+  channel_topic: string | null; backoff_level: number; seed_refs_json: string;
+  reason: string | null; output_ref: string | null; cost_usd: number; created_at: string;
+}
+
 function nowIso(): string {
   return new Date().toISOString();
 }
@@ -67,6 +90,15 @@ function parseJsonSafe(raw: string): Record<string, unknown> {
       : {};
   } catch {
     return {};
+  }
+}
+
+function parseStringArray(raw: string): string[] {
+  try {
+    const value: unknown = JSON.parse(raw);
+    return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+  } catch {
+    return [];
   }
 }
 
@@ -259,6 +291,11 @@ export class KernelDatabase {
       dataClass: params.dataClass ?? "personal",
       revision: 1,
       taskSpecJson: params.taskSpecJson ?? null,
+      lockedSlot: null,
+      lockedProvider: null,
+      lockedModel: null,
+      spaceId: null,
+      isPrimary: false,
       createdAt: now,
       updatedAt: now,
     };
@@ -291,13 +328,57 @@ export class KernelDatabase {
     return row ? this.mapSession(row) : null;
   }
 
-  public listSessions(kind?: SessionKind): SessionRecord[] {
+  public listSessions(kind?: SessionKind, options: { includeSideChats?: boolean } = {}): SessionRecord[] {
     const rows = kind
       ? this._db
-          .query<RawSessionRow, [SessionKind]>("SELECT * FROM sessions WHERE kind = ? ORDER BY updated_at DESC")
+          .query<RawSessionRow, [SessionKind]>(
+            `SELECT * FROM sessions WHERE kind = ? ${kind === "bot" && !options.includeSideChats ? "AND channel != 'web_sidechat'" : ""} ORDER BY updated_at DESC`
+          )
           .all(kind)
       : this._db.query<RawSessionRow, []>("SELECT * FROM sessions ORDER BY updated_at DESC").all();
     return rows.map((r) => this.mapSession(r));
+  }
+
+  public getOrCreatePrimaryBotSession(): SessionRecord {
+    return this._db.transaction(() => {
+      const primary = this._db.query<RawSessionRow, []>(
+        "SELECT * FROM sessions WHERE kind = 'bot' AND is_primary = 1 AND channel != 'web_sidechat' LIMIT 1"
+      ).get();
+      if (primary) return this.mapSession(primary);
+      const existing = this._db.query<RawSessionRow, []>(
+        "SELECT * FROM sessions WHERE kind = 'bot' AND channel = 'web' ORDER BY created_at ASC LIMIT 1"
+      ).get();
+      const session = existing ? this.mapSession(existing) : this.createSession({ title: "日常对话", channel: "web" });
+      this._db.query("UPDATE sessions SET is_primary = 1 WHERE id = ?").run(session.id);
+      return { ...session, isPrimary: true };
+    }).immediate();
+  }
+
+  public updateSessionLockMetadata(sessionId: string, lock: {
+    lockedSlot: ModelRoleSlot | null;
+    lockedProvider: string | null;
+    lockedModel: string | null;
+    spaceId?: string | null;
+  }): SessionRecord {
+    this._db.query(
+      `UPDATE sessions SET locked_slot = ?, locked_provider = ?, locked_model = ?,
+       space_id = COALESCE(?, space_id), revision = revision + 1, updated_at = ? WHERE id = ?`
+    ).run(lock.lockedSlot, lock.lockedProvider, lock.lockedModel, lock.spaceId ?? null, nowIso(), sessionId);
+    const session = this.getSession(sessionId);
+    if (!session) throw new Error(`Session not found: ${sessionId}`);
+    return session;
+  }
+
+  public lockSessionModel(sessionId: string, slot: ModelRoleSlot, provider: string, model: string): SessionRecord {
+    return this._db.transaction(() => {
+      const current = this.getSession(sessionId);
+      if (!current) throw new Error(`Session not found: ${sessionId}`);
+      if (current.lockedProvider && (current.lockedSlot !== slot || current.lockedProvider !== provider || current.lockedModel !== model)) {
+        throw new Error(`Session ${sessionId} is locked to ${current.lockedSlot}/${current.lockedProvider}/${current.lockedModel}.`);
+      }
+      if (current.lockedProvider) return current;
+      return this.updateSessionLockMetadata(sessionId, { lockedSlot: slot, lockedProvider: provider, lockedModel: model });
+    }).immediate();
   }
 
   public updateSessionTitle(sessionId: string, title: string): void {
@@ -326,6 +407,11 @@ export class KernelDatabase {
       dataClass: row.data_class,
       revision: row.revision,
       taskSpecJson: row.task_spec_json,
+      lockedSlot: row.locked_slot,
+      lockedProvider: row.locked_provider,
+      lockedModel: row.locked_model,
+      spaceId: row.space_id,
+      isPrimary: row.is_primary === 1,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -475,6 +561,61 @@ export class KernelDatabase {
       dataClass: r.data_class,
       payload: parseJsonSafe(r.payload_json),
       createdAt: r.created_at,
+    }));
+  }
+
+  public insertTurnTrace(params: Omit<TurnTraceRecord, "id" | "createdAt"> & { id?: string }): TurnTraceRecord {
+    const trace: TurnTraceRecord = { ...params, id: params.id ?? `turn_${crypto.randomUUID()}`, createdAt: nowIso() };
+    this._db.query(
+      `INSERT INTO turn_traces (id, session_id, message_id, role_slot, provider, model, identity_hashes_json,
+       recalled_memory_ids_json, query_preview, data_class, input_tokens, cached_tokens, output_tokens,
+       cost_usd, latency_ms, outcome_signal, metadata_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(trace.id, trace.sessionId, trace.messageId, trace.roleSlot, trace.provider, trace.model,
+      JSON.stringify(trace.identityHashes), JSON.stringify(trace.recalledMemoryIds), trace.queryPreview,
+      trace.dataClass, trace.inputTokens, trace.cachedTokens, trace.outputTokens, trace.costUsd,
+      trace.latencyMs, trace.outcomeSignal, JSON.stringify(trace.metadata), trace.createdAt);
+    return trace;
+  }
+
+  public updateTurnTraceSignal(id: string, outcomeSignal: TurnOutcomeSignal): void {
+    this._db.query("UPDATE turn_traces SET outcome_signal = ? WHERE id = ?").run(outcomeSignal, id);
+  }
+
+  public listTurnTraces(limit = 50, sessionId?: string): TurnTraceRecord[] {
+    const safeLimit = Math.min(Math.max(1, Math.floor(limit)), 500);
+    const rows = sessionId
+      ? this._db.query<RawTurnTraceRow, [string, number]>("SELECT * FROM turn_traces WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?").all(sessionId, safeLimit)
+      : this._db.query<RawTurnTraceRow, [number]>("SELECT * FROM turn_traces ORDER BY created_at DESC, rowid DESC LIMIT ?").all(safeLimit);
+    return rows.map((row) => ({
+      id: row.id, sessionId: row.session_id, messageId: row.message_id, roleSlot: row.role_slot,
+      provider: row.provider, model: row.model, identityHashes: Object.fromEntries(
+        Object.entries(parseJsonSafe(row.identity_hashes_json)).filter((entry): entry is [string, string] => typeof entry[1] === "string")
+      ), recalledMemoryIds: parseStringArray(row.recalled_memory_ids_json), queryPreview: row.query_preview,
+      dataClass: row.data_class, inputTokens: row.input_tokens, cachedTokens: row.cached_tokens,
+      outputTokens: row.output_tokens, costUsd: row.cost_usd, latencyMs: row.latency_ms,
+      outcomeSignal: row.outcome_signal, metadata: parseJsonSafe(row.metadata_json), createdAt: row.created_at,
+    }));
+  }
+
+  public insertWakeTrace(params: Omit<WakeTraceRecord, "id" | "createdAt"> & { id?: string }): WakeTraceRecord {
+    const trace: WakeTraceRecord = { ...params, id: params.id ?? `wake_${crypto.randomUUID()}`, createdAt: nowIso() };
+    this._db.query(
+      `INSERT INTO wake_traces (id, wake_kind, decision, channel_topic, backoff_level, seed_refs_json,
+       reason, output_ref, cost_usd, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(trace.id, trace.wakeKind, trace.decision, trace.channelTopic, trace.backoffLevel,
+      JSON.stringify(trace.seedRefs), trace.reason, trace.outputRef, trace.costUsd, trace.createdAt);
+    return trace;
+  }
+
+  public listWakeTraces(limit = 50): WakeTraceRecord[] {
+    const rows = this._db.query<RawWakeTraceRow, [number]>(
+      "SELECT * FROM wake_traces ORDER BY created_at DESC, rowid DESC LIMIT ?"
+    ).all(Math.min(Math.max(1, Math.floor(limit)), 500));
+    return rows.map((row) => ({
+      id: row.id, wakeKind: row.wake_kind, decision: row.decision, channelTopic: row.channel_topic,
+      backoffLevel: row.backoff_level, seedRefs: parseStringArray(row.seed_refs_json),
+      reason: row.reason, outputRef: row.output_ref, costUsd: row.cost_usd, createdAt: row.created_at,
     }));
   }
 }

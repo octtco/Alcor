@@ -115,9 +115,7 @@ export function bootstrapAssistant(
   const backupService = new BackupService(db, config.maxBackups);
   const recoveryReport = runStartupRecovery(db);
 
-  if (db.listSessions("bot").length === 0) {
-    db.createSession({ kind: "bot", title: "日常对话", channel: "web" });
-  }
+  db.getOrCreatePrimaryBotSession();
 
   const credBroker = new CredentialBroker(env, {
     store: overrides.secretStore,
@@ -127,6 +125,7 @@ export function bootstrapAssistant(
   const budgetLedger = new BudgetLedger(db, {
     dailyLimitUsd: config.dailyBudgetUsd,
     turnLimitUsd: config.turnBudgetUsd,
+    researchDailyLimitUsd: config.researchDailyBudgetUsd,
   });
   const gateway = new KernelGateway({
     db,
@@ -166,7 +165,7 @@ export function bootstrapAssistant(
     toolGateway,
     maxConcurrentSessions: config.maxConcurrentSessions,
     maxOutputTokens: config.maxOutputTokens,
-    contextAugmenter: (params) => memoryStore.buildContextAugmentation(params),
+    contextAugmenter: (params) => memoryStore.buildContextAugmentationWithRefs(params),
     onTurnCompleted: (params) => {
       if (!routines.isGlobalBackgroundPaused()) {
         memoryStore.learnFromCompletedTurn(params);

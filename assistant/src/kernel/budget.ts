@@ -1,9 +1,10 @@
-import type { BudgetLedgerRecord, BudgetSummary, ModelUsage } from "../types.ts";
+import type { BudgetLedgerRecord, BudgetPool, BudgetPoolSummary, BudgetSummary, ModelRoleSlot, ModelUsage } from "../types.ts";
 import type { KernelDatabase } from "./db.ts";
 
 export interface BudgetLimits {
   dailyLimitUsd: number;
   turnLimitUsd: number;
+  researchDailyLimitUsd?: number;
 }
 
 export class BudgetExceededError extends Error {
@@ -34,31 +35,55 @@ export class BudgetLedger {
 
   public getSummary(dayUtc = currentUtcDayPrefix()): BudgetSummary {
     const dayStart = `${dayUtc}T00:00:00.000Z`;
-    const row = this.db.raw
+    const nextDayStart = new Date(Date.parse(dayStart) + 86_400_000).toISOString();
+    const rows = this.db.raw
       .query<
         {
+          pool: BudgetPool;
           settled_usd: number | null;
           reserved_usd: number | null;
           input_tokens: number | null;
           cached_tokens: number | null;
           output_tokens: number | null;
         },
-        [string]
+        [string, string]
       >(
-        `SELECT
+        `SELECT pool,
            COALESCE(SUM(CASE WHEN status = 'settled' THEN actual_usd ELSE 0 END), 0) AS settled_usd,
            COALESCE(SUM(CASE WHEN status = 'reserved' THEN reserved_usd ELSE 0 END), 0) AS reserved_usd,
            COALESCE(SUM(CASE WHEN status = 'settled' THEN input_tokens ELSE 0 END), 0) AS input_tokens,
            COALESCE(SUM(CASE WHEN status = 'settled' THEN cached_tokens ELSE 0 END), 0) AS cached_tokens,
            COALESCE(SUM(CASE WHEN status = 'settled' THEN output_tokens ELSE 0 END), 0) AS output_tokens
          FROM budget_ledger
-         WHERE created_at >= ?`
+         WHERE created_at >= ? AND created_at < ? GROUP BY pool`
       )
-      .get(dayStart);
+      .all(dayStart, nextDayStart);
 
-    const settledUsd = Number((row?.settled_usd ?? 0).toFixed(6));
-    const reservedUsd = Number((row?.reserved_usd ?? 0).toFixed(6));
+    const forPool = (pool: BudgetPool) => rows.find((row) => row.pool === pool);
+    const foreground = forPool("foreground");
+    const research = forPool("background_research");
+    const sum = (key: "settled_usd" | "reserved_usd" | "input_tokens" | "cached_tokens" | "output_tokens") =>
+      Number(foreground?.[key] ?? 0) + Number(research?.[key] ?? 0);
+    const amount = (value: number) => Number(value.toFixed(6));
+    const researchLimitRaw = this.db.getState("research_daily_budget_usd");
+    const researchParsed = researchLimitRaw === null ? NaN : Number(researchLimitRaw);
+    const researchLimit = Number.isFinite(researchParsed) && researchParsed >= 0
+      ? researchParsed : this.limits.researchDailyLimitUsd ?? 0.20;
+    const cacheRate = (cached: number, input: number) => input > 0 ? cached / input : 0;
+
+    const settledUsd = amount(sum("settled_usd"));
+    const reservedUsd = amount(sum("reserved_usd"));
     const remainingUsd = Number(Math.max(0, this.limits.dailyLimitUsd - settledUsd - reservedUsd).toFixed(6));
+    const researchPool: BudgetPoolSummary = {
+      dailyLimitUsd: researchLimit,
+      settledUsd: amount(research?.settled_usd ?? 0),
+      reservedUsd: amount(research?.reserved_usd ?? 0),
+      remainingUsd: amount(Math.max(0, researchLimit - (research?.settled_usd ?? 0) - (research?.reserved_usd ?? 0))),
+      totalInputTokens: research?.input_tokens ?? 0,
+      totalCachedTokens: research?.cached_tokens ?? 0,
+      totalOutputTokens: research?.output_tokens ?? 0,
+      promptCacheHitRate: cacheRate(research?.cached_tokens ?? 0, research?.input_tokens ?? 0),
+    };
 
     return {
       dayUtc,
@@ -67,9 +92,11 @@ export class BudgetLedger {
       settledUsd,
       reservedUsd,
       remainingUsd,
-      totalInputTokens: row?.input_tokens ?? 0,
-      totalCachedTokens: row?.cached_tokens ?? 0,
-      totalOutputTokens: row?.output_tokens ?? 0,
+      totalInputTokens: sum("input_tokens"),
+      totalCachedTokens: sum("cached_tokens"),
+      totalOutputTokens: sum("output_tokens"),
+      promptCacheHitRate: cacheRate(sum("cached_tokens"), sum("input_tokens")),
+      researchPool,
     };
   }
 
@@ -82,6 +109,8 @@ export class BudgetLedger {
     provider: string;
     model: string;
     reserveUsd: number;
+    pool?: BudgetPool;
+    roleSlot?: ModelRoleSlot;
   }): BudgetLedgerRecord {
     const reserveUsd = Number(Math.max(0, params.reserveUsd).toFixed(6));
 
@@ -101,6 +130,11 @@ export class BudgetLedger {
           summary
         );
       }
+      const pool = params.pool ?? "foreground";
+      if (pool === "background_research" &&
+          summary.researchPool.settledUsd + summary.researchPool.reservedUsd + reserveUsd > summary.researchPool.dailyLimitUsd + 1e-9) {
+        throw new BudgetExceededError("Background research daily budget exceeded.", summary);
+      }
 
       const now = new Date().toISOString();
       const record: BudgetLedgerRecord = {
@@ -109,6 +143,8 @@ export class BudgetLedger {
         provider: params.provider,
         model: params.model,
         status: "reserved",
+        pool,
+        roleSlot: params.roleSlot ?? "companion",
         reservedUsd: reserveUsd,
         actualUsd: 0,
         inputTokens: 0,
@@ -120,8 +156,8 @@ export class BudgetLedger {
 
       this.db.raw
         .query(
-          `INSERT INTO budget_ledger (id, session_id, provider, model, status, reserved_usd, actual_usd, input_tokens, cached_tokens, output_tokens, created_at, settled_at)
-           VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, NULL)`
+          `INSERT INTO budget_ledger (id, session_id, provider, model, status, pool, role_slot, reserved_usd, actual_usd, input_tokens, cached_tokens, output_tokens, created_at, settled_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, NULL)`
         )
         .run(
           record.id,
@@ -129,6 +165,8 @@ export class BudgetLedger {
           record.provider,
           record.model,
           record.status,
+          record.pool,
+          record.roleSlot,
           record.reservedUsd,
           record.createdAt
         );

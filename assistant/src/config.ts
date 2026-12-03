@@ -12,6 +12,7 @@ export interface AssistantConfig {
   openaiModel: string;
   openaiBaseUrl: string;
   dailyBudgetUsd: number;
+  researchDailyBudgetUsd: number;
   turnBudgetUsd: number;
   maxOutputTokens: number;
   maxBackups: number;
@@ -23,6 +24,12 @@ function parsePositiveNumber(value: string | undefined, fallback: number): numbe
   if (!value) return fallback;
   const parsed = Number(value);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function parseNonnegativeNumber(value: string | undefined, fallback: number): number {
+  if (value === undefined || value.trim() === "") return fallback;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
 function parsePort(value: string | undefined, fallback: number): number {
@@ -87,6 +94,7 @@ export function loadConfig(argv: string[] = process.argv.slice(2), env: Record<s
     openaiModel: env.OPENAI_MODEL ?? "gpt-4.1",
     openaiBaseUrl: (env.OPENAI_BASE_URL ?? "https://api.openai.com/v1").replace(/\/+$/, ""),
     dailyBudgetUsd: parsePositiveNumber(env.ASSISTANT_DAILY_BUDGET_USD, 5.0),
+    researchDailyBudgetUsd: parseNonnegativeNumber(env.ASSISTANT_RESEARCH_BUDGET_USD, 0.20),
     turnBudgetUsd: parsePositiveNumber(env.ASSISTANT_TURN_BUDGET_USD, 0.5),
     maxOutputTokens: Math.floor(parsePositiveNumber(env.ASSISTANT_MAX_OUTPUT_TOKENS, 2048)),
     maxBackups: Math.floor(parsePositiveNumber(env.ASSISTANT_MAX_BACKUPS, 10)),

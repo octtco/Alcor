@@ -527,6 +527,14 @@ export class MemoryStore {
    * Builds bounded, channel-safe memory & task_lesson context augmentation for a turn.
    */
   public buildContextAugmentation(params: { session: SessionRecord; userQuery: string }): string | null {
+    return this.buildContextAugmentationWithRefs(params)?.text ?? null;
+  }
+
+  public buildContextAugmentationWithRefs(params: { session: SessionRecord; userQuery: string }): {
+    text: string;
+    recalledMemoryIds: string[];
+    dataClass: StoredDataClass;
+  } | null {
     const maxDataClass: StoredDataClass = params.session.channel.startsWith("telegram")
       ? "personal"
       : params.session.dataClass === "public"
@@ -556,7 +564,9 @@ export class MemoryStore {
       const counterTag = m.counterExamples.length > 0 ? ` (反例: ${m.counterExamples.join("; ")})` : "";
       lines.push(`- (${m.kind}/${m.confirmation}${scopeTag}) [${m.id}] ${m.content}${counterTag}`);
     }
-    return lines.join("\n");
+    const dataClass: StoredDataClass = [...unique.values()].some((memory) => memory.dataClass === "restricted")
+      ? "restricted" : [...unique.values()].some((memory) => memory.dataClass === "personal") ? "personal" : "public";
+    return { text: lines.join("\n"), recalledMemoryIds: [...unique.keys()], dataClass };
   }
 
   // --- Open Loops ---
