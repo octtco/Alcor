@@ -1,0 +1,174 @@
+import { assertSafeExternalUrl, type SsrfCheckOptions } from "../../kernel/ssrf.ts";
+import type { ToolHandler } from "../../kernel/tool_gateway.ts";
+
+export interface WebToolsOptions {
+  fetchImpl?: typeof fetch;
+  ssrfOptions?: SsrfCheckOptions;
+  maxBytes?: number;
+  maxTextChars?: number;
+}
+
+const DEFAULT_MAX_BYTES = 256 * 1024;
+const DEFAULT_MAX_CHARS = 12_000;
+
+export function extractReadableText(html: string, maxChars = DEFAULT_MAX_CHARS): { title: string; text: string } {
+  const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html);
+  const title = (titleMatch?.[1] ?? "").replace(/\s+/g, " ").trim();
+
+  const stripped = html
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<noscript[\s\S]*?<\/noscript>/gi, " ")
+    .replace(/<\/?(?:p|div|br|li|h[1-6]|tr|section|article)[^>]*>/gi, "\n")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  return {
+    title,
+    text: stripped.slice(0, maxChars),
+  };
+}
+
+async function fetchWithSafeRedirects(
+  rawUrl: string,
+  fetchImpl: typeof fetch,
+  ssrfOptions: SsrfCheckOptions,
+  maxBytes: number,
+  maxRedirects = 3
+): Promise<{ finalUrl: string; status: number; contentType: string; bodyText: string }> {
+  let currentUrl = rawUrl;
+
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    await assertSafeExternalUrl(currentUrl, ssrfOptions);
+    const response = await fetchImpl(currentUrl, {
+      method: "GET",
+      redirect: "manual",
+      headers: {
+        "User-Agent": "PersonalAgent/0.1 (Local Assistant)",
+        Accept: "text/html, text/plain, application/json;q=0.9, */*;q=0.5",
+      },
+      signal: AbortSignal.timeout(12_000),
+    });
+
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get("location");
+      if (!location) throw new Error(`Redirect response ${response.status} missing Location header.`);
+      currentUrl = new URL(location, currentUrl).toString();
+      continue;
+    }
+
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status} fetching ${currentUrl}`);
+    }
+
+    const contentType = response.headers.get("content-type") ?? "text/plain";
+    const buf = await response.arrayBuffer();
+    const sliced = buf.byteLength > maxBytes ? buf.slice(0, maxBytes) : buf;
+    const bodyText = new TextDecoder().decode(sliced);
+    return { finalUrl: currentUrl, status: response.status, contentType, bodyText };
+  }
+
+  throw new Error(`Too many redirects (>${maxRedirects}) fetching ${rawUrl}`);
+}
+
+export function createWebTools(options: WebToolsOptions = {}): ToolHandler[] {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const ssrfOptions = options.ssrfOptions ?? {};
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
+  const maxChars = options.maxTextChars ?? DEFAULT_MAX_CHARS;
+
+  return [
+    {
+      descriptor: {
+        name: "web_fetch",
+        description: "安全抓取公开网页正文（自动拦截内网/本机回环防 SSRF，返回内容标记为不可信外部数据）。",
+        parameters: {
+          type: "object",
+          properties: {
+            url: { type: "string", minLength: 8, maxLength: 1000, description: "公开 HTTP/HTTPS 网页地址" },
+          },
+          required: ["url"],
+          additionalProperties: false,
+        },
+        defaultPermission: "auto_allow",
+        sideEffect: false,
+        egressTarget: "search_mcp",
+        resultDataClass: "public",
+        untrustedOutput: true,
+      },
+      async execute(args) {
+        const res = await fetchWithSafeRedirects(String(args.url), fetchImpl, ssrfOptions, maxBytes);
+        const isHtml = res.contentType.toLowerCase().includes("html");
+        const extracted = isHtml
+          ? extractReadableText(res.bodyText, maxChars)
+          : { title: "", text: res.bodyText.slice(0, maxChars) };
+        return {
+          output: {
+            url: res.finalUrl,
+            contentType: res.contentType,
+            title: extracted.title,
+            text: extracted.text,
+          },
+          dataClass: "public",
+        };
+      },
+    },
+    {
+      descriptor: {
+        name: "web_search",
+        description: "使用公开搜索引擎检索外部信息（仅允许在不含未授权私密数据的上下文中调用，返回结果标记为不可信数据）。",
+        parameters: {
+          type: "object",
+          properties: {
+            query: { type: "string", minLength: 1, maxLength: 300, description: "搜索关键词" },
+            maxResults: { type: "integer", minimum: 1, maximum: 8 },
+          },
+          required: ["query"],
+          additionalProperties: false,
+        },
+        defaultPermission: "auto_allow",
+        sideEffect: false,
+        egressTarget: "search_mcp",
+        resultDataClass: "public",
+        untrustedOutput: true,
+      },
+      async execute(args) {
+        const query = String(args.query).trim();
+        const limit = typeof args.maxResults === "number" ? args.maxResults : 5;
+        const searchUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
+        const res = await fetchWithSafeRedirects(searchUrl, fetchImpl, ssrfOptions, maxBytes);
+
+        const results: Array<{ title: string; url: string; snippet: string }> = [];
+        const linkRegex = /<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+        let match: RegExpExecArray | null;
+        while ((match = linkRegex.exec(res.bodyText)) !== null && results.length < limit) {
+          const href = match[1]!;
+          const title = extractReadableText(match[2]!, 200).text;
+          let resolvedUrl = href;
+          const uddg = /[?&]uddg=([^&]+)/.exec(href);
+          if (uddg) {
+            try {
+              resolvedUrl = decodeURIComponent(uddg[1]!);
+            } catch {
+              // keep raw href
+            }
+          }
+          results.push({ title, url: resolvedUrl, snippet: "" });
+        }
+
+        return {
+          output: { query, results },
+          dataClass: "public",
+        };
+      },
+    },
+  ];
+}

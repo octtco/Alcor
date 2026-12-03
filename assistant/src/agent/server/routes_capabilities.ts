@@ -1,0 +1,296 @@
+import type { PermissionMode, StoredDataClass } from "../../types.ts";
+import type { MemoryKind } from "../memory.ts";
+import type { McpTrustLevel } from "../tools/mcp_client.ts";
+import { errorResponse, jsonResponse, readJsonBody } from "./http_helpers.ts";
+import type { ApiRouterDeps } from "./routes_core.ts";
+
+function parseDataClass(value: unknown): StoredDataClass {
+  return value === "public" || value === "restricted" ? value : "personal";
+}
+
+/**
+ * Handles Slice 02–05 capability endpoints:
+ * Inbox approvals, Work Sessions & Artifacts, Tool policies, MCP servers, Memories/Open Loops, and Routines.
+ */
+export async function handleCapabilityRoutes(
+  req: Request,
+  url: URL,
+  deps: ApiRouterDeps
+): Promise<Response | null> {
+  const { pathname } = url;
+  const method = req.method.toUpperCase();
+
+  // --- Inbox Approvals (Slice 02) ---
+  if (method === "GET" && pathname === "/api/inbox") {
+    const status = url.searchParams.get("status");
+    const validStatus =
+      status === "pending" || status === "approved" || status === "rejected" || status === "resolved"
+        ? status
+        : undefined;
+    return jsonResponse({
+      approvals: deps.toolGateway.ledger.listApprovals(validStatus),
+      unknownExecutions: deps.toolGateway.ledger.listUnknownExecutions(),
+    });
+  }
+
+  const approveMatch = /^\/api\/inbox\/([^/]+)\/approve$/.exec(pathname);
+  if (method === "POST" && approveMatch) {
+    const id = decodeURIComponent(approveMatch[1]!);
+    const body = await readJsonBody<{ note?: string }>(req).catch(() => ({ note: undefined }));
+    const outcome = await deps.toolGateway.approveAndExecute(id, body.note);
+    deps.runtime.emit({ type: "inbox.updated", approvalId: id });
+    return jsonResponse({ outcome });
+  }
+
+  const rejectMatch = /^\/api\/inbox\/([^/]+)\/reject$/.exec(pathname);
+  if (method === "POST" && rejectMatch) {
+    const id = decodeURIComponent(rejectMatch[1]!);
+    const body = await readJsonBody<{ note?: string }>(req).catch(() => ({ note: undefined }));
+    const approval = deps.toolGateway.rejectApproval(id, body.note);
+    deps.runtime.emit({ type: "inbox.updated", approvalId: id });
+    return jsonResponse({ approval });
+  }
+
+  const resolveUnknownMatch = /^\/api\/inbox\/([^/]+)\/resolve-unknown$/.exec(pathname);
+  if (method === "POST" && resolveUnknownMatch) {
+    const id = decodeURIComponent(resolveUnknownMatch[1]!);
+    const body = await readJsonBody<{ outcome?: "completed" | "failed"; note?: string }>(req);
+    if (body.outcome !== "completed" && body.outcome !== "failed") {
+      return errorResponse("`outcome` must be 'completed' or 'failed'.", 400);
+    }
+    const res = deps.toolGateway.resolveUnknownManually(id, body.outcome, body.note);
+    deps.runtime.emit({ type: "inbox.updated", approvalId: id });
+    return jsonResponse(res);
+  }
+
+  // --- Work Sessions & Artifacts (Slice 03) ---
+  if (method === "GET" && pathname === "/api/work") {
+    const sessions = deps.db.listSessions("work");
+    const artifacts = deps.workSessions.listArtifacts();
+    return jsonResponse({ sessions, artifacts });
+  }
+
+  if (method === "POST" && pathname === "/api/work/spawn") {
+    const body = await readJsonBody<{
+      parentSessionId?: string;
+      title?: string;
+      goal?: string;
+      dataClass?: string;
+    }>(req);
+    if (!body.title?.trim() || !body.goal?.trim()) {
+      return errorResponse("`title` and `goal` are required.", 400);
+    }
+    const { workSession, completion } = deps.workSessions.spawnWorkSession({
+      parentSessionId: body.parentSessionId ?? null,
+      title: body.title,
+      goal: body.goal,
+      dataClass: parseDataClass(body.dataClass),
+    });
+    if (url.searchParams.get("sync") === "true") {
+      await completion;
+      return jsonResponse({ detail: deps.workSessions.getWorkSessionDetail(workSession.id) }, 201);
+    }
+    completion.catch(() => undefined);
+    return jsonResponse({ workSession }, 202);
+  }
+
+  const workDetailMatch = /^\/api\/work\/([^/]+)$/.exec(pathname);
+  if (method === "GET" && workDetailMatch) {
+    const id = decodeURIComponent(workDetailMatch[1]!);
+    return jsonResponse({ detail: deps.workSessions.getWorkSessionDetail(id) });
+  }
+
+  const workCtrlMatch = /^\/api\/work\/([^/]+)\/control$/.exec(pathname);
+  if (method === "POST" && workCtrlMatch) {
+    const id = decodeURIComponent(workCtrlMatch[1]!);
+    const body = await readJsonBody<{ action?: string; note?: string }>(req);
+    if (
+      body.action !== "update" &&
+      body.action !== "pause" &&
+      body.action !== "cancel" &&
+      body.action !== "resume"
+    ) {
+      return errorResponse("`action` must be update | pause | cancel | resume.", 400);
+    }
+    const result = deps.workSessions.controlWorkSession(id, body.action, body.note);
+    return jsonResponse({ result });
+  }
+
+  if (method === "GET" && pathname === "/api/artifacts") {
+    const sessionId = url.searchParams.get("sessionId") ?? undefined;
+    return jsonResponse({ artifacts: deps.workSessions.listArtifacts(sessionId) });
+  }
+
+  // --- Tool Policies (Slice 02) ---
+  if (method === "GET" && pathname === "/api/tools") {
+    return jsonResponse({
+      tools: deps.toolGateway.listDescriptors(true),
+      rules: deps.toolGateway.policy.listRules(),
+    });
+  }
+
+  const toolPolicyMatch = /^\/api\/tools\/([^/]+)\/policy$/.exec(pathname);
+  if (method === "PUT" && toolPolicyMatch) {
+    const name = decodeURIComponent(toolPolicyMatch[1]!);
+    const descriptor = deps.toolGateway.getDescriptor(name);
+    if (!descriptor) return errorResponse(`Tool not found: ${name}`, 404);
+    const body = await readJsonBody<{ mode?: PermissionMode; enabled?: boolean }>(req);
+    const mode = body.mode ?? descriptor.defaultPermission;
+    const enabled = body.enabled !== undefined ? Boolean(body.enabled) : true;
+    const rule = deps.toolGateway.policy.setRule(descriptor, { mode, enabled });
+    return jsonResponse({ rule, tools: deps.toolGateway.listDescriptors(true) });
+  }
+
+  // --- Two-Tier MCP Servers (Slice 03) ---
+  if (method === "GET" && pathname === "/api/mcp") {
+    return jsonResponse({ servers: deps.mcpManager.listServers() });
+  }
+
+  if (method === "POST" && pathname === "/api/mcp") {
+    const body = await readJsonBody<{
+      name?: string;
+      command?: string;
+      args?: string[];
+      envKeys?: string[];
+      trustLevel?: McpTrustLevel;
+      hostPermissionsNote?: string;
+    }>(req);
+    const server = deps.mcpManager.registerServer({
+      name: String(body.name ?? ""),
+      command: String(body.command ?? ""),
+      args: Array.isArray(body.args) ? body.args.map(String) : [],
+      envKeys: Array.isArray(body.envKeys) ? body.envKeys.map(String) : [],
+      trustLevel: body.trustLevel === "audited_local" ? "audited_local" : "untrusted_third_party",
+      hostPermissionsNote: body.hostPermissionsNote,
+    });
+    return jsonResponse({ server, servers: deps.mcpManager.listServers() }, 201);
+  }
+
+  const mcpEnableMatch = /^\/api\/mcp\/([^/]+)\/enable$/.exec(pathname);
+  if (method === "POST" && mcpEnableMatch) {
+    const id = decodeURIComponent(mcpEnableMatch[1]!);
+    const res = await deps.mcpManager.enableServer(id);
+    return jsonResponse({ ...res, servers: deps.mcpManager.listServers() });
+  }
+
+  const mcpDisableMatch = /^\/api\/mcp\/([^/]+)\/disable$/.exec(pathname);
+  if (method === "POST" && mcpDisableMatch) {
+    const id = decodeURIComponent(mcpDisableMatch[1]!);
+    const server = deps.mcpManager.disableServer(id);
+    return jsonResponse({ server, servers: deps.mcpManager.listServers() });
+  }
+
+  const mcpDeleteMatch = /^\/api\/mcp\/([^/]+)$/.exec(pathname);
+  if (method === "DELETE" && mcpDeleteMatch) {
+    const id = decodeURIComponent(mcpDeleteMatch[1]!);
+    deps.mcpManager.deleteServer(id);
+    return jsonResponse({ ok: true, servers: deps.mcpManager.listServers() });
+  }
+
+  // --- Bidirectional Growth: Memories, Corrections & Open Loops (Slice 04) ---
+  if (method === "GET" && pathname === "/api/memories") {
+    const q = url.searchParams.get("q");
+    const kind = url.searchParams.get("kind") as MemoryKind | null;
+    const memories = q
+      ? deps.memoryStore.searchMemories(q, { kinds: kind ? [kind] : undefined, maxDataClass: "restricted", limit: 30 })
+      : deps.memoryStore.listMemories({ kind: kind ?? undefined, status: "active" });
+    return jsonResponse({
+      memories,
+      corrections: deps.memoryStore.listCorrections(),
+    });
+  }
+
+  if (method === "POST" && pathname === "/api/memories") {
+    const body = await readJsonBody<{
+      kind?: MemoryKind;
+      content?: string;
+      scope?: string;
+      confirmation?: "inferred" | "confirmed";
+      dataClass?: string;
+    }>(req);
+    const res = deps.memoryStore.addMemory({
+      kind: body.kind ?? "preference",
+      content: String(body.content ?? ""),
+      scope: body.scope ?? null,
+      confirmation: body.confirmation ?? "confirmed",
+      dataClass: parseDataClass(body.dataClass),
+    });
+    return jsonResponse(res, res.memory ? 201 : 200);
+  }
+
+  const memCorrectMatch = /^\/api\/memories\/([^/]+)\/correct$/.exec(pathname);
+  if (method === "POST" && memCorrectMatch) {
+    const id = decodeURIComponent(memCorrectMatch[1]!);
+    const body = await readJsonBody<{ correctedTruth?: string }>(req).catch(() => ({ correctedTruth: undefined }));
+    const res = deps.memoryStore.correctMemory(id, { correctedTruth: body.correctedTruth });
+    return jsonResponse(res);
+  }
+
+  const memPurgeMatch = /^\/api\/memories\/([^/]+)\/privacy-purge$/.exec(pathname);
+  if (method === "DELETE" && memPurgeMatch) {
+    const id = decodeURIComponent(memPurgeMatch[1]!);
+    return jsonResponse(deps.memoryStore.privacyPurgeMemory(id));
+  }
+
+  const memFeedbackMatch = /^\/api\/memories\/([^/]+)\/feedback$/.exec(pathname);
+  if (method === "POST" && memFeedbackMatch) {
+    const id = decodeURIComponent(memFeedbackMatch[1]!);
+    const body = await readJsonBody<{ outcome?: "helpful" | "unhelpful"; counterExample?: string }>(req);
+    if (body.outcome !== "helpful" && body.outcome !== "unhelpful") {
+      return errorResponse("`outcome` must be 'helpful' or 'unhelpful'.", 400);
+    }
+    return jsonResponse({ memory: deps.memoryStore.recordLessonOutcome(id, body.outcome, body.counterExample) });
+  }
+
+  if (method === "GET" && pathname === "/api/open-loops") {
+    return jsonResponse({ loops: deps.memoryStore.listOpenLoops() });
+  }
+
+  if (method === "POST" && pathname === "/api/open-loops") {
+    const body = await readJsonBody<{ title?: string; details?: string; dueAt?: string }>(req);
+    if (!body.title?.trim()) return errorResponse("`title` is required.", 400);
+    const loop = deps.memoryStore.addOpenLoop({
+      title: body.title,
+      details: body.details,
+      dueAt: body.dueAt ?? null,
+      confirmation: "confirmed",
+    });
+    return jsonResponse({ loop }, 201);
+  }
+
+  const loopPatchMatch = /^\/api\/open-loops\/([^/]+)$/.exec(pathname);
+  if (method === "PATCH" && loopPatchMatch) {
+    const id = decodeURIComponent(loopPatchMatch[1]!);
+    const body = await readJsonBody<{ status?: "open" | "done" | "dismissed" }>(req);
+    if (body.status !== "open" && body.status !== "done" && body.status !== "dismissed") {
+      return errorResponse("`status` must be open | done | dismissed.", 400);
+    }
+    return jsonResponse({ loop: deps.memoryStore.updateOpenLoopStatus(id, body.status) });
+  }
+
+  // --- Proactive Routines (Slice 05) ---
+  if (method === "GET" && pathname === "/api/routines") {
+    return jsonResponse({
+      pauseAllBackground: deps.routines.isGlobalBackgroundPaused(),
+      routines: deps.routines.listRoutines(),
+      runs: deps.routines.listRuns(30),
+    });
+  }
+
+  const routineToggleMatch = /^\/api\/routines\/([^/]+)\/toggle$/.exec(pathname);
+  if (method === "POST" && routineToggleMatch) {
+    const id = decodeURIComponent(routineToggleMatch[1]!);
+    const body = await readJsonBody<{ enabled?: boolean }>(req);
+    const routine = deps.routines.toggleRoutine(id, Boolean(body.enabled));
+    return jsonResponse({ routine, routines: deps.routines.listRoutines() });
+  }
+
+  const routineRunMatch = /^\/api\/routines\/([^/]+)\/run-now$/.exec(pathname);
+  if (method === "POST" && routineRunMatch) {
+    const id = decodeURIComponent(routineRunMatch[1]!);
+    const run = await deps.routines.runNow(id);
+    return jsonResponse({ run, runs: deps.routines.listRuns(30) });
+  }
+
+  return null;
+}

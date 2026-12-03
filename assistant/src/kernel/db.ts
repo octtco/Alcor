@@ -1,0 +1,480 @@
+import { Database } from "bun:sqlite";
+import fs from "node:fs";
+import path from "node:path";
+import type {
+  AuditActor,
+  AuditEventRecord,
+  MessageRecord,
+  MessageRole,
+  MessageStatus,
+  SessionKind,
+  SessionRecord,
+  SessionStatus,
+  StoredDataClass,
+} from "../types.ts";
+import { runVacuumBackup } from "./backup.ts";
+
+export interface KernelDatabaseOptions {
+  dataDir: string;
+  migrationsDir: string;
+  maxBackups?: number;
+}
+
+interface RawSessionRow {
+  id: string;
+  kind: SessionKind;
+  title: string;
+  status: SessionStatus;
+  channel: string;
+  data_class: StoredDataClass;
+  revision: number;
+  task_spec_json: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RawMessageRow {
+  id: string;
+  session_id: string;
+  role: MessageRole;
+  content: string;
+  status: MessageStatus;
+  data_class: StoredDataClass;
+  metadata_json: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RawAuditRow {
+  id: number;
+  event_type: string;
+  session_id: string | null;
+  actor: AuditActor;
+  data_class: StoredDataClass;
+  payload_json: string;
+  created_at: string;
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function parseJsonSafe(raw: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Cohesive SQLite storage & migration kernel:
+ * - Owns the single SQLite WAL connection and numbered incremental migrations.
+ * - Exposes typed repositories for sessions, messages, append-only audit_events, and system_state.
+ * - Delegates backup/restore policy to `BackupService`.
+ */
+export class KernelDatabase {
+  public readonly dataDir: string;
+  public readonly dbPath: string;
+  public readonly backupsDir: string;
+  public readonly migrationsDir: string;
+  private readonly maxBackups: number;
+  private _db: Database;
+
+  constructor(options: KernelDatabaseOptions) {
+    this.dataDir = path.resolve(options.dataDir);
+    this.migrationsDir = path.resolve(options.migrationsDir);
+    this.dbPath = path.join(this.dataDir, "assistant.sqlite");
+    this.backupsDir = path.join(this.dataDir, "backups");
+    this.maxBackups = Math.max(1, options.maxBackups ?? 10);
+
+    fs.mkdirSync(this.dataDir, { recursive: true });
+    fs.mkdirSync(this.backupsDir, { recursive: true });
+
+    this._db = this.openHandle();
+    this.applyMigrations();
+  }
+
+  public get raw(): Database {
+    return this._db;
+  }
+
+  private openHandle(): Database {
+    const db = new Database(this.dbPath, { create: true });
+    db.exec("PRAGMA journal_mode = WAL;");
+    db.exec("PRAGMA foreign_keys = ON;");
+    db.exec("PRAGMA busy_timeout = 5000;");
+    db.exec("PRAGMA synchronous = NORMAL;");
+    return db;
+  }
+
+  public close(): void {
+    this._db.close();
+  }
+
+  /**
+   * Atomically replaces the underlying SQLite file from a pre-verified source file
+   * and reopens the handle + runs pending migrations. Called by BackupService.
+   */
+  public replaceDatabaseFile(verifiedSourcePath: string): void {
+    this._db.close();
+    const tempTarget = `${this.dbPath}.restoring`;
+    try {
+      fs.copyFileSync(verifiedSourcePath, tempTarget);
+      for (const suffix of ["-wal", "-shm"]) {
+        const sidecar = `${this.dbPath}${suffix}`;
+        if (fs.existsSync(sidecar)) {
+          fs.unlinkSync(sidecar);
+        }
+      }
+      fs.renameSync(tempTarget, this.dbPath);
+    } finally {
+      if (fs.existsSync(tempTarget)) {
+        try {
+          fs.unlinkSync(tempTarget);
+        } catch {
+          // Ignore cleanup failure
+        }
+      }
+    }
+    this._db = this.openHandle();
+    this.applyMigrations();
+  }
+
+  public getAppliedMigrations(): Array<{ version: number; filename: string; appliedAt: string }> {
+    const rows = this._db
+      .query<{ version: number; filename: string; applied_at: string }, []>(
+        "SELECT version, filename, applied_at FROM schema_migrations ORDER BY version ASC"
+      )
+      .all();
+    return rows.map((r) => ({
+      version: r.version,
+      filename: r.filename,
+      appliedAt: r.applied_at,
+    }));
+  }
+
+  private applyMigrations(): void {
+    this._db.exec(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version INTEGER PRIMARY KEY,
+        filename TEXT NOT NULL,
+        applied_at TEXT NOT NULL
+      );
+    `);
+
+    if (!fs.existsSync(this.migrationsDir)) {
+      throw new Error(`Migrations directory not found: ${this.migrationsDir}`);
+    }
+
+    const migrationFiles = fs
+      .readdirSync(this.migrationsDir)
+      .filter((f) => /^\d+_.+\.sql$/.test(f))
+      .sort((a, b) => Number(a.split("_")[0]) - Number(b.split("_")[0]));
+
+    const appliedRows = this._db
+      .query<{ version: number }, []>("SELECT version FROM schema_migrations")
+      .all();
+    const appliedSet = new Set(appliedRows.map((r) => r.version));
+
+    const pending = migrationFiles
+      .map((filename) => ({
+        version: Number(filename.split("_")[0]),
+        filename,
+        fullPath: path.join(this.migrationsDir, filename),
+      }))
+      .filter((m) => !appliedSet.has(m.version));
+
+    if (pending.length === 0) {
+      return;
+    }
+
+    // Automatic consistent backup before upgrading an existing schema
+    if (appliedSet.size > 0) {
+      runVacuumBackup(this._db, this.backupsDir, `pre-migration-v${pending[0]!.version}`, this.maxBackups);
+    }
+
+    for (const migration of pending) {
+      const sql = fs.readFileSync(migration.fullPath, "utf8");
+      const runMigration = this._db.transaction(() => {
+        this._db.exec(sql);
+        this._db
+          .query("INSERT INTO schema_migrations (version, filename, applied_at) VALUES (?, ?, ?)")
+          .run(migration.version, migration.filename, nowIso());
+      });
+      runMigration();
+    }
+  }
+
+  // --- Operational System State ---
+
+  public getState(key: string): string | null {
+    const row = this._db
+      .query<{ value: string }, [string]>("SELECT value FROM system_state WHERE key = ?")
+      .get(key);
+    return row?.value ?? null;
+  }
+
+  public setState(key: string, value: string): void {
+    this._db
+      .query(
+        `INSERT INTO system_state (key, value, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+      )
+      .run(key, value, nowIso());
+  }
+
+  public clearRestorePause(): void {
+    this.setState("restore_paused", "false");
+    this.setState("restore_paused_reason", "");
+    this.appendAuditEvent({
+      eventType: "system.restore_pause_cleared",
+      actor: "user",
+      dataClass: "public",
+      payload: {},
+    });
+  }
+
+  // --- Sessions Repository ---
+
+  public createSession(params: {
+    id?: string;
+    kind?: SessionKind;
+    title?: string;
+    channel?: string;
+    dataClass?: StoredDataClass;
+    taskSpecJson?: string | null;
+  } = {}): SessionRecord {
+    const now = nowIso();
+    const record: SessionRecord = {
+      id: params.id ?? `sess_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`,
+      kind: params.kind ?? "bot",
+      title: params.title?.trim() || "新对话",
+      status: "active",
+      channel: params.channel ?? "web",
+      dataClass: params.dataClass ?? "personal",
+      revision: 1,
+      taskSpecJson: params.taskSpecJson ?? null,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    this._db
+      .query(
+        `INSERT INTO sessions (id, kind, title, status, channel, data_class, revision, task_spec_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        record.id,
+        record.kind,
+        record.title,
+        record.status,
+        record.channel,
+        record.dataClass,
+        record.revision,
+        record.taskSpecJson,
+        record.createdAt,
+        record.updatedAt
+      );
+
+    return record;
+  }
+
+  public getSession(sessionId: string): SessionRecord | null {
+    const row = this._db
+      .query<RawSessionRow, [string]>("SELECT * FROM sessions WHERE id = ?")
+      .get(sessionId);
+    return row ? this.mapSession(row) : null;
+  }
+
+  public listSessions(kind?: SessionKind): SessionRecord[] {
+    const rows = kind
+      ? this._db
+          .query<RawSessionRow, [SessionKind]>("SELECT * FROM sessions WHERE kind = ? ORDER BY updated_at DESC")
+          .all(kind)
+      : this._db.query<RawSessionRow, []>("SELECT * FROM sessions ORDER BY updated_at DESC").all();
+    return rows.map((r) => this.mapSession(r));
+  }
+
+  public updateSessionTitle(sessionId: string, title: string): void {
+    this._db
+      .query("UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?")
+      .run(title.trim().slice(0, 80), nowIso(), sessionId);
+  }
+
+  public updateSessionStatus(sessionId: string, status: SessionStatus): void {
+    this._db
+      .query("UPDATE sessions SET status = ?, revision = revision + 1, updated_at = ? WHERE id = ?")
+      .run(status, nowIso(), sessionId);
+  }
+
+  public touchSession(sessionId: string): void {
+    this._db.query("UPDATE sessions SET updated_at = ? WHERE id = ?").run(nowIso(), sessionId);
+  }
+
+  private mapSession(row: RawSessionRow): SessionRecord {
+    return {
+      id: row.id,
+      kind: row.kind,
+      title: row.title,
+      status: row.status,
+      channel: row.channel,
+      dataClass: row.data_class,
+      revision: row.revision,
+      taskSpecJson: row.task_spec_json,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  // --- Messages Repository ---
+
+  public insertMessage(params: {
+    id?: string;
+    sessionId: string;
+    role: MessageRole;
+    content: string;
+    status: MessageStatus;
+    dataClass?: StoredDataClass;
+    metadata?: Record<string, unknown>;
+  }): MessageRecord {
+    const now = nowIso();
+    const record: MessageRecord = {
+      id: params.id ?? `msg_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`,
+      sessionId: params.sessionId,
+      role: params.role,
+      content: params.content,
+      status: params.status,
+      dataClass: params.dataClass ?? "personal",
+      metadata: params.metadata ?? {},
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    this._db
+      .query(
+        `INSERT INTO messages (id, session_id, role, content, status, data_class, metadata_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        record.id,
+        record.sessionId,
+        record.role,
+        record.content,
+        record.status,
+        record.dataClass,
+        JSON.stringify(record.metadata),
+        record.createdAt,
+        record.updatedAt
+      );
+    this.touchSession(record.sessionId);
+    return record;
+  }
+
+  public updateMessage(
+    messageId: string,
+    patch: { content?: string; status?: MessageStatus; metadata?: Record<string, unknown> }
+  ): MessageRecord {
+    const existing = this.getMessage(messageId);
+    if (!existing) {
+      throw new Error(`Message not found: ${messageId}`);
+    }
+    const nextContent = patch.content ?? existing.content;
+    const nextStatus = patch.status ?? existing.status;
+    const nextMetadata = patch.metadata ? { ...existing.metadata, ...patch.metadata } : existing.metadata;
+    const now = nowIso();
+
+    this._db
+      .query("UPDATE messages SET content = ?, status = ?, metadata_json = ?, updated_at = ? WHERE id = ?")
+      .run(nextContent, nextStatus, JSON.stringify(nextMetadata), now, messageId);
+    this.touchSession(existing.sessionId);
+
+    return {
+      ...existing,
+      content: nextContent,
+      status: nextStatus,
+      metadata: nextMetadata,
+      updatedAt: now,
+    };
+  }
+
+  public getMessage(messageId: string): MessageRecord | null {
+    const row = this._db
+      .query<RawMessageRow, [string]>("SELECT * FROM messages WHERE id = ?")
+      .get(messageId);
+    return row ? this.mapMessage(row) : null;
+  }
+
+  public listMessages(sessionId: string): MessageRecord[] {
+    const rows = this._db
+      .query<RawMessageRow, [string]>(
+        "SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC"
+      )
+      .all(sessionId);
+    return rows.map((r) => this.mapMessage(r));
+  }
+
+  private mapMessage(row: RawMessageRow): MessageRecord {
+    return {
+      id: row.id,
+      sessionId: row.session_id,
+      role: row.role,
+      content: row.content,
+      status: row.status,
+      dataClass: row.data_class,
+      metadata: parseJsonSafe(row.metadata_json),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  // --- Append-only Audit Events Repository ---
+
+  public appendAuditEvent(params: {
+    eventType: string;
+    sessionId?: string | null;
+    actor: AuditActor;
+    dataClass?: StoredDataClass;
+    payload?: Record<string, unknown>;
+  }): AuditEventRecord {
+    const now = nowIso();
+    const dataClass = params.dataClass ?? "public";
+    const payload = params.payload ?? {};
+    const res = this._db
+      .query(
+        `INSERT INTO audit_events (event_type, session_id, actor, data_class, payload_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(params.eventType, params.sessionId ?? null, params.actor, dataClass, JSON.stringify(payload), now);
+
+    return {
+      id: Number(res.lastInsertRowid),
+      eventType: params.eventType,
+      sessionId: params.sessionId ?? null,
+      actor: params.actor,
+      dataClass,
+      payload,
+      createdAt: now,
+    };
+  }
+
+  public listAuditEvents(limit = 50): AuditEventRecord[] {
+    const safeLimit = Math.min(Math.max(1, Math.floor(limit)), 500);
+    const rows = this._db
+      .query<RawAuditRow, [number]>("SELECT * FROM audit_events ORDER BY id DESC LIMIT ?")
+      .all(safeLimit);
+    return rows.map((r) => ({
+      id: r.id,
+      eventType: r.event_type,
+      sessionId: r.session_id,
+      actor: r.actor,
+      dataClass: r.data_class,
+      payload: parseJsonSafe(r.payload_json),
+      createdAt: r.created_at,
+    }));
+  }
+}

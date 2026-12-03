@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Personal Agent · 个人助理</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="status-dot" id="status-dot" title="连接状态"></span>
+        <div class="brand-text">
+          <strong id="assistant-name">汐（Xi）</strong>
+          <span class="status-pill" id="status-pill">连接中…</span>
+        </div>
+      </div>
+
+      <nav class="primary-nav" aria-label="主视图">
+        <button class="nav-tab active" data-view="chat">对话</button>
+        <button class="nav-tab" data-view="tasks">事务</button>
+        <button class="nav-tab" data-view="inbox">
+          待处理 <span class="nav-count hidden" id="inbox-count-badge">0</span>
+        </button>
+      </nav>
+
+      <div class="topbar-actions">
+        <button class="small-btn hidden" id="quick-setup-key-btn">配置 API Key</button>
+        <button class="ghost-btn" id="open-drawer-btn" aria-label="打开助理档案与设置">
+          助理档案与设置
+        </button>
+      </div>
+    </header>
+
+    <!-- Honest Restore Pause / Global Background Pause Banners -->
+    <div class="alert-banner hidden" id="restore-banner">
+      <span id="restore-banner-text"></span>
+      <button class="banner-btn" id="clear-restore-pause-btn">我已核实，解除暂停</button>
+    </div>
+    <div class="alert-banner hidden" id="bg-pause-banner">
+      <span>全局后台暂停已开启：已停止所有 Routine、后台学习与新后台事务调度。</span>
+      <button class="banner-btn" id="resume-bg-btn">恢复后台活动</button>
+    </div>
+
+    <main class="main-area">
+      <!-- View 1: Chat -->
+      <section class="view active" id="view-chat">
+        <aside class="session-sidebar" id="session-sidebar">
+          <div class="sidebar-header">
+            <span>对话列表</span>
+            <button class="small-btn" id="new-session-btn">+ 新对话</button>
+          </div>
+          <ul class="session-list" id="session-list"></ul>
+        </aside>
+
+        <div class="chat-panel">
+          <div class="chat-header">
+            <div class="chat-header-left">
+              <button class="mobile-only ghost-btn" id="toggle-sessions-btn">会话</button>
+              <h2 id="active-session-title">日常对话</h2>
+            </div>
+            <span class="meta-hint" id="persona-badge">人格 v1</span>
+          </div>
+
+          <div class="message-list" id="message-list"></div>
+
+          <form class="composer" id="chat-form">
+            <div class="privacy-confirm-bar hidden" id="privacy-confirm-bar">
+              <span id="privacy-confirm-text"></span>
+              <div class="version-actions" style="margin-top:0;">
+                <button type="button" class="primary-btn" id="privacy-confirm-send-btn">仅本次授权发往模型</button>
+                <button type="button" class="ghost-btn" id="privacy-confirm-cancel-btn">取消</button>
+              </div>
+            </div>
+            <div class="composer-row">
+              <textarea
+                id="chat-input"
+                rows="1"
+                placeholder="说点什么，或者交代一件事…（本机自动隐私防护已开启）"
+                autocomplete="off"
+              ></textarea>
+              <button type="button" class="danger-btn hidden" id="abort-btn">停止生成</button>
+              <button type="submit" class="primary-btn" id="send-btn">发送</button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <!-- View 2: Tasks (Work Sessions Workbench + Artifacts) -->
+      <section class="view" id="view-tasks">
+        <div class="split-page">
+          <div class="split-left">
+            <div class="page-head">
+              <h2>事务（Tasks）</h2>
+              <p>独立隔离执行的多步工作台（Work Sessions）与版本化产物。</p>
+            </div>
+            <form id="spawn-work-form" class="compact-form">
+              <input type="text" id="work-title-input" placeholder="新建后台事务标题（例如：调研竞品架构）" required />
+              <textarea id="work-goal-input" rows="2" placeholder="任务目标与期望产出…" required></textarea>
+              <button type="submit" class="primary-btn">发起独立后台事务</button>
+            </form>
+            <div id="tasks-list" class="card-stack"></div>
+          </div>
+
+          <div class="split-right" id="work-detail-pane">
+            <div class="empty-card">
+              <strong>选择一个事务查看工作台</strong>
+              <p>可随时查看系统渲染的真实执行结果、版本化产物，并下发补充要求、暂停、恢复或取消。</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 3: Inbox (Approvals & Unknown Side Effects ONLY) -->
+      <section class="view" id="view-inbox">
+        <div class="centered-page">
+          <div class="page-head">
+            <h2>待处理（Inbox）</h2>
+            <p>仅存放确实需要你拍板的事项（单次审批与无法自动核实的未知外部结果），日常简报与普通消息绝不堆在这里。</p>
+          </div>
+          <div id="inbox-list" class="card-stack"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Secondary Drawer: Profile & Settings -->
+  <div class="drawer-backdrop hidden" id="drawer-backdrop"></div>
+  <aside class="drawer hidden" id="profile-drawer" aria-label="助理档案与设置">
+    <div class="drawer-header">
+      <h3>助理档案与设置</h3>
+      <button class="ghost-btn" id="close-drawer-btn">关闭</button>
+    </div>
+
+    <div class="kill-switch-bar">
+      <div>
+        <strong>全局后台暂停开关</strong>
+        <div class="version-item-sub">一键停止全部后台 Routine、学习与新后台事务</div>
+      </div>
+      <label class="switch-label">
+        <input type="checkbox" id="global-bg-pause-toggle" />
+        <span id="global-bg-pause-text">运行中</span>
+      </label>
+    </div>
+
+    <div class="drawer-tabs">
+      <button class="drawer-tab active" data-drawer-tab="connections">连接与模型</button>
+      <button class="drawer-tab" data-drawer-tab="persona">人格</button>
+      <button class="drawer-tab" data-drawer-tab="memory">记忆与待办</button>
+      <button class="drawer-tab" data-drawer-tab="tools">工具与 MCP</button>
+      <button class="drawer-tab" data-drawer-tab="data">例行与备份</button>
+      <button class="drawer-tab" data-drawer-tab="audit">追踪</button>
+    </div>
+
+    <!-- Tab 0: Persistent Connections & Keychain Credentials -->
+    <div class="drawer-pane active" id="pane-connections">
+      <p class="pane-desc">
+        只需配置一次：密钥安全写入本机 <strong>macOS 钥匙串（Keychain）</strong>，不落明文数据库、不进审计日志，保存后免重启立刻生效，以后每次启动自动记住。
+      </p>
+      <div id="conn-status-summary" class="info-card" style="margin-bottom:12px;"></div>
+      <form id="connections-form" class="form-stack">
+        <label>
+          <span>OpenAI API Key（留空表示保持当前密钥不变）</span>
+          <input type="password" id="conn-openai-key" placeholder="sk-..." autocomplete="off" />
+        </label>
+        <label>
+          <span>模型名称</span>
+          <input type="text" id="conn-openai-model" placeholder="gpt-4.1" />
+        </label>
+        <label>
+          <span>OpenAI Base URL（可选，支持兼容 Responses API 的中转地址）</span>
+          <input type="url" id="conn-openai-baseurl" placeholder="https://api.openai.com/v1" />
+        </label>
+        <label>
+          <span>Telegram Bot Token（可选，Mac 在线随身入口）</span>
+          <input type="password" id="conn-tg-token" placeholder="123456:ABC..." autocomplete="off" />
+        </label>
+        <label>
+          <span>允许交互的 Telegram 用户 ID（逗号分隔，防陌生人访问）</span>
+          <input type="text" id="conn-tg-users" placeholder="例如：123456789" />
+        </label>
+        <button type="submit" class="primary-btn">安全保存到钥匙串并立即生效</button>
+      </form>
+      <div class="version-actions" style="margin-top:12px;">
+        <button type="button" class="small-btn" id="clear-openai-key-btn">清除 OpenAI Key</button>
+        <button type="button" class="small-btn" id="clear-tg-token-btn">清除 Telegram Token</button>
+      </div>
+    </div>
+
+    <!-- Tab 1: Persona -->
+    <div class="drawer-pane" id="pane-persona">
+      <p class="pane-desc">核心人格独立版本化保存；性格只体现在交流风格，绝不弱化事实披露与安全底线。</p>
+      <form id="persona-form" class="form-stack">
+        <label><span>名字</span><input type="text" id="persona-name" maxlength="60" required /></label>
+        <label><span>一句话简介</span><input type="text" id="persona-tagline" maxlength="140" /></label>
+        <label><span>性格标签</span><input type="text" id="persona-traits" /></label>
+        <label><span>表达风格指引</span><textarea id="persona-style" rows="3" maxlength="2000" required></textarea></label>
+        <label><span>执行边界声明</span><textarea id="persona-boundaries" rows="2" maxlength="400"></textarea></label>
+        <button type="submit" class="primary-btn">保存为新版本并立即生效</button>
+      </form>
+      <div class="subsection">
+        <h4>历史版本（可回滚）</h4>
+        <div id="persona-versions" class="version-list"></div>
+      </div>
+    </div>
+
+    <!-- Tab 2: Memory & Open Loops -->
+    <div class="drawer-pane" id="pane-memory">
+      <div class="subsection" style="margin-top:0;">
+        <div class="subsection-head">
+          <h4>未闭环事项（open_loops）</h4>
+        </div>
+        <form id="add-loop-form" class="inline-add-row">
+          <input type="text" id="loop-title-input" placeholder="新增一件待跟进事项…" required />
+          <button type="submit" class="small-btn">添加</button>
+        </form>
+        <div id="open-loops-list" class="version-list" style="margin-top:8px;"></div>
+      </div>
+
+      <div class="subsection">
+        <h4>记忆与执行经验（双向成长）</h4>
+        <p class="pane-desc">「纠错」会写入纠偏证据防止重建复生；「隐私清除」会彻底抹除且不留纠偏副本。</p>
+        <div id="memories-list" class="version-list"></div>
+      </div>
+    </div>
+
+    <!-- Tab 3: Tools & MCP -->
+    <div class="drawer-pane" id="pane-tools">
+      <div class="subsection" style="margin-top:0;">
+        <h4>两层信任 MCP Server</h4>
+        <p class="pane-desc">新登记的 Server 默认禁用；启用后其工具默认走单次审批，全部输出按不可信数据处理。</p>
+        <form id="add-mcp-form" class="form-stack" style="margin-bottom:10px;">
+          <input type="text" id="mcp-name-input" placeholder="Server 名称（如 notes_mcp）" required />
+          <input type="text" id="mcp-cmd-input" placeholder="启动命令（如 bun / npx）" required />
+          <input type="text" id="mcp-args-input" placeholder="参数（空格分隔，可选）" />
+          <button type="submit" class="small-btn">登记 MCP Server（默认禁用）</button>
+        </form>
+        <div id="mcp-list" class="version-list"></div>
+      </div>
+
+      <div class="subsection">
+        <h4>工具四档权限（含 host_command 开关）</h4>
+        <div id="tools-policy-list" class="version-list"></div>
+      </div>
+    </div>
+
+    <!-- Tab 4: Routines, Budget & Backup -->
+    <div class="drawer-pane" id="pane-data">
+      <div class="subsection" style="margin-top:0;">
+        <h4>主动例行任务（Routines）</h4>
+        <div id="routines-list" class="version-list"></div>
+      </div>
+
+      <div class="subsection">
+        <h4>今日模型预算与通道</h4>
+        <div id="budget-card" class="info-card"></div>
+      </div>
+
+      <div class="subsection">
+        <div class="subsection-head">
+          <h4>SQLite 一致性备份</h4>
+          <button class="small-btn" id="create-backup-btn">立即备份</button>
+        </div>
+        <div id="backup-list" class="version-list"></div>
+      </div>
+    </div>
+
+    <!-- Tab 5: Audit & Capability Gaps -->
+    <div class="drawer-pane" id="pane-audit">
+      <div class="subsection-head">
+        <h4>追加式审计追踪 & 能力缺口</h4>
+        <button class="small-btn" id="refresh-audit-btn">刷新</button>
+      </div>
+      <div id="gaps-list" class="version-list" style="margin-bottom:14px;"></div>
+      <div id="audit-list" class="audit-list"></div>
+    </div>
+  </aside>
+
+  <div class="toast hidden" id="toast"></div>
+  <script type="module" src="/js/main.js"></script>
+</body>
+</html>

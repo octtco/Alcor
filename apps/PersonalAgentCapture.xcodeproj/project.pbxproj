@@ -1,0 +1,490 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		179999829A6087BEA8D50290 /* WatchConnectivityManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6590AD031896B7FEB851BEAF /* WatchConnectivityManager.swift */; };
+		25C5E91863556FFD5034FE71 /* CompanionContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5C25A71E497FA7C31F878D8 /* CompanionContentView.swift */; };
+		25F3B8C89E95FA5147027D87 /* PhoneConnectivityManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 55E94DE38F8C3D78FE9DA6E3 /* PhoneConnectivityManager.swift */; };
+		29AF0F4704838CFCF6BD7765 /* OutboxStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B8D418548A332919FBDA4C7 /* OutboxStore.swift */; };
+		4714D79054AECF85E5837724 /* PersonalAgentCompanionApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = C61804E2E01CDCAAAFC9A436 /* PersonalAgentCompanionApp.swift */; };
+		48ADB7FA64BA6AA065D74EC8 /* PersonalAgentWatchApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7CBB5F46FD3F9C83B6CCE16 /* PersonalAgentWatchApp.swift */; };
+		558F152792885B87C52EBD5C /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 031BA205BBFCFA44B95268DC /* Assets.xcassets */; };
+		6519F6463FA0AEDA0E99D5C1 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 587C24EC597DC83F6E6DA75C /* Assets.xcassets */; };
+		7028F005CF086522EF21AB2D /* SyncUploader.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1D25046F3A7D08F74031A16 /* SyncUploader.swift */; };
+		7E00D463342F11CD1658C23E /* WatchContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF28787FF9508C6A7820535D /* WatchContentView.swift */; };
+		7FFE81BE9F3D325D8C025535 /* CaptureModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 450F9A992E2278512DEB84B5 /* CaptureModels.swift */; };
+		844B28D30B477D27829F7144 /* HealthKitManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3D0E09B2D6B1EA0BBF23DB48 /* HealthKitManager.swift */; };
+		C72291A8FD6D37B091FA9832 /* CryptoEnvelope.swift in Sources */ = {isa = PBXBuildFile; fileRef = 31866F50F4B94AFA63BB6DCD /* CryptoEnvelope.swift */; };
+		EA38A260FB49AACB9671F64A /* PersonalAgentWatch.app in Embed Watch Content */ = {isa = PBXBuildFile; fileRef = 9AE3B241DE49FAF297FDEADE /* PersonalAgentWatch.app */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		F7F8B27478E4D469F4B519FF /* CaptureModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 450F9A992E2278512DEB84B5 /* CaptureModels.swift */; };
+		FF69924B2400000FB8BD696D /* WatchAudioRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = B25821D2DADB6D145A4BC0A6 /* WatchAudioRecorder.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		612B67C21B4638DAB13D3A32 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 7FBA1BAF3CAB5B47DFBD8B07 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = C816B84F6DCCFB4DBB4BE91F;
+			remoteInfo = PersonalAgentWatch;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		3508135B8F692816B9394A86 /* Embed Watch Content */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "$(CONTENTS_FOLDER_PATH)/Watch";
+			dstSubfolderSpec = 16;
+			files = (
+				EA38A260FB49AACB9671F64A /* PersonalAgentWatch.app in Embed Watch Content */,
+			);
+			name = "Embed Watch Content";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		0159667B6DF133F1373636FD /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		031BA205BBFCFA44B95268DC /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		0BE5FD8912749E4EBE6DA01E /* PersonalAgentCompanion.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = PersonalAgentCompanion.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		2AEC17B44BAA8B5BE15DBD41 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		31866F50F4B94AFA63BB6DCD /* CryptoEnvelope.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CryptoEnvelope.swift; sourceTree = "<group>"; };
+		3D0E09B2D6B1EA0BBF23DB48 /* HealthKitManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthKitManager.swift; sourceTree = "<group>"; };
+		450F9A992E2278512DEB84B5 /* CaptureModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureModels.swift; sourceTree = "<group>"; };
+		55E94DE38F8C3D78FE9DA6E3 /* PhoneConnectivityManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneConnectivityManager.swift; sourceTree = "<group>"; };
+		587C24EC597DC83F6E6DA75C /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		6590AD031896B7FEB851BEAF /* WatchConnectivityManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchConnectivityManager.swift; sourceTree = "<group>"; };
+		6B8D418548A332919FBDA4C7 /* OutboxStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutboxStore.swift; sourceTree = "<group>"; };
+		9AE3B241DE49FAF297FDEADE /* PersonalAgentWatch.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PersonalAgentWatch.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		AA15026FF358741A5374BA1F /* PersonalAgentCompanion.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = PersonalAgentCompanion.entitlements; sourceTree = "<group>"; };
+		B25821D2DADB6D145A4BC0A6 /* WatchAudioRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchAudioRecorder.swift; sourceTree = "<group>"; };
+		B7CBB5F46FD3F9C83B6CCE16 /* PersonalAgentWatchApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PersonalAgentWatchApp.swift; sourceTree = "<group>"; };
+		C5C25A71E497FA7C31F878D8 /* CompanionContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanionContentView.swift; sourceTree = "<group>"; };
+		C61804E2E01CDCAAAFC9A436 /* PersonalAgentCompanionApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PersonalAgentCompanionApp.swift; sourceTree = "<group>"; };
+		D1D25046F3A7D08F74031A16 /* SyncUploader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncUploader.swift; sourceTree = "<group>"; };
+		FF28787FF9508C6A7820535D /* WatchContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchContentView.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		0FB729A4E35298D65E9AE059 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				0BE5FD8912749E4EBE6DA01E /* PersonalAgentCompanion.app */,
+				9AE3B241DE49FAF297FDEADE /* PersonalAgentWatch.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		58F04C19B1869D89F98C1171 = {
+			isa = PBXGroup;
+			children = (
+				C7AC73382B10DE6CE0C678B9 /* CompanionApp */,
+				9E6D1D90DDE01477128EE45E /* Shared */,
+				A66BFDBA79E99B72BC2CA109 /* WatchApp */,
+				0FB729A4E35298D65E9AE059 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		9E6D1D90DDE01477128EE45E /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				450F9A992E2278512DEB84B5 /* CaptureModels.swift */,
+			);
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		A66BFDBA79E99B72BC2CA109 /* WatchApp */ = {
+			isa = PBXGroup;
+			children = (
+				031BA205BBFCFA44B95268DC /* Assets.xcassets */,
+				0159667B6DF133F1373636FD /* Info.plist */,
+				B7CBB5F46FD3F9C83B6CCE16 /* PersonalAgentWatchApp.swift */,
+				B25821D2DADB6D145A4BC0A6 /* WatchAudioRecorder.swift */,
+				6590AD031896B7FEB851BEAF /* WatchConnectivityManager.swift */,
+				FF28787FF9508C6A7820535D /* WatchContentView.swift */,
+			);
+			path = WatchApp;
+			sourceTree = "<group>";
+		};
+		C7AC73382B10DE6CE0C678B9 /* CompanionApp */ = {
+			isa = PBXGroup;
+			children = (
+				587C24EC597DC83F6E6DA75C /* Assets.xcassets */,
+				C5C25A71E497FA7C31F878D8 /* CompanionContentView.swift */,
+				31866F50F4B94AFA63BB6DCD /* CryptoEnvelope.swift */,
+				3D0E09B2D6B1EA0BBF23DB48 /* HealthKitManager.swift */,
+				2AEC17B44BAA8B5BE15DBD41 /* Info.plist */,
+				6B8D418548A332919FBDA4C7 /* OutboxStore.swift */,
+				AA15026FF358741A5374BA1F /* PersonalAgentCompanion.entitlements */,
+				C61804E2E01CDCAAAFC9A436 /* PersonalAgentCompanionApp.swift */,
+				55E94DE38F8C3D78FE9DA6E3 /* PhoneConnectivityManager.swift */,
+				D1D25046F3A7D08F74031A16 /* SyncUploader.swift */,
+			);
+			path = CompanionApp;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		6B8D0AE33C8B6D4A19B18782 /* PersonalAgentCompanion */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 05801A6EED140834CD5CDA20 /* Build configuration list for PBXNativeTarget "PersonalAgentCompanion" */;
+			buildPhases = (
+				925DD47F29FF6D7FB56C69AB /* Sources */,
+				7F5AF4C2085C85DF1750A43A /* Resources */,
+				3508135B8F692816B9394A86 /* Embed Watch Content */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				25786611187369BC5D0B2A4D /* PBXTargetDependency */,
+			);
+			name = PersonalAgentCompanion;
+			packageProductDependencies = (
+			);
+			productName = PersonalAgentCompanion;
+			productReference = 0BE5FD8912749E4EBE6DA01E /* PersonalAgentCompanion.app */;
+			productType = "com.apple.product-type.application";
+		};
+		C816B84F6DCCFB4DBB4BE91F /* PersonalAgentWatch */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = BC7ED7B8F24098F3C45D9765 /* Build configuration list for PBXNativeTarget "PersonalAgentWatch" */;
+			buildPhases = (
+				AE5A802DB3521C79F9903069 /* Sources */,
+				731F22895624BAC6AD195E16 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = PersonalAgentWatch;
+			packageProductDependencies = (
+			);
+			productName = PersonalAgentWatch;
+			productReference = 9AE3B241DE49FAF297FDEADE /* PersonalAgentWatch.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		7FBA1BAF3CAB5B47DFBD8B07 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					6B8D0AE33C8B6D4A19B18782 = {
+						DevelopmentTeam = 3RWQ8W6R6M;
+						ProvisioningStyle = Automatic;
+					};
+					C816B84F6DCCFB4DBB4BE91F = {
+						DevelopmentTeam = 3RWQ8W6R6M;
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = BA65E18F70F47D87F49E9F36 /* Build configuration list for PBXProject "PersonalAgentCapture" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 58F04C19B1869D89F98C1171;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 0FB729A4E35298D65E9AE059 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				6B8D0AE33C8B6D4A19B18782 /* PersonalAgentCompanion */,
+				C816B84F6DCCFB4DBB4BE91F /* PersonalAgentWatch */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		731F22895624BAC6AD195E16 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				558F152792885B87C52EBD5C /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		7F5AF4C2085C85DF1750A43A /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				6519F6463FA0AEDA0E99D5C1 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		925DD47F29FF6D7FB56C69AB /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F7F8B27478E4D469F4B519FF /* CaptureModels.swift in Sources */,
+				25C5E91863556FFD5034FE71 /* CompanionContentView.swift in Sources */,
+				C72291A8FD6D37B091FA9832 /* CryptoEnvelope.swift in Sources */,
+				844B28D30B477D27829F7144 /* HealthKitManager.swift in Sources */,
+				29AF0F4704838CFCF6BD7765 /* OutboxStore.swift in Sources */,
+				4714D79054AECF85E5837724 /* PersonalAgentCompanionApp.swift in Sources */,
+				25F3B8C89E95FA5147027D87 /* PhoneConnectivityManager.swift in Sources */,
+				7028F005CF086522EF21AB2D /* SyncUploader.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AE5A802DB3521C79F9903069 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				7FFE81BE9F3D325D8C025535 /* CaptureModels.swift in Sources */,
+				48ADB7FA64BA6AA065D74EC8 /* PersonalAgentWatchApp.swift in Sources */,
+				FF69924B2400000FB8BD696D /* WatchAudioRecorder.swift in Sources */,
+				179999829A6087BEA8D50290 /* WatchConnectivityManager.swift in Sources */,
+				7E00D463342F11CD1658C23E /* WatchContentView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		25786611187369BC5D0B2A4D /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = C816B84F6DCCFB4DBB4BE91F /* PersonalAgentWatch */;
+			targetProxy = 612B67C21B4638DAB13D3A32 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		3647989F50967147DC33FC17 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = 3RWQ8W6R6M;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.10;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = Debug;
+		};
+		3F78066002A52C90A5DD2D8A /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = 3RWQ8W6R6M;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.10;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = Release;
+		};
+		7EFE53F1B3DCFF440B4402A1 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				INFOPLIST_FILE = WatchApp/Info.plist;
+				PRODUCT_BUNDLE_IDENTIFIER = com.local.personalagent.companion.watchkitapp;
+				PRODUCT_NAME = PersonalAgentWatch;
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = 4;
+			};
+			name = Debug;
+		};
+		8CB935EEA8F6958C782B4C68 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = CompanionApp/PersonalAgentCompanion.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				INFOPLIST_FILE = CompanionApp/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.local.personalagent.companion;
+				PRODUCT_NAME = PersonalAgent;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		D3805E32F8A8A7FCD7272637 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				INFOPLIST_FILE = WatchApp/Info.plist;
+				PRODUCT_BUNDLE_IDENTIFIER = com.local.personalagent.companion.watchkitapp;
+				PRODUCT_NAME = PersonalAgentWatch;
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = 4;
+			};
+			name = Release;
+		};
+		E51C658CF9BA8C668BDA7141 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = CompanionApp/PersonalAgentCompanion.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				INFOPLIST_FILE = CompanionApp/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.local.personalagent.companion;
+				PRODUCT_NAME = PersonalAgent;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		05801A6EED140834CD5CDA20 /* Build configuration list for PBXNativeTarget "PersonalAgentCompanion" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E51C658CF9BA8C668BDA7141 /* Debug */,
+				8CB935EEA8F6958C782B4C68 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		BA65E18F70F47D87F49E9F36 /* Build configuration list for PBXProject "PersonalAgentCapture" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				3647989F50967147DC33FC17 /* Debug */,
+				3F78066002A52C90A5DD2D8A /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		BC7ED7B8F24098F3C45D9765 /* Build configuration list for PBXNativeTarget "PersonalAgentWatch" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				7EFE53F1B3DCFF440B4402A1 /* Debug */,
+				D3805E32F8A8A7FCD7272637 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 7FBA1BAF3CAB5B47DFBD8B07 /* Project object */;
+}

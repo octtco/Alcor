@@ -1,0 +1,14 @@
+{
+  "name": "personal-agent-assistant",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bun run src/main.ts",
+    "dev": "bun --watch src/main.ts",
+    "test": "bun test",
+    "backup": "bun run src/main.ts --backup-only"
+  },
+  "dependencies": {},
+  "devDependencies": {}
+}

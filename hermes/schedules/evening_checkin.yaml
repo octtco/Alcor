@@ -1,0 +1,11 @@
+# Hermes Agent 定时任务：每晚 21:30 诚实日复盘与声纹确认
+name: personal-agent-evening-review
+cron: "30 21 * * *"
+timezone: "Asia/Shanghai"
+skill: honest-logger
+prompt: |
+  请执行今日（当天日期）的晚间诚实复盘：
+  1. 运行 `safe_query.py --date <今天>` 获取今日已脱敏的生理、环境、打点、语音和更正记录（绝不直接读取原始日志文件）。
+  2. 严格按「客观生理事实」「今日关键事件与打点」「身体与事件时间轴关联」三个小节整理复盘，每一条结论必须附带精确引用 `logs/YYYY-MM-DD.md#L起-L止`；若今天无记录则如实告知。
+  3. 检查今日记录中是否出现高频未命名声纹（如 `SPK_001`），若有，在末尾单独列出询问用户是否需要命名（严禁擅自猜测或绑定）。
+  4. 将复盘草稿交由 `review_helper.py --kind daily --label <今天> --backup` 进行引用真实性校验、本地假名还原并落盘到 `data/reviews/`，同时触发本地 Git 备份。

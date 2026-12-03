@@ -1,0 +1,38 @@
+# Private local data (managed in its own standalone Git repo)
+data/
+
+# TypeScript / Bun assistant
+assistant/node_modules/
+*.db-wal
+*.db-shm
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# macOS / Xcode / Editor swap
+.DS_Store
+**/xcuserdata/
+*.xcuserdata/
+DerivedData/
+build/
+*.ipa
+*.dSYM.zip
+*.dSYM
+*.swp
+.*.swp
+
+# Secrets & local configs
+.env
+.env.local
+pipeline/config/local.yaml
+pipeline/config/*.local.yaml
+*.key
+*.pem

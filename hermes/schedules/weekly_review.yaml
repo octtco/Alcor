@@ -1,0 +1,14 @@
+# Hermes Agent 定时任务：每周日 20:00 诚实周报复盘
+name: personal-agent-weekly-review
+cron: "0 20 * * 0"
+timezone: "Asia/Shanghai"
+skill: honest-logger
+prompt: |
+  请执行过去 7 天的诚实周报复盘：
+  1. 运行 `safe_query.py --from <7天前> --to <今天>` 获取本周已脱敏记录。
+  2. 分别汇总：
+     - 身体与生理趋势（睡眠、静息心率、HRV、打点标注的不适时刻，仅陈述客观数据与出现日期）
+     - 高频触发场景与人物关联（基于假名与心率/打点变化，严格区分事实与观察）
+     - 本周 `[更正]` 项汇总
+  3. 每一条总结必须附带精确的 `logs/YYYY-MM-DD.md#L起-L止` 溯源引用；查不到则如实说明，不得填充空话。
+  4. 调用 `review_helper.py --kind weekly --label <YYYY-Www> --backup` 完成引用校验、本地还原与归档。

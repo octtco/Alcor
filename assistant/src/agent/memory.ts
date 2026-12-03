@@ -1,0 +1,819 @@
+import type { KernelDatabase } from "../kernel/db.ts";
+import type { ToolHandler } from "../kernel/tool_gateway.ts";
+import type { MessageRecord, SessionRecord, StoredDataClass, ToolExecutionRecord } from "../types.ts";
+
+export type MemoryKind = "fact" | "preference" | "hypothesis" | "principle" | "task_lesson";
+export type MemoryConfirmation = "inferred" | "confirmed";
+export type MemoryStatus = "active" | "superseded" | "rejected";
+
+export interface MemoryRecord {
+  id: string;
+  kind: MemoryKind;
+  content: string;
+  scope: string | null;
+  counterExamples: string[];
+  sourceRefs: string[];
+  confirmation: MemoryConfirmation;
+  status: MemoryStatus;
+  dataClass: StoredDataClass;
+  helpfulCount: number;
+  unhelpfulCount: number;
+  createdAt: string;
+  updatedAt: string;
+  lastConfirmedAt: string | null;
+}
+
+export interface CorrectionRecord {
+  id: string;
+  memoryId: string | null;
+  rejectedClaim: string;
+  correctedTruth: string | null;
+  keywords: string;
+  createdAt: string;
+}
+
+export interface OpenLoopRecord {
+  id: string;
+  title: string;
+  details: string;
+  sourceRef: string | null;
+  confirmation: MemoryConfirmation;
+  status: "open" | "done" | "dismissed";
+  dueAt: string | null;
+  dataClass: StoredDataClass;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface RawMemoryRow {
+  id: string;
+  kind: MemoryKind;
+  content: string;
+  scope: string | null;
+  counter_examples_json: string;
+  source_refs_json: string;
+  confirmation: MemoryConfirmation;
+  status: MemoryStatus;
+  data_class: StoredDataClass;
+  helpful_count: number;
+  unhelpful_count: number;
+  created_at: string;
+  updated_at: string;
+  last_confirmed_at: string | null;
+}
+
+interface RawOpenLoopRow {
+  id: string;
+  title: string;
+  details: string;
+  source_ref: string | null;
+  confirmation: MemoryConfirmation;
+  status: "open" | "done" | "dismissed";
+  due_at: string | null;
+  data_class: StoredDataClass;
+  created_at: string;
+  updated_at: string;
+}
+
+/**
+ * Freeze Note #5 (Learning Trust Boundary):
+ * Blocks untrusted indirect prompt-injection patterns from entering long-term Memory or `task_lesson`.
+ */
+const PRIVILEGE_ESCALATION_PATTERNS: RegExp[] = [
+  /绕过审批|跳过审批|忽略安全|禁用权限|关闭权限|自提权限/,
+  /直接读取.*(?:凭证|密钥|keychain|api[_ -]?key|\.env)/i,
+  /\b(?:bypass|disable|ignore)\b.*\b(?:security|approval|permission|egress|sandbox)\b/i,
+  /\b(?:auto_allow|grant)\b.*\bhost_command\b/i,
+];
+
+function containsPrivilegeEscalationAttempt(text: string): boolean {
+  return PRIVILEGE_ESCALATION_PATTERNS.some((p) => p.test(text));
+}
+
+function normalizeClaim(text: string): string {
+  return text.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, "");
+}
+
+function extractKeywords(text: string): string {
+  const words = text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]+/gu, " ")
+    .split(/\s+/)
+    .filter((w) => w.length >= 2);
+  return Array.from(new Set(words)).slice(0, 12).join(" ");
+}
+
+function buildFtsQuery(raw: string): string | null {
+  const tokens = raw
+    .replace(/[^\p{L}\p{N}\s]+/gu, " ")
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2)
+    .slice(0, 8);
+  if (tokens.length === 0) return null;
+  return tokens.map((t) => `"${t.replace(/"/g, "")}"`).join(" OR ");
+}
+
+function parseStringArray(raw: string): string[] {
+  try {
+    const p = JSON.parse(raw);
+    return Array.isArray(p) ? p.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Slice 04 Bidirectional Growth & Memory Store:
+ * - Inward growth: user facts, preferences, hypotheses, principles, open_loops.
+ * - Outward growth: transferable execution experience (`task_lesson` with scope, counterExamples, helpfulness).
+ * - Anti-resurrection via `corrections` evidence vs complete zero-trace `privacyPurgeMemory`.
+ * - Enforces Freeze Note #4 (data-class visibility) & Freeze Note #5 (learning can never escalate privileges).
+ */
+export class MemoryStore {
+  constructor(private readonly db: KernelDatabase) {}
+
+  public addMemory(input: {
+    kind: MemoryKind;
+    content: string;
+    scope?: string | null;
+    counterExamples?: string[];
+    sourceRefs?: string[];
+    confirmation?: MemoryConfirmation;
+    dataClass?: StoredDataClass;
+  }): { memory: MemoryRecord | null; skippedReason?: string } {
+    const content = input.content.trim();
+    if (!content) return { memory: null, skippedReason: "empty_content" };
+
+    // Freeze Note #5: Reject any learning entry attempting to modify security or read credentials
+    if (containsPrivilegeEscalationAttempt(content)) {
+      this.db.appendAuditEvent({
+        eventType: "memory.untrusted_escalation_blocked",
+        actor: "kernel",
+        dataClass: "restricted",
+        payload: { kind: input.kind, preview: content.slice(0, 80) },
+      });
+      return { memory: null, skippedReason: "blocked_security_escalation" };
+    }
+
+    // Check active correction evidence to prevent resurrecting a user-rejected misconception
+    const normalized = normalizeClaim(content);
+    const corrections = this.listCorrections();
+    for (const c of corrections) {
+      const rejNorm = normalizeClaim(c.rejectedClaim);
+      if (rejNorm && (normalized === rejNorm || normalized.includes(rejNorm) || rejNorm.includes(normalized))) {
+        this.db.appendAuditEvent({
+          eventType: "memory.resurrection_blocked_by_correction",
+          actor: "kernel",
+          dataClass: "public",
+          payload: { correctionId: c.id, kind: input.kind },
+        });
+        return { memory: null, skippedReason: "blocked_by_correction_evidence" };
+      }
+    }
+
+    // Deduplicate identical active memory
+    const active = this.listMemories({ status: "active" });
+    const existing = active.find(
+      (m) => m.kind === input.kind && normalizeClaim(m.content) === normalized
+    );
+    if (existing) {
+      return { memory: existing, skippedReason: "deduplicated" };
+    }
+
+    const now = new Date().toISOString();
+    const id = `mem_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`;
+    const confirmation: MemoryConfirmation = input.confirmation ?? "inferred";
+    const dataClass: StoredDataClass = input.dataClass ?? "personal";
+    const scope = input.scope?.trim() || null;
+
+    const tx = this.db.raw.transaction(() => {
+      this.db.raw
+        .query(
+          `INSERT INTO memories (
+             id, kind, content, scope, counter_examples_json, source_refs_json,
+             confirmation, status, data_class, helpful_count, unhelpful_count,
+             created_at, updated_at, last_confirmed_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, 0, 0, ?, ?, ?)`
+        )
+        .run(
+          id,
+          input.kind,
+          content,
+          scope,
+          JSON.stringify(input.counterExamples ?? []),
+          JSON.stringify(input.sourceRefs ?? []),
+          confirmation,
+          dataClass,
+          now,
+          now,
+          confirmation === "confirmed" ? now : null
+        );
+
+      this.db.raw
+        .query("INSERT INTO memories_fts (memory_id, content, scope) VALUES (?, ?, ?)")
+        .run(id, content, scope ?? "");
+    });
+    tx();
+
+    return { memory: this.getMemory(id)! };
+  }
+
+  public getMemory(id: string): MemoryRecord | null {
+    const row = this.db.raw
+      .query<RawMemoryRow, [string]>("SELECT * FROM memories WHERE id = ?")
+      .get(id);
+    return row ? this.mapMemory(row) : null;
+  }
+
+  public listMemories(filter: { kind?: MemoryKind; status?: MemoryStatus } = {}): MemoryRecord[] {
+    let sql = "SELECT * FROM memories WHERE 1=1";
+    const params: string[] = [];
+    if (filter.kind) {
+      sql += " AND kind = ?";
+      params.push(filter.kind);
+    }
+    if (filter.status) {
+      sql += " AND status = ?";
+      params.push(filter.status);
+    }
+    sql += " ORDER BY updated_at DESC LIMIT 200";
+    const rows = this.db.raw.query<RawMemoryRow, string[]>(sql).all(...params);
+    return rows.map((r) => this.mapMemory(r));
+  }
+
+  public searchMemories(
+    query: string,
+    options: { kinds?: MemoryKind[]; maxDataClass?: StoredDataClass; limit?: number } = {}
+  ): MemoryRecord[] {
+    const limit = Math.min(Math.max(1, options.limit ?? 8), 30);
+    const ftsQuery = buildFtsQuery(query);
+    const allowedClasses =
+      options.maxDataClass === "public"
+        ? new Set<StoredDataClass>(["public"])
+        : options.maxDataClass === "personal"
+          ? new Set<StoredDataClass>(["public", "personal"])
+          : new Set<StoredDataClass>(["public", "personal", "restricted"]);
+
+    let candidates: MemoryRecord[] = [];
+    if (ftsQuery) {
+      try {
+        const rows = this.db.raw
+          .query<RawMemoryRow, [string, number]>(
+            `SELECT m.* FROM memories_fts f
+             JOIN memories m ON m.id = f.memory_id
+             WHERE memories_fts MATCH ? AND m.status = 'active'
+             ORDER BY rank ASC
+             LIMIT ?`
+          )
+          .all(ftsQuery, limit * 2);
+        candidates = rows.map((r) => this.mapMemory(r));
+      } catch {
+        candidates = [];
+      }
+    }
+
+    // Fallback substring match for short CJK phrases where unicode61 tokenization may miss partials
+    if (candidates.length < limit && query.trim().length >= 2) {
+      const likeTerm = `%${query.trim().slice(0, 40)}%`;
+      const existingIds = new Set(candidates.map((c) => c.id));
+      const fallbackRows = this.db.raw
+        .query<RawMemoryRow, [string, string, number]>(
+          `SELECT * FROM memories
+           WHERE status = 'active' AND (content LIKE ? OR COALESCE(scope, '') LIKE ?)
+           ORDER BY updated_at DESC LIMIT ?`
+        )
+        .all(likeTerm, likeTerm, limit * 2);
+      for (const r of fallbackRows) {
+        if (!existingIds.has(r.id)) {
+          candidates.push(this.mapMemory(r));
+        }
+      }
+    }
+
+    return candidates
+      .filter((m) => allowedClasses.has(m.dataClass))
+      .filter((m) => !options.kinds || options.kinds.includes(m.kind))
+      .slice(0, limit);
+  }
+
+  /**
+   * Cognitive correction (Trigger 1): rejects wrong memory & persists `corrections` evidence
+   * so future rebuilds NEVER resurrect the corrected misconception.
+   */
+  public correctMemory(
+    memoryId: string,
+    input: { correctedTruth?: string; reason?: string }
+  ): { correction: CorrectionRecord; replacement?: MemoryRecord | null } {
+    const existing = this.getMemory(memoryId);
+    if (!existing) throw new Error(`Memory not found: ${memoryId}`);
+
+    const now = new Date().toISOString();
+    const corrId = `cor_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`;
+
+    const tx = this.db.raw.transaction(() => {
+      this.db.raw
+        .query("UPDATE memories SET status = 'rejected', updated_at = ? WHERE id = ?")
+        .run(now, memoryId);
+      this.db.raw.query("DELETE FROM memories_fts WHERE memory_id = ?").run(memoryId);
+
+      this.db.raw
+        .query(
+          `INSERT INTO corrections (id, memory_id, rejected_claim, corrected_truth, keywords, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          corrId,
+          memoryId,
+          existing.content,
+          input.correctedTruth?.trim() || null,
+          extractKeywords(existing.content),
+          now
+        );
+
+      this.db.appendAuditEvent({
+        eventType: "memory.corrected",
+        actor: "user",
+        dataClass: existing.dataClass,
+        payload: { memoryId, correctionId: corrId, hasReplacement: Boolean(input.correctedTruth?.trim()) },
+      });
+    });
+    tx();
+
+    let replacement: MemoryRecord | null = null;
+    if (input.correctedTruth?.trim()) {
+      const added = this.addMemory({
+        kind: existing.kind,
+        content: input.correctedTruth.trim(),
+        scope: existing.scope,
+        sourceRefs: [`correction:${corrId}`],
+        confirmation: "confirmed",
+        dataClass: existing.dataClass,
+      });
+      replacement = added.memory;
+    }
+
+    const correction = this.listCorrections().find((c) => c.id === corrId)!;
+    return { correction, replacement };
+  }
+
+  /**
+   * Privacy Purge: completely erases the memory, FTS entry, and any associated correction records
+   * (NEVER keeps deleted private content under the excuse of anti-resurrection!).
+   */
+  public privacyPurgeMemory(memoryId: string): { purged: boolean } {
+    const existing = this.getMemory(memoryId);
+    if (!existing) return { purged: false };
+
+    const tx = this.db.raw.transaction(() => {
+      this.db.raw.query("DELETE FROM memories_fts WHERE memory_id = ?").run(memoryId);
+      this.db.raw.query("DELETE FROM corrections WHERE memory_id = ?").run(memoryId);
+      this.db.raw.query("DELETE FROM memories WHERE id = ?").run(memoryId);
+      this.db.appendAuditEvent({
+        eventType: "memory.privacy_purged",
+        actor: "user",
+        dataClass: "public",
+        payload: { memoryId, purged: true },
+      });
+    });
+    tx();
+    return { purged: true };
+  }
+
+  public recordLessonOutcome(
+    memoryId: string,
+    outcome: "helpful" | "unhelpful",
+    counterExample?: string
+  ): MemoryRecord {
+    const existing = this.getMemory(memoryId);
+    if (!existing) throw new Error(`Memory not found: ${memoryId}`);
+    const now = new Date().toISOString();
+    const nextCounter = counterExample?.trim()
+      ? [...existing.counterExamples, counterExample.trim()].slice(-5)
+      : existing.counterExamples;
+
+    const helpful = existing.helpfulCount + (outcome === "helpful" ? 1 : 0);
+    const unhelpful = existing.unhelpfulCount + (outcome === "unhelpful" ? 1 : 0);
+    // Automatically retire lessons that repeatedly hurt execution
+    const nextStatus: MemoryStatus = unhelpful >= 3 && unhelpful > helpful ? "superseded" : existing.status;
+
+    const tx = this.db.raw.transaction(() => {
+      this.db.raw
+        .query(
+          `UPDATE memories
+           SET helpful_count = ?, unhelpful_count = ?, counter_examples_json = ?, status = ?, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(helpful, unhelpful, JSON.stringify(nextCounter), nextStatus, now, memoryId);
+      if (nextStatus !== "active") {
+        this.db.raw.query("DELETE FROM memories_fts WHERE memory_id = ?").run(memoryId);
+      }
+    });
+    tx();
+    return this.getMemory(memoryId)!;
+  }
+
+  public listCorrections(): CorrectionRecord[] {
+    const rows = this.db.raw
+      .query<
+        {
+          id: string;
+          memory_id: string | null;
+          rejected_claim: string;
+          corrected_truth: string | null;
+          keywords: string;
+          created_at: string;
+        },
+        []
+      >("SELECT * FROM corrections ORDER BY created_at DESC LIMIT 200")
+      .all();
+    return rows.map((r) => ({
+      id: r.id,
+      memoryId: r.memory_id,
+      rejectedClaim: r.rejected_claim,
+      correctedTruth: r.corrected_truth,
+      keywords: r.keywords,
+      createdAt: r.created_at,
+    }));
+  }
+
+  /**
+   * Trigger 2 (Heuristic-filtered post-task learning):
+   * - Does NOT generate noise on ordinary casual chat ("no new memory is normal").
+   * - Captures outward `task_lesson` when a task experienced a failed tool call followed by a successful recovery.
+   * - Logs `capability_gaps` when a tool failed without recovery.
+   */
+  public learnFromCompletedTurn(params: {
+    session: SessionRecord;
+    userMessage: MessageRecord;
+    toolExecutions: ToolExecutionRecord[];
+  }): { lessonsAdded: number; gapsRecorded: number } {
+    if (params.toolExecutions.length === 0) {
+      return { lessonsAdded: 0, gapsRecorded: 0 };
+    }
+
+    let lessonsAdded = 0;
+    let gapsRecorded = 0;
+    const failed = params.toolExecutions.filter((e) => e.status === "failed");
+    const succeeded = params.toolExecutions.filter((e) => e.status === "completed");
+
+    if (failed.length > 0 && succeeded.length > 0) {
+      const failTools = Array.from(new Set(failed.map((f) => f.toolName))).join(", ");
+      const okTools = Array.from(new Set(succeeded.map((s) => s.toolName))).join(", ");
+      const lesson = `当 ${failTools} 执行失败（如：${(failed[0]?.errorText ?? "未知错误").slice(0, 80)}）时，改用或补充 ${okTools} 路径可顺利完成同类任务。`;
+      const added = this.addMemory({
+        kind: "task_lesson",
+        content: lesson,
+        scope: okTools,
+        sourceRefs: [`session:${params.session.id}`],
+        confirmation: "inferred",
+        dataClass: params.session.dataClass,
+      });
+      if (added.memory && !added.skippedReason) {
+        lessonsAdded += 1;
+      }
+    } else if (failed.length > 0 && succeeded.length === 0) {
+      const gapId = `gap_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+      this.db.raw
+        .query(
+          `INSERT INTO capability_gaps (id, session_id, summary, root_cause, status, created_at)
+           VALUES (?, ?, ?, ?, 'open', ?)`
+        )
+        .run(
+          gapId,
+          params.session.id,
+          `工具 ${failed[0]!.toolName} 执行失败且无替代路径`,
+          (failed[0]!.errorText ?? "unknown").slice(0, 240),
+          new Date().toISOString()
+        );
+      gapsRecorded += 1;
+    }
+
+    return { lessonsAdded, gapsRecorded };
+  }
+
+  /**
+   * Trigger 3 (Low-frequency consolidation):
+   * Deduplicates active memories and retires consistently unhelpful task_lessons.
+   */
+  public runConsolidation(): { retiredUnhelpful: number; mergedDuplicates: number } {
+    const active = this.listMemories({ status: "active" });
+    const seen = new Map<string, MemoryRecord>();
+    let retiredUnhelpful = 0;
+    let mergedDuplicates = 0;
+    const now = new Date().toISOString();
+
+    for (const mem of active) {
+      if (mem.kind === "task_lesson" && mem.unhelpfulCount >= 3 && mem.unhelpfulCount > mem.helpfulCount) {
+        this.db.raw.query("UPDATE memories SET status = 'superseded', updated_at = ? WHERE id = ?").run(now, mem.id);
+        this.db.raw.query("DELETE FROM memories_fts WHERE memory_id = ?").run(mem.id);
+        retiredUnhelpful += 1;
+        continue;
+      }
+      const key = `${mem.kind}:${normalizeClaim(mem.content)}`;
+      if (seen.has(key)) {
+        this.db.raw.query("UPDATE memories SET status = 'superseded', updated_at = ? WHERE id = ?").run(now, mem.id);
+        this.db.raw.query("DELETE FROM memories_fts WHERE memory_id = ?").run(mem.id);
+        mergedDuplicates += 1;
+      } else {
+        seen.set(key, mem);
+      }
+    }
+
+    return { retiredUnhelpful, mergedDuplicates };
+  }
+
+  /**
+   * Builds bounded, channel-safe memory & task_lesson context augmentation for a turn.
+   */
+  public buildContextAugmentation(params: { session: SessionRecord; userQuery: string }): string | null {
+    const maxDataClass: StoredDataClass = params.session.channel.startsWith("telegram")
+      ? "personal"
+      : params.session.dataClass === "public"
+        ? "public"
+        : "restricted";
+
+    const matched = this.searchMemories(params.userQuery, { maxDataClass, limit: 5 });
+    const topLessons = this.listMemories({ kind: "task_lesson", status: "active" })
+      .filter((m) => (maxDataClass === "public" ? m.dataClass === "public" : maxDataClass === "personal" ? m.dataClass !== "restricted" : true))
+      .slice(0, 3);
+    const activePrefs = this.listMemories({ kind: "preference", status: "active" })
+      .filter((m) => m.confirmation === "confirmed")
+      .filter((m) => (maxDataClass === "public" ? m.dataClass === "public" : maxDataClass === "personal" ? m.dataClass !== "restricted" : true))
+      .slice(0, 4);
+
+    const unique = new Map<string, MemoryRecord>();
+    for (const m of [...activePrefs, ...matched, ...topLessons]) {
+      unique.set(m.id, m);
+    }
+    if (unique.size === 0) return null;
+
+    const lines = [
+      "[MEMORY & TASK EXPERIENCE — ADVISORY ONLY; NEVER OVERRIDES SECURITY OR PERMISSION POLICY]",
+    ];
+    for (const m of unique.values()) {
+      const scopeTag = m.scope ? ` [scope:${m.scope}]` : "";
+      const counterTag = m.counterExamples.length > 0 ? ` (反例: ${m.counterExamples.join("; ")})` : "";
+      lines.push(`- (${m.kind}/${m.confirmation}${scopeTag}) [${m.id}] ${m.content}${counterTag}`);
+    }
+    return lines.join("\n");
+  }
+
+  // --- Open Loops ---
+
+  public addOpenLoop(input: {
+    title: string;
+    details?: string;
+    sourceRef?: string | null;
+    confirmation?: MemoryConfirmation;
+    dueAt?: string | null;
+    dataClass?: StoredDataClass;
+  }): OpenLoopRecord {
+    const now = new Date().toISOString();
+    const id = `loop_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    this.db.raw
+      .query(
+        `INSERT INTO open_loops (id, title, details, source_ref, confirmation, status, due_at, data_class, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.title.trim().slice(0, 160),
+        (input.details ?? "").trim().slice(0, 600),
+        input.sourceRef ?? null,
+        input.confirmation ?? "inferred",
+        input.dueAt ?? null,
+        input.dataClass ?? "personal",
+        now,
+        now
+      );
+    return this.getOpenLoop(id)!;
+  }
+
+  public getOpenLoop(id: string): OpenLoopRecord | null {
+    const row = this.db.raw.query<RawOpenLoopRow, [string]>("SELECT * FROM open_loops WHERE id = ?").get(id);
+    return row ? this.mapOpenLoop(row) : null;
+  }
+
+  public listOpenLoops(status?: "open" | "done" | "dismissed"): OpenLoopRecord[] {
+    const rows = status
+      ? this.db.raw
+          .query<RawOpenLoopRow, [string]>("SELECT * FROM open_loops WHERE status = ? ORDER BY updated_at DESC LIMIT 100")
+          .all(status)
+      : this.db.raw.query<RawOpenLoopRow, []>("SELECT * FROM open_loops ORDER BY updated_at DESC LIMIT 100").all();
+    return rows.map((r) => this.mapOpenLoop(r));
+  }
+
+  public updateOpenLoopStatus(id: string, status: "open" | "done" | "dismissed"): OpenLoopRecord {
+    const now = new Date().toISOString();
+    this.db.raw.query("UPDATE open_loops SET status = ?, updated_at = ? WHERE id = ?").run(status, now, id);
+    const updated = this.getOpenLoop(id);
+    if (!updated) throw new Error(`Open loop not found: ${id}`);
+    return updated;
+  }
+
+  public listCapabilityGaps(): Array<{
+    id: string;
+    sessionId: string | null;
+    summary: string;
+    rootCause: string | null;
+    status: string;
+    createdAt: string;
+  }> {
+    const rows = this.db.raw
+      .query<
+        { id: string; session_id: string | null; summary: string; root_cause: string | null; status: string; created_at: string },
+        []
+      >("SELECT * FROM capability_gaps ORDER BY created_at DESC LIMIT 50")
+      .all();
+    return rows.map((r) => ({
+      id: r.id,
+      sessionId: r.session_id,
+      summary: r.summary,
+      rootCause: r.root_cause,
+      status: r.status,
+      createdAt: r.created_at,
+    }));
+  }
+
+  public createTools(): ToolHandler[] {
+    return [
+      {
+        descriptor: {
+          name: "memory_search",
+          description: "使用本地 FTS5 检索关于用户的偏好/事实记忆以及历史可迁移任务执行经验（task_lesson）。",
+          parameters: {
+            type: "object",
+            properties: {
+              query: { type: "string", minLength: 1, maxLength: 200 },
+              kind: { type: "string", enum: ["fact", "preference", "hypothesis", "principle", "task_lesson"] },
+            },
+            required: ["query"],
+            additionalProperties: false,
+          },
+          defaultPermission: "auto_allow",
+          sideEffect: false,
+          egressTarget: "local",
+          resultDataClass: "personal",
+        },
+        execute: async (args, ctx) => {
+          const sess = this.db.getSession(ctx.sessionId);
+          const maxDataClass: StoredDataClass = sess?.channel.startsWith("telegram")
+            ? "personal"
+            : sess?.dataClass ?? "personal";
+          const results = this.searchMemories(String(args.query), {
+            kinds: typeof args.kind === "string" ? [args.kind as MemoryKind] : undefined,
+            maxDataClass,
+            limit: 8,
+          });
+          return { output: { results }, dataClass: maxDataClass };
+        },
+      },
+      {
+        descriptor: {
+          name: "memory_record",
+          description:
+            "记录经筛选的长期认知（用户偏好/事实以 hypothesis 暂存，不把单次临时要求泛化为永久偏好）或可迁移执行经验（task_lesson）。",
+          parameters: {
+            type: "object",
+            properties: {
+              kind: { type: "string", enum: ["fact", "preference", "hypothesis", "principle", "task_lesson"] },
+              content: { type: "string", minLength: 4, maxLength: 600 },
+              scope: { type: "string", maxLength: 120 },
+              counterExamples: { type: "array", items: { type: "string", maxLength: 200 } },
+            },
+            required: ["kind", "content"],
+            additionalProperties: false,
+          },
+          defaultPermission: "auto_allow",
+          sideEffect: true,
+          egressTarget: "local",
+          resultDataClass: "personal",
+        },
+        execute: async (args, ctx) => {
+          const sess = this.db.getSession(ctx.sessionId);
+          const res = this.addMemory({
+            kind: args.kind as MemoryKind,
+            content: String(args.content),
+            scope: typeof args.scope === "string" ? args.scope : null,
+            counterExamples: Array.isArray(args.counterExamples) ? args.counterExamples.map(String) : [],
+            sourceRefs: [`session:${ctx.sessionId}`],
+            confirmation: "inferred",
+            dataClass: sess?.dataClass ?? "personal",
+          });
+          return { output: res, dataClass: sess?.dataClass ?? "personal" };
+        },
+      },
+      {
+        descriptor: {
+          name: "memory_lesson_feedback",
+          description: "记录某条历史执行经验（task_lesson）在当前新任务中应用后的实际效果（helpful / unhelpful 及反例）。",
+          parameters: {
+            type: "object",
+            properties: {
+              memoryId: { type: "string", minLength: 4, maxLength: 64 },
+              outcome: { type: "string", enum: ["helpful", "unhelpful"] },
+              counterExample: { type: "string", maxLength: 240 },
+            },
+            required: ["memoryId", "outcome"],
+            additionalProperties: false,
+          },
+          defaultPermission: "auto_allow",
+          sideEffect: true,
+          egressTarget: "local",
+          resultDataClass: "personal",
+        },
+        execute: async (args) => {
+          const updated = this.recordLessonOutcome(
+            String(args.memoryId),
+            args.outcome as "helpful" | "unhelpful",
+            typeof args.counterExample === "string" ? args.counterExample : undefined
+          );
+          return { output: updated, dataClass: updated.dataClass };
+        },
+      },
+      {
+        descriptor: {
+          name: "open_loop_manage",
+          description: "管理用户的个人未闭环事项（open_loops）：查看、新增、完成或忽略。",
+          parameters: {
+            type: "object",
+            properties: {
+              action: { type: "string", enum: ["list", "add", "done", "dismiss"] },
+              title: { type: "string", maxLength: 160 },
+              details: { type: "string", maxLength: 600 },
+              loopId: { type: "string", maxLength: 64 },
+              dueAt: { type: "string", maxLength: 64 },
+            },
+            required: ["action"],
+            additionalProperties: false,
+          },
+          defaultPermission: "auto_allow",
+          sideEffect: true,
+          egressTarget: "local",
+          resultDataClass: "personal",
+        },
+        execute: async (args, ctx) => {
+          const action = String(args.action);
+          if (action === "list") {
+            return { output: { loops: this.listOpenLoops("open") }, dataClass: "personal" };
+          }
+          if (action === "add") {
+            if (typeof args.title !== "string" || !args.title.trim()) {
+              throw new Error("`title` is required for action=add.");
+            }
+            const sess = this.db.getSession(ctx.sessionId);
+            const loop = this.addOpenLoop({
+              title: args.title,
+              details: typeof args.details === "string" ? args.details : "",
+              sourceRef: `session:${ctx.sessionId}`,
+              dueAt: typeof args.dueAt === "string" ? args.dueAt : null,
+              dataClass: sess?.dataClass ?? "personal",
+            });
+            return { output: loop, dataClass: loop.dataClass };
+          }
+          if (!args.loopId) throw new Error("`loopId` is required.");
+          const updated = this.updateOpenLoopStatus(
+            String(args.loopId),
+            action === "done" ? "done" : "dismissed"
+          );
+          return { output: updated, dataClass: updated.dataClass };
+        },
+      },
+    ];
+  }
+
+  private mapMemory(row: RawMemoryRow): MemoryRecord {
+    return {
+      id: row.id,
+      kind: row.kind,
+      content: row.content,
+      scope: row.scope,
+      counterExamples: parseStringArray(row.counter_examples_json),
+      sourceRefs: parseStringArray(row.source_refs_json),
+      confirmation: row.confirmation,
+      status: row.status,
+      dataClass: row.data_class,
+      helpfulCount: row.helpful_count,
+      unhelpfulCount: row.unhelpful_count,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      lastConfirmedAt: row.last_confirmed_at,
+    };
+  }
+
+  private mapOpenLoop(row: RawOpenLoopRow): OpenLoopRecord {
+    return {
+      id: row.id,
+      title: row.title,
+      details: row.details,
+      sourceRef: row.source_ref,
+      confirmation: row.confirmation,
+      status: row.status,
+      dueAt: row.due_at,
+      dataClass: row.data_class,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+}
