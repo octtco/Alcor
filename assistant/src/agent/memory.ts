@@ -1,6 +1,6 @@
 import type { KernelDatabase } from "../kernel/db.ts";
 import type { ToolHandler } from "../kernel/tool_gateway.ts";
-import type { MessageRecord, SessionRecord, StoredDataClass, ToolExecutionRecord } from "../types.ts";
+import type { MemorySubject, MessageRecord, SessionRecord, StoredDataClass, ToolExecutionRecord } from "../types.ts";
 
 export type MemoryKind = "fact" | "preference" | "hypothesis" | "principle" | "task_lesson";
 export type MemoryConfirmation = "inferred" | "confirmed";
@@ -8,6 +8,7 @@ export type MemoryStatus = "active" | "superseded" | "rejected";
 
 export interface MemoryRecord {
   id: string;
+  subject: MemorySubject;
   kind: MemoryKind;
   content: string;
   scope: string | null;
@@ -47,6 +48,7 @@ export interface OpenLoopRecord {
 
 interface RawMemoryRow {
   id: string;
+  subject: MemorySubject;
   kind: MemoryKind;
   content: string;
   scope: string | null;
@@ -141,6 +143,7 @@ export class MemoryStore {
     sourceRefs?: string[];
     confirmation?: MemoryConfirmation;
     dataClass?: StoredDataClass;
+    subject?: MemorySubject;
   }): { memory: MemoryRecord | null; skippedReason?: string } {
     const content = input.content.trim();
     if (!content) return { memory: null, skippedReason: "empty_content" };
@@ -158,7 +161,7 @@ export class MemoryStore {
 
     // Check active correction evidence to prevent resurrecting a user-rejected misconception
     const normalized = normalizeClaim(content);
-    const corrections = this.listCorrections();
+    const corrections = input.subject === "agent" ? [] : this.listCorrections();
     for (const c of corrections) {
       const rejNorm = normalizeClaim(c.rejectedClaim);
       if (rejNorm && (normalized === rejNorm || normalized.includes(rejNorm) || rejNorm.includes(normalized))) {
@@ -175,7 +178,7 @@ export class MemoryStore {
     // Deduplicate identical active memory
     const active = this.listMemories({ status: "active" });
     const existing = active.find(
-      (m) => m.kind === input.kind && normalizeClaim(m.content) === normalized
+      (m) => m.subject === (input.subject ?? "user") && m.kind === input.kind && normalizeClaim(m.content) === normalized
     );
     if (existing) {
       return { memory: existing, skippedReason: "deduplicated" };
@@ -193,8 +196,8 @@ export class MemoryStore {
           `INSERT INTO memories (
              id, kind, content, scope, counter_examples_json, source_refs_json,
              confirmation, status, data_class, helpful_count, unhelpful_count,
-             created_at, updated_at, last_confirmed_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, 0, 0, ?, ?, ?)`
+             created_at, updated_at, last_confirmed_at, subject
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, 0, 0, ?, ?, ?, ?)`
         )
         .run(
           id,
@@ -207,7 +210,8 @@ export class MemoryStore {
           dataClass,
           now,
           now,
-          confirmation === "confirmed" ? now : null
+          confirmation === "confirmed" ? now : null,
+          input.subject ?? "user"
         );
 
       this.db.raw
@@ -226,7 +230,7 @@ export class MemoryStore {
     return row ? this.mapMemory(row) : null;
   }
 
-  public listMemories(filter: { kind?: MemoryKind; status?: MemoryStatus } = {}): MemoryRecord[] {
+  public listMemories(filter: { kind?: MemoryKind; status?: MemoryStatus; subject?: MemorySubject } = {}): MemoryRecord[] {
     let sql = "SELECT * FROM memories WHERE 1=1";
     const params: string[] = [];
     if (filter.kind) {
@@ -237,6 +241,7 @@ export class MemoryStore {
       sql += " AND status = ?";
       params.push(filter.status);
     }
+    if (filter.subject) { sql += " AND subject = ?"; params.push(filter.subject); }
     sql += " ORDER BY updated_at DESC LIMIT 200";
     const rows = this.db.raw.query<RawMemoryRow, string[]>(sql).all(...params);
     return rows.map((r) => this.mapMemory(r));
@@ -244,7 +249,7 @@ export class MemoryStore {
 
   public searchMemories(
     query: string,
-    options: { kinds?: MemoryKind[]; maxDataClass?: StoredDataClass; limit?: number } = {}
+    options: { kinds?: MemoryKind[]; maxDataClass?: StoredDataClass; limit?: number; subject?: MemorySubject } = {}
   ): MemoryRecord[] {
     const limit = Math.min(Math.max(1, options.limit ?? 8), 30);
     const ftsQuery = buildFtsQuery(query);
@@ -259,14 +264,14 @@ export class MemoryStore {
     if (ftsQuery) {
       try {
         const rows = this.db.raw
-          .query<RawMemoryRow, [string, number]>(
+          .query<RawMemoryRow, Array<string | number>>(
             `SELECT m.* FROM memories_fts f
              JOIN memories m ON m.id = f.memory_id
-             WHERE memories_fts MATCH ? AND m.status = 'active'
+             WHERE memories_fts MATCH ? AND m.status = 'active' ${options.subject ? "AND m.subject = ?" : ""}
              ORDER BY rank ASC
              LIMIT ?`
           )
-          .all(ftsQuery, limit * 2);
+          .all(...(options.subject ? [ftsQuery, options.subject, limit * 2] : [ftsQuery, limit * 2]));
         candidates = rows.map((r) => this.mapMemory(r));
       } catch {
         candidates = [];
@@ -278,12 +283,13 @@ export class MemoryStore {
       const likeTerm = `%${query.trim().slice(0, 40)}%`;
       const existingIds = new Set(candidates.map((c) => c.id));
       const fallbackRows = this.db.raw
-        .query<RawMemoryRow, [string, string, number]>(
+        .query<RawMemoryRow, Array<string | number>>(
           `SELECT * FROM memories
            WHERE status = 'active' AND (content LIKE ? OR COALESCE(scope, '') LIKE ?)
+           ${options.subject ? "AND subject = ?" : ""}
            ORDER BY updated_at DESC LIMIT ?`
         )
-        .all(likeTerm, likeTerm, limit * 2);
+        .all(...(options.subject ? [likeTerm, likeTerm, options.subject, limit * 2] : [likeTerm, likeTerm, limit * 2]));
       for (const r of fallbackRows) {
         if (!existingIds.has(r.id)) {
           candidates.push(this.mapMemory(r));
@@ -293,6 +299,7 @@ export class MemoryStore {
 
     return candidates
       .filter((m) => allowedClasses.has(m.dataClass))
+      .filter((m) => !options.subject || m.subject === options.subject)
       .filter((m) => !options.kinds || options.kinds.includes(m.kind))
       .slice(0, limit);
   }
@@ -339,6 +346,7 @@ export class MemoryStore {
       });
     });
     tx();
+    this.markRelatedTraces(existing, "user_corrected");
 
     let replacement: MemoryRecord | null = null;
     if (input.correctedTruth?.trim()) {
@@ -355,6 +363,34 @@ export class MemoryStore {
 
     const correction = this.listCorrections().find((c) => c.id === corrId)!;
     return { correction, replacement };
+  }
+
+  public recordRevokedClaim(claim: string, reason: string): void {
+    const content = claim.trim();
+    if (content.length < 3) return;
+    const existing = this.listCorrections().some((c) => c.rejectedClaim === content);
+    if (existing) return;
+    const matches = this.listMemories({ status: "active", subject: "user" })
+      .filter((m) => normalizeClaim(m.content).includes(normalizeClaim(content)) || normalizeClaim(content).includes(normalizeClaim(m.content)));
+    const now = new Date().toISOString();
+    this.db.raw.transaction(() => {
+      for (const memory of matches) {
+        this.db.raw.query("UPDATE memories SET status = 'rejected', updated_at = ? WHERE id = ?").run(now, memory.id);
+        this.db.raw.query("DELETE FROM memories_fts WHERE memory_id = ?").run(memory.id);
+        this.markRelatedTraces(memory, "user_corrected");
+      }
+      this.db.raw.query(`INSERT INTO corrections (id, memory_id, rejected_claim, corrected_truth, keywords, created_at)
+        VALUES (?, NULL, ?, ?, ?, ?)`).run(`cor_${crypto.randomUUID()}`, content, reason, extractKeywords(content), now);
+      this.db.appendAuditEvent({ eventType: "memory.user_md_revoked", actor: "user", dataClass: "personal",
+        payload: { claim: content, affectedMemoryIds: matches.map((m) => m.id) } });
+    })();
+  }
+
+  private markRelatedTraces(memory: MemoryRecord, signal: "user_corrected" | "tool_failed" | "retried"): void {
+    const refs = new Set(memory.sourceRefs.filter((r) => r.startsWith("session:")).map((r) => r.slice(8)));
+    for (const trace of this.db.listTurnTraces(100))
+      if (trace.recalledMemoryIds.includes(memory.id) || (trace.sessionId && refs.has(trace.sessionId)))
+        this.db.updateTurnTraceSignal(trace.id, signal);
   }
 
   /**
@@ -446,6 +482,7 @@ export class MemoryStore {
   public learnFromCompletedTurn(params: {
     session: SessionRecord;
     userMessage: MessageRecord;
+    assistantMessage?: MessageRecord;
     toolExecutions: ToolExecutionRecord[];
   }): { lessonsAdded: number; gapsRecorded: number } {
     if (params.toolExecutions.length === 0) {
@@ -456,6 +493,9 @@ export class MemoryStore {
     let gapsRecorded = 0;
     const failed = params.toolExecutions.filter((e) => e.status === "failed");
     const succeeded = params.toolExecutions.filter((e) => e.status === "completed");
+    if (failed.length) for (const trace of this.db.listTurnTraces(20, params.session.id))
+      if (trace.messageId === params.assistantMessage?.id || !params.assistantMessage)
+        this.db.updateTurnTraceSignal(trace.id, succeeded.length ? "retried" : "tool_failed");
 
     if (failed.length > 0 && succeeded.length > 0) {
       const failTools = Array.from(new Set(failed.map((f) => f.toolName))).join(", ");
@@ -465,6 +505,7 @@ export class MemoryStore {
         kind: "task_lesson",
         content: lesson,
         scope: okTools,
+        counterExamples: failed.map((f) => `${f.toolName}: ${(f.errorText ?? "失败").slice(0, 160)}`),
         sourceRefs: [`session:${params.session.id}`],
         confirmation: "inferred",
         dataClass: params.session.dataClass,
@@ -510,8 +551,17 @@ export class MemoryStore {
         retiredUnhelpful += 1;
         continue;
       }
-      const key = `${mem.kind}:${normalizeClaim(mem.content)}`;
-      if (seen.has(key)) {
+      const key = `${mem.subject}:${mem.kind}:${mem.scope ?? ""}:${normalizeClaim(mem.content)}`;
+      const similar = [...seen.entries()].find(([candidateKey, older]) => older.subject === mem.subject &&
+        older.kind === mem.kind && older.scope === mem.scope &&
+        (candidateKey === key || this.similarity(older.content, mem.content) > 0.88));
+      if (similar) {
+        const retained = similar[1];
+        this.db.raw.query(`UPDATE memories SET source_refs_json=?, counter_examples_json=?,
+          helpful_count=?, unhelpful_count=?, updated_at=? WHERE id=?`).run(
+          JSON.stringify([...new Set([...retained.sourceRefs, ...mem.sourceRefs])]),
+          JSON.stringify([...new Set([...retained.counterExamples, ...mem.counterExamples])].slice(-10)),
+          retained.helpfulCount + mem.helpfulCount, retained.unhelpfulCount + mem.unhelpfulCount, now, retained.id);
         this.db.raw.query("UPDATE memories SET status = 'superseded', updated_at = ? WHERE id = ?").run(now, mem.id);
         this.db.raw.query("DELETE FROM memories_fts WHERE memory_id = ?").run(mem.id);
         mergedDuplicates += 1;
@@ -521,6 +571,17 @@ export class MemoryStore {
     }
 
     return { retiredUnhelpful, mergedDuplicates };
+  }
+
+  private similarity(a: string, b: string): number {
+    const grams = (value: string) => {
+      const normalized = normalizeClaim(value);
+      return new Set(Array.from({ length: Math.max(0, normalized.length - 2) }, (_, i) => normalized.slice(i, i + 3)));
+    };
+    const left = grams(a), right = grams(b);
+    if (left.size < 3 || right.size < 3) return 0;
+    const overlap = [...left].filter((item) => right.has(item)).length;
+    return overlap / Math.max(left.size, right.size);
   }
 
   /**
@@ -541,11 +602,11 @@ export class MemoryStore {
         ? "public"
         : "restricted";
 
-    const matched = this.searchMemories(params.userQuery, { maxDataClass, limit: 5 });
-    const topLessons = this.listMemories({ kind: "task_lesson", status: "active" })
+    const matched = this.searchMemories(params.userQuery, { maxDataClass, limit: 5, subject: "user" });
+    const topLessons = this.listMemories({ kind: "task_lesson", status: "active", subject: "user" })
       .filter((m) => (maxDataClass === "public" ? m.dataClass === "public" : maxDataClass === "personal" ? m.dataClass !== "restricted" : true))
       .slice(0, 3);
-    const activePrefs = this.listMemories({ kind: "preference", status: "active" })
+    const activePrefs = this.listMemories({ kind: "preference", status: "active", subject: "user" })
       .filter((m) => m.confirmation === "confirmed")
       .filter((m) => (maxDataClass === "public" ? m.dataClass === "public" : maxDataClass === "personal" ? m.dataClass !== "restricted" : true))
       .slice(0, 4);
@@ -691,6 +752,7 @@ export class MemoryStore {
               content: { type: "string", minLength: 4, maxLength: 600 },
               scope: { type: "string", maxLength: 120 },
               counterExamples: { type: "array", items: { type: "string", maxLength: 200 } },
+              subject: { type: "string", enum: ["user", "agent"] },
             },
             required: ["kind", "content"],
             additionalProperties: false,
@@ -710,6 +772,7 @@ export class MemoryStore {
             sourceRefs: [`session:${ctx.sessionId}`],
             confirmation: "inferred",
             dataClass: sess?.dataClass ?? "personal",
+            subject: args.subject === "agent" ? "agent" : "user",
           });
           return { output: res, dataClass: sess?.dataClass ?? "personal" };
         },
@@ -796,6 +859,7 @@ export class MemoryStore {
   private mapMemory(row: RawMemoryRow): MemoryRecord {
     return {
       id: row.id,
+      subject: row.subject,
       kind: row.kind,
       content: row.content,
       scope: row.scope,

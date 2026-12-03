@@ -53,6 +53,9 @@ export interface ToolInvokeOutcome {
  */
 export class KernelToolGateway {
   private readonly handlers = new Map<string, ToolHandler>();
+  private readonly untrustedTurns = new Set<string>();
+  private turnKey(sessionId: string, messageId?: string | null): string { return `${sessionId}:${messageId ?? ''}`; }
+  public clearTurn(sessionId: string, messageId?: string | null): void { this.untrustedTurns.delete(this.turnKey(sessionId, messageId)); }
 
   constructor(
     private readonly db: KernelDatabase,
@@ -107,6 +110,15 @@ export class KernelToolGateway {
     const descriptor = handler.descriptor;
     const argsHash = computeApprovalBindingHash(toolName, rawArgs);
     const idempotencyKey = ctx.idempotencyKey ?? `${ctx.sessionId}:${toolName}:${argsHash.slice(0, 12)}`;
+    if (descriptor.cognitionWrite && this.untrustedTurns.has(this.turnKey(ctx.sessionId, ctx.messageId))) {
+      const exec = this.ledger.createExecution({ sessionId: ctx.sessionId, messageId: ctx.messageId,
+        toolName, args: rawArgs, argsHash, idempotencyKey, permissionMode: "deny", status: "failed",
+        sideEffect: descriptor.sideEffect, dataClass: descriptor.resultDataClass });
+      const failed = this.ledger.transitionExecution(exec.id, "failed", { errorText: "Cognition write blocked after untrusted output in this turn." });
+      this.db.appendAuditEvent({ eventType: "identity.untrusted_turn_blocked", sessionId: ctx.sessionId,
+        actor: "kernel", dataClass: "public", payload: { toolName, messageId: ctx.messageId ?? null } });
+      return { execution: failed, untrustedOutput: false, outputText: JSON.stringify({ ok: false, error: failed.errorText }) };
+    }
 
     // 1. Strict Kernel schema validation
     const schemaCheck = validateToolArgs(descriptor.parameters, rawArgs);
@@ -444,6 +456,7 @@ export class KernelToolGateway {
         result: res.output,
         errorText: null,
       });
+      if (handler.descriptor.untrustedOutput) this.untrustedTurns.add(this.turnKey(pending.sessionId, pending.messageId));
 
       const wrappedOutput = handler.descriptor.untrustedOutput
         ? {

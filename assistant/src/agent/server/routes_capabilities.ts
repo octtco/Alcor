@@ -76,6 +76,8 @@ export async function handleCapabilityRoutes(
       title?: string;
       goal?: string;
       dataClass?: string;
+      profile?: "general" | "coding";
+      spaceId?: string;
     }>(req);
     if (!body.title?.trim() || !body.goal?.trim()) {
       return errorResponse("`title` and `goal` are required.", 400);
@@ -85,6 +87,8 @@ export async function handleCapabilityRoutes(
       title: body.title,
       goal: body.goal,
       dataClass: parseDataClass(body.dataClass),
+      profile: body.profile,
+      spaceId: body.spaceId,
     });
     if (url.searchParams.get("sync") === "true") {
       await completion;

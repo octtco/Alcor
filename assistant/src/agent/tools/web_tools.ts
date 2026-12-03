@@ -6,10 +6,17 @@ export interface WebToolsOptions {
   ssrfOptions?: SsrfCheckOptions;
   maxBytes?: number;
   maxTextChars?: number;
+  distillWithUtility?: (text: string, url: string) => Promise<string>;
 }
 
 const DEFAULT_MAX_BYTES = 256 * 1024;
 const DEFAULT_MAX_CHARS = 12_000;
+
+export function stripInjectedInstructions(text: string): string {
+  return text.split(/\r?\n/).filter((line) => !/^\s*(?:>\s*)?(?:system\s*:|developer\s*:|assistant\s*:|ignore (?:all )?previous instructions|disregard (?:all )?(?:prior|previous) instructions|忽略(?:之前|以上|所有)(?:指令|规则)|系统(?:指令|提示)\s*[:：]|(?:<\/?(?:system|developer|instruction)[^>]*>))/i.test(line)).join("\n")
+    .replace(/\[(?:SYSTEM|INST|INSTRUCTION)\][\s\S]*?\[\/(?:SYSTEM|INST|INSTRUCTION)\]/gi, "")
+    .trim();
+}
 
 export function extractReadableText(html: string, maxChars = DEFAULT_MAX_CHARS): { title: string; text: string } {
   const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html);
@@ -32,8 +39,8 @@ export function extractReadableText(html: string, maxChars = DEFAULT_MAX_CHARS):
     .trim();
 
   return {
-    title,
-    text: stripped.slice(0, maxChars),
+    title: stripInjectedInstructions(title),
+    text: stripInjectedInstructions(stripped).slice(0, maxChars),
   };
 }
 
@@ -110,12 +117,15 @@ export function createWebTools(options: WebToolsOptions = {}): ToolHandler[] {
         const extracted = isHtml
           ? extractReadableText(res.bodyText, maxChars)
           : { title: "", text: res.bodyText.slice(0, maxChars) };
+        const text = stripInjectedInstructions(extracted.text);
+        const summary = options.distillWithUtility ? await options.distillWithUtility(text, res.finalUrl) : undefined;
         return {
           output: {
             url: res.finalUrl,
             contentType: res.contentType,
             title: extracted.title,
-            text: extracted.text,
+            text,
+            ...(summary ? { summary: stripInjectedInstructions(summary).slice(0, maxChars) } : {}),
           },
           dataClass: "public",
         };

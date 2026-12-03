@@ -40,6 +40,7 @@ export function minimizeWorkerContext(messages: readonly ModelInputMessage[]): M
 /** All model calls pass through this controlled egress, budget, and provenance boundary. */
 export class KernelGateway {
   private readonly slots = new Map<ModelRoleSlot, SlotConfig>();
+  private readonly lockedProviders = new Map<string, SlotConfig>();
   private readonly maxOutputTokensCap: number;
   private readonly defaultReserveUsd: number;
 
@@ -68,6 +69,13 @@ export class KernelGateway {
     this.setSlotConfig("companion", { provider });
   }
 
+  public pinWorkerSession(sessionId: string): { name: string; model: string } {
+    const selected = this.slots.get("worker") ?? this.slots.get("companion")!;
+    this.options.db.lockSessionModel(sessionId, "worker", selected.provider.name, selected.provider.model);
+    this.lockedProviders.set(sessionId, selected);
+    return { name: selected.provider.name, model: selected.provider.model };
+  }
+
   public getProviderInfo(): { name: string; model: string; isMock: boolean } {
     const { name, model, isMock } = this.getSlotInfo("companion");
     return { name, model, isMock };
@@ -80,7 +88,12 @@ export class KernelGateway {
   public async *streamModel(request: ModelStreamRequest): AsyncGenerator<ModelStreamChunk, void, unknown> {
     const startedAt = performance.now();
     const slot = request.roleSlot ?? "companion";
-    const selected = this.slots.get(slot) ?? this.slots.get("companion")!;
+    const sessionAtStart = this.options.db.getSession(request.sessionId);
+    const configured = this.slots.get(slot) ?? this.slots.get("companion")!;
+    const selected = sessionAtStart?.lockedProvider
+      ? this.lockedProviders.get(sessionAtStart.id) ?? configured : configured;
+    const lockedMismatch = Boolean(sessionAtStart?.lockedProvider &&
+      (selected.provider.name !== sessionAtStart.lockedProvider || selected.provider.model !== sessionAtStart.lockedModel));
     const provider = selected.provider;
     const inputClasses: DataClass[] = [
       ...request.messages.map((message) => message.dataClass),
@@ -103,6 +116,7 @@ export class KernelGateway {
     let responseId: string | undefined;
 
     try {
+      if (lockedMismatch) throw new Error("Worker model snapshot locked but unavailable; refusing silent provider switch.");
       const egress = evaluateEgressPolicy(inputClasses, "openai_model", {
         allowRestrictedModelEgress: request.allowRestrictedModelEgress,
       });

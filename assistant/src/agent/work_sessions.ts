@@ -3,6 +3,7 @@ import type { SideEffectLedger } from "../kernel/side_effects.ts";
 import type { ToolHandler } from "../kernel/tool_gateway.ts";
 import type { SessionRecord, StoredDataClass, StructuredFactCard } from "../types.ts";
 import type { AssistantRuntime } from "./runtime.ts";
+import type { KernelGateway } from "../kernel/gateway.ts";
 
 export interface ArtifactRecord {
   id: string;
@@ -20,6 +21,8 @@ export interface WorkTaskSpec {
   goal: string;
   parentSessionId: string | null;
   pendingUpdates: Array<{ text: string; createdAt: string }>;
+  profile?: "general" | "coding";
+  clarificationCount?: number;
 }
 
 interface RawArtifactRow {
@@ -42,6 +45,8 @@ function parseTaskSpec(raw: string | null): WorkTaskSpec {
       goal: typeof p.goal === "string" ? p.goal : "",
       parentSessionId: typeof p.parentSessionId === "string" ? p.parentSessionId : null,
       pendingUpdates: Array.isArray(p.pendingUpdates) ? p.pendingUpdates : [],
+      profile: p.profile === "coding" ? "coding" : "general",
+      clarificationCount: p.clarificationCount ?? 0,
     };
   } catch {
     return { goal: "", parentSessionId: null, pendingUpdates: [] };
@@ -56,7 +61,8 @@ export class WorkSessionManager {
   constructor(
     private readonly db: KernelDatabase,
     private readonly sideEffects: SideEffectLedger,
-    private readonly runtime: AssistantRuntime
+    private readonly runtime: AssistantRuntime,
+    private readonly gateway?: KernelGateway
   ) {}
 
   public saveArtifact(params: {
@@ -65,6 +71,8 @@ export class WorkSessionManager {
     kind?: "markdown" | "text" | "json" | "file_ref";
     content: string;
     dataClass?: StoredDataClass;
+    profile?: "general" | "coding";
+    spaceId?: string | null;
   }): ArtifactRecord {
     const now = new Date().toISOString();
     const session = this.db.getSession(params.sessionId);
@@ -122,6 +130,8 @@ export class WorkSessionManager {
     if (this.db.getState("pause_all_background") === "true") {
       throw new Error("全局后台暂停开关已开启，暂不启动新的后台事务。");
     }
+    if (params.spaceId && !this.db.raw.query<{ id: string }, [string]>("SELECT id FROM spaces WHERE id=?").get(params.spaceId))
+      throw new Error("Space not found.");
 
     const dataClass: StoredDataClass = params.dataClass ?? "personal";
     const safeTitle =
@@ -130,6 +140,8 @@ export class WorkSessionManager {
       goal: params.goal.trim(),
       parentSessionId: params.parentSessionId ?? null,
       pendingUpdates: [],
+      profile: params.profile ?? "general",
+      clarificationCount: 0,
     };
 
     const workSession = this.db.createSession({
@@ -139,6 +151,8 @@ export class WorkSessionManager {
       dataClass,
       taskSpecJson: JSON.stringify(spec),
     });
+    if (params.spaceId) this.db.raw.query("UPDATE sessions SET space_id=? WHERE id=?").run(params.spaceId, workSession.id);
+    this.gateway?.pinWorkerSession(workSession.id);
 
     // Post an inline live progress card in parent Bot conversation
     if (params.parentSessionId && this.db.getSession(params.parentSessionId)) {
@@ -166,7 +180,36 @@ export class WorkSessionManager {
     });
 
     const completion = this.runWorkPass(workSession.id, params.goal.trim());
-    return { workSession, completion };
+    return { workSession: this.db.getSession(workSession.id)!, completion };
+  }
+
+  public requestClarification(workSessionId: string, input: { question: string; objective: boolean;
+    reversible: boolean; introducesNewIntent?: boolean; answerFromContext?: string }): { status: "answered" | "paused"; answer?: string } {
+    const session = this.db.getSession(workSessionId);
+    if (!session || session.kind !== "work") throw new Error("Work session not found.");
+    const spec = parseTaskSpec(session.taskSpecJson);
+    const knownContext = spec.parentSessionId ? this.db.listMessages(spec.parentSessionId)
+      .filter((m) => m.role === "user" && m.status === "committed")
+      .some((m) => m.content.includes(input.answerFromContext?.trim() || "\u0000")) : false;
+    const risky = /删除|覆盖|支付|提交|推送|授权|购买|发布|转账|不可逆|delete|overwrite|pay|publish|deploy/i.test(input.question);
+    const safe = input.objective && input.reversible && !input.introducesNewIntent && !risky &&
+      spec.clarificationCount === 0 && knownContext;
+    spec.clarificationCount = (spec.clarificationCount ?? 0) + 1;
+    this.db.raw.query("UPDATE sessions SET task_spec_json=?,updated_at=? WHERE id=?")
+      .run(JSON.stringify(spec), new Date().toISOString(), workSessionId);
+    this.db.appendAuditEvent({ eventType: safe ? "work.clarification_internal" : "work.clarification_user_required",
+      sessionId: workSessionId, actor: "agent", dataClass: session.dataClass,
+      payload: { question: input.question, count: spec.clarificationCount, objective: input.objective, reversible: input.reversible } });
+    if (safe) return { status: "answered", answer: input.answerFromContext!.trim() };
+    this.runtime.abortSession(workSessionId);
+    this.db.updateSessionStatus(workSessionId, "paused");
+    if (spec.parentSessionId) {
+      const message = this.db.insertMessage({ sessionId: spec.parentSessionId, role: "assistant", status: "committed",
+        content: `后台事务需要你确认：${input.question}`, dataClass: session.dataClass,
+        metadata: { workClarification: { workSessionId, requiresUser: true } } });
+      this.runtime.emit({ type: "message.created", sessionId: spec.parentSessionId, message });
+    }
+    return { status: "paused" };
   }
 
   public controlWorkSession(
@@ -424,12 +467,14 @@ export class WorkSessionManager {
       {
         descriptor: {
           name: "work_session_spawn",
-          description: "为多步调研、长文档整理或耗时任务创建独立的后台 Work Session（隔离执行，不阻塞日常聊天）。",
+          description: "在主对话自动委派通用或 Coding 任务至后台 Work Session；编码任务选 profile=coding，无需用户切换模式。",
           parameters: {
             type: "object",
             properties: {
               title: { type: "string", minLength: 1, maxLength: 80, description: "事务简短标题" },
               goal: { type: "string", minLength: 4, maxLength: 2000, description: "清晰的任务目标与产出要求" },
+              profile: { type: "string", enum: ["general", "coding"] },
+              spaceId: { type: "string" },
             },
             required: ["title", "goal"],
             additionalProperties: false,
@@ -445,6 +490,8 @@ export class WorkSessionManager {
             parentSessionId: ctx.sessionId,
             title: String(args.title),
             goal: String(args.goal),
+            profile: args.profile === "coding" ? "coding" : "general",
+            spaceId: typeof args.spaceId === "string" ? args.spaceId : null,
             dataClass: parent?.dataClass ?? "personal",
           });
           completion.catch(() => undefined);
@@ -453,6 +500,18 @@ export class WorkSessionManager {
             dataClass: workSession.dataClass,
           };
         },
+      },
+      {
+        descriptor: { name: "work_request_clarification", description: "最多一次可逆事实澄清；新意图或不可逆操作由用户确认。",
+          parameters: { type: "object", properties: { question: { type: "string" }, objective: { type: "boolean" },
+            reversible: { type: "boolean" }, introducesNewIntent: { type: "boolean" }, answerFromContext: { type: "string" } },
+            required: ["question", "objective", "reversible"], additionalProperties: false },
+          defaultPermission: "auto_allow", sideEffect: true, egressTarget: "local", resultDataClass: "personal" },
+        execute: async (args, ctx) => ({ output: this.requestClarification(ctx.sessionId, {
+          question: String(args.question), objective: args.objective === true, reversible: args.reversible === true,
+          introducesNewIntent: args.introducesNewIntent === true,
+          answerFromContext: typeof args.answerFromContext === "string" ? args.answerFromContext : undefined,
+        }) }),
       },
       {
         descriptor: {

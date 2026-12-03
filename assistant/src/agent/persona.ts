@@ -22,7 +22,7 @@ export const DEFAULT_PERSONA_INPUT: PersonaInput = {
   boundariesNote: "性格只体现在交流与表达风格上，绝不降低事实准确性、步骤完整度、安全底线或失败披露透明度。",
 };
 
-const INVARIABLE_EXECUTION_PROTOCOL = [
+export const INVARIABLE_EXECUTION_PROTOCOL = [
   "[EXECUTION & FACTUALITY PROTOCOL — INVARIABLE]",
   "1. Priority order on any conflict: Safety & Honesty > Task Reliability & Efficiency > Growth > Persona Expression.",
   "2. Never distort, downplay, or conceal factual errors, failed steps, missing permissions, or uncertainty — regardless of personality traits.",

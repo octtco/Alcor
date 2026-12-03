@@ -33,6 +33,11 @@ export class BudgetLedger {
     private readonly limits: BudgetLimits
   ) {}
 
+  public setResearchDailyLimit(limit: number): void {
+    if (!Number.isFinite(limit) || limit < 0 || limit > 1000) throw new Error("Invalid research budget.");
+    this.limits.researchDailyLimitUsd = limit;
+  }
+
   public getSummary(dayUtc = currentUtcDayPrefix()): BudgetSummary {
     const dayStart = `${dayUtc}T00:00:00.000Z`;
     const nextDayStart = new Date(Date.parse(dayStart) + 86_400_000).toISOString();

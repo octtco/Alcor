@@ -304,6 +304,7 @@ export interface ToolDescriptor {
   egressTarget: EgressTarget;
   resultDataClass: StoredDataClass;
   untrustedOutput?: boolean;
+  cognitionWrite?: boolean;
   disabledByDefault?: boolean;
   forbidAutoAllow?: boolean;
   nonSandboxWarning?: string;
@@ -428,6 +429,11 @@ export interface StructuredFactCard {
 }
 
 export type RuntimeEvent =
+  | { type: "identity.updated"; docKey: IdentityRevisionRecord["docKey"]; revision: IdentityRevisionRecord }
+  | { type: "space.updated"; space: SpaceRecord }
+  | { type: "side_chat.updated"; sideChat: SideChatRecord }
+  | { type: "moment.updated"; moment: MomentRecord }
+  | { type: "wake.completed"; trace: WakeTraceRecord }
   | {
       type: "message.created";
       sessionId: string;

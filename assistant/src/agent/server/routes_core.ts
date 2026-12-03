@@ -12,6 +12,12 @@ import type { RoutineScheduler } from "../routines.ts";
 import type { AssistantRuntime } from "../runtime.ts";
 import type { McpManager } from "../tools/mcp_client.ts";
 import type { WorkSessionManager } from "../work_sessions.ts";
+import type { IdentityStore } from "../identity.ts";
+import type { ModelSettingsManager } from "../model_settings.ts";
+import type { SideChatManager } from "../side_chats.ts";
+import type { SpaceStore } from "../spaces.ts";
+import type { MomentsManager } from "../moments.ts";
+import type { LaunchdManager } from "../../kernel/launchd.ts";
 import { errorResponse, jsonResponse, readJsonBody } from "./http_helpers.ts";
 
 export interface ConnectionSettingsSnapshot {
@@ -53,6 +59,12 @@ export interface ApiRouterDeps {
   mcpManager: McpManager;
   memoryStore: MemoryStore;
   routines: RoutineScheduler;
+  identity: IdentityStore;
+  modelSettings: ModelSettingsManager;
+  sideChats: SideChatManager;
+  spaces: SpaceStore;
+  moments: MomentsManager;
+  launchd: LaunchdManager;
   getConnectionSettings: () => ConnectionSettingsSnapshot;
   updateConnectionSettings: (patch: ConnectionSettingsUpdate) => ConnectionSettingsSnapshot;
   clearConnectionSecret: (secret: "OPENAI_API_KEY" | "TELEGRAM_BOT_TOKEN") => ConnectionSettingsSnapshot;

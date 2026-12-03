@@ -18,13 +18,15 @@ import type {
   StructuredFactCard,
   ToolExecutionRecord,
 } from "../types.ts";
-import type { PersonaStore } from "./persona.ts";
+import { INVARIABLE_EXECUTION_PROTOCOL, type PersonaStore } from "./persona.ts";
+import type { IdentityStore } from "./identity.ts";
 import { type ConcurrencyPriority, type ConcurrencyStats, SessionConcurrencyController } from "./scheduler_lock.ts";
 
 export interface RuntimeOptions {
   db: KernelDatabase;
   gateway: KernelGateway;
   personaStore: PersonaStore;
+  identityStore?: IdentityStore;
   toolGateway?: KernelToolGateway;
   maxConcurrentSessions?: number;
   maxOutputTokens?: number;
@@ -134,6 +136,7 @@ export class AssistantRuntime {
   private readonly db: KernelDatabase;
   private readonly gateway: KernelGateway;
   private readonly personaStore: PersonaStore;
+  private readonly identityStore?: IdentityStore;
   private readonly toolGateway?: KernelToolGateway;
   private readonly concurrency: SessionConcurrencyController;
   private readonly maxOutputTokens: number;
@@ -148,6 +151,7 @@ export class AssistantRuntime {
     this.db = options.db;
     this.gateway = options.gateway;
     this.personaStore = options.personaStore;
+    this.identityStore = options.identityStore;
     this.toolGateway = options.toolGateway;
     this.concurrency = new SessionConcurrencyController(options.maxConcurrentSessions ?? 3);
     this.maxOutputTokens = options.maxOutputTokens ?? 2048;
@@ -283,7 +287,11 @@ export class AssistantRuntime {
   }): Promise<TurnResult> {
     const { session, userMessage } = params;
     const persona = this.personaStore.getActive();
-    let instructions = this.personaStore.compileSystemInstructions(persona, session.kind);
+    let instructions = this.identityStore
+      ? this.identityStore.compileSystemInstructions(session.kind === "work"
+        ? this.personaStore.compileSystemInstructions(persona, "work") : INVARIABLE_EXECUTION_PROTOCOL, session.kind)
+      : this.personaStore.compileSystemInstructions(persona, session.kind);
+    const identityHashes = this.identityStore?.getHashes() ?? this.readIdentityHashes();
     let recalledMemoryIds: string[] = [];
     const contextDataClasses: StoredDataClass[] = [];
 
@@ -355,7 +363,8 @@ export class AssistantRuntime {
         const stream = this.gateway.streamModel({
           sessionId: session.id,
           messageId: assistantMessage.id,
-          identityHashes: this.readIdentityHashes(),
+          identityHashes,
+          roleSlot: session.kind === "work" ? "worker" : "companion",
           recalledMemoryIds,
           contextDataClasses,
           instructions,
@@ -537,6 +546,7 @@ export class AssistantRuntime {
       });
       return { assistantMessage, toolExecutions: executedTools, factCard, aborted: false, error: errorText };
     } finally {
+      this.toolGateway?.clearTurn(session.id, assistantMessage.id);
       if (this.activeControllers.get(session.id) === controller) {
         this.activeControllers.delete(session.id);
       }
