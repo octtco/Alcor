@@ -65,6 +65,14 @@ export interface ApiRouterDeps {
   spaces: SpaceStore;
   moments: MomentsManager;
   launchd: LaunchdManager;
+  labRunner?: {
+    overview(): Promise<unknown>;
+    runMemoryRetrievalSelfEvolution(options?: { maxCandidates?: number; cooldownDays?: number; newEvidence?: boolean }): Promise<unknown>;
+    readExperimentPatch(id: string): string;
+    promoteExperiment(id: string): unknown;
+    rollbackExperiment(id: string): unknown;
+  };
+  ablationSuites?: { run(names?: Array<"personalization" | "capability_transfer" | "metacognition" | "persona_regression">): Promise<unknown> };
   getConnectionSettings: () => ConnectionSettingsSnapshot;
   updateConnectionSettings: (patch: ConnectionSettingsUpdate) => ConnectionSettingsSnapshot;
   clearConnectionSecret: (secret: "OPENAI_API_KEY" | "TELEGRAM_BOT_TOKEN") => ConnectionSettingsSnapshot;

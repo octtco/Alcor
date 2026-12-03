@@ -33,6 +33,8 @@ import { runStartupRecovery } from "./kernel/recovery.ts";
 import { SideEffectLedger } from "./kernel/side_effects.ts";
 import { KernelToolGateway } from "./kernel/tool_gateway.ts";
 import type { ModelProvider, RecoveryReport } from "./types.ts";
+import { LabRunner } from "./eval/lab_runner.ts";
+import { AblationSuites } from "./eval/suites.ts";
 
 export interface BootstrappedAssistant {
   config: AssistantConfig;
@@ -53,6 +55,8 @@ export interface BootstrappedAssistant {
   sideChats: SideChatManager;
   moments: MomentsManager;
   launchd: LaunchdManager;
+  labRunner: LabRunner;
+  ablationSuites: AblationSuites;
   runtime: AssistantRuntime;
   workSessions: WorkSessionManager;
   routines: RoutineScheduler;
@@ -222,6 +226,8 @@ export function bootstrapAssistant(
     repoKernelDir: path.join(import.meta.dir, "kernel"), repoEvalDir: path.join(import.meta.dir, "eval") });
   for (const t of new CodingTools(db, spaces, sandbox).createTools()) toolGateway.registerTool(t);
   const launchd = new LaunchdManager(process.execPath, path.join(import.meta.dir, "main.ts"), config.dataDir);
+  const labRunner = new LabRunner(db, gateway, sandbox, sideEffectLedger);
+  const ablationSuites = new AblationSuites(db, gateway, memoryStore, identity);
 
   const routines = new RoutineScheduler(db, memoryStore, pimBackend, runtime);
 
@@ -365,6 +371,8 @@ export function bootstrapAssistant(
       sideChats,
       moments,
       launchd,
+      labRunner,
+      ablationSuites,
       getConnectionSettings,
       updateConnectionSettings,
       clearConnectionSecret,
@@ -423,6 +431,8 @@ export function bootstrapAssistant(
     sideChats,
     moments,
     launchd,
+    labRunner,
+    ablationSuites,
     runtime,
     workSessions,
     routines,
@@ -449,7 +459,13 @@ if (import.meta.main) {
     process.exit(0);
   }
 
-  const app = bootstrapAssistant(config);
+  const runEval = process.argv.includes("--run-eval");
+  const app = bootstrapAssistant(runEval ? { ...config, port: 0 } : config, { disableBackgroundTimers: runEval });
+  if (runEval) {
+    try { console.log(JSON.stringify(await app.ablationSuites.run(), null, 2)); }
+    finally { app.shutdown(); }
+    process.exit(0);
+  }
   const p = app.gateway.getProviderInfo();
   console.log(`[assistant] Running (Slices 01–05) at ${app.server.url}`);
   console.log(`[assistant] Data dir : ${app.config.dataDir}`);

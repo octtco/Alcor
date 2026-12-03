@@ -18,6 +18,9 @@ export interface SandboxRunSpec {
   allowNetwork?: boolean;
   timeoutMs?: number;
   env?: Record<string, string | undefined>;
+  stdinLines?: string[];
+  onStdoutLine?: (line: string) => Promise<string | void> | string | void;
+  closeStdinAfterLines?: number;
 }
 
 export interface SandboxResult {
@@ -120,7 +123,7 @@ export class MacOSSeatbeltSandboxRunner implements SandboxRunner {
       throw new SandboxUnavailableError("An allowed directory overlaps a protected directory.");
     }
     const readDirs = [...new Set([...SYSTEM_READ, this.bunDir, ...permitted])];
-    const denies = [...this.protectedPaths, ...probeDenials].flatMap((dir) => [
+    const denies = [...this.protectedPaths, ...probeDenials.map(canonicalProtectedPath)].flatMap((dir) => [
       `(deny file-read* (subpath ${literal(dir)}))`,
       `(deny file-write* (subpath ${literal(dir)}))`,
     ]);
@@ -147,7 +150,7 @@ export class MacOSSeatbeltSandboxRunner implements SandboxRunner {
       throw new SandboxUnavailableError("macOS sandbox-exec is unavailable.");
     }
     if (!path.isAbsolute(spec.command)) throw new SandboxUnavailableError("Sandbox command must be absolute.");
-    const isolatedDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-seatbelt-"));
+    const isolatedDir = canonicalDirectory(fs.mkdtempSync(path.join(os.tmpdir(), "pa-seatbelt-")));
     try {
       const policy = this.profile(spec, isolatedDir, probeDenials);
       const env: Record<string, string> = {
@@ -161,13 +164,36 @@ export class MacOSSeatbeltSandboxRunner implements SandboxRunner {
       }
       return await new Promise<SandboxResult>((resolve, reject) => {
         const child = spawn(this.seatbelt, ["-p", policy, spec.command, ...(spec.args ?? [])], {
-          cwd: spec.cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"],
+          cwd: spec.cwd, env, detached: true, stdio: ["pipe", "pipe", "pipe"],
         });
         let stdout = "";
         let stderr = "";
         let timedOut = false;
         const maxBytes = 65_536;
-        child.stdout?.on("data", (chunk: Buffer) => { stdout = (stdout + chunk.toString()).slice(0, maxBytes); });
+        let pending = "";
+        let lineCount = 0;
+        let queued = Promise.resolve();
+        child.stdout?.on("data", (chunk: Buffer) => {
+          const value = chunk.toString();
+          stdout = (stdout + value).slice(0, maxBytes);
+          pending += value;
+          if (pending.length > maxBytes) { child.kill("SIGKILL"); return; }
+          let newline: number;
+          while ((newline = pending.indexOf("\n")) >= 0) {
+            const line = pending.slice(0, newline); pending = pending.slice(newline + 1);
+            lineCount++;
+            if (spec.onStdoutLine) queued = queued.then(async () => {
+              const response = await spec.onStdoutLine!(line);
+              if (response !== undefined && child.stdin?.writable) child.stdin.write(`${response}\n`);
+              if (spec.closeStdinAfterLines && lineCount >= spec.closeStdinAfterLines) child.stdin?.end();
+            }).catch(() => { child.kill("SIGKILL"); });
+          }
+        });
+        if (spec.stdinLines) {
+          for (const line of spec.stdinLines) child.stdin?.write(`${line}\n`);
+          // Interactive proxy requests may still need to write replies; close only in one-way mode.
+          if (!spec.onStdoutLine) child.stdin?.end();
+        } else child.stdin?.end();
         child.stderr?.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(0, maxBytes); });
         const timer = setTimeout(() => {
           timedOut = true;
@@ -188,7 +214,7 @@ export class MacOSSeatbeltSandboxRunner implements SandboxRunner {
     if (process.platform !== "darwin" || !fs.existsSync(this.seatbelt)) {
       return this.probeResult = { passed: false, nestedSandboxBlocked: false, checks, reason: "sandbox-exec unavailable" };
     }
-    const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-seatbelt-probe-"));
+    const probeDir = canonicalDirectory(fs.mkdtempSync(path.join(os.tmpdir(), "pa-seatbelt-probe-")));
     const spec: SandboxRunSpec = {
       profile: "coding_workspace", command: "/bin/sh", cwd: probeDir,
       allowedWorkDirs: [probeDir], timeoutMs: 5_000,

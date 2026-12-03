@@ -7,7 +7,8 @@
     "start": "bun run src/main.ts",
     "dev": "bun --watch src/main.ts",
     "test": "NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1 bun test",
-    "backup": "bun run src/main.ts --backup-only"
+    "backup": "bun run src/main.ts --backup-only",
+    "eval": "NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1 bun run src/eval/cli.ts"
   },
   "dependencies": {},
   "devDependencies": {}

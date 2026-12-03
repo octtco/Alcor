@@ -37,6 +37,12 @@ export async function handleCapabilityRoutes(
   if (method === "POST" && approveMatch) {
     const id = decodeURIComponent(approveMatch[1]!);
     const body = await readJsonBody<{ note?: string }>(req).catch(() => ({ note: undefined }));
+    const pending = deps.toolGateway.ledger.getApproval(id);
+    if (pending?.kind === "confirmation" && !pending.toolExecutionId) {
+      const approval = deps.toolGateway.ledger.resolveApproval(id, "approved", body.note);
+      deps.runtime.emit({ type: "inbox.updated", approvalId: id });
+      return jsonResponse({ approval });
+    }
     const outcome = await deps.toolGateway.approveAndExecute(id, body.note);
     deps.runtime.emit({ type: "inbox.updated", approvalId: id });
     return jsonResponse({ outcome });
