@@ -18,6 +18,11 @@ import type { SideChatManager } from "../side_chats.ts";
 import type { SpaceStore } from "../spaces.ts";
 import type { MomentsManager } from "../moments.ts";
 import type { LaunchdManager } from "../../kernel/launchd.ts";
+import type { AutonomyManager } from "../autonomy.ts";
+import type { SkillStore } from "../skills.ts";
+import type { WakeQueue } from "../wake_scheduler.ts";
+import type { FeedbackAnalyzer } from "../feedback.ts";
+import type { LabRunner } from "../../eval/lab_runner.ts";
 import { errorResponse, jsonResponse, readJsonBody } from "./http_helpers.ts";
 
 export interface ConnectionSettingsSnapshot {
@@ -65,13 +70,11 @@ export interface ApiRouterDeps {
   spaces: SpaceStore;
   moments: MomentsManager;
   launchd: LaunchdManager;
-  labRunner?: {
-    overview(): Promise<unknown>;
-    runMemoryRetrievalSelfEvolution(options?: { maxCandidates?: number; cooldownDays?: number; newEvidence?: boolean }): Promise<unknown>;
-    readExperimentPatch(id: string): string;
-    promoteExperiment(id: string): unknown;
-    rollbackExperiment(id: string): unknown;
-  };
+  autonomy?: AutonomyManager;
+  skills?: SkillStore;
+  wakeQueue?: WakeQueue;
+  feedback?: FeedbackAnalyzer;
+  labRunner?: LabRunner;
   ablationSuites?: { run(names?: Array<"personalization" | "capability_transfer" | "metacognition" | "persona_regression">): Promise<unknown> };
   getConnectionSettings: () => ConnectionSettingsSnapshot;
   updateConnectionSettings: (patch: ConnectionSettingsUpdate) => ConnectionSettingsSnapshot;
@@ -249,17 +252,9 @@ export async function handleCoreRoutes(
         );
       }
 
-      if (
-        body.autoClassify === true &&
-        localScan.level === "restricted" &&
-        body.allowRestrictedModelEgress !== true
-      ) {
-        return jsonResponse({
-          needsRestrictedConfirm: true,
-          matchedSignals: localScan.matchedSignals,
-          summary: localScan.summary,
-        });
-      }
+      if (body.autoClassify === true && localScan.level === "restricted" && body.allowRestrictedModelEgress !== true)
+        return jsonResponse({ needsRestrictedConfirm: true, matchedSignals: localScan.matchedSignals,
+          summary: localScan.summary });
 
       const explicitClass = parseDataClass(body.dataClass);
       const effectiveClass: StoredDataClass | undefined =

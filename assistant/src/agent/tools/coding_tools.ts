@@ -11,11 +11,15 @@ function within(candidate: string, root: string): boolean {
 export class CodingTools {
   constructor(private readonly db: KernelDatabase, private readonly spaces: SpaceStore,
     private readonly sandbox: SandboxRunner) {}
-  private root(sessionId: string): string {
+  private space(sessionId: string) {
     const session = this.db.getSession(sessionId);
-    if (!session || session.kind !== "work" || JSON.parse(session.taskSpecJson ?? "{}").profile !== "coding")
-      throw new Error("Coding tools require a coding Work Session.");
-    const repo = session.spaceId ? this.spaces.getSpace(session.spaceId)?.boundRepoPath : null;
+    if (!session || session.kind === "work" && JSON.parse(session.taskSpecJson ?? "{}").profile !== "coding")
+      throw new Error("Coding tools require a coding Work Session or bot conversation.");
+    return session.spaceId ? this.spaces.getSpace(session.spaceId) : session.kind === "bot"
+      ? this.spaces.listSpaces().find((space) => space.status === "active" && space.boundRepoPath) : null;
+  }
+  private root(sessionId: string): string {
+    const repo = this.space(sessionId)?.boundRepoPath;
     const root = repo ?? path.join(this.db.dataDir, "workspace");
     fs.mkdirSync(root, { recursive: true });
     return fs.realpathSync(root);
@@ -49,10 +53,42 @@ export class CodingTools {
         execute: async (args, ctx) => { const file = this.resolve(ctx.sessionId, String(args.path));
           if (fs.statSync(file).size > 300_000) throw new Error("File too large.");
           return { output: { content: fs.readFileSync(file, "utf8") } }; } },
+      { descriptor: { ...common, name: "coding_grep", description: "在受限项目目录内按字面量或正则检索文本行。", sideEffect: false,
+        parameters: { type: "object", properties: { query: { type: "string", minLength: 1, maxLength: 200 },
+          path: { type: "string" }, regex: { type: "boolean" } }, required: ["query"], additionalProperties: false } },
+        execute: async (args, ctx) => {
+          const root = this.root(ctx.sessionId), target = this.resolve(ctx.sessionId, String(args.path ?? "."));
+          const query = String(args.query);
+          if (query.length > 200) throw new Error("Search term too long.");
+          if (args.regex === true && (query.length > 80 || /\(\?|\\[1-9]|[+*}][+*{]/.test(query)))
+            throw new Error("Unsafe regex pattern.");
+          const matcher = args.regex === true ? new RegExp(query, "u") : null;
+          const matches: Array<{ path: string; line: number; text: string }> = [];
+          let scanned = 0;
+          const visit = (file: string, depth: number): void => {
+            if (matches.length >= 200 || scanned >= 1000 || depth > 12) return;
+            this.resolve(ctx.sessionId, path.relative(root, file));
+            const stat = fs.lstatSync(file);
+            if (stat.isSymbolicLink()) throw new Error("Symlink search denied.");
+            if (stat.isDirectory()) { for (const name of fs.readdirSync(file).sort()) visit(path.join(file, name), depth + 1); return; }
+            if (!stat.isFile() || stat.size > 300_000) return;
+            scanned++;
+            const content = fs.readFileSync(file, "utf8");
+            if (content.includes("\0")) return;
+            content.split(/\r?\n/).forEach((text, i) => {
+              if (matches.length < 200 && (matcher ? matcher.test(text) : text.includes(query)))
+                matches.push({ path: path.relative(root, file), line: i + 1, text: text.slice(0, 500) });
+            });
+          };
+          visit(target, 0);
+          return { output: { matches, scanned } };
+        } },
       { descriptor: { ...common, name: "coding_write", description: "安全原子写入或应用精确文本补丁。", sideEffect: true,
         parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" },
           oldText: { type: "string" }, newText: { type: "string" } }, required: ["path"], additionalProperties: false } },
         execute: async (args, ctx) => {
+          if (this.db.getSession(ctx.sessionId)?.kind !== "work") throw new Error("Coding writes require a coding Work Session.");
+          if (this.space(ctx.sessionId)?.accessMode === "read_only") throw new Error("Space is read-only.");
           const file = this.resolve(ctx.sessionId, String(args.path));
           let content = args.content;
           if (typeof content !== "string") {
@@ -80,7 +116,8 @@ export class CodingTools {
           const probe = await this.sandbox.probe();
           if (!probe.passed) throw new Error(`Sandbox unavailable: ${probe.reason ?? "probe failed"}`);
           const result = await this.sandbox.run({ profile: "coding_workspace", command: String(args.command),
-            args: Array.isArray(args.args) ? args.args.map(String) : [], cwd, allowedWorkDirs: [root], timeoutMs: 30_000 });
+            args: Array.isArray(args.args) ? args.args.map(String) : [], cwd, allowedWorkDirs: [root], timeoutMs: 30_000,
+            allowNetwork: Boolean(this.space(ctx.sessionId)?.allowTestNetwork) });
           return { output: result };
         } },
     ];

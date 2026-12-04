@@ -21,6 +21,8 @@ import type {
 import { INVARIABLE_EXECUTION_PROTOCOL, type PersonaStore } from "./persona.ts";
 import type { IdentityStore } from "./identity.ts";
 import { type ConcurrencyPriority, type ConcurrencyStats, SessionConcurrencyController } from "./scheduler_lock.ts";
+import type { FeedbackAnalyzer } from "./feedback.ts";
+import type { TrialGuard } from "../kernel/trial_guard.ts";
 
 export interface RuntimeOptions {
   db: KernelDatabase;
@@ -32,9 +34,14 @@ export interface RuntimeOptions {
   maxOutputTokens?: number;
   maxContextMessages?: number;
   maxToolSteps?: number;
+  feedback?: FeedbackAnalyzer;
+  trialGuard?: TrialGuard;
+  trustedConversationEgress?: boolean;
+  onForegroundActivity?: (completed: boolean) => void;
   contextAugmenter?: (params: {
     session: SessionRecord;
     userQuery: string;
+    scope: import("../types.ts").ChannelDataScope;
   }) => { text: string; recalledMemoryIds: string[]; dataClass: StoredDataClass } | null;
   onTurnCompleted?: (params: {
     session: SessionRecord;
@@ -144,6 +151,10 @@ export class AssistantRuntime {
   private readonly maxToolSteps: number;
   private readonly contextAugmenter?: RuntimeOptions["contextAugmenter"];
   private readonly onTurnCompleted?: RuntimeOptions["onTurnCompleted"];
+  private readonly feedback?: FeedbackAnalyzer;
+  private readonly trialGuard?: TrialGuard;
+  private readonly trustedConversationEgress: boolean;
+  private readonly onForegroundActivity?: RuntimeOptions["onForegroundActivity"];
   private readonly activeControllers = new Map<string, AbortController>();
   private readonly listeners = new Set<EventListener>();
 
@@ -159,6 +170,10 @@ export class AssistantRuntime {
     this.maxToolSteps = Math.max(1, options.maxToolSteps ?? 8);
     this.contextAugmenter = options.contextAugmenter;
     this.onTurnCompleted = options.onTurnCompleted;
+    this.feedback = options.feedback;
+    this.trialGuard = options.trialGuard;
+    this.trustedConversationEgress = options.trustedConversationEgress === true;
+    this.onForegroundActivity = options.onForegroundActivity;
   }
 
   public subscribe(listener: EventListener): () => void {
@@ -241,6 +256,7 @@ export class AssistantRuntime {
       dataClass: messageDataClass,
     });
     this.emit({ type: "message.created", sessionId: session.id, message: userMessage });
+    if (session.kind === "bot") this.onForegroundActivity?.(false);
 
     const priority: ConcurrencyPriority = session.kind === "bot" ? "foreground" : "background";
 
@@ -250,7 +266,10 @@ export class AssistantRuntime {
         userMessage,
         allowRestrictedModelEgress: input.allowRestrictedModelEgress,
       })
-    );
+    ).catch((error) => {
+      try { this.trialGuard?.recordRuntimeException(error); } catch { /* preserve original error */ }
+      throw error;
+    });
 
     return { session, userMessage, completion };
   }
@@ -286,18 +305,22 @@ export class AssistantRuntime {
     allowRestrictedModelEgress?: boolean;
   }): Promise<TurnResult> {
     const { session, userMessage } = params;
+    try { this.feedback?.analyze(userMessage); } catch { /* feedback never blocks a turn */ }
     const persona = this.personaStore.getActive();
+    const scope = this.gateway.getChannelDataScope(session.kind === "work" ? "worker" : "companion");
     let instructions = this.identityStore
       ? this.identityStore.compileSystemInstructions(session.kind === "work"
         ? this.personaStore.compileSystemInstructions(persona, "work") : INVARIABLE_EXECUTION_PROTOCOL, session.kind)
       : this.personaStore.compileSystemInstructions(persona, session.kind);
+    if (scope === "work_only" || scope === "public_only")
+      instructions = instructions.replace(/\n\[USER\.md\][\s\S]*?(?=\n\[(?:SOUL|STYLE|AGENTS)\.md\]|$)/, "");
     const identityHashes = this.identityStore?.getHashes() ?? this.readIdentityHashes();
     let recalledMemoryIds: string[] = [];
     const contextDataClasses: StoredDataClass[] = [];
 
     // Optional decoupled memory/task_lesson augmentation (never alters security policy)
-    if (this.contextAugmenter) {
-      const extra = this.contextAugmenter({ session, userQuery: userMessage.content });
+    if (this.contextAugmenter && scope !== "public_only") {
+      const extra = this.contextAugmenter({ session, userQuery: userMessage.content, scope });
       if (extra) {
         instructions = `${instructions}\n\n${extra.text}`;
         recalledMemoryIds = extra.recalledMemoryIds;
@@ -305,7 +328,8 @@ export class AssistantRuntime {
       }
     }
 
-    const modelMessages = this.buildModelContext(session.id, userMessage.id);
+    const modelMessages = (scope === "work_only" ? this.buildModelContext(session.id, userMessage.id).slice(-1)
+      : this.buildModelContext(session.id, userMessage.id)).filter((m) => scope !== "public_only" || m.dataClass === "public");
     const items: ModelConversationItem[] = modelMessages.map((m) => ({
       type: "message",
       role: m.role,
@@ -313,7 +337,7 @@ export class AssistantRuntime {
       dataClass: m.dataClass,
     }));
 
-    const contextClasses = [...modelMessages.map((m) => m.dataClass), ...contextDataClasses];
+    const contextClasses = [userMessage.dataClass, ...contextDataClasses];
     const responseDataClass: StoredDataClass = contextClasses.includes("restricted")
       ? "restricted"
       : contextClasses.includes("personal")
@@ -373,6 +397,7 @@ export class AssistantRuntime {
           tools: enabledTools.length > 0 ? enabledTools : undefined,
           maxOutputTokens: this.maxOutputTokens,
           allowRestrictedModelEgress: params.allowRestrictedModelEgress,
+          metadata: { trustedConversation: this.trustedConversationEgress && scope === "full_trust" && session.kind === "bot" },
           signal: controller.signal,
         });
 
@@ -439,7 +464,7 @@ export class AssistantRuntime {
             sessionId: session.id,
             messageId: assistantMessage.id,
             channel: session.channel,
-            contextDataClasses: modelMessages.map((m) => m.dataClass),
+            contextDataClasses: [userMessage.dataClass, ...contextDataClasses],
           });
           executedTools.push(outcome.execution);
 
@@ -493,6 +518,8 @@ export class AssistantRuntime {
           // Post-turn hooks must never fail the committed turn
         }
       }
+      this.trialGuard?.recordRuntimeSuccess();
+      if (session.kind === "bot") this.onForegroundActivity?.(true);
 
       return {
         assistantMessage,
@@ -524,6 +551,8 @@ export class AssistantRuntime {
       }
 
       const errorText = formatHonestError(err);
+      if (!(err instanceof EgressBlockedError) && !(err instanceof BudgetExceededError))
+        try { this.trialGuard?.recordRuntimeException(err); } catch { /* report the original turn error */ }
       assistantMessage = this.db.updateMessage(assistantMessage.id, {
         content: accumulated ? `${accumulated}\n\n[错误] ${errorText}` : `[错误] ${errorText}`,
         status: "error",

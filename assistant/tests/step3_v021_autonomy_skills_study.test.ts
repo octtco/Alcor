@@ -1,0 +1,293 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { KernelDatabase } from "../src/kernel/db.ts";
+import { AutonomyManager } from "../src/agent/autonomy.ts";
+import { MemoryStore } from "../src/agent/memory.ts";
+import { SpaceStore } from "../src/agent/spaces.ts";
+import { CodingTools } from "../src/agent/tools/coding_tools.ts";
+import { SkillStore } from "../src/agent/skills.ts";
+import { WakeQueue } from "../src/agent/wake_scheduler.ts";
+import { FeedbackAnalyzer } from "../src/agent/feedback.ts";
+import { IdentityStore } from "../src/agent/identity.ts";
+import { SideEffectLedger } from "../src/kernel/side_effects.ts";
+import { PermissionPolicyStore } from "../src/kernel/policy.ts";
+import { KernelToolGateway } from "../src/kernel/tool_gateway.ts";
+import { BudgetLedger } from "../src/kernel/budget.ts";
+import { KernelGateway } from "../src/kernel/gateway.ts";
+import { MockModelProvider } from "../src/agent/providers/mock.ts";
+import { TrialGuard } from "../src/kernel/trial_guard.ts";
+import { LabRunner } from "../src/eval/lab_runner.ts";
+import { AssistantRuntime } from "../src/agent/runtime.ts";
+import { PersonaStore } from "../src/agent/persona.ts";
+import type { ModelProvider, ModelProviderRequest, ModelStreamChunk } from "../src/types.ts";
+import { handleV021Routes } from "../src/agent/server/routes_v021.ts";
+import { handleMuseRoutes } from "../src/agent/server/routes_muse.ts";
+import type { ApiRouterDeps } from "../src/agent/server/routes_core.ts";
+import type { SandboxRunner } from "../src/kernel/sandbox.ts";
+
+const migrations = path.resolve(import.meta.dir, "../migrations");
+const dirs: string[] = [];
+const databases: KernelDatabase[] = [];
+function temp() { const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-v021-")); dirs.push(dir); return dir; }
+function database() { const db = new KernelDatabase({ dataDir: temp(), migrationsDir: migrations }); databases.push(db); return db; }
+afterEach(() => { for (const db of databases.splice(0)) db.close(); for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true }); });
+const fakeSandbox: SandboxRunner = {
+  probe: async () => ({ passed: true, nestedSandboxBlocked: false, checks: {} as never }),
+  run: async () => ({ exitCode: 0, stdout: "ok", stderr: "", timedOut: false }),
+};
+
+describe("v0.2.1 autonomy, skills, study and trial", () => {
+  test("007 upgrades existing rows and widens Space/trial states without broken foreign keys", () => {
+    const db = database();
+    expect(db.getAppliedMigrations().at(-1)?.version).toBe(7);
+    expect(db.raw.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    const space = new SpaceStore(db).createSpace({ title: "书房", owner: "agent", status: "dormant" });
+    expect(space).toMatchObject({ owner: "agent", status: "dormant", accessMode: "read_write", allowTestNetwork: false });
+    db.raw.query("INSERT INTO evolution_ledger (id,kind,decision,created_at) VALUES ('trial_1','targeted_experiment','live_trial',?)")
+      .run(new Date().toISOString());
+    expect(db.raw.query<{ decision: string }, []>("SELECT decision FROM evolution_ledger WHERE id='trial_1'").get()?.decision).toBe("live_trial");
+  });
+
+  test("007 preserves old Space relations and evolution ledger rows", () => {
+    const root = temp(), oldMigrations = path.join(root, "old-migrations"), dataDir = path.join(root, "data");
+    fs.mkdirSync(oldMigrations);
+    for (const name of fs.readdirSync(migrations).filter((file) => /^00[1-6]_/.test(file)))
+      fs.copyFileSync(path.join(migrations, name), path.join(oldMigrations, name));
+    const old = new KernelDatabase({ dataDir, migrationsDir: oldMigrations });
+    const parent = old.createSession(), child = old.createSession({ channel: "web_sidechat" });
+    old.raw.query(`INSERT INTO spaces (id,title,created_at,updated_at) VALUES ('old_space','Legacy',?,?)`)
+      .run(new Date().toISOString(), new Date().toISOString());
+    old.raw.query(`INSERT INTO side_chats (session_id,parent_session_id,space_id,topic,created_at,updated_at)
+      VALUES (?,?, 'old_space','legacy',?,?)`).run(child.id, parent.id, new Date().toISOString(), new Date().toISOString());
+    old.raw.query(`INSERT INTO evolution_ledger (id,kind,decision,created_at)
+      VALUES ('exp_legacy','targeted_experiment','candidate_pending',?)`).run(new Date().toISOString());
+    old.close();
+    const upgraded = new KernelDatabase({ dataDir, migrationsDir: migrations }); databases.push(upgraded);
+    expect(new SpaceStore(upgraded).getSpace("old_space")).toMatchObject({ owner: "user", accessMode: "read_write" });
+    expect(upgraded.raw.query<{ space_id: string }, [string]>(
+      "SELECT space_id FROM side_chats WHERE session_id=?").get(child.id)?.space_id).toBe("old_space");
+    expect(upgraded.raw.query<{ decision: string }, []>(
+      "SELECT decision FROM evolution_ledger WHERE id='exp_legacy'").get()?.decision).toBe("candidate_pending");
+    expect(upgraded.raw.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  });
+
+  test("preset switches reset defaults, independent overrides persist; core identity auto approval is optional", async () => {
+    const db = database(), settings = new AutonomyManager(db);
+    expect(settings.getSettings()).toMatchObject({ preset: "research", autoApproveCoreIdentity: true, autoTrialCodeEvolution: true });
+    expect(settings.updateSettings({ preset: "guarded" })).toMatchObject({ autoApproveCoreIdentity: false, warmCachePiggybackEnabled: false });
+    settings.updateSettings({ autoApproveCoreIdentity: true });
+    expect(settings.updateSettings({ preset: "balanced" }).autoApproveCoreIdentity).toBe(false);
+    settings.updateSettings({ preset: "research" });
+    const identity = new IdentityStore(db, new SideEffectLedger(db), undefined, () => settings.getSettings().autoApproveCoreIdentity);
+    const tool = identity.createTools()[0]!;
+    const result = await tool.execute({ docKey: "SOUL.md", content: "# updated soul", rationale: "reflection" },
+      { sessionId: db.createSession().id, idempotencyKey: "test" });
+    expect((result.output as { revision: { status: string } }).revision.status).toBe("active");
+    settings.updateSettings({ preset: "guarded" });
+    const pending = await tool.execute({ docKey: "SOUL.md", content: "# pending soul", rationale: "reflection" },
+      { sessionId: db.createSession().id, idempotencyKey: "test2" });
+    expect((pending.output as { revision: { status: string } }).revision.status).toBe("pending_approval");
+  });
+
+  test("raw web material stays out of normal recall but can be saved after untrusted output", async () => {
+    const db = database(), memory = new MemoryStore(db);
+    const gw = new KernelToolGateway(db, new PermissionPolicyStore(db), new SideEffectLedger(db));
+    const raw = memory.createTools().find((tool) => tool.descriptor.name === "memory_save_raw")!;
+    gw.registerTool(raw);
+    gw.registerTool({ descriptor: { name: "external_page", description: "test", parameters: { type: "object", properties: {} },
+      defaultPermission: "auto_allow", sideEffect: false, egressTarget: "local", resultDataClass: "public", untrustedOutput: true },
+      execute: async () => ({ output: "external source" }) });
+    const session = db.createSession();
+    await gw.invoke("external_page", {}, { sessionId: session.id, messageId: "m1", channel: "web", contextDataClasses: ["personal"] });
+    const result = await gw.invoke("memory_save_raw", { content: "Bun 引擎外部原始阅读素材" },
+      { sessionId: session.id, messageId: "m1", channel: "web", contextDataClasses: ["personal"] });
+    expect(result.execution.status).toBe("completed");
+    expect(memory.searchMemories("Bun 引擎")).toEqual([]);
+    expect(memory.searchMemories("Bun 引擎", { includeRawMaterial: true })[0]).toMatchObject({ tier: "raw_material", originSource: "external_web" });
+  });
+
+  test("three channel defaults and historical restricted messages require explicit trusted runtime policy", () => {
+    const db = database(), gateway = new KernelGateway({ db, budget: new BudgetLedger(db), provider: new MockModelProvider(), maxOutputTokensCap: 400 });
+    expect(["companion", "worker", "utility"].map((slot) => gateway.getChannelDataScope(slot as "companion" | "worker" | "utility")))
+      .toEqual(["full_trust", "work_only", "public_only"]);
+  });
+
+  test("full-trust history never taints a later normal response, while work/public scopes trim input", async () => {
+    const db = database(), captured: ModelProviderRequest[] = [];
+    const provider: ModelProvider = { name: "capture", model: "test", isMock: true,
+      async *stream(request): AsyncGenerator<ModelStreamChunk> {
+        captured.push(request);
+        yield { type: "completed", text: "ok", usage: { inputTokens: 1, cachedTokens: 0, outputTokens: 1, estimatedCostUsd: 0 } };
+      } };
+    const gateway = new KernelGateway({ db, budget: new BudgetLedger(db, { dailyLimitUsd: 10, turnLimitUsd: 1,
+      researchDailyLimitUsd: 5 }), provider, maxOutputTokensCap: 400 });
+    const session = db.createSession(), runtime = new AssistantRuntime({ db, gateway, personaStore: new PersonaStore(db),
+      trustedConversationEgress: true });
+    const first = await runtime.sendMessage({ sessionId: session.id, content: "我的体检报告包含隐私", dataClass: "restricted" }).completion;
+    expect(first.error).toBeUndefined();
+    const followup = await runtime.sendMessage({ sessionId: session.id, content: "今天讨论编程" }).completion;
+    expect(followup.error).toBeUndefined();
+    expect(followup.assistantMessage.status).toBe("committed");
+    expect(followup.assistantMessage.dataClass).toBe("personal");
+    expect(captured.at(-1)?.messages.some((m) => m.content.includes("体检报告"))).toBe(true);
+    gateway.setSlotConfig("worker", { provider, channelDataScope: "work_only" });
+    gateway.setSlotConfig("utility", { provider, channelDataScope: "public_only" });
+    const drain = async (slot: "worker" | "utility") => {
+      for await (const _ of gateway.streamModel({ sessionId: session.id, roleSlot: slot,
+        instructions: "public task", messages: [{ role: "assistant", content: "private chat", dataClass: "personal" },
+          { role: "user", content: "public task", dataClass: "public" }], maxOutputTokens: 100 })) { /* consume */ }
+    };
+    await drain("worker");
+    expect(captured.at(-1)?.messages.map((m) => m.content)).toEqual(["public task"]);
+    await drain("utility");
+    expect(captured.at(-1)?.messages.map((m) => m.content)).toEqual(["public task"]);
+  });
+
+  test("bot reads bound code and grep; read-only Space blocks coding_write", async () => {
+    const db = database(), spaces = new SpaceStore(db), repo = temp();
+    fs.writeFileSync(path.join(repo, "example.ts"), "const alpha = 1;\nconst beta = alpha;");
+    const space = spaces.createSpace({ title: "Project", boundRepoPath: repo, accessMode: "read_only" });
+    const session = db.createSession();
+    db.updateSessionLockMetadata(session.id, { lockedSlot: null, lockedProvider: null, lockedModel: null, spaceId: space.id });
+    const tools = new CodingTools(db, spaces, fakeSandbox).createTools(), ctx = { sessionId: session.id, idempotencyKey: "test" };
+    const grep = await tools.find((t) => t.descriptor.name === "coding_grep")!.execute({ query: "alpha" }, ctx);
+    expect((grep.output as { matches: unknown[] }).matches).toHaveLength(2);
+    expect(await tools.find((t) => t.descriptor.name === "coding_read")!.execute({ path: "example.ts" }, ctx)).toMatchObject({ output: { content: "const alpha = 1;\nconst beta = alpha;" } });
+    await expect(tools.find((t) => t.descriptor.name === "coding_write")!.execute({ path: "example.ts", content: "no" }, ctx))
+      .rejects.toThrow(/Work Session/);
+  });
+
+  test("skills inject only matching top three, load counts, whole-file revisions and snapshots", () => {
+    const db = database(), skills = new SkillStore(db, fakeSandbox);
+    expect(skills.searchRelevantSkills("日常闲聊")).toEqual([]);
+    for (let i = 0; i < 5; i++) skills.upsert({ slug: `coding-${i}`, title: `编码技巧 ${i}`,
+      description: "编码调试技巧", markdown: `# 编码技巧 ${i}\nOriginal` });
+    expect(skills.searchRelevantSkills("编码调试")).toHaveLength(3);
+    skills.load("coding-0", "session");
+    expect(skills.get("coding-0")?.usedCount).toBe(1);
+    skills.update("coding-0", { markdown: "# 编码技巧\nReplacement" });
+    expect(skills.read("coding-0").markdown).not.toContain("Original");
+    expect(fs.readdirSync(path.join(skills.directory, "coding-0", "snapshots"))).toHaveLength(1);
+  });
+
+  test("REST skills, wake events, autonomy and Space owner filtering expose the persisted state", async () => {
+    const db = database(), skills = new SkillStore(db, fakeSandbox), wakeQueue = new WakeQueue(db),
+      spaces = new SpaceStore(db), autonomy = new AutonomyManager(db);
+    spaces.createSpace({ title: "User project", owner: "user" });
+    spaces.createSpace({ title: "Agent study", owner: "agent" });
+    const deps = { db, skills, wakeQueue, spaces, autonomy } as unknown as ApiRouterDeps;
+    const request = (pathname: string, method = "GET", body?: object) => {
+      const url = new URL(`http://localhost${pathname}`);
+      return { url, req: new Request(url, { method, ...(body ? { body: JSON.stringify(body) } : {}) }) };
+    };
+    let { url, req } = request("/api/skills", "POST", { slug: "unit-skill", title: "Unit", description: "Testing", markdown: "# Unit" });
+    expect((await handleV021Routes(req, url, deps))?.status).toBe(201);
+    ({ url, req } = request("/api/skills/unit-skill"));
+    expect((await (await handleV021Routes(req, url, deps))!.json()).markdown).toBe("# Unit");
+    ({ url, req } = request("/api/skills/unit-skill", "PATCH", { status: "dormant" }));
+    expect((await (await handleV021Routes(req, url, deps))!.json()).skill.status).toBe("dormant");
+    ({ url, req } = request("/api/wake-events", "POST", { kind: "followup_timer",
+      dueAt: new Date(Date.now() + 70_000).toISOString(), reason: "study" }));
+    const wake = await (await handleV021Routes(req, url, deps))!.json();
+    expect(wake.wakeEvent.status).toBe("pending");
+    ({ url, req } = request(`/api/wake-events/${wake.wakeEvent.id}`, "DELETE"));
+    expect((await (await handleV021Routes(req, url, deps))!.json()).cancelled).toBe(true);
+    ({ url, req } = request("/api/settings/autonomy", "PUT", { preset: "balanced" }));
+    expect((await (await handleMuseRoutes(req, url, deps))!.json()).settings.preset).toBe("balanced");
+    ({ url, req } = request("/api/spaces?owner=agent"));
+    expect((await (await handleMuseRoutes(req, url, deps))!.json()).spaces).toHaveLength(1);
+  });
+
+  test("agent Spaces have no count ceiling; wake dedupe/lease drains concurrent deltas; timers validate 60s", () => {
+    const db = database(), spaces = new SpaceStore(db), wake = new WakeQueue(db);
+    for (let i = 0; i < 25; i++) spaces.createSpace({ title: `Interest ${i}`, owner: "agent" });
+    expect(spaces.listSpaces("agent")).toHaveLength(25);
+    const now = new Date("2026-01-01T00:00:00Z");
+    const first = wake.enqueueWakeEvent({ kind: "state_delta", dueAt: now.toISOString(), reason: "one", dedupeKey: "one" }, now);
+    expect(wake.enqueueWakeEvent({ kind: "state_delta", dueAt: now.toISOString(), reason: "duplicate", dedupeKey: "one" }, now).id).toBe(first.id);
+    wake.enqueueWakeEvent({ kind: "state_delta", dueAt: now.toISOString(), reason: "two" }, now);
+    for (let i = 0; i < 23; i++) wake.enqueueWakeEvent({ kind: "state_delta", dueAt: now.toISOString(), reason: `delta-${i}` }, now);
+    expect(wake.leaseDueEvents(now)[0]).toHaveLength(25);
+    expect(wake.leaseDueEvents(now)).toEqual([]);
+    expect(() => wake.enqueueWakeEvent({ kind: "followup_timer", dueAt: new Date(now.getTime() + 59_000).toISOString(), reason: "soon" }, now)).toThrow(/60 seconds/);
+  });
+
+  test("disagreement is recorded without correction; factual correction attributes used skill", () => {
+    const db = database(), feedback = new FeedbackAnalyzer(db), session = db.createSession();
+    const skill = new SkillStore(db, fakeSandbox).upsert({ slug: "analysis", title: "Analysis", description: "Analysis", markdown: "# Analysis" });
+    const assistant = db.insertMessage({ sessionId: session.id, role: "assistant", status: "committed", content: "answer" });
+    const trace = db.insertTurnTrace({ sessionId: session.id, messageId: assistant.id, roleSlot: "companion", provider: "mock",
+      model: "mock", identityHashes: {}, recalledMemoryIds: [], queryPreview: "answer", dataClass: "personal",
+      inputTokens: 1, cachedTokens: 0, outputTokens: 1, costUsd: 0, latencyMs: 1, outcomeSignal: "normal", metadata: { usedSkills: [skill.slug] } });
+    const disagree = db.insertMessage({ sessionId: session.id, role: "user", status: "committed", content: "我不同意这个观点" });
+    feedback.analyze(disagree);
+    expect(db.listTurnTraces(1)[0]?.outcomeSignal).toBe("normal");
+    const correction = db.insertMessage({ sessionId: session.id, role: "user", status: "committed", content: "你说错了，事实是另一件事" });
+    feedback.analyze(correction);
+    expect(db.listTurnTraces(1)[0]?.outcomeSignal).toBe("user_corrected");
+    expect(new SkillStore(db, fakeSandbox).get(skill.slug)?.unhelpfulCount).toBe(1);
+    expect(feedback.list().map((f) => f.kind)).toEqual(["factual_correction", "disagreement"]);
+  });
+
+  test("trial guard enforces one slot, outer rollback restores bytes, two crashes auto-rollback", async () => {
+    const db = database(), root = temp(), agentDir = path.join(root, "src", "agent");
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.writeFileSync(path.join(agentDir, "sample.ts"), "original");
+    const guard = new TrialGuard(db, root), archive = path.join(db.dataDir, "lab_archive");
+    fs.mkdirSync(archive);
+    const activate = (id: string) => {
+      fs.writeFileSync(path.join(agentDir, "sample.ts"), "candidate");
+      fs.writeFileSync(path.join(archive, `${id}.backup.json`), JSON.stringify({ experimentId: id, files: {
+        "src/agent/sample.ts": { content: "original", hash: Bun.CryptoHasher.hash("sha256", "original", "hex"),
+          candidateHash: Bun.CryptoHasher.hash("sha256", "candidate", "hex") } } }));
+      db.raw.query("INSERT INTO evolution_ledger (id,kind,decision,created_at) VALUES (?,'targeted_experiment','live_trial',?)")
+        .run(id, new Date().toISOString());
+      guard.activate(id);
+    };
+    activate("exp_a");
+    expect(guard.requiresRestart()).toBe(true);
+    expect(() => guard.activate("exp_b")).toThrow(/single slot/);
+    expect((await guard.handleRequest(new Request("http://local/api/kernel/rollback-trial", { method: "POST" }),
+      new URL("http://local/api/kernel/rollback-trial")))?.status).toBe(200);
+    expect(fs.readFileSync(path.join(agentDir, "sample.ts"), "utf8")).toBe("original");
+    activate("exp_b");
+    guard.recordRuntimeException(new Error("crash one"));
+    expect(guard.getActiveTrial()).toBe("exp_b");
+    guard.recordRuntimeException(new Error("crash two"));
+    expect(guard.getActiveTrial()).toBeNull();
+    expect(fs.readFileSync(path.join(agentDir, "sample.ts"), "utf8")).toBe("original");
+  });
+
+  test("Lab code trial stages multi-file backup and refuses self-promotion without objective metrics", async () => {
+    const db = database(), root = temp(), original = path.resolve(import.meta.dir, "..");
+    for (const item of ["src", "migrations", "tests"]) fs.cpSync(path.join(original, item), path.join(root, item), { recursive: true });
+    for (const item of ["package.json", "tsconfig.json"]) fs.copyFileSync(path.join(original, item), path.join(root, item));
+    const gateway = new KernelGateway({ db, budget: new BudgetLedger(db), provider: new MockModelProvider(), maxOutputTokensCap: 400 });
+    const guard = new TrialGuard(db, root), lab = new LabRunner(db, gateway, fakeSandbox, new SideEffectLedger(db), root, guard, () => true);
+    const a = "src/agent/spaces.ts", b = "src/agent/feedback.ts";
+    const changes = Object.fromEntries([a, b].map((name) => [name, fs.readFileSync(path.join(root, name), "utf8") + "\n// trial\n"]));
+    const result = await lab.runCodeTrial({ hypothesis: "Multi-file trial", problem: "Probe", changes,
+      targetMetrics: { quality: { baseline: 0.5, direction: "higher" } },
+      guardrailMetrics: { reliability: { baseline: 0.9, direction: "higher" } } });
+    expect(result.status).toBe("live_trial");
+    expect("requiresRestart" in result && result.requiresRestart).toBe(true);
+    const id = result.experiment!.id;
+    expect(Object.keys(JSON.parse(fs.readFileSync(path.join(db.dataDir, "lab_archive", `${id}.backup.json`), "utf8")).files)).toHaveLength(2);
+    await expect(Promise.resolve().then(() => lab.finishTrial(id, "promote"))).rejects.toThrow(/objective evidence/);
+    expect(lab.finishTrial(id, "revert_inconclusive")?.decision).toBe("inconclusive_reverted");
+    expect(fs.readFileSync(path.join(root, a), "utf8")).not.toContain("// trial");
+  });
+
+  test("Day 0 refuses Mock by default, seals hashes and SQLite when explicitly allowed", () => {
+    const db = database(), gateway = new KernelGateway({ db, budget: new BudgetLedger(db), provider: new MockModelProvider(), maxOutputTokensCap: 400 });
+    new IdentityStore(db, new SideEffectLedger(db));
+    const lab = new LabRunner(db, gateway, fakeSandbox, new SideEffectLedger(db));
+    expect(() => lab.createDay0Snapshot()).toThrow(/Mock companion/);
+    const snapshot = lab.createDay0Snapshot(true);
+    expect(snapshot.mock).toBe(true);
+    expect(Object.keys(snapshot.files)).toContain("identity/SOUL.md");
+    expect(fs.existsSync(path.join(db.dataDir, "day0_baseline", "assistant.sqlite"))).toBe(true);
+  });
+});

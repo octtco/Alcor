@@ -1,5 +1,5 @@
 import type {
-  BudgetPool, BudgetSummary, DataClass, ModelInputMessage, ModelProvider, ModelRoleSlot,
+  BudgetPool, BudgetSummary, ChannelDataScope, DataClass, ModelInputMessage, ModelProvider, ModelRoleSlot,
   ModelStreamChunk, ModelStreamRequest, ModelUsage, StoredDataClass, TurnOutcomeSignal,
 } from "../types.ts";
 import { BudgetExceededError, BudgetLedger } from "./budget.ts";
@@ -17,6 +17,7 @@ export class EgressBlockedError extends Error {
 export interface SlotConfig {
   provider: ModelProvider;
   allowCrossProviderRestricted?: boolean;
+  channelDataScope?: ChannelDataScope;
 }
 
 export interface KernelGatewayOptions {
@@ -56,13 +57,19 @@ export class KernelGateway {
     else this.slots.delete(slot);
   }
 
-  public getSlotInfo(slot: ModelRoleSlot): { name: string; model: string; isMock: boolean; inherited: boolean; allowCrossProviderRestricted: boolean } {
+  public getSlotInfo(slot: ModelRoleSlot): { name: string; model: string; isMock: boolean; inherited: boolean;
+    allowCrossProviderRestricted: boolean; channelDataScope: ChannelDataScope } {
     const configured = this.slots.get(slot);
     const selected = configured ?? this.slots.get("companion")!;
     return {
       name: selected.provider.name, model: selected.provider.model, isMock: selected.provider.isMock,
       inherited: !configured, allowCrossProviderRestricted: selected.allowCrossProviderRestricted === true,
+      channelDataScope: this.getChannelDataScope(slot),
     };
+  }
+
+  public getChannelDataScope(slot: ModelRoleSlot): ChannelDataScope {
+    return this.slots.get(slot)?.channelDataScope ?? (slot === "companion" ? "full_trust" : slot === "worker" ? "work_only" : "public_only");
   }
 
   public setProvider(provider: ModelProvider): void {
@@ -95,13 +102,19 @@ export class KernelGateway {
     const lockedMismatch = Boolean(sessionAtStart?.lockedProvider &&
       (selected.provider.name !== sessionAtStart.lockedProvider || selected.provider.model !== sessionAtStart.lockedModel));
     const provider = selected.provider;
+    const scope = this.getChannelDataScope(slot);
+    const scopedMessages = scope === "public_only" ? request.messages.filter((m) => m.dataClass === "public")
+      : scope === "work_only" ? minimizeWorkerContext(request.messages) : request.messages;
+    const scopedItems = scope === "public_only" ? request.items?.filter((item) => item.dataClass === "public")
+      : scope === "work_only" ? request.items?.slice(request.items.findLastIndex((item) => item.type === "message" && item.role === "user"))
+      : request.items;
     const inputClasses: DataClass[] = [
-      ...request.messages.map((message) => message.dataClass),
-      ...(request.items ?? []).map((item) => item.dataClass),
+      ...scopedMessages.map((message) => message.dataClass),
+      ...(scopedItems ?? []).map((item) => item.dataClass),
       ...(request.contextDataClasses ?? []),
     ];
-    const texts = [request.instructions, ...request.messages.map((message) => message.content),
-      ...(request.items ?? []).map((item) => item.type === "message" ? item.content
+    const texts = [request.instructions, ...scopedMessages.map((message) => message.content),
+      ...(scopedItems ?? []).map((item) => item.type === "message" ? item.content
         : item.type === "function_call" ? item.argumentsJson : item.output)];
     if (detectInlineSecretPattern(texts)) inputClasses.push("secret");
     const dataClass = resolveEffectiveDataClass(inputClasses);
@@ -117,8 +130,10 @@ export class KernelGateway {
 
     try {
       if (lockedMismatch) throw new Error("Worker model snapshot locked but unavailable; refusing silent provider switch.");
+      if (scope === "public_only" && (request.contextDataClasses ?? []).some((c) => c !== "public"))
+        throw new EgressBlockedError("Public-only slot cannot receive private context.", dataClass);
       const egress = evaluateEgressPolicy(inputClasses, "openai_model", {
-        allowRestrictedModelEgress: request.allowRestrictedModelEgress,
+        allowRestrictedModelEgress: request.allowRestrictedModelEgress || (scope === "full_trust" && request.metadata?.trustedConversation === true),
       });
       const crossBlocked = !evaluateCrossProviderEgress({
         dataClass, slot, companionVendor: this.slots.get("companion")!.provider.name,
@@ -158,14 +173,14 @@ export class KernelGateway {
       this.options.db.appendAuditEvent({
         eventType: "gateway.model_started", sessionId: request.sessionId, actor: "kernel", dataClass: storedClass,
         payload: { reservationId, provider: provider.name, model: provider.model, isMock: provider.isMock,
-          messageCount: request.messages.length, maxOutputTokens, reserveUsd, roleSlot: slot, pool },
+          messageCount: scopedMessages.length, maxOutputTokens, reserveUsd, roleSlot: slot, pool },
       });
 
-      const messages = crossProvider && slot !== "companion" ? minimizeWorkerContext(request.messages) : request.messages;
-      const lastUserItem = request.items?.findLastIndex((item) => item.type === "message" && item.role === "user") ?? -1;
+      const messages = crossProvider && slot !== "companion" ? minimizeWorkerContext(scopedMessages) : scopedMessages;
+      const lastUserItem = scopedItems?.findLastIndex((item) => item.type === "message" && item.role === "user") ?? -1;
       const selectedItems = crossProvider && slot !== "companion"
-        ? lastUserItem >= 0 ? request.items?.slice(lastUserItem) : undefined
-        : request.items;
+        ? lastUserItem >= 0 ? scopedItems?.slice(lastUserItem) : undefined
+        : scopedItems;
       const items = selectedItems?.map((item) => {
         if (item.type === "message") return { type: "message" as const, role: item.role, content: item.content };
         if (item.type === "function_call") return { type: "function_call" as const,

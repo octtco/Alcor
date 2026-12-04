@@ -5,10 +5,14 @@ import type { MemorySubject, MessageRecord, SessionRecord, StoredDataClass, Tool
 export type MemoryKind = "fact" | "preference" | "hypothesis" | "principle" | "task_lesson";
 export type MemoryConfirmation = "inferred" | "confirmed";
 export type MemoryStatus = "active" | "superseded" | "rejected";
+export type MemoryTier = "raw_material" | "tentative" | "long_term";
+export type MemoryOrigin = "conversation" | "external_web" | "exploration" | "side_chat" | "user_ui";
 
 export interface MemoryRecord {
   id: string;
   subject: MemorySubject;
+  tier: MemoryTier;
+  originSource: MemoryOrigin;
   kind: MemoryKind;
   content: string;
   scope: string | null;
@@ -49,6 +53,8 @@ export interface OpenLoopRecord {
 interface RawMemoryRow {
   id: string;
   subject: MemorySubject;
+  tier: MemoryTier;
+  origin_source: MemoryOrigin;
   kind: MemoryKind;
   content: string;
   scope: string | null;
@@ -144,6 +150,8 @@ export class MemoryStore {
     confirmation?: MemoryConfirmation;
     dataClass?: StoredDataClass;
     subject?: MemorySubject;
+    tier?: MemoryTier;
+    originSource?: MemoryOrigin;
   }): { memory: MemoryRecord | null; skippedReason?: string } {
     const content = input.content.trim();
     if (!content) return { memory: null, skippedReason: "empty_content" };
@@ -178,7 +186,8 @@ export class MemoryStore {
     // Deduplicate identical active memory
     const active = this.listMemories({ status: "active" });
     const existing = active.find(
-      (m) => m.subject === (input.subject ?? "user") && m.kind === input.kind && normalizeClaim(m.content) === normalized
+      (m) => m.subject === (input.subject ?? "user") && m.tier === (input.tier ?? "long_term") &&
+        m.kind === input.kind && normalizeClaim(m.content) === normalized
     );
     if (existing) {
       return { memory: existing, skippedReason: "deduplicated" };
@@ -196,8 +205,8 @@ export class MemoryStore {
           `INSERT INTO memories (
              id, kind, content, scope, counter_examples_json, source_refs_json,
              confirmation, status, data_class, helpful_count, unhelpful_count,
-             created_at, updated_at, last_confirmed_at, subject
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, 0, 0, ?, ?, ?, ?)`
+             created_at, updated_at, last_confirmed_at, subject, tier, origin_source
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, 0, 0, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           id,
@@ -211,7 +220,7 @@ export class MemoryStore {
           now,
           now,
           confirmation === "confirmed" ? now : null,
-          input.subject ?? "user"
+          input.subject ?? "user", input.tier ?? "long_term", input.originSource ?? "conversation"
         );
 
       this.db.raw
@@ -249,7 +258,8 @@ export class MemoryStore {
 
   public searchMemories(
     query: string,
-    options: { kinds?: MemoryKind[]; maxDataClass?: StoredDataClass; limit?: number; subject?: MemorySubject } = {}
+    options: { kinds?: MemoryKind[]; maxDataClass?: StoredDataClass; limit?: number; subject?: MemorySubject;
+      includeRawMaterial?: boolean } = {}
   ): MemoryRecord[] {
     const limit = Math.min(Math.max(1, options.limit ?? 8), 30);
     const ftsQuery = buildFtsQuery(query);
@@ -267,7 +277,8 @@ export class MemoryStore {
           .query<RawMemoryRow, Array<string | number>>(
             `SELECT m.* FROM memories_fts f
              JOIN memories m ON m.id = f.memory_id
-             WHERE memories_fts MATCH ? AND m.status = 'active' ${options.subject ? "AND m.subject = ?" : ""}
+             WHERE memories_fts MATCH ? AND m.status = 'active' ${options.includeRawMaterial ? "" : "AND m.tier != 'raw_material'"}
+             ${options.subject ? "AND m.subject = ?" : ""}
              ORDER BY rank ASC
              LIMIT ?`
           )
@@ -285,7 +296,8 @@ export class MemoryStore {
       const fallbackRows = this.db.raw
         .query<RawMemoryRow, Array<string | number>>(
           `SELECT * FROM memories
-           WHERE status = 'active' AND (content LIKE ? OR COALESCE(scope, '') LIKE ?)
+           WHERE status = 'active' ${options.includeRawMaterial ? "" : "AND tier != 'raw_material'"}
+           AND (content LIKE ? OR COALESCE(scope, '') LIKE ?)
            ${options.subject ? "AND subject = ?" : ""}
            ORDER BY updated_at DESC LIMIT ?`
         )
@@ -299,6 +311,7 @@ export class MemoryStore {
 
     return candidates
       .filter((m) => allowedClasses.has(m.dataClass))
+      .filter((m) => options.includeRawMaterial || m.tier !== "raw_material")
       .filter((m) => !options.subject || m.subject === options.subject)
       .filter((m) => !options.kinds || options.kinds.includes(m.kind))
       .slice(0, limit);
@@ -591,7 +604,7 @@ export class MemoryStore {
     return this.buildContextAugmentationWithRefs(params)?.text ?? null;
   }
 
-  public buildContextAugmentationWithRefs(params: { session: SessionRecord; userQuery: string }): {
+  public buildContextAugmentationWithRefs(params: { session: SessionRecord; userQuery: string; scope?: "full_trust" | "work_only" | "public_only" }): {
     text: string;
     recalledMemoryIds: string[];
     dataClass: StoredDataClass;
@@ -602,11 +615,15 @@ export class MemoryStore {
         ? "public"
         : "restricted";
 
-    const matched = this.searchMemories(params.userQuery, { maxDataClass, limit: 5, subject: "user" });
+    if (params.scope === "public_only") return null;
+    const matched = this.searchMemories(params.userQuery, { maxDataClass, limit: 5, subject: "user",
+      kinds: params.scope === "work_only" ? ["task_lesson"] : undefined });
     const topLessons = this.listMemories({ kind: "task_lesson", status: "active", subject: "user" })
+      .filter((m) => m.tier !== "raw_material")
       .filter((m) => (maxDataClass === "public" ? m.dataClass === "public" : maxDataClass === "personal" ? m.dataClass !== "restricted" : true))
       .slice(0, 3);
-    const activePrefs = this.listMemories({ kind: "preference", status: "active", subject: "user" })
+    const activePrefs = (params.scope === "work_only" ? [] : this.listMemories({ kind: "preference", status: "active", subject: "user" }))
+      .filter((m) => m.tier !== "raw_material")
       .filter((m) => m.confirmation === "confirmed")
       .filter((m) => (maxDataClass === "public" ? m.dataClass === "public" : maxDataClass === "personal" ? m.dataClass !== "restricted" : true))
       .slice(0, 4);
@@ -623,7 +640,7 @@ export class MemoryStore {
     for (const m of unique.values()) {
       const scopeTag = m.scope ? ` [scope:${m.scope}]` : "";
       const counterTag = m.counterExamples.length > 0 ? ` (反例: ${m.counterExamples.join("; ")})` : "";
-      lines.push(`- (${m.kind}/${m.confirmation}${scopeTag}) [${m.id}] ${m.content}${counterTag}`);
+      lines.push(`- [记录于 ${m.createdAt.slice(0, 10)}] (${m.kind}/${m.confirmation}${scopeTag}) [${m.id}] ${m.content}${counterTag}`);
     }
     const dataClass: StoredDataClass = [...unique.values()].some((memory) => memory.dataClass === "restricted")
       ? "restricted" : [...unique.values()].some((memory) => memory.dataClass === "personal") ? "personal" : "public";
@@ -709,6 +726,13 @@ export class MemoryStore {
 
   public createTools(): ToolHandler[] {
     return [
+      { descriptor: { name: "memory_save_raw", description: "记录外部阅读的 L1 原始素材，不提升为长期认知。",
+        parameters: { type: "object", properties: { content: { type: "string", minLength: 2, maxLength: 3000 },
+          sourceRef: { type: "string", maxLength: 500 } }, required: ["content"], additionalProperties: false },
+        defaultPermission: "auto_allow", sideEffect: true, egressTarget: "local", resultDataClass: "personal" },
+        execute: async (args, ctx) => ({ output: this.addMemory({ kind: "hypothesis", subject: "agent",
+          content: String(args.content), tier: "raw_material", originSource: "external_web",
+          sourceRefs: args.sourceRef ? [String(args.sourceRef)] : [`session:${ctx.sessionId}`] }) }) },
       {
         descriptor: {
           name: "memory_search",
@@ -860,6 +884,8 @@ export class MemoryStore {
     return {
       id: row.id,
       subject: row.subject,
+      tier: row.tier,
+      originSource: row.origin_source,
       kind: row.kind,
       content: row.content,
       scope: row.scope,

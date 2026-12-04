@@ -7,6 +7,21 @@ export async function handleLabRoutes(req: Request, url: URL, deps: ApiRouterDep
   const method = req.method.toUpperCase(), pathname = url.pathname;
   if (pathname.startsWith("/api/lab/") && (!deps.labRunner || !deps.ablationSuites)) return errorResponse("Lab unavailable", 503);
   if (pathname === "/api/lab/overview" && method === "GET") return jsonResponse(await deps.labRunner!.overview());
+  if (pathname === "/api/lab/day0-snapshot" && method === "GET")
+    return jsonResponse({ snapshot: deps.labRunner!.getDay0Snapshot() });
+  if (pathname === "/api/lab/day0-snapshot" && method === "POST") {
+    const body = await readJsonBody<{ allowMock?: boolean }>(req).catch((): { allowMock?: boolean } => ({}));
+    return jsonResponse({ snapshot: deps.labRunner!.createDay0Snapshot(body.allowMock === true) }, 201);
+  }
+  if (pathname === "/api/lab/experiments/code-trial" && method === "POST")
+    return jsonResponse(await deps.labRunner!.runCodeTrial(await readJsonBody(req)));
+  const finish = /^\/api\/lab\/experiments\/(exp_[a-f0-9-]+)\/finish-trial$/.exec(pathname);
+  if (finish && method === "POST") {
+    const body = await readJsonBody<{ action: "promote" | "revert_inconclusive" | "rollback";
+      observations?: { targetMetrics?: Record<string, number>; guardrailMetrics?: Record<string, number> } }>(req);
+    if (!["promote", "revert_inconclusive", "rollback"].includes(body.action)) return errorResponse("Invalid trial action.");
+    return jsonResponse({ experiment: deps.labRunner!.finishTrial(finish[1]!, body.action, body.observations) });
+  }
   if (pathname === "/api/lab/suites/run" && method === "POST") {
     const body: { suites?: SuiteName[] } = req.body ? await readJsonBody(req) : {};
     return jsonResponse({ results: await deps.ablationSuites!.run(body.suites) });

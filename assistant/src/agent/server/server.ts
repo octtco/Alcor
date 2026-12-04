@@ -2,12 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Server, ServerWebSocket } from "bun";
 import { type ApiRouterDeps, handleApiRequest } from "./routes.ts";
+import type { TrialGuard } from "../../kernel/trial_guard.ts";
 
 export interface AssistantServerOptions {
   host: string;
   port: number;
   webDir: string;
   deps: ApiRouterDeps;
+  trialGuard?: TrialGuard;
 }
 
 export interface RunningAssistantServer {
@@ -87,6 +89,8 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
       }
 
       if (url.pathname.startsWith("/api/")) {
+        const kernelResponse = await options.trialGuard?.handleRequest(req, url);
+        if (kernelResponse) return kernelResponse;
         return handleApiRequest(req, url, options.deps);
       }
 

@@ -12,6 +12,7 @@ import { buildEvaluationDatasets, type DatasetSplit, type RetrievalDocument } fr
 import { computeVerdict, scoreObservations, type EvaluationMetrics, type RetrievalObservation } from "./metrics.ts";
 import { InferenceProxy } from "./inference_proxy.ts";
 import { getEvolution, listEvolution, recordEvolution, updateEvolution } from "./ledger.ts";
+import type { TrialGuard, TrialBackup } from "../kernel/trial_guard.ts";
 
 const TARGET = "src/agent/memory.ts";
 const UNIT_TESTS = ["slice04_growth_memory.test.ts", "step0_kernel_multimodel_sandbox.test.ts",
@@ -127,7 +128,8 @@ export class LabRunner {
   private readonly archive: string;
   constructor(private readonly db: KernelDatabase, private readonly gateway: KernelGateway,
     private readonly sandbox: SandboxRunner, private readonly ledger: SideEffectLedger,
-    private readonly sourceRoot = path.resolve(import.meta.dir, "../..")) {
+    private readonly sourceRoot = path.resolve(import.meta.dir, "../.."), private readonly trialGuard?: TrialGuard,
+    private readonly shouldAutoTrial: () => boolean = () => false) {
     this.archive = path.join(db.dataDir, "lab_archive");
   }
   public async overview() {
@@ -148,9 +150,151 @@ export class LabRunner {
       const original = path.join(this.sourceRoot, name);
       if (!fs.existsSync(original) || !fs.lstatSync(original).isFile() || fs.lstatSync(original).nlink !== 1)
         throw new Error(`Unsafe patch target: ${name}`);
+      const agentRoot = fs.realpathSync(path.join(this.sourceRoot, "src", "agent"));
+      if (!fs.realpathSync(original).startsWith(`${agentRoot}${path.sep}`)) throw new Error(`Unsafe patch path: ${name}`);
     }
   }
   public assertCandidatePaths(changes: Changes): void { this.validate(changes); }
+  private measuredMetrics(since?: string): Record<string, number> | null {
+    const rows = this.db.raw.query<{ latency_ms: number; cost_usd: number; outcome_signal: string }, string[]>(
+      `SELECT latency_ms,cost_usd,outcome_signal FROM turn_traces WHERE role_slot='companion'
+       ${since ? "AND created_at>=?" : ""} ORDER BY created_at DESC LIMIT 100`).all(...(since ? [since] : []));
+    if (rows.length < 3) return null;
+    return { latency_ms: rows.reduce((sum, r) => sum + r.latency_ms, 0) / rows.length,
+      cost_usd: rows.reduce((sum, r) => sum + r.cost_usd, 0) / rows.length,
+      error_rate: rows.filter((r) => r.outcome_signal === "error" || r.outcome_signal === "tool_failed").length / rows.length };
+  }
+  public async runCodeTrial(input: { hypothesis: string; problem: string; changes: Changes;
+    targetMetrics?: Record<string, { baseline: number; candidate?: number; direction: "higher" | "lower" }>;
+    guardrailMetrics?: Record<string, { baseline: number; candidate?: number; direction: "higher" | "lower" }>;
+    enterTrial?: boolean }) {
+    this.validate(input.changes);
+    if (!input.hypothesis?.trim() || !input.problem?.trim()) throw new Error("Hypothesis and problem required.");
+    if (this.trialGuard?.getActiveTrial()) throw new Error("An active code trial already holds the single slot.");
+    const changes = normalizeChanges(input.changes), id = `exp_${crypto.randomUUID()}`;
+    const baselineMetrics = this.measuredMetrics();
+    const archived = this.archiveCandidate(id, changes);
+    const files: TrialBackup["files"] = {};
+    for (const [name, content] of Object.entries(changes)) {
+      const before = fs.readFileSync(path.join(this.sourceRoot, name), "utf8");
+      files[name] = { content: before, hash: hash(before), candidateHash: hash(content) };
+    }
+    const backup: TrialBackup = { experimentId: id, files };
+    fs.writeFileSync(path.join(this.archive, `${id}.backup.json`), JSON.stringify(backup), { flag: "wx", mode: 0o600 });
+    const row = recordEvolution(this.db, { id, kind: "targeted_experiment", decision: "candidate_pending",
+      targetModule: Object.keys(changes).join(","), hypothesis: input.hypothesis, notes: input.problem,
+      baselineHash: hash(JSON.stringify(Object.fromEntries(Object.entries(files).map(([name, file]) => [name, file.hash])))),
+      candidatePatchHash: archived.patchHash, candidatePatchPath: archived.patchPath, verdict: "inconclusive",
+      modelFingerprint: this.gateway.getSlotInfo("worker"),
+      replaySummary: { targetMetrics: input.targetMetrics ?? {}, guardrailMetrics: input.guardrailMetrics ?? {},
+        hostBaseline: baselineMetrics } });
+    const probe = await this.sandbox.probe();
+    if (!probe.passed) return { status: "sandbox_unavailable", experiment: updateEvolution(this.db, id,
+      { decision: "rejected", unitSummary: { probe } }) };
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), "pa-trial-"));
+    try {
+      copySource(this.sourceRoot, temp);
+      for (const entry of fs.readdirSync(path.join(this.sourceRoot, "src", "eval"), { withFileTypes: true })) {
+        if (!entry.isFile() || !entry.name.endsWith(".ts")) continue;
+        const source = path.join(this.sourceRoot, "src", "eval", entry.name);
+        if (fs.lstatSync(source).isSymbolicLink() || fs.lstatSync(source).nlink !== 1) throw new Error("Unsafe evaluator.");
+        const destination = path.join(temp, "src", "eval", entry.name);
+        if (!fs.existsSync(destination)) fs.copyFileSync(source, destination, fs.constants.COPYFILE_EXCL);
+      }
+      for (const entry of fs.readdirSync(path.join(this.sourceRoot, "tests"), { withFileTypes: true })) {
+        if (!entry.isFile() || !entry.name.endsWith(".test.ts")) continue;
+        const source = path.join(this.sourceRoot, "tests", entry.name);
+        if (fs.lstatSync(source).isSymbolicLink() || fs.lstatSync(source).nlink !== 1) throw new Error("Unsafe core test.");
+        const destination = path.join(temp, "tests", entry.name);
+        if (!fs.existsSync(destination)) fs.copyFileSync(source, destination, fs.constants.COPYFILE_EXCL);
+      }
+      for (const [name, content] of Object.entries(changes)) fs.writeFileSync(path.join(temp, name), content);
+      const trustedBefore = trustedHash(temp);
+      const unit = await this.sandbox.run({ profile: "self_evolution", command: process.execPath,
+        args: ["test", "-t", "^(?!.*(?:HTTP autoClassify|Streams chat over WebSocket))"],
+        cwd: temp, allowedWorkDirs: [temp], allowNetwork: false, timeoutMs: 120_000 });
+      if (unit.exitCode !== 0 || unit.timedOut || trustedHash(temp) !== trustedBefore)
+        return { status: "failed", experiment: updateEvolution(this.db, id, { decision: "rejected",
+          unitSummary: { exitCode: unit.exitCode, stderr: unit.stderr.slice(-3000), timedOut: unit.timedOut } }) };
+      updateEvolution(this.db, id, { unitSummary: { exitCode: 0,
+        testScope: "all non-HTTP core tests; two loopback integration tests require host transport" } });
+      if (!(input.enterTrial ?? this.shouldAutoTrial())) return { status: "candidate_pending", experiment: getEvolution(this.db, id) };
+      if (!this.trialGuard) throw new Error("TrialGuard unavailable.");
+      for (const [name, file] of Object.entries(files))
+        if (hash(fs.readFileSync(path.join(this.sourceRoot, name), "utf8")) !== file.hash)
+          throw new Error("Source changed before trial activation.");
+      this.trialGuard.activate(id);
+      try {
+        for (const [name, content] of Object.entries(changes)) {
+          const target = path.join(this.sourceRoot, name), tmp = `${target}.${crypto.randomUUID()}.tmp`;
+          try { fs.writeFileSync(tmp, content, { flag: "wx", mode: 0o600 }); fs.renameSync(tmp, target); }
+          finally { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); }
+        }
+        return { status: "live_trial", requiresRestart: true,
+          experiment: updateEvolution(this.db, id, { decision: "live_trial" }) };
+      } catch (error) { this.trialGuard.rollback(); throw error; }
+    } finally { fs.rmSync(temp, { recursive: true, force: true }); }
+  }
+  public finishTrial(id: string, action: "promote" | "revert_inconclusive" | "rollback",
+    observations?: { targetMetrics?: Record<string, number>; guardrailMetrics?: Record<string, number> }) {
+    const row = getEvolution(this.db, id);
+    if (!row || row.decision !== "live_trial" || this.trialGuard?.getActiveTrial() !== id)
+      throw new Error("Active trial not found.");
+    if (action === "rollback") { this.trialGuard.rollback(); return getEvolution(this.db, id); }
+    if (action === "revert_inconclusive") {
+      this.trialGuard.rollback();
+      return updateEvolution(this.db, id, { decision: "inconclusive_reverted", verdict: "inconclusive" });
+    }
+    const scores = row.replaySummary as { targetMetrics?: Record<string, { baseline: number; direction: "higher" | "lower" }>;
+      guardrailMetrics?: Record<string, { baseline: number; direction: "higher" | "lower" }>;
+      hostBaseline?: Record<string, number> | null };
+    const hostCandidate = this.measuredMetrics(row.createdAt);
+    const valid = (metrics: typeof scores.targetMetrics, observed: Record<string, number> | undefined, strict: boolean) =>
+      !!metrics && Object.keys(metrics).length > 0 && Object.entries(metrics).every(([key, metric]) => {
+        const value = observed?.[key];
+        const baseline = scores.hostBaseline?.[key];
+        if (typeof value !== "number" || !Number.isFinite(value) || typeof baseline !== "number" || !Number.isFinite(baseline)) return false;
+        return metric.direction === "higher" ? strict ? value > baseline : value >= baseline
+          : metric.direction === "lower" && (strict ? value < baseline : value <= baseline);
+      });
+    if (!valid(scores.targetMetrics, hostCandidate ?? undefined, true) ||
+      scores.guardrailMetrics && Object.keys(scores.guardrailMetrics).length &&
+        !valid(scores.guardrailMetrics, hostCandidate ?? undefined, false))
+      throw new Error("Insufficient objective evidence for promotion; revert inconclusive trial.");
+    this.trialGuard.clear(id);
+    return updateEvolution(this.db, id, { decision: "promoted", verdict: "improved",
+      liveEvalSummary: { hostBaseline: scores.hostBaseline, hostCandidate,
+        claimedObservations: observations ?? null, evaluatedAt: new Date().toISOString() } });
+  }
+  public getDay0Snapshot() {
+    const filename = path.join(this.db.dataDir, "day0_baseline", "manifest.json");
+    return fs.existsSync(filename) ? JSON.parse(fs.readFileSync(filename, "utf8")) as Record<string, unknown> : null;
+  }
+  public createDay0Snapshot(allowMock = false) {
+    if (this.gateway.getSlotInfo("companion").isMock && !allowMock)
+      throw new Error("Mock companion cannot be used as a formal Day 0 baseline; pass allowMock: true for offline testing.");
+    const dir = path.join(this.db.dataDir, "day0_baseline");
+    if (fs.existsSync(path.join(dir, "manifest.json"))) throw new Error("Day 0 snapshot already sealed.");
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const files: Record<string, string> = {};
+    const collect = (root: string, relative: string) => {
+      for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+        const filename = path.join(root, entry.name), name = path.posix.join(relative, entry.name);
+        const stat = fs.lstatSync(filename);
+        if (stat.isSymbolicLink() || stat.isFile() && stat.nlink !== 1) throw new Error("Unsafe Day 0 source.");
+        if (stat.isDirectory()) collect(filename, name);
+        else if (stat.isFile()) files[name] = hash(fs.readFileSync(filename, "utf8"));
+      }
+    };
+    collect(path.join(this.db.dataDir, "identity"), "identity");
+    collect(path.join(this.sourceRoot, "src", "agent"), "src/agent");
+    const backup = path.join(dir, "assistant.sqlite");
+    this.db.raw.exec(`VACUUM INTO '${backup.replaceAll("'", "''")}'`);
+    const manifest = { createdAt: new Date().toISOString(), mock: this.gateway.getSlotInfo("companion").isMock,
+      files, modelSlots: JSON.parse(this.db.getState("model_slots_v02") || "{}"), sqliteBackup: "assistant.sqlite" };
+    fs.writeFileSync(path.join(dir, "manifest.json"), JSON.stringify(manifest, null, 2), { flag: "wx", mode: 0o600 });
+    return manifest;
+  }
   public readExperimentPatch(id: string): string {
     if (!/^exp_[a-f0-9-]+$/.test(id) || !getEvolution(this.db, id)) throw new Error("Experiment not found");
     const patchPath = path.join(this.archive, `${id}.patch`);

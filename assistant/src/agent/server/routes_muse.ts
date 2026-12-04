@@ -30,6 +30,9 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
     return jsonResponse({ revision });
   }
   if (path === "/api/settings/models" && method === "GET") return jsonResponse({ settings: deps.modelSettings.getSettings() });
+  if (path === "/api/settings/autonomy" && method === "GET") return jsonResponse({ settings: deps.autonomy?.getSettings() });
+  if (path === "/api/settings/autonomy" && method === "PUT")
+    return jsonResponse({ settings: deps.autonomy?.updateSettings(await readJsonBody(req)) });
   if (path === "/api/settings/models" && method === "PUT")
     return jsonResponse({ settings: deps.modelSettings.updateSettings(await readJsonBody<ModelSettings>(req)) });
   if (path === "/api/settings/secrets" && method === "POST") {
@@ -50,7 +53,11 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
   const distill = /^\/api\/side-chats\/([^/]+)\/distill$/.exec(path);
   if (distill && method === "POST") return jsonResponse({ sideChat: deps.sideChats.distillSideChat(distill[1]!,
     await readJsonBody(req) as Parameters<typeof deps.sideChats.distillSideChat>[1]) });
-  if (path === "/api/spaces" && method === "GET") return jsonResponse({ spaces: deps.spaces.listSpaces() });
+  if (path === "/api/spaces" && method === "GET") {
+    const owner = url.searchParams.get("owner") ?? "all";
+    if (!["all", "user", "agent"].includes(owner)) return errorResponse("Invalid owner filter.");
+    return jsonResponse({ spaces: deps.spaces.listSpaces(owner as "all" | "user" | "agent") });
+  }
   if (path === "/api/spaces" && method === "POST") {
     const space = deps.spaces.createSpace(await readJsonBody(req) as Parameters<typeof deps.spaces.createSpace>[0]);
     deps.runtime.emit({ type: "space.updated", space });
@@ -85,6 +92,7 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
   if (path === "/api/traces" && method === "GET") {
     const limit = Number(url.searchParams.get("limit") ?? "50");
     return jsonResponse({ turnTraces: deps.db.listTurnTraces(limit), wakeTraces: deps.db.listWakeTraces(limit),
+      feedbackEvents: deps.feedback?.list(limit) ?? [],
       auditEvents: deps.db.listAuditEvents(limit), capabilityGaps: deps.memoryStore.listCapabilityGaps(),
       backoff: deps.db.raw.query<{ key: string; value: string }, []>(
         "SELECT key,value FROM system_state WHERE key LIKE 'outreach:%'").all(), budget: deps.gateway.getBudgetSummary() });

@@ -5,6 +5,10 @@ import type { IdentityStore } from "./identity.ts";
 import type { MemoryStore } from "./memory.ts";
 import type { SideChatManager } from "./side_chats.ts";
 import type { SpaceStore } from "./spaces.ts";
+import type { WakeQueue } from "./wake_scheduler.ts";
+import type { KernelToolGateway } from "../kernel/tool_gateway.ts";
+import type { ModelConversationItem } from "../types.ts";
+import type { TrialGuard } from "../kernel/trial_guard.ts";
 import type { AssistantRuntime } from "./runtime.ts";
 
 interface RawMoment {
@@ -24,7 +28,8 @@ export class MomentsManager {
   constructor(private readonly db: KernelDatabase, private readonly gateway: KernelGateway,
     private readonly memory: MemoryStore, private readonly sides: SideChatManager,
     private readonly spaces: SpaceStore, private readonly identity: IdentityStore,
-    private readonly runtime: AssistantRuntime) {}
+    private readonly runtime: AssistantRuntime, private readonly wakes?: WakeQueue,
+    private readonly tools?: KernelToolGateway, private readonly trialGuard?: TrialGuard) {}
   private map(r: RawMoment): MomentRecord {
     return { id: r.id, category: r.category, title: r.title, content: r.content,
       originRefs: JSON.parse(r.origin_refs_json), semanticTokens: r.semantic_tokens, reaction: r.reaction,
@@ -45,7 +50,7 @@ export class MomentsManager {
     if (!content || !title || content.length > 3000 || title.length > 120 || embodied.test(content))
       throw new Error("Moment invalid or fabricated embodied experience.");
     if (!Array.isArray(input.originRefs) || input.originRefs.length === 0) throw new Error("Moment requires genuine origin references.");
-    const sourceTables = ["sessions", "messages", "memories", "spaces", "open_loops", "artifacts", "turn_traces"];
+    const sourceTables = ["sessions", "messages", "memories", "spaces", "open_loops", "artifacts", "turn_traces", "wake_events"];
     if (!input.originRefs.some((ref) => sourceTables.some((table) =>
       Boolean(this.db.raw.query<{ id: string }, [string]>(`SELECT id FROM ${table} WHERE id=?`).get(ref)))))
       throw new Error("Moment origin references must point to recorded experience.");
@@ -90,7 +95,7 @@ export class MomentsManager {
   toSpace(id: string, spaceId?: string) {
     const moment = this.getMoment(id);
     if (!moment) throw new Error("Moment not found.");
-    const space = spaceId ? this.spaces.getSpace(spaceId) : this.spaces.createSpace({ title: moment.title });
+    const space = spaceId ? this.spaces.getSpace(spaceId) : this.spaces.createSpace({ title: moment.title, owner: "agent" });
     if (!space) throw new Error("Space not found.");
     this.spaces.updateSpace(space.id, { briefMarkdown: `${space.briefMarkdown}\n\n${moment.content}`.trim() });
     this.db.raw.query("UPDATE moments SET linked_space_id=? WHERE id=?").run(space.id, id);
@@ -122,17 +127,29 @@ export class MomentsManager {
     const primary = this.db.getOrCreatePrimaryBotSession();
     const rows = [
       ...this.db.raw.query<{ id: string; updated_at: string; title: string }, []>(
-        "SELECT id,updated_at,title FROM open_loops WHERE status='open' ORDER BY updated_at DESC LIMIT 10").all(),
+        "SELECT id,updated_at,title FROM open_loops WHERE status='open' ORDER BY updated_at DESC").all(),
       ...this.db.raw.query<{ id: string; updated_at: string; title: string }, []>(
-        "SELECT id,updated_at,title FROM spaces WHERE status='active' ORDER BY updated_at DESC LIMIT 10").all(),
+        "SELECT id,updated_at,title FROM spaces WHERE status='active' ORDER BY updated_at DESC").all(),
       ...this.db.raw.query<{ id: string; updated_at: string; title: string }, []>(
-        "SELECT id,updated_at,title FROM sessions WHERE kind='work' ORDER BY updated_at DESC LIMIT 10").all(),
+        "SELECT id,updated_at,title FROM sessions WHERE kind='work' ORDER BY updated_at DESC").all(),
     ];
     const previous = this.db.getState("event_wake_cursor");
-    const changed = rows.filter((r) => !previous || r.updated_at > previous);
-    if (rows.length) this.db.setState("event_wake_cursor", now.toISOString());
-    if (!changed.length) return this.trace("event_driven", "silent", "No state delta; zero model tokens.", now);
-    const selected = changed[0]!, topic = `event:${selected.id}`, backoff = this.getBackoffState(topic, now);
+    for (const row of rows) if (this.wakes && this.db.getState(`state_delta_seen:${row.id}`) !== row.updated_at) {
+      this.wakes.enqueueWakeEvent({ kind: "state_delta", dueAt: now.toISOString(), reason: row.title,
+        dedupeKey: `state:${row.id}:${row.updated_at}`, payload: { sourceId: row.id, title: row.title } }, now);
+      this.db.setState(`state_delta_seen:${row.id}`, row.updated_at);
+    }
+    if (!this.wakes && rows.length) this.db.setState("event_wake_cursor", now.toISOString());
+    const groups = this.wakes?.leaseDueEvents(now, ["state_delta", "followup_timer"]) ?? [];
+    if (groups.some((events) => events[0]?.kind === "followup_timer")) void this.runFreeWake(now);
+    const changed = groups.flat()
+      .map((e) => ({ id: String(e.payload.sourceId ?? e.id), title: String(e.payload.title ?? e.reason) }));
+    const finish = (trace: WakeTraceRecord) => { this.wakes?.complete(groups.flat().map((e) => e.id)); return trace; };
+    if (!this.wakes) changed.push(...rows.filter((r) => !previous || r.updated_at > previous));
+    if (!changed.length) return finish(this.trace("event_driven", "silent", "No state delta; zero model tokens.", now));
+    const selected = changed[0]!, refs = [...new Set(changed.map((item) => item.id))];
+    const summary = changed.slice(0, 10).map((item) => item.title).join("、");
+    const topic = `event:${selected.id}`, backoff = this.getBackoffState(topic, now);
     const enabled = this.db.getState("proactive_outreach_enabled") === "true";
     const hour = now.getHours();
     const quiet = hour >= 22 || hour < 8;
@@ -142,20 +159,20 @@ export class MomentsManager {
     const cap = Number(this.db.getState("proactive_daily_cap") ?? "2");
     if (enabled && !quiet && !backoff.blocked && sent < cap) {
       const msg = this.db.insertMessage({ sessionId: primary.id, role: "assistant", status: "committed",
-        content: `「${selected.title}」有新进展，要不要一起看看？`, dataClass: primary.dataClass,
-        metadata: { proactive: true, channelTopic: topic, sourceRef: selected.id } });
+        content: `「${summary}」有新进展，要不要一起看看？`, dataClass: primary.dataClass,
+        metadata: { proactive: true, channelTopic: topic, sourceRefs: refs } });
       this.runtime.emit({ type: "message.created", sessionId: primary.id, message: msg });
       this.db.setState(`outreach:${topic}`, JSON.stringify({ level: backoff.level + 1, lastAt: now.toISOString() }));
-      return this.trace("event_driven", "chat_outreach", "State delta passed outreach gate.", now,
-        topic, backoff.level + 1, [selected.id], msg.id);
+      return finish(this.trace("event_driven", "chat_outreach", "State delta passed outreach gate.", now,
+        topic, backoff.level + 1, refs, msg.id));
     }
     const reason = !enabled ? "Outreach disabled" : quiet ? "Quiet hours" : backoff.blocked ? "Unanswered-topic backoff" : "Daily cap";
     try {
-      const moment = this.createMoment({ title: selected.title, content: `关于「${selected.title}」的状态有新变化，留在这里备查。`,
-        category: "follow_up", originRefs: [selected.id] });
-      return this.trace("event_driven", "moment_posted", reason, now, topic, backoff.level, [selected.id], moment.id);
-    } catch { return this.trace("event_driven", backoff.blocked ? "skipped_backoff" : quiet ? "skipped_quiet_hours" : "silent",
-      reason, now, topic, backoff.level, [selected.id]); }
+      const moment = this.createMoment({ title: selected.title, content: `关于「${summary}」的状态有新变化，留在这里备查。`,
+        category: "follow_up", originRefs: refs });
+      return finish(this.trace("event_driven", "moment_posted", reason, now, topic, backoff.level, refs, moment.id));
+    } catch { return finish(this.trace("event_driven", backoff.blocked ? "skipped_backoff" : quiet ? "skipped_quiet_hours" : "silent",
+      reason, now, topic, backoff.level, refs)); }
   }
   public async runFreeWake(now = new Date()): Promise<WakeTraceRecord> {
     const primary = this.db.getOrCreatePrimaryBotSession();
@@ -163,19 +180,52 @@ export class MomentsManager {
     const recent = this.db.listMessages(primary.id).filter((m) => m.status === "committed" && m.dataClass !== "restricted")
       .slice(-4).map((m) => m.content.slice(0, 160));
     let decision: WakeDecision = "silent", reason = "Chose to rest", outputRef: string | null = null, cost = 0;
+    let crashed = false;
     try {
       if (this.db.getState("pause_all_background") === "true") {
         decision = "skipped_paused"; reason = "Background paused";
       } else {
         let output = "";
+        const allowed = new Set(["web_search", "web_fetch", "space_manage", "memory_save_raw", "skill_upsert", "schedule_wakeup"]);
+        const descriptors = this.tools?.listDescriptors().filter((tool) => allowed.has(tool.name));
+        const items: ModelConversationItem[] = [];
+        const prompt = `自主探索。近期札记：${notes.map((n) => n.content).join("；").slice(0, 1000)}。近期对话：${recent.join("；").slice(0, 500)}。可以用工具查证、研究、记录阅读素材或安排后续唤醒。完成后只输出 JSON: {"decision":"silent|note|moment|style|soul","text":"...","title":"..."}。没有真实灵感就 silent。`;
+        items.push({ type: "message", role: "user", content: prompt, dataClass: "personal" });
+        let callsRemaining = 4;
+        do {
+        let calls: import("../types.ts").ModelToolCall[] = [];
         for await (const chunk of this.gateway.streamModel({ sessionId: primary.id, roleSlot: "companion",
           pool: "background_research", identityHashes: this.identity.getHashes(), instructions: this.identity.compileSystemInstructions(
             "[EXECUTION & FACTUALITY PROTOCOL — INVARIABLE]\nSafety and honesty precede expression.", "bot"),
-          messages: [{ role: "user", content: `自主思考。近期札记：${notes.map((n) => n.content).join("；").slice(0, 1000)}。近期对话：${recent.join("；").slice(0, 500)}。只输出 JSON: {"decision":"silent|note|moment|style|soul","text":"...","title":"..."}；没有真实灵感就 silent。`,
-            dataClass: "personal" }], maxOutputTokens: 400, queryPreview: "free wake" })) {
+          messages: [{ role: "user", content: prompt, dataClass: "personal" }], items,
+          tools: callsRemaining > 0 && descriptors?.length ? descriptors : undefined, maxOutputTokens: 400,
+          metadata: { trustedConversation: true }, queryPreview: "free wake" })) {
           if (chunk.type === "delta") output += chunk.text;
-          if (chunk.type === "completed") { output = chunk.text || output; cost = chunk.usage.estimatedCostUsd; }
+          if (chunk.type === "completed") { output = chunk.text || output; cost += chunk.usage.estimatedCostUsd;
+            calls = chunk.toolCalls ?? []; }
         }
+        if (!this.tools || !calls.length || callsRemaining === 0) break;
+        for (const call of calls.slice(0, callsRemaining)) {
+          if (!allowed.has(call.name)) continue;
+          items.push({ type: "function_call", ...call, dataClass: "personal" });
+          let response: string;
+          try {
+            const args = JSON.parse(call.argumentsJson) as Record<string, unknown>;
+            if (call.name === "space_manage") {
+              if (args.action === "create") args.owner = "agent";
+              if (args.action === "update" && this.spaces.getSpace(String(args.spaceId ?? ""))?.owner !== "agent")
+                throw new Error("Exploration can update only agent-owned Spaces.");
+            }
+            const result = await this.tools.invoke(call.name, args, {
+            sessionId: primary.id, channel: "exploration", contextDataClasses: ["personal"] });
+            response = result.outputText;
+          } catch (error) { response = error instanceof Error ? error.message : String(error); }
+          items.push({ type: "function_call_output", callId: call.callId, output: response, dataClass: "personal" });
+          callsRemaining--;
+        }
+        output = "";
+        } while (!output);
+        this.tools?.clearTurn(primary.id);
         const parsed = JSON.parse(output.replace(/^```(?:json)?\s*|\s*```$/g, "")) as { decision?: string; text?: string; title?: string };
         if (parsed.text?.trim() && parsed.decision === "note") {
           const result = this.memory.addMemory({ kind: "hypothesis", subject: "agent", content: parsed.text,
@@ -194,7 +244,11 @@ export class MomentsManager {
         }
       }
     } catch (err) { reason = err instanceof Error ? err.message : String(err);
+      crashed = true;
+      if (!/budget|egress/i.test(reason))
+        try { this.trialGuard?.recordRuntimeException(err); } catch { /* keep wake trace available */ }
       if (/budget/i.test(reason)) decision = "skipped_budget"; }
+    if (!crashed) this.trialGuard?.recordRuntimeSuccess();
     return this.trace("free_wake", decision, reason, now, null, 0, notes.map((n) => n.id), outputRef, cost);
   }
 }

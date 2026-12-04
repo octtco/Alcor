@@ -231,13 +231,17 @@ export class KernelDatabase {
 
     for (const migration of pending) {
       const sql = fs.readFileSync(migration.fullPath, "utf8");
+      if (migration.version === 7) this._db.exec("PRAGMA foreign_keys = OFF;");
       const runMigration = this._db.transaction(() => {
         this._db.exec(sql);
         this._db
           .query("INSERT INTO schema_migrations (version, filename, applied_at) VALUES (?, ?, ?)")
           .run(migration.version, migration.filename, nowIso());
       });
-      runMigration();
+      try { runMigration(); }
+      finally { if (migration.version === 7) this._db.exec("PRAGMA foreign_keys = ON;"); }
+      if (migration.version === 7 && this._db.query("PRAGMA foreign_key_check").all().length)
+        throw new Error("v0.2.1 migration foreign key check failed.");
     }
   }
 

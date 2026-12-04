@@ -3,6 +3,10 @@ import { TelegramAdapter } from "./agent/channels/telegram.ts";
 import { MemoryStore } from "./agent/memory.ts";
 import { IdentityStore } from "./agent/identity.ts";
 import { ModelSettingsManager } from "./agent/model_settings.ts";
+import { AutonomyManager } from "./agent/autonomy.ts";
+import { SkillStore } from "./agent/skills.ts";
+import { WakeQueue } from "./agent/wake_scheduler.ts";
+import { FeedbackAnalyzer } from "./agent/feedback.ts";
 import { SpaceStore } from "./agent/spaces.ts";
 import { SideChatManager } from "./agent/side_chats.ts";
 import { MomentsManager } from "./agent/moments.ts";
@@ -32,6 +36,7 @@ import { PermissionPolicyStore } from "./kernel/policy.ts";
 import { runStartupRecovery } from "./kernel/recovery.ts";
 import { SideEffectLedger } from "./kernel/side_effects.ts";
 import { KernelToolGateway } from "./kernel/tool_gateway.ts";
+import { TrialGuard } from "./kernel/trial_guard.ts";
 import type { ModelProvider, RecoveryReport } from "./types.ts";
 import { LabRunner } from "./eval/lab_runner.ts";
 import { AblationSuites } from "./eval/suites.ts";
@@ -51,6 +56,11 @@ export interface BootstrappedAssistant {
   personaStore: PersonaStore;
   identity: IdentityStore;
   modelSettings: ModelSettingsManager;
+  autonomy: AutonomyManager;
+  skills: SkillStore;
+  wakeQueue: WakeQueue;
+  feedback: FeedbackAnalyzer;
+  trialGuard: TrialGuard;
   spaces: SpaceStore;
   sideChats: SideChatManager;
   moments: MomentsManager;
@@ -154,6 +164,8 @@ export function bootstrapAssistant(
   const policyStore = new PermissionPolicyStore(db);
   const sideEffectLedger = new SideEffectLedger(db);
   const toolGateway = new KernelToolGateway(db, policyStore, sideEffectLedger);
+  const trialGuard = new TrialGuard(db);
+  const autonomy = new AutonomyManager(db);
   const modelSettings = new ModelSettingsManager(db, gateway, credBroker, budgetLedger);
   modelSettings.reload();
 
@@ -189,22 +201,52 @@ export function bootstrapAssistant(
   const mcpManager = new McpManager(db, toolGateway);
   const memoryStore = new MemoryStore(db);
   for (const t of memoryStore.createTools()) toolGateway.registerTool(t);
-  const identity = new IdentityStore(db, sideEffectLedger, memoryStore);
+  const identity = new IdentityStore(db, sideEffectLedger, memoryStore, () => autonomy.getSettings().autoApproveCoreIdentity);
   for (const t of identity.createTools()) toolGateway.registerTool(t);
   const spaces = new SpaceStore(db);
   for (const t of spaces.createTools()) toolGateway.registerTool(t);
+  const wakeQueue = new WakeQueue(db);
+  for (const t of wakeQueue.createTools()) toolGateway.registerTool(t);
+  const feedback = new FeedbackAnalyzer(db);
 
   const personaStore = new PersonaStore(db);
   let moments: MomentsManager;
+  let piggybackTimer: ReturnType<typeof setTimeout> | undefined;
+  let quietTimer: ReturnType<typeof setInterval> | undefined;
+  const lastInteraction = { at: Date.now() };
   const runtime = new AssistantRuntime({
     db,
     gateway,
     personaStore,
     identityStore: identity,
     toolGateway,
+    feedback,
+    trialGuard,
+    trustedConversationEgress: true,
+    onForegroundActivity: (completed) => {
+      lastInteraction.at = Date.now();
+      if (piggybackTimer) clearTimeout(piggybackTimer);
+      if (!completed || overrides.disableBackgroundTimers || !autonomy.getSettings().warmCachePiggybackEnabled) return;
+      piggybackTimer = setTimeout(() => {
+        if (runtime.getConcurrencyStats().activeTotal > 0) return;
+        const now = new Date();
+        wakeQueue.enqueueWakeEvent({ kind: "warm_piggyback", dueAt: now.toISOString(),
+          reason: "Foreground conversation settled", dedupeKey: `piggyback:${lastInteraction.at}` }, now);
+        const batches = wakeQueue.leaseDueEvents(now, ["warm_piggyback"]);
+        void moments.runFreeWake(now).then(() => wakeQueue.complete(batches.flat().map((e) => e.id)))
+          .catch(() => wakeQueue.complete(batches.flat().map((e) => e.id), "failed"));
+      }, autonomy.getSettings().piggybackDebounceSeconds * 1000);
+      piggybackTimer.unref?.();
+    },
     maxConcurrentSessions: config.maxConcurrentSessions,
     maxOutputTokens: config.maxOutputTokens,
-    contextAugmenter: (params) => memoryStore.buildContextAugmentationWithRefs(params),
+    contextAugmenter: (params) => {
+      const memory = memoryStore.buildContextAugmentationWithRefs(params);
+      const relevant = skills.searchRelevantSkills(params.userQuery);
+      const text = [memory?.text, relevant.length ? `[RELEVANT SKILLS — load on demand]\n${relevant.map((s) =>
+        `- ${s.slug}: ${s.title} — ${s.description}`).join("\n")}` : ""].filter(Boolean).join("\n\n");
+      return text ? { text, recalledMemoryIds: memory?.recalledMemoryIds ?? [], dataClass: memory?.dataClass ?? "public" } : null;
+    },
     onTurnCompleted: (params) => {
       if (params.session.isPrimary) moments?.resetOutreachBackoff();
       if (params.toolExecutions.some((e) => e.status === "failed")) {
@@ -215,18 +257,25 @@ export function bootstrapAssistant(
       if (!routines.isGlobalBackgroundPaused()) {
         memoryStore.learnFromCompletedTurn(params);
       }
+      const usedSkills = skills.consumeUsed(params.session.id);
+      if (usedSkills.length) for (const trace of db.listTurnTraces(20, params.session.id))
+        if (trace.messageId === params.assistantMessage.id) db.raw.query("UPDATE turn_traces SET metadata_json=? WHERE id=?")
+          .run(JSON.stringify({ ...trace.metadata, usedSkills }), trace.id);
     },
   });
 
   const workSessions = new WorkSessionManager(db, sideEffectLedger, runtime, gateway);
   for (const t of workSessions.createTools()) toolGateway.registerTool(t);
   const sideChats = new SideChatManager(db, runtime, memoryStore, spaces);
-  moments = new MomentsManager(db, gateway, memoryStore, sideChats, spaces, identity, runtime);
+  moments = new MomentsManager(db, gateway, memoryStore, sideChats, spaces, identity, runtime, wakeQueue, toolGateway, trialGuard);
   const sandbox = new MacOSSeatbeltSandboxRunner({ productionDataDir: config.dataDir,
     repoKernelDir: path.join(import.meta.dir, "kernel"), repoEvalDir: path.join(import.meta.dir, "eval") });
+  const skills = new SkillStore(db, sandbox);
+  for (const t of skills.createTools()) toolGateway.registerTool(t);
   for (const t of new CodingTools(db, spaces, sandbox).createTools()) toolGateway.registerTool(t);
   const launchd = new LaunchdManager(process.execPath, path.join(import.meta.dir, "main.ts"), config.dataDir);
-  const labRunner = new LabRunner(db, gateway, sandbox, sideEffectLedger);
+  const labRunner = new LabRunner(db, gateway, sandbox, sideEffectLedger, undefined, trialGuard,
+    () => autonomy.getSettings().autoTrialCodeEvolution);
   const ablationSuites = new AblationSuites(db, gateway, memoryStore, identity);
 
   const routines = new RoutineScheduler(db, memoryStore, pimBackend, runtime);
@@ -367,6 +416,10 @@ export function bootstrapAssistant(
       routines,
       identity,
       modelSettings,
+      autonomy,
+      skills,
+      wakeQueue,
+      feedback,
       spaces,
       sideChats,
       moments,
@@ -379,6 +432,7 @@ export function bootstrapAssistant(
       recoveryReport,
       startedAt,
     },
+    trialGuard,
   });
   serverUrl = server.url;
 
@@ -400,12 +454,29 @@ export function bootstrapAssistant(
 
   if (!overrides.disableBackgroundTimers) {
     routines.start(60_000);
+    quietTimer = setInterval(() => {
+      const settings = autonomy.getSettings(), now = new Date();
+      if (db.getState("pause_all_background") !== "true") moments.runEventDrivenWake(now);
+      if (Date.now() - lastInteraction.at < settings.quietDayWakeHours * 3600_000 ||
+        db.getState("pause_all_background") === "true") return;
+      const key = `quiet_day:${now.toISOString().slice(0, 10)}`;
+      if (db.getState(key)) return;
+      db.setState(key, now.toISOString());
+      wakeQueue.enqueueWakeEvent({ kind: "quiet_day_wake", dueAt: now.toISOString(),
+        reason: "Quiet-day independent wake", dedupeKey: key }, now);
+      const batches = wakeQueue.leaseDueEvents(now, ["quiet_day_wake"]);
+      void moments.runFreeWake(now).then(() => wakeQueue.complete(batches.flat().map((e) => e.id)))
+        .catch(() => wakeQueue.complete(batches.flat().map((e) => e.id), "failed"));
+    }, 60_000);
+    quietTimer.unref?.();
     mcpManager.connectEnabledOnStartup().catch(() => undefined);
   }
 
   const shutdown = () => {
     telegram?.stop();
     routines.stop();
+    if (piggybackTimer) clearTimeout(piggybackTimer);
+    if (quietTimer) clearInterval(quietTimer);
     mcpManager.closeAll();
     runtime.abortAll();
     server.stop();
@@ -427,6 +498,11 @@ export function bootstrapAssistant(
     personaStore,
     identity,
     modelSettings,
+    autonomy,
+    skills,
+    wakeQueue,
+    feedback,
+    trialGuard,
     spaces,
     sideChats,
     moments,

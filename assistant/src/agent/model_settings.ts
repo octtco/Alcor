@@ -6,16 +6,18 @@ import { AnthropicMessagesProvider } from "./providers/anthropic.ts";
 import { OpenAIChatCompletionsProvider } from "./providers/chat_completions.ts";
 import { OpenAIResponsesProvider } from "./providers/openai.ts";
 import { MockModelProvider } from "./providers/mock.ts";
-import type { ModelRoleSlot, ModelProvider } from "../types.ts";
+import type { ChannelDataScope, ModelRoleSlot, ModelProvider } from "../types.ts";
 
 export interface ModelSlotSetting { protocol: "mock" | "openai_responses" | "chat_completions" | "anthropic";
   model: string; baseUrl?: string; secretName?: ProviderSecretName;
   vendor?: "openai" | "gemini" | "deepseek" | "openrouter" | "custom_relay";
-  allowCrossProviderRestricted?: boolean }
+  allowCrossProviderRestricted?: boolean; channelDataScope?: ChannelDataScope }
 export interface ModelSettings { companion?: ModelSlotSetting | null; worker?: ModelSlotSetting | null;
   utility?: ModelSlotSetting | null; researchDailyBudgetUsd?: number; proactiveOutreachEnabled?: boolean;
   proactiveDailyCap?: number; webUtilityDistillationEnabled?: boolean }
 const slots: ModelRoleSlot[] = ["companion", "worker", "utility"];
+export const defaultChannelScope = (slot: ModelRoleSlot): ChannelDataScope =>
+  slot === "companion" ? "full_trust" : slot === "worker" ? "work_only" : "public_only";
 const secrets: ProviderSecretName[] = ["OPENAI_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "CUSTOM_RELAY_API_KEY"];
 export class ModelSettingsManager {
   constructor(private readonly db: KernelDatabase, private readonly gateway: KernelGateway,
@@ -45,6 +47,7 @@ export class ModelSettingsManager {
     const raw = this.db.getState("model_slots_v02");
     const saved = raw ? JSON.parse(raw) as ModelSettings : {};
     return { slots: Object.fromEntries(slots.map((slot) => [slot, { ...saved[slot], ...this.gateway.getSlotInfo(slot),
+      channelDataScope: saved[slot]?.channelDataScope ?? defaultChannelScope(slot),
       secretPresent: saved[slot]?.secretName ? this.broker.getProviderSecretStatus(saved[slot]!.secretName!).present : undefined }])),
       researchDailyBudgetUsd: saved.researchDailyBudgetUsd ?? this.budget.getSummary().researchPool.dailyLimitUsd,
       proactiveOutreachEnabled: this.db.getState("proactive_outreach_enabled") === "true",
@@ -58,11 +61,15 @@ export class ModelSettingsManager {
     const providers = new Map<ModelRoleSlot, { provider: ModelProvider; allowCrossProviderRestricted: boolean } | null>();
     for (const slot of slots) if (patch[slot] !== undefined) {
       const setting = patch[slot];
+      if (setting?.channelDataScope && !["full_trust", "work_only", "public_only"].includes(setting.channelDataScope))
+        throw new Error("Invalid channel data scope.");
       next[slot] = setting ? { protocol: setting.protocol, model: setting.model, baseUrl: setting.baseUrl,
         vendor: setting.vendor, secretName: setting.secretName,
-        allowCrossProviderRestricted: setting.allowCrossProviderRestricted === true } : null;
+        allowCrossProviderRestricted: setting.allowCrossProviderRestricted === true,
+        channelDataScope: setting.channelDataScope ?? defaultChannelScope(slot) } : null;
       providers.set(slot, setting ? { provider: this.createProvider(setting),
-        allowCrossProviderRestricted: setting.allowCrossProviderRestricted === true } : null);
+        allowCrossProviderRestricted: setting.allowCrossProviderRestricted === true,
+        channelDataScope: setting.channelDataScope ?? defaultChannelScope(slot) } : null);
     }
     if (patch.proactiveDailyCap !== undefined && (!Number.isInteger(patch.proactiveDailyCap) || patch.proactiveDailyCap < 0 || patch.proactiveDailyCap > 20))
       throw new Error("Invalid outreach daily cap.");
@@ -74,6 +81,11 @@ export class ModelSettingsManager {
     this.db.raw.transaction(() => {
       this.db.setState("model_slots_v02", JSON.stringify(next));
       if (patch.proactiveOutreachEnabled !== undefined) this.db.setState("proactive_outreach_enabled", String(patch.proactiveOutreachEnabled));
+      if (patch.proactiveOutreachEnabled !== undefined) {
+        const autonomy = this.db.getState("autonomy_v021");
+        if (autonomy) this.db.setState("autonomy_v021", JSON.stringify({ ...JSON.parse(autonomy),
+          proactiveOutreachEnabled: patch.proactiveOutreachEnabled }));
+      }
       if (patch.webUtilityDistillationEnabled !== undefined) this.db.setState("web_utility_distillation", String(patch.webUtilityDistillationEnabled));
       if (patch.proactiveDailyCap !== undefined) this.db.setState("proactive_daily_cap", String(patch.proactiveDailyCap));
       this.db.appendAuditEvent({ eventType: "settings.models_updated", actor: "user", dataClass: "public",
@@ -87,7 +99,8 @@ export class ModelSettingsManager {
     if (saved.researchDailyBudgetUsd !== undefined) this.budget.setResearchDailyLimit(saved.researchDailyBudgetUsd);
     for (const slot of slots) if (saved[slot] !== undefined) {
       try { const setting = saved[slot]; this.gateway.setSlotConfig(slot, setting ? {
-        provider: this.createProvider(setting), allowCrossProviderRestricted: setting.allowCrossProviderRestricted === true } : null);
+        provider: this.createProvider(setting), allowCrossProviderRestricted: setting.allowCrossProviderRestricted === true,
+        channelDataScope: setting.channelDataScope ?? defaultChannelScope(slot) } : null);
       } catch (err) { this.db.appendAuditEvent({ eventType: "settings.slot_unavailable", actor: "kernel",
         payload: { slot, error: err instanceof Error ? err.message : String(err) } }); }
     }

@@ -3,6 +3,7 @@ import { handleCapabilityRoutes } from "./routes_capabilities.ts";
 import { type ApiRouterDeps, handleCoreRoutes } from "./routes_core.ts";
 import { handleMuseRoutes } from "./routes_muse.ts";
 import { handleLabRoutes } from "./routes_lab.ts";
+import { handleV021Routes } from "./routes_v021.ts";
 
 export type { ApiRouterDeps };
 
@@ -22,6 +23,8 @@ export async function handleApiRequest(req: Request, url: URL, deps: ApiRouterDe
 
     const labRes = await handleLabRoutes(req, url, deps);
     if (labRes) return labRes;
+    const v021Res = await handleV021Routes(req, url, deps);
+    if (v021Res) return v021Res;
 
     return errorResponse(`API route not found: ${req.method.toUpperCase()} ${url.pathname}`, 404);
   } catch (err) {

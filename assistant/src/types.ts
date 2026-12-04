@@ -9,6 +9,7 @@ export type MessageStatus = "streaming" | "committed" | "interrupted" | "error";
 export type AuditActor = "kernel" | "agent" | "user" | "system";
 export type BudgetStatus = "reserved" | "settled" | "released" | "stale_recovered";
 export type ModelRoleSlot = "companion" | "worker" | "utility";
+export type ChannelDataScope = "full_trust" | "work_only" | "public_only";
 export type BudgetPool = "foreground" | "background_research";
 export type TurnOutcomeSignal = "normal" | "retried" | "aborted" | "user_corrected" | "tool_failed" | "error";
 export type WakeKind = "event_driven" | "free_wake" | "proactive_check" | "consolidation" | "research_cycle";
@@ -37,7 +38,10 @@ export interface SpaceRecord {
   title: string;
   subtitle: string;
   icon: string;
-  status: "active" | "paused" | "archived";
+  status: "active" | "dormant" | "paused" | "archived" | "completed";
+  owner: "user" | "agent";
+  accessMode: "read_write" | "read_only";
+  allowTestNetwork: boolean;
   boundRepoPath: string | null;
   briefMarkdown: string;
   checklist: unknown[];
@@ -94,7 +98,7 @@ export interface EvolutionLedgerRecord {
   liveEvalSummary: Record<string, unknown>;
   complexityDelta: Record<string, unknown>;
   verdict: "improved" | "regressed" | "inconclusive" | "no_gain" | null;
-  decision: "baseline_recorded" | "candidate_pending" | "promoted" | "rejected" | "cooldown_tombstone" | "rolled_back";
+  decision: "baseline_recorded" | "candidate_pending" | "live_trial" | "inconclusive_reverted" | "promoted" | "rejected" | "cooldown_tombstone" | "rolled_back";
   approvalId: string | null;
   cooldownUntil: string | null;
   notes: string | null;
