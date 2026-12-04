@@ -39,22 +39,38 @@ export function makeBtn(label, className, onClick, title = "") {
 }
 
 export function buildFactCardNode(card) {
-  const box = document.createElement("div");
-  box.className = `fact-card status-${escapeHtml(card.status || "info")}`;
-  box.innerHTML = `
-    <div class="fact-card-head">
-      <strong>${escapeHtml(card.title || "执行摘要")}</strong>
-      <span class="badge">${escapeHtml(card.status || "done")}</span>
-    </div>
+  const details = document.createElement("details");
+  details.className = `fact-chip status-${escapeHtml(card.status || "info")}`;
+
+  const itemCount = Array.isArray(card.items) ? card.items.length : 0;
+  const failed = Number(card.failedCount ?? 0);
+  const metaText = failed > 0
+    ? `${failed} 项异常`
+    : itemCount > 0
+      ? `${itemCount} 项状态`
+      : card.status === "completed" ? "已完成" : String(card.status || "已记录");
+
+  const summary = document.createElement("summary");
+  summary.className = "fact-chip-summary";
+  summary.innerHTML = `
+    <span class="fact-status-dot"></span>
+    <span class="fact-chip-title">${escapeHtml(card.title || "执行摘要")}</span>
+    <span class="fact-chip-meta">${escapeHtml(metaText)}</span>
+    <span class="fact-chip-chevron">▾</span>
+  `;
+
+  const body = document.createElement("div");
+  body.className = "fact-chip-body";
+  body.innerHTML = `
     <div class="fact-card-counts">
       <span>成功 ${Number(card.succeededCount ?? 0)}</span>
-      <span>失败 ${Number(card.failedCount ?? 0)}</span>
+      <span>失败 ${failed}</span>
       <span>待批 ${Number(card.pendingCount ?? 0)}</span>
       ${Number(card.unknownCount ?? 0) > 0 ? `<span>待核 ${Number(card.unknownCount)}</span>` : ""}
     </div>
   `;
 
-  if (Array.isArray(card.items) && card.items.length > 0) {
+  if (itemCount > 0) {
     const ul = document.createElement("ul");
     ul.className = "fact-card-items";
     for (const item of card.items) {
@@ -62,17 +78,18 @@ export function buildFactCardNode(card) {
       li.textContent = `${item.label} [${item.status}]${item.detail ? ` — ${item.detail}` : ""}`;
       ul.append(li);
     }
-    box.append(ul);
+    body.append(ul);
   }
 
   if (Array.isArray(card.artifacts) && card.artifacts.length > 0) {
     const artRow = document.createElement("div");
     artRow.className = "fact-card-counts";
     artRow.textContent = `归档产物：${card.artifacts.map((a) => a.title).join("、")}`;
-    box.append(artRow);
+    body.append(artRow);
   }
 
-  return box;
+  details.append(summary, body);
+  return details;
 }
 
 /**
@@ -268,17 +285,67 @@ export function createMessageNode(msg, callbacks = {}) {
   return wrapper;
 }
 
+function timeGreeting() {
+  const h = new Date().getHours();
+  if (h < 6) return "夜深了，有什么在想的吗？";
+  if (h < 12) return "早上好，今天想聊点什么？";
+  if (h < 18) return "下午好，随时可以继续。";
+  return "晚上好，今天过得怎么样？";
+}
+
+function buildWelcomeHeroNode() {
+  const hero = document.createElement("div");
+  hero.className = "chat-welcome-hero";
+  hero.innerHTML = `
+    <div class="hero-orb-wrap">
+      <span class="avatar-aura"></span>
+      <svg class="mascot-svg" viewBox="0 0 64 64" aria-hidden="true">
+        <defs>
+          <radialGradient id="xiHeroOrb" cx="32%" cy="24%" r="74%">
+            <stop offset="0%" stop-color="#e0e7ff"/>
+            <stop offset="32%" stop-color="#818cf8"/>
+            <stop offset="72%" stop-color="#4338ca"/>
+            <stop offset="100%" stop-color="#1e1b4b"/>
+          </radialGradient>
+          <radialGradient id="xiHeroSpec" cx="35%" cy="22%" r="38%">
+            <stop offset="0%" stop-color="rgba(255,255,255,0.85)"/>
+            <stop offset="100%" stop-color="rgba(255,255,255,0)"/>
+          </radialGradient>
+        </defs>
+        <circle cx="32" cy="32" r="27" fill="url(#xiHeroOrb)"/>
+        <ellipse cx="26" cy="19" rx="14" ry="9" fill="url(#xiHeroSpec)" transform="rotate(-18 26 19)"/>
+        <g class="mascot-face">
+          <ellipse class="mascot-eye" cx="23.5" cy="33" rx="3.1" ry="4.2" fill="#ffffff"/>
+          <ellipse class="mascot-eye" cx="40.5" cy="33" rx="3.1" ry="4.2" fill="#ffffff"/>
+          <circle cx="24.6" cy="31.3" r="1.1" fill="#c7d2fe"/>
+          <circle cx="41.6" cy="31.3" r="1.1" fill="#c7d2fe"/>
+        </g>
+      </svg>
+    </div>
+    <div class="hero-copy">
+      <h3>${escapeHtml(timeGreeting())}</h3>
+      <p>聊想法、看代码，或者丢给我一个长期课题，随时都可以从任意一句拉出支线。</p>
+    </div>
+  `;
+  return hero;
+}
+
 export function renderMessages(container, messages, callbacks = {}) {
   container.innerHTML = "";
+  if (callbacks.showWelcomeHero) {
+    container.append(buildWelcomeHeroNode());
+  }
   if (!messages || messages.length === 0) {
-    const empty = document.createElement("div");
-    empty.className = "empty-card editorial-empty";
-    empty.innerHTML = `
-      <div class="empty-kicker">CONTINUOUS STREAM · 连续主对话</div>
-      <strong>和汐自然聊任何事，或直接派发研究与 Coding 任务</strong>
-      <p>无需手动切分「新建会话」或切换模式：日常闲聊、长期项目拆解、代码库分析检索与单测修复都在同一套双层状态体系下自然流转；随时可从任意一句话拉出「⑂ 支线深聊」。</p>
-    `;
-    container.append(empty);
+    if (!callbacks.showWelcomeHero) {
+      const empty = document.createElement("div");
+      empty.className = "empty-card editorial-empty";
+      empty.innerHTML = `
+        <div class="empty-kicker">SIDE CHAT</div>
+        <strong>这里还没有消息</strong>
+        <p>直接在下方发一句，展开这段独立讨论。</p>
+      `;
+      container.append(empty);
+    }
     return;
   }
   for (const msg of messages) {

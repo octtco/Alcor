@@ -117,6 +117,8 @@ const els = {
   activeSessionTitle: $("active-session-title"),
   activeSlotBadge: $("active-slot-badge"),
   headerBranchBtn: $("header-branch-btn"),
+  composerBranchShortcut: $("composer-branch-shortcut"),
+  composerModelShortcut: $("composer-model-shortcut"),
   messageList: $("message-list"),
   chatForm: $("chat-form"),
   chatInput: $("chat-input"),
@@ -478,7 +480,7 @@ async function selectSession(sessionId) {
   const isPrimary = sessionId === state.primarySessionId;
   els.activeSessionTitle.textContent = isPrimary ? (data.session.title || "日常对话") : data.session.title;
   state.messages = data.messages || [];
-  renderMessages(els.messageList, state.messages, msgCallbacks);
+  renderMessages(els.messageList, state.messages, { ...msgCallbacks, showWelcomeHero: isPrimary });
   setStreamingUi(Boolean(data.active));
   await refreshChatRailData();
 }
@@ -1304,6 +1306,25 @@ function bindEvents() {
   };
   els.quickSideChatBtn.addEventListener("click", promptNewSideChat);
   els.headerBranchBtn.addEventListener("click", promptNewSideChat);
+  els.composerBranchShortcut?.addEventListener("click", promptNewSideChat);
+  els.composerModelShortcut?.addEventListener("click", () => openStudioDrawer("models"));
+
+  // Subtle living eye gaze tracking for the companion mascot
+  let gazeFrame = 0;
+  window.addEventListener("mousemove", (e) => {
+    if (gazeFrame) return;
+    gazeFrame = requestAnimationFrame(() => {
+      gazeFrame = 0;
+      document.querySelectorAll(".mascot-face").forEach((face) => {
+        const rect = face.ownerSVGElement?.getBoundingClientRect();
+        if (!rect || rect.width === 0) return;
+        const dx = (e.clientX - (rect.left + rect.width / 2)) / 240;
+        const dy = (e.clientY - (rect.top + rect.height / 2)) / 240;
+        const clamp = (v, m) => Math.max(-m, Math.min(m, v));
+        face.style.transform = `translate(${clamp(dx, 2.4).toFixed(2)}px, ${clamp(dy, 1.8).toFixed(2)}px)`;
+      });
+    });
+  }, { passive: true });
   els.closeSideChatBtn.addEventListener("click", () => {
     state.activeSideChat = null;
     els.sideChatPane.classList.add("hidden");
