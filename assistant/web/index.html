@@ -3,12 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Personal Agent · 本地自演化伙伴与研究工作台 (v0.2)</title>
+  <title>Personal Agent · 本地自演化伙伴与研究工作台 (v0.2.1)</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
   <div class="app-shell">
-    <!-- Editorial Top Bar with Presence Ring & 5 Primary Surfaces -->
+    <!-- Editorial Top Bar with Presence Ring, Autonomy Mode & Kernel Emergency Trial Rollback -->
     <header class="topbar">
       <div class="brand">
         <button type="button" class="presence-avatar idle" id="presence-avatar" title="点击查看认知档案 (.md)">
@@ -19,6 +19,9 @@
           <div class="brand-title-row">
             <strong id="assistant-name">汐（Xi）</strong>
             <span class="identity-pill" id="identity-pill">SOUL v1</span>
+            <button type="button" class="autonomy-pill research" id="autonomy-mode-pill" title="点击调整自主权限档位">
+              自由研究档
+            </button>
           </div>
           <span class="status-pill" id="status-pill">连接中…</span>
         </div>
@@ -29,7 +32,7 @@
         <button type="button" class="nav-tab" data-view="moments">
           她的动态 <span class="nav-dot hidden" id="moments-dot"></span>
         </button>
-        <button type="button" class="nav-tab" data-view="spaces">空间与工程</button>
+        <button type="button" class="nav-tab" data-view="spaces">空间与书房</button>
         <button type="button" class="nav-tab" data-view="lab">自进化实验室</button>
         <button type="button" class="nav-tab" data-view="inbox">
           待拍板 <span class="nav-count hidden" id="inbox-count-badge">0</span>
@@ -37,9 +40,13 @@
       </nav>
 
       <div class="topbar-actions">
-        <button type="button" class="small-btn accent-outline hidden" id="quick-setup-key-btn">配置多模型</button>
+        <button type="button" class="danger-btn hidden" id="emergency-trial-rollback-btn" title="Kernel 最外层直通回滚正在试运行的实验代码">
+          ↺ 紧急回滚 Trial 代码
+        </button>
+        <button type="button" class="small-btn accent-outline hidden" id="quick-setup-key-btn">配置真实模型</button>
+        <button type="button" class="ghost-btn" id="open-skills-btn">自造技能</button>
         <button type="button" class="ghost-btn" id="open-identity-btn">认知档案 (.md)</button>
-        <button type="button" class="ghost-btn" id="open-drawer-btn">系统与模型</button>
+        <button type="button" class="ghost-btn" id="open-drawer-btn">自由度与模型</button>
       </div>
     </header>
 
@@ -49,7 +56,7 @@
       <button type="button" class="banner-btn" id="clear-restore-pause-btn">我已核实，解除暂停</button>
     </div>
     <div class="alert-banner hidden" id="bg-pause-banner">
-      <span>全局后台暂停已开启：已停止 Routine、自主唤醒与新后台事务调度。</span>
+      <span>全局后台暂停已开启：已停止 Routine、热缓存顺风车与自主唤醒调度。</span>
       <button type="button" class="banner-btn" id="resume-bg-btn">恢复后台活动</button>
     </div>
 
@@ -87,18 +94,11 @@
           <div class="message-list" id="message-list"></div>
 
           <form class="composer" id="chat-form">
-            <div class="privacy-confirm-bar hidden" id="privacy-confirm-bar">
-              <span id="privacy-confirm-text"></span>
-              <div class="version-actions" style="margin-top:0;">
-                <button type="button" class="primary-btn" id="privacy-confirm-send-btn">仅本次授权发往模型</button>
-                <button type="button" class="ghost-btn" id="privacy-confirm-cancel-btn">取消</button>
-              </div>
-            </div>
             <div class="composer-row">
               <textarea
                 id="chat-input"
                 rows="1"
-                placeholder="自然聊点什么，或交代研究/Coding 任务…（本机自动敏感扫描与全链路留痕已开启）"
+                placeholder="自由畅聊、看项目代码或交代任务…（零弹窗直通主模型，仅自动防误粘明文私钥）"
                 autocomplete="off"
               ></textarea>
               <button type="button" class="danger-btn hidden" id="abort-btn">停止</button>
@@ -154,13 +154,13 @@
         <div class="centered-page wide">
           <div class="page-head split-head">
             <div>
-              <div class="empty-kicker">AUTONOMOUS INNER LIFE · 独立思考与随想流</div>
+              <div class="empty-kicker">EXPLORATION RUN &amp; INNER LIFE · 真探索回合与随想流</div>
               <h2>她的动态（Moments）</h2>
-              <p>基于真实对话、札记与空间进展自发沉淀的思考流——允许安静留白，绝不伪造肉身经历。</p>
+              <p>挂载网页阅读、书房深挖与自设闹钟工具的自主探索——默认热缓存顺风车沉淀，允许安静留白，禁伪造肉身经历。</p>
             </div>
             <div class="version-actions">
-              <button type="button" class="primary-btn" id="trigger-free-wake-btn">✦ 自由唤醒思考</button>
-              <button type="button" class="small-btn" id="trigger-event-wake-btn">↻ 检查事件增量</button>
+              <button type="button" class="primary-btn" id="trigger-free-wake-btn">✦ 触发一次自主探索 (Exploration Run)</button>
+              <button type="button" class="small-btn" id="trigger-event-wake-btn">↻ 排空事件队列</button>
             </div>
           </div>
 
@@ -169,27 +169,39 @@
         </div>
       </section>
 
-      <!-- ==================== VIEW 3: SPACES & UNIFIED CODING WORKER ==================== -->
+      <!-- ==================== VIEW 3: USER SPACES & HER STUDY ROOM ==================== -->
       <section class="view" id="view-spaces">
         <div class="split-page spaces-layout">
           <div class="split-left">
-            <div class="page-head">
-              <h2>空间与工程（Spaces）</h2>
-              <p>结构化课题画布，聚合简报、Checklist、支线与通用 / Coding 执行会话。</p>
+            <div class="owner-switcher" id="space-owner-switcher">
+              <button type="button" class="owner-tab active" data-space-owner="user">▣ 我的工程空间</button>
+              <button type="button" class="owner-tab" data-space-owner="agent">✦ 她的书房 (兴趣课题)</button>
             </div>
 
             <form id="create-space-form" class="compact-form">
               <div class="inline-two">
                 <input type="text" id="space-icon-input" value="▣" maxlength="8" style="max-width:56px;text-align:center;" title="空间图标" />
-                <input type="text" id="space-title-input" placeholder="新建 Space 名称（如：记忆检索重构）" required />
+                <input type="text" id="space-title-input" placeholder="新建空间或课题名称…" required />
               </div>
-              <input type="text" id="space-subtitle-input" placeholder="一句话副标题（可选）" />
-              <input type="text" id="space-repo-input" placeholder="绑定本地代码仓库绝对路径（可选，供 Coding Worker 使用）" />
-              <button type="submit" class="primary-btn">+ 创建结构化 Space</button>
+              <input type="text" id="space-subtitle-input" placeholder="一句话副标题 / 当前关注问题（可选）" />
+              <div id="space-repo-fields">
+                <input type="text" id="space-repo-input" placeholder="绑定本地代码仓库绝对路径（可选，主对话可直接只读浏览）" />
+                <div class="inline-two" style="margin-top:6px;">
+                  <select id="space-access-select" class="slot-select">
+                    <option value="read_write">权限：读写与测试</option>
+                    <option value="read_only">权限：仅只读参考</option>
+                  </select>
+                  <label class="checkbox-inline" style="white-space:nowrap;">
+                    <input type="checkbox" id="space-net-chk" />
+                    <span>允许测试联网</span>
+                  </label>
+                </div>
+              </div>
+              <button type="submit" class="primary-btn" id="create-space-submit-btn">+ 创建空间</button>
             </form>
 
             <div class="subsection-head" style="margin-top:4px;">
-              <h4>长期空间列表</h4>
+              <h4 id="spaces-rail-heading">我的长期空间</h4>
             </div>
             <div id="spaces-rail-list" class="card-stack"></div>
 
@@ -204,19 +216,26 @@
         </div>
       </section>
 
-      <!-- ==================== VIEW 4: SLICE 06 & L3 RSI LAB ==================== -->
+      <!-- ==================== VIEW 4: SLICE 06, DAY 0 SNAPSHOT & SINGLE-SLOT TRIAL LAB ==================== -->
       <section class="view" id="view-lab">
         <div class="lab-page">
           <div class="page-head split-head">
             <div>
-              <div class="empty-kicker">CONTROLLED SELF-EVOLUTION · 受控纵向评测与代码级自进化实验室</div>
-              <h2>自进化实验室（RSI Lab · Slice 06 &amp; L3）</h2>
-              <p>跨进程物理隔离评测器 + 干净源码副本 + Seatbelt 0-Key 沙箱 + <code>held_out</code> 宿主盲测防作弊。</p>
+              <div class="empty-kicker">CONTROLLED SELF-EVOLUTION · 三层成长阶梯与代码单槽试运行实验室</div>
+              <h2>自进化实验室（RSI Lab · v0.2.1）</h2>
+              <p>日常顺路零成本记账 + <code>Day 0</code> 成长起点快照 + 免重启 <code>Skill</code> 演化 + <code>src/agent/**</code> 单槽 <code>Trial</code> 防变砖。</p>
             </div>
             <div class="version-actions">
+              <button type="button" class="small-btn" id="seal-day0-btn">⚑ 封存 Day 0 成长起点快照</button>
               <button type="button" class="small-btn" id="refresh-lab-btn">↻ 刷新指标与留痕</button>
             </div>
           </div>
+
+          <!-- Active Code Trial Banner (hidden when no live_trial is active) -->
+          <div id="active-trial-banner" class="trial-active-banner hidden"></div>
+
+          <!-- Day 0 Baseline Status Strip -->
+          <div id="day0-status-strip" class="wake-trace-strip"></div>
 
           <!-- Top 4-Card Telemetry Strip -->
           <div id="lab-telemetry-strip" class="telemetry-grid"></div>
@@ -225,12 +244,12 @@
           <div class="lab-bench-grid">
             <div class="canvas-panel">
               <div class="subsection-head">
-                <h4>Slice 06 · 四维受控纵向消融套件</h4>
-                <span class="badge subtle">同 Token 预算上限对照</span>
+                <h4>按需抽检 · Slice 06 四维可控消融套件</h4>
+                <span class="badge subtle">平时不自动空转烧钱</span>
               </div>
-              <p class="pane-desc">量化验证个性化记忆防复生、对比式经验迁移、元认知诚实披露与鲜明人格下的工具零退化。</p>
+              <p class="pane-desc">仅在你想量化检验阶段性成果时手动点跑，验证个性化防复生、经验迁移、元认知诚实度与人格零退化。</p>
               <div class="version-actions">
-                <button type="button" class="primary-btn lab-suite-btn" data-suite="all">▶ 运行全部四组消融</button>
+                <button type="button" class="primary-btn lab-suite-btn" data-suite="all">▶ 按需运行四组消融</button>
                 <button type="button" class="small-btn lab-suite-btn" data-suite="personalization">个性化记忆</button>
                 <button type="button" class="small-btn lab-suite-btn" data-suite="capability_transfer">跨任务迁移</button>
                 <button type="button" class="small-btn lab-suite-btn" data-suite="metacognition">元认知诚实度</button>
@@ -240,15 +259,15 @@
 
             <div class="canvas-panel highlight-panel">
               <div class="subsection-head">
-                <h4>L3 定向实验 A · <code>memory.ts</code> 中文检索自修改闭环</h4>
-                <span class="badge terracotta">干净副本 + Seatbelt 三层评测</span>
+                <h4>L3 引擎源码自演化 · <code>src/agent/**</code> 干净副本实验与 Trial</h4>
+                <span class="badge terracotta">宿主算硬指标 · 禁自批 Stable</span>
               </div>
               <p class="pane-desc">
-                自动诊断 <code>unicode61</code> 双字词跨词召回短板 → 生成候选补丁归档至 <code>lab_archive/</code> → 沙箱跑全量单测 + 三切分集盲测（严守旧错复生率 = 0%）→ 跑赢基线后生成哈希绑定晋升审批单。
+                支持定向改进 <code>memory.ts</code> 中文检索或对 <code>src/agent/**</code> 发起单槽 <code>Trial</code> 试运行（内置连续异常自愈与 <code>Kernel</code> 最外层直通回滚）。
               </p>
               <div class="version-actions">
                 <button type="button" class="primary-btn" id="run-memory-rsi-btn">
-                  ⚡ 触发干净副本沙箱自进化实验
+                  ⚡ 运行 memory.ts 检索自进化实验
                 </button>
                 <label class="checkbox-inline">
                   <input type="checkbox" id="rsi-new-evidence-chk" />
@@ -260,7 +279,7 @@
 
           <!-- Evolution Ledger -->
           <div class="subsection-head" style="margin-top:6px;">
-            <h3>演化账本与补丁归档（evolution_ledger）</h3>
+            <h3>演化账本与补丁归档（evolution_ledger · Candidate / Trial / Stable）</h3>
           </div>
           <div id="evolution-ledger-list" class="card-stack"></div>
 
@@ -269,9 +288,10 @@
             <div class="subsection-head">
               <h4>全链路可溯源留痕检视器（Provenance Inspector）</h4>
               <div class="sub-tabs" id="provenance-tabs">
-                <button type="button" class="sub-tab active" data-prov-tab="turns">对话推理留痕 (turn_traces)</button>
-                <button type="button" class="sub-tab" data-prov-tab="wakes">唤醒决策留痕 (wake_traces)</button>
-                <button type="button" class="sub-tab" data-prov-tab="gaps">退避与能力缺口</button>
+                <button type="button" class="sub-tab active" data-prov-tab="turns">对话推理留痕</button>
+                <button type="button" class="sub-tab" data-prov-tab="feedback">反馈归因 (剥离分歧)</button>
+                <button type="button" class="sub-tab" data-prov-tab="wake_queue">自设闹钟与唤醒队列</button>
+                <button type="button" class="sub-tab" data-prov-tab="wakes">历史唤醒决策</button>
                 <button type="button" class="sub-tab" data-prov-tab="audit">内核审计账本</button>
               </div>
             </div>
@@ -286,7 +306,7 @@
           <div class="page-head">
             <div class="empty-kicker">CRYPTOGRAPHICALLY BOUND APPROVALS · 带外安全拍板</div>
             <h2>待拍板（Inbox）</h2>
-            <p>集中审阅绑定 SHA-256 摘要的 <code>SOUL.md / AGENTS.md</code> 提案、L3 代码晋升补丁、宿主机单次审批与未知外部结果。</p>
+            <p>在自由研究档下日常认知与试运行均自动放行；仅审慎/均衡档提案、高危宿主机命令及未知外部结果会出现在此。</p>
           </div>
           <div id="inbox-list" class="card-stack"></div>
         </div>
@@ -299,8 +319,8 @@
   <aside class="drawer hidden" id="profile-drawer" aria-label="认知档案与系统设置">
     <div class="drawer-header">
       <div>
-        <div class="empty-kicker">RESEARCH STUDIO · 认知档案与内核设置</div>
-        <h3>认知档案 (.md) 与多模型系统</h3>
+        <div class="empty-kicker">RESEARCH STUDIO · 认知档案、技能与自由度设置</div>
+        <h3>认知档案 (.md) · 自造技能 · 多模型自由度</h3>
       </div>
       <button type="button" class="ghost-btn small" id="close-drawer-btn">关闭 ×</button>
     </div>
@@ -308,7 +328,7 @@
     <div class="kill-switch-bar">
       <div>
         <strong>全局后台静默开关</strong>
-        <div class="version-item-sub">一键暂停全部后台 Routine、自由唤醒与新后台任务</div>
+        <div class="version-item-sub">一键暂停全部 Routine、热缓存顺风车与自主唤醒</div>
       </div>
       <label class="switch-label">
         <input type="checkbox" id="global-bg-pause-toggle" />
@@ -317,49 +337,61 @@
     </div>
 
     <div class="drawer-tabs">
-      <button type="button" class="drawer-tab active" data-drawer-tab="identity">认知档案 (.md)</button>
-      <button type="button" class="drawer-tab" data-drawer-tab="models">三槽位模型与密钥</button>
+      <button type="button" class="drawer-tab active" data-drawer-tab="models">自由度与多模型</button>
+      <button type="button" class="drawer-tab" data-drawer-tab="skills">自造技能 (Skills)</button>
+      <button type="button" class="drawer-tab" data-drawer-tab="identity">认知档案 (.md)</button>
       <button type="button" class="drawer-tab" data-drawer-tab="memory">双主体记忆</button>
       <button type="button" class="drawer-tab" data-drawer-tab="tools">工具与 MCP</button>
       <button type="button" class="drawer-tab" data-drawer-tab="system">常驻与备份</button>
     </div>
 
-    <!-- Drawer Pane 1: Identity Markdown Files (SOUL / STYLE / USER / AGENTS) -->
-    <div class="drawer-pane active" id="pane-identity">
-      <p class="pane-desc">
-        <strong>磁盘文件即真源（Disk-Authoritative）</strong>：位于 <code>data/assistant/identity/</code>，你直接用外部编辑器改也会自动生成版本快照并同步纠偏链。
-      </p>
-      <div id="identity-doc-pills" class="doc-pills-row"></div>
-      <div id="identity-gov-hint" class="info-card" style="margin:8px 0;"></div>
-
-      <form id="identity-editor-form" class="form-stack">
+    <!-- Drawer Pane 1: Autonomy Presets + Channel Data Scope + 3-Slot Model Router -->
+    <div class="drawer-pane active" id="pane-models">
+      <!-- Autonomy Presets & Independent Sub-Toggles -->
+      <div class="canvas-panel form-stack" style="margin-bottom:12px;">
         <div class="subsection-head">
-          <span>文件内容编辑器</span>
-          <button type="button" class="ghost-btn tiny" id="toggle-md-preview-btn">切换 Markdown 预览</button>
+          <h4>自主权限档位（用户自选风险边界）</h4>
+          <span class="badge terracotta" id="autonomy-preset-badge">research</span>
         </div>
-        <textarea id="identity-content-input" rows="10" class="mono-textarea" required></textarea>
-        <div id="identity-preview-box" class="canvas-panel md-body hidden"></div>
-        <input type="text" id="identity-rationale-input" placeholder="修改原因备注（可选，记入版本快照）" />
-        <button type="submit" class="primary-btn">写回磁盘并生成不可变快照</button>
-      </form>
+        <div class="preset-cards-row" id="autonomy-preset-cards">
+          <button type="button" class="preset-card" data-preset="guarded">
+            <strong>审慎档 (Guarded)</strong>
+            <span>畅聊与只读免批；写项目、改 SOUL 与代码晋升需确认</span>
+          </button>
+          <button type="button" class="preset-card" data-preset="balanced">
+            <strong>均衡档 (Balanced)</strong>
+            <span>项目内读写测试免批；SOUL 与代码晋升需 Diff 拍板</span>
+          </button>
+          <button type="button" class="preset-card active" data-preset="research">
+            <strong>自由研究档 (Research)</strong>
+            <span>SOUL 自主演化 + 过单测代码自动单槽 Trial 试跑</span>
+          </button>
+        </div>
 
-      <div class="subsection">
-        <h4>历史快照、提案与 Diff 回滚</h4>
-        <div id="identity-versions-list" class="version-list"></div>
+        <label class="checkbox-inline">
+          <input type="checkbox" id="auto-core-identity-chk" checked />
+          <span>允许她直接自主演化 <code>SOUL.md / AGENTS.md</code>（自动保存快照可回滚）</span>
+        </label>
+        <label class="checkbox-inline">
+          <input type="checkbox" id="auto-trial-code-chk" checked />
+          <span>允许过单测的 <code>src/agent/**</code> 改进免审批进入单槽 <code>Trial</code> 试运行</span>
+        </label>
+        <label class="checkbox-inline">
+          <input type="checkbox" id="warm-piggyback-chk" checked />
+          <span>启用 90s 防抖「热缓存顺风车成长」+ 18h 闲置每日 1 次独立轻唤醒</span>
+        </label>
+        <label class="checkbox-inline">
+          <input type="checkbox" id="cfg-proactive-enabled" />
+          <span>允许重要进展主动在主对话轻声提醒</span>
+        </label>
+        <button type="button" class="small-btn" id="save-autonomy-btn">保存自由度与顺风车设置</button>
       </div>
-    </div>
-
-    <!-- Drawer Pane 2: 3-Slot Multi-Protocol Model Router & Keychain Secrets -->
-    <div class="drawer-pane" id="pane-models">
-      <p class="pane-desc">
-        密钥安全保存在 <strong>macOS Keychain</strong>（不入 SQLite 明文、不入沙箱子进程）。支持为日常陪伴、复杂研发与后台蒸馏分配最契合的模型。
-      </p>
 
       <div id="conn-status-summary" class="info-card" style="margin-bottom:10px;"></div>
 
       <!-- Keychain Secret Vault -->
       <form id="secret-vault-form" class="canvas-panel form-stack" style="margin-bottom:12px;">
-        <h4>macOS 钥匙串密钥管理</h4>
+        <h4>macOS 钥匙串密钥保险箱</h4>
         <div class="inline-two">
           <select id="secret-key-select" class="slot-select">
             <option value="OPENAI_API_KEY">OPENAI_API_KEY (OpenAI / DeepSeek / OpenRouter)</option>
@@ -371,18 +403,18 @@
           <button type="button" class="ghost-btn small" id="delete-secret-btn">清除选中密钥</button>
         </div>
         <div class="inline-add-row">
-          <input type="password" id="secret-value-input" placeholder="输入 API Key / Token 写入钥匙串…" autocomplete="off" />
+          <input type="password" id="secret-value-input" placeholder="输入真实 API Key 存入钥匙串…" autocomplete="off" />
           <button type="submit" class="primary-btn">存入钥匙串</button>
         </div>
       </form>
 
-      <!-- 3-Slot Router Form -->
+      <!-- 3-Slot Router Form with Plain-Language Channel Data Scope -->
       <form id="model-slots-form" class="form-stack">
         <div class="slot-config-card">
-          <div class="slot-title"><strong>1. Companion 陪伴主对话槽位</strong> <span>（高共情、自然中文交流，如 Gemini / Claude / GPT）</span></div>
+          <div class="slot-title"><strong>1. Companion 陪伴与思考主槽位</strong> <span>（日常对话、动态、书房探索、SOUL/Skill 执笔）</span></div>
           <div class="inline-two">
             <select id="slot-companion-protocol" class="slot-select">
-              <option value="mock">mock（离线演示）</option>
+              <option value="mock">mock（离线演示桩）</option>
               <option value="openai_responses">openai_responses</option>
               <option value="chat_completions">chat_completions (Gemini/DeepSeek/OpenRouter)</option>
               <option value="anthropic">anthropic (Messages API)</option>
@@ -396,7 +428,7 @@
             </select>
           </div>
           <div class="inline-two">
-            <input type="text" id="slot-companion-model" placeholder="模型名（如 gemini-2.5-pro / gpt-4.1）" />
+            <input type="text" id="slot-companion-model" placeholder="模型名（如 gemini-2.5-pro / claude-sonnet-4-5）" />
             <select id="slot-companion-secret" class="slot-select">
               <option value="OPENAI_API_KEY">Key: OPENAI_API_KEY</option>
               <option value="GEMINI_API_KEY">Key: GEMINI_API_KEY</option>
@@ -404,11 +436,18 @@
               <option value="CUSTOM_RELAY_API_KEY">Key: CUSTOM_RELAY_API_KEY</option>
             </select>
           </div>
-          <input type="url" id="slot-companion-baseurl" placeholder="自定义 Base URL（可选，如 https://generativelanguage.googleapis.com/v1beta/openai）" />
+          <div class="inline-two">
+            <input type="url" id="slot-companion-baseurl" placeholder="自定义 Base URL（可选）" />
+            <select id="slot-companion-scope" class="slot-select" title="该渠道可接收的数据范围">
+              <option value="full_trust">数据范围：完整信任（对话+个人记忆+项目）</option>
+              <option value="work_only">数据范围：仅工作资料（不带私人记忆）</option>
+              <option value="public_only">数据范围：仅公开资料</option>
+            </select>
+          </div>
         </div>
 
         <div class="slot-config-card">
-          <div class="slot-title"><strong>2. Worker 复杂推理与 Coding 槽位</strong> <span>（空间拆解、代码检索补丁与自进化候选生成）</span></div>
+          <div class="slot-title"><strong>2. Worker 编码与深研槽位</strong> <span>（天然不传日常闲聊流，既防串味又省 Token）</span></div>
           <div class="inline-two">
             <select id="slot-worker-protocol" class="slot-select">
               <option value="">跟随 Companion 槽位</option>
@@ -434,11 +473,18 @@
               <option value="CUSTOM_RELAY_API_KEY">Key: CUSTOM_RELAY_API_KEY</option>
             </select>
           </div>
-          <input type="url" id="slot-worker-baseurl" placeholder="自定义 Base URL（可选）" />
+          <div class="inline-two">
+            <input type="url" id="slot-worker-baseurl" placeholder="自定义 Base URL（可选）" />
+            <select id="slot-worker-scope" class="slot-select">
+              <option value="work_only" selected>数据范围：仅工作资料（任务+项目代码，不带私人记忆）</option>
+              <option value="full_trust">数据范围：完整信任</option>
+              <option value="public_only">数据范围：仅公开资料</option>
+            </select>
+          </div>
         </div>
 
         <div class="slot-config-card">
-          <div class="slot-title"><strong>3. Utility 轻量后台与蒸馏槽位</strong> <span>（网页不可信摘要清洗、支线提炼与低成本辅助）</span></div>
+          <div class="slot-title"><strong>3. Utility 廉价打杂槽位</strong> <span>（网页粗筛清洗，可挂免费层/便宜中转，不碰灵魂与记忆）</span></div>
           <div class="inline-two">
             <select id="slot-utility-protocol" class="slot-select">
               <option value="">跟随 Companion 槽位</option>
@@ -447,38 +493,97 @@
               <option value="chat_completions">chat_completions</option>
               <option value="anthropic">anthropic</option>
             </select>
-            <input type="text" id="slot-utility-model" placeholder="轻量模型名（如 gpt-4.1-mini / gemini-2.5-flash）" />
+            <input type="text" id="slot-utility-model" placeholder="轻量模型名（如 gemini-2.5-flash / deepseek-chat）" />
           </div>
-          <input type="url" id="slot-utility-baseurl" placeholder="自定义 Base URL（可选）" />
+          <div class="inline-two">
+            <input type="url" id="slot-utility-baseurl" placeholder="自定义 Base URL（可选）" />
+            <select id="slot-utility-scope" class="slot-select">
+              <option value="public_only" selected>数据范围：仅公开资料（物理切断个人记忆与对话）</option>
+              <option value="work_only">数据范围：仅工作资料</option>
+              <option value="full_trust">数据范围：完整信任</option>
+            </select>
+          </div>
         </div>
 
         <div class="slot-config-card">
-          <div class="slot-title"><strong>后台研究预算与主动触达护栏</strong></div>
+          <div class="slot-title"><strong>后台每日预算封顶</strong> <span>（Kernel 硬执行，绝不在 Prompt 叮嘱省钱）</span></div>
           <div class="inline-two">
             <label>
-              <span>后台研究池日预算上限 (USD)</span>
+              <span>后台研究与探索日预算上限 (USD)</span>
               <input type="number" id="cfg-research-budget" step="0.05" min="0" max="50" value="0.20" />
             </label>
             <label>
-              <span>每日主动触达上限 (条)</span>
+              <span>每日主动搭话上限 (条)</span>
               <input type="number" id="cfg-proactive-cap" step="1" min="0" max="20" value="2" />
             </label>
           </div>
           <label class="checkbox-inline">
-            <input type="checkbox" id="cfg-proactive-enabled" />
-            <span>允许通过门控的事件主动在主对话轻声提醒（未回自动指数退避）</span>
-          </label>
-          <label class="checkbox-inline">
             <input type="checkbox" id="cfg-web-distill-enabled" />
-            <span>抓取外部网页时启用 Utility 槽位做无工具只读摘要清洗</span>
+            <span>抓取外部网页时启用 Utility 槽位做无工具只读清洗</span>
           </label>
         </div>
 
-        <button type="submit" class="primary-btn">保存三槽位路由与预算策略（热生效）</button>
+        <button type="submit" class="primary-btn">保存三槽位路由与渠道范围（热生效）</button>
       </form>
     </div>
 
-    <!-- Drawer Pane 3: Bidirectional Memory (User vs Agent Subject) & Open Loops -->
+    <!-- Drawer Pane 2: Self-Generated Local Skills (data/assistant/skills/) -->
+    <div class="drawer-pane" id="pane-skills">
+      <p class="pane-desc">
+        <strong>免重启自造技能层（L2 能力压缩）</strong>：日常 System Prompt <strong>0 目录注入</strong>，仅按任务本地检索挂载 <code>Top-3</code>；支持纯方法型 <code>SKILL.md</code> 与沙箱脚本型，强制整篇重写防流水账膨胀。
+      </p>
+
+      <details class="canvas-panel" style="margin-bottom:12px;">
+        <summary style="cursor:pointer;font-weight:600;">+ 手动创建或整篇重写一个本地 Skill</summary>
+        <form id="skill-upsert-form" class="form-stack" style="margin-top:10px;">
+          <div class="inline-two">
+            <input type="text" id="skill-slug-input" placeholder="slug 标识（如 paper-synthesis）" pattern="[a-z0-9-]{2,60}" required />
+            <select id="skill-kind-select" class="slot-select">
+              <option value="method">method（纯方法论 SKILL.md）</option>
+              <option value="script">script（附带沙箱可执行脚本）</option>
+              <option value="hybrid">hybrid（方法 + 辅助脚本）</option>
+            </select>
+          </div>
+          <input type="text" id="skill-title-input" placeholder="技能标题（如：论文对比与增量归纳法）" required />
+          <input type="text" id="skill-desc-input" placeholder="触发场景简述（供本地按需检索匹配）" required />
+          <textarea id="skill-md-input" rows="5" class="mono-textarea" placeholder="# 技能步骤与核心增量经验（只记基础模型不知道的增量）…" required></textarea>
+          <div class="inline-two">
+            <input type="text" id="skill-script-name" placeholder="可选脚本文件名（如 run.ts）" />
+          </div>
+          <textarea id="skill-script-content" rows="3" class="mono-textarea" placeholder="可选沙箱脚本源码（留空则纯 Markdown 方法型）…"></textarea>
+          <button type="submit" class="primary-btn">整篇写入并生成快照</button>
+        </form>
+      </details>
+
+      <div id="skills-list" class="version-list"></div>
+    </div>
+
+    <!-- Drawer Pane 3: Identity Markdown Files (SOUL / STYLE / USER / AGENTS) -->
+    <div class="drawer-pane" id="pane-identity">
+      <p class="pane-desc">
+        <strong>磁盘文件即真源（Disk-Authoritative）</strong>：位于 <code>data/assistant/identity/</code>，你直接用外部编辑器改也会自动生成快照并同步纠偏链。
+      </p>
+      <div id="identity-doc-pills" class="doc-pills-row"></div>
+      <div id="identity-gov-hint" class="info-card" style="margin:8px 0;"></div>
+
+      <form id="identity-editor-form" class="form-stack">
+        <div class="subsection-head">
+          <span>文件内容编辑器</span>
+          <button type="button" class="ghost-btn tiny" id="toggle-md-preview-btn">切换 Markdown 预览</button>
+        </div>
+        <textarea id="identity-content-input" rows="10" class="mono-textarea" required></textarea>
+        <div id="identity-preview-box" class="canvas-panel md-body hidden"></div>
+        <input type="text" id="identity-rationale-input" placeholder="修改原因备注（可选，记入版本快照）" />
+        <button type="submit" class="primary-btn">写回磁盘并生成不可变快照</button>
+      </form>
+
+      <div class="subsection">
+        <h4>历史快照、提案与 Diff 回滚</h4>
+        <div id="identity-versions-list" class="version-list"></div>
+      </div>
+    </div>
+
+    <!-- Drawer Pane 4: Bidirectional Memory (User vs Agent Subject + L1 Raw Material) -->
     <div class="drawer-pane" id="pane-memory">
       <div class="subsection" style="margin-top:0;">
         <h4>未闭环事项（open_loops）</h4>
@@ -491,7 +596,7 @@
 
       <div class="subsection">
         <div class="subsection-head">
-          <h4>双主体记忆库（用户画像 vs 助理札记）</h4>
+          <h4>分层双主体记忆库（默认检索自动隔离 L1 原始网页素材）</h4>
         </div>
         <div class="sub-tabs" id="memory-subject-tabs" style="margin-bottom:8px;">
           <button type="button" class="sub-tab active" data-mem-subj="all">全部</button>
@@ -506,7 +611,7 @@
       </div>
     </div>
 
-    <!-- Drawer Pane 4: Tools & Two-Tier MCP -->
+    <!-- Drawer Pane 5: Tools & Two-Tier MCP -->
     <div class="drawer-pane" id="pane-tools">
       <div class="subsection" style="margin-top:0;">
         <h4>两层信任本地 MCP Server</h4>
@@ -522,12 +627,12 @@
       </div>
 
       <div class="subsection">
-        <h4>工具四档权限（含 Coding 沙箱工具与 host_command）</h4>
+        <h4>工具四档权限（主对话已开放只读代码浏览与 Grep）</h4>
         <div id="tools-policy-list" class="version-list"></div>
       </div>
     </div>
 
-    <!-- Drawer Pane 5: macOS Launchd Daemon, Routines & SQLite Backups -->
+    <!-- Drawer Pane 6: macOS Launchd Daemon, Routines & SQLite Backups -->
     <div class="drawer-pane" id="pane-system">
       <div class="subsection" style="margin-top:0;">
         <h4>macOS 开机常驻守护（LaunchAgent）</h4>

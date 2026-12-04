@@ -378,11 +378,15 @@ export function renderSpacesRail(
   allWorkSessions,
   selectedSpaceId,
   selectedWorkId,
+  activeOwnerTab,
   callbacks
 ) {
   spacesContainer.innerHTML = "";
+  const isAgentStudy = activeOwnerTab === "agent";
   if (!spaces || spaces.length === 0) {
-    spacesContainer.innerHTML = `<div class="rail-empty">尚无长期空间。在上方创建研究课题或代码工程 Space，即可聚合简报、Checklist、支线与后台任务。</div>`;
+    spacesContainer.innerHTML = isAgentStudy
+      ? `<div class="rail-empty">她的书房暂时还没有立项课题。触发一次「✦ 自主探索」或在右上角新建一个兴趣课题，观察她跨多次唤醒持续深挖的轨迹（不限兴趣总数，支持 Active / Dormant 自然切换）。</div>`
+      : `<div class="rail-empty">尚无长期工程空间。在上方创建研究课题或绑定本地代码仓库（主对话可直接只读查看与 Grep）。</div>`;
   } else {
     for (const sp of spaces) {
       const btn = document.createElement("button");
@@ -391,16 +395,17 @@ export function renderSpacesRail(
       btn.addEventListener("click", () => callbacks.onSelectSpace(sp.id));
       const doneCount = (sp.checklist || []).filter((c) => c.done).length;
       const totalCount = (sp.checklist || []).length;
+      const statusCls = sp.status === "active" ? "sage" : sp.status === "dormant" ? "amber" : "subtle";
       btn.innerHTML = `
         <div class="version-item-head">
-          <strong>${escapeHtml(sp.icon || "▣")} ${escapeHtml(sp.title)}</strong>
-          <span class="badge ${sp.status === "active" ? "sage" : "subtle"}">${escapeHtml(sp.status)}</span>
+          <strong>${escapeHtml(sp.icon || (isAgentStudy ? "✦" : "▣"))} ${escapeHtml(sp.title)}</strong>
+          <span class="badge ${statusCls}">${escapeHtml(sp.status)}</span>
         </div>
         ${sp.subtitle ? `<div class="version-item-sub">${escapeHtml(sp.subtitle)}</div>` : ""}
         <div class="space-rail-meta">
           <span>rev ${sp.revision}</span>
-          ${totalCount ? `<span>清单 ${doneCount}/${totalCount}</span>` : ""}
-          ${sp.boundRepoPath ? `<span title="${escapeHtml(sp.boundRepoPath)}">⌘ 已绑仓库</span>` : ""}
+          ${totalCount ? `<span>线索 ${doneCount}/${totalCount}</span>` : ""}
+          ${sp.boundRepoPath ? `<span title="${escapeHtml(sp.boundRepoPath)}">⌘ ${sp.accessMode === "read_only" ? "只读仓库" : "读写仓库"}${sp.allowTestNetwork ? "·联网" : ""}</span>` : ""}
         </div>
       `;
       spacesContainer.append(btn);
@@ -457,33 +462,67 @@ export function renderSpaceCanvas(container, detail, selectedWorkDetail, callbac
   if (detail && detail.space) {
     const { space, workSessions = [], codingSessions = [], artifacts = [], sideChats = [] } = detail;
     const codingIds = new Set(codingSessions.map((c) => c.id));
+    const isAgentStudy = space.owner === "agent";
 
     const header = document.createElement("div");
     header.className = "space-canvas-header";
     header.innerHTML = `
       <div>
         <div class="space-title-row">
-          <h2>${escapeHtml(space.icon || "▣")} ${escapeHtml(space.title)}</h2>
-          <span class="badge ${space.status === "active" ? "sage" : "subtle"}">${escapeHtml(space.status)} · rev ${space.revision}</span>
+          <h2>${escapeHtml(space.icon || (isAgentStudy ? "✦" : "▣"))} ${escapeHtml(space.title)}</h2>
+          <span class="badge ${space.status === "active" ? "sage" : space.status === "dormant" ? "amber" : "subtle"}">${escapeHtml(space.status)} · rev ${space.revision}</span>
+          ${isAgentStudy ? '<span class="badge terracotta">她的书房 · 非功利探索</span>' : ""}
         </div>
-        <p class="space-subtitle">${escapeHtml(space.subtitle || "长期主题与工程协作空间")}</p>
-        <div class="space-repo-bar">
-          <span class="muted-inline">绑定仓库路径：</span>
-          <code>${escapeHtml(space.boundRepoPath || "未绑定（仅使用默认工作区）")}</code>
-        </div>
+        <p class="space-subtitle">${escapeHtml(space.subtitle || (isAgentStudy ? "跨多次唤醒持续深挖的自主研究与兴趣笔记" : "长期主题与工程协作空间"))}</p>
+        ${
+          isAgentStudy
+            ? ""
+            : `<div class="space-repo-bar">
+                <span class="muted-inline">绑定仓库：</span>
+                <code>${escapeHtml(space.boundRepoPath || "未绑定（仅使用默认工作区）")}</code>
+                ${
+                  space.boundRepoPath
+                    ? ` · <span class="badge subtle">${space.accessMode === "read_only" ? "仅只读参考" : "读写与测试"}</span>
+                       · <span class="badge ${space.allowTestNetwork ? "sage" : "subtle"}">${space.allowTestNetwork ? "测试允许联网" : "测试默认断网"}</span>`
+                    : ""
+                }
+              </div>`
+        }
       </div>
     `;
 
     const hdrActions = document.createElement("div");
     hdrActions.className = "version-actions";
-    hdrActions.append(
-      makeBtn("绑定/修改仓库路径", "small-btn", () => callbacks.onEditRepoPath(space)),
-      makeBtn(
-        space.status === "active" ? "归档暂停" : "恢复活跃",
-        "ghost-btn small",
-        () => callbacks.onToggleSpaceStatus(space)
-      )
-    );
+    if (isAgentStudy) {
+      hdrActions.append(
+        makeBtn("⑂ 拉支线聊聊这个兴趣", "primary-btn", () => callbacks.onBranchStudyTopic?.(space)),
+        makeBtn(
+          space.status === "dormant" ? "唤醒继续深挖 (Active)" : "暂存休眠 (Dormant)",
+          "small-btn",
+          () => callbacks.onToggleDormant?.(space)
+        ),
+        makeBtn("转为共创工程空间", "ghost-btn small", () => callbacks.onPromoteStudyToUser?.(space))
+      );
+    } else {
+      hdrActions.append(
+        makeBtn("绑定/修改仓库", "small-btn", () => callbacks.onEditRepoPath(space)),
+        makeBtn(
+          space.accessMode === "read_only" ? "切为读写测试" : "切为仅只读",
+          "small-btn",
+          () => callbacks.onToggleRepoAccess?.(space)
+        ),
+        makeBtn(
+          space.allowTestNetwork ? "关闭测试联网" : "允许测试联网",
+          "small-btn",
+          () => callbacks.onToggleRepoNetwork?.(space)
+        ),
+        makeBtn(
+          space.status === "active" ? "暂停归档" : "恢复活跃",
+          "ghost-btn small",
+          () => callbacks.onToggleSpaceStatus(space)
+        )
+      );
+    }
     header.append(hdrActions);
     container.append(header);
 

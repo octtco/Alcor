@@ -20,7 +20,16 @@ export const api = {
   setBackgroundPause: (paused) =>
     requestJson("/api/system/background-pause", { method: "POST", body: JSON.stringify({ paused }) }),
 
-  // 3-Slot Model Router & Keychain Secrets (v0.2)
+  // Kernel Outermost Emergency Trial Guard (survives src/agent runtime errors)
+  getTrialStatus: () =>
+    requestJson("/api/kernel/trial-status").catch(() => ({ activeTrial: null, canRollback: false })),
+  emergencyRollbackTrial: () =>
+    requestJson("/api/kernel/rollback-trial", { method: "POST", body: JSON.stringify({}) }),
+
+  // Autonomy Presets, Sub-toggles & 3-Slot Model Router (v0.2.1)
+  getAutonomySettings: () => requestJson("/api/settings/autonomy").catch(() => null),
+  updateAutonomySettings: (payload) =>
+    requestJson("/api/settings/autonomy", { method: "PUT", body: JSON.stringify(payload) }),
   getModelSettings: () => requestJson("/api/settings/models"),
   updateModelSettings: (payload) =>
     requestJson("/api/settings/models", { method: "PUT", body: JSON.stringify(payload) }),
@@ -73,12 +82,23 @@ export const api = {
       body: JSON.stringify({ targetVersion }),
     }),
   resolveIdentityProposal: (id, action) =>
-    requestJson(`/api/identity/proposals/${encodeURIComponent(id)}/${action === "approve" ? "approve" : "reject"}`, {
-      method: "POST",
-      body: JSON.stringify({}),
+    requestJson(
+      `/api/identity/proposals/${encodeURIComponent(id)}/${action === "approve" ? "approve" : "reject"}`,
+      { method: "POST", body: JSON.stringify({}) }
+    ),
+
+  // Self-Generated Local Skills Layer (data/assistant/skills/)
+  listSkills: () => requestJson("/api/skills").catch(() => ({ skills: [] })),
+  getSkill: (slug) => requestJson(`/api/skills/${encodeURIComponent(slug)}`),
+  upsertSkill: (payload) =>
+    requestJson("/api/skills", { method: "POST", body: JSON.stringify(payload) }),
+  patchSkill: (slug, payload) =>
+    requestJson(`/api/skills/${encodeURIComponent(slug)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
     }),
 
-  // Moments Feed & Wake Engine
+  // Moments Feed, Exploration Wake & Follow-up Wake Queue
   listMoments: () => requestJson("/api/moments"),
   triggerWake: (kind = "free") =>
     requestJson("/api/moments/wake", { method: "POST", body: JSON.stringify({ kind }) }),
@@ -97,9 +117,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ spaceId }),
     }),
+  listWakeEvents: () => requestJson("/api/wake-events").catch(() => ({ events: [] })),
+  scheduleWakeEvent: (payload) =>
+    requestJson("/api/wake-events", { method: "POST", body: JSON.stringify(payload) }),
+  cancelWakeEvent: (id) =>
+    requestJson(`/api/wake-events/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
-  // Spaces Canvas & Unified Work/Coding Sessions
-  listSpaces: () => requestJson("/api/spaces"),
+  // Spaces Canvas (User Projects + Her Study Room owner='agent') & Unified Worker
+  listSpaces: (owner) =>
+    requestJson(owner ? `/api/spaces?owner=${encodeURIComponent(owner)}` : "/api/spaces"),
   createSpace: (payload) =>
     requestJson("/api/spaces", { method: "POST", body: JSON.stringify(payload) }),
   getSpaceDetail: (id) => requestJson(`/api/spaces/${encodeURIComponent(id)}`),
@@ -201,9 +227,15 @@ export const api = {
   rollbackPersona: (version) =>
     requestJson("/api/persona/rollback", { method: "POST", body: JSON.stringify({ version }) }),
 
-  // Full-Lifecycle Provenance & RSI Lab (Step 2)
+  // Full-Lifecycle Provenance, Day 0 Snapshot & RSI Lab (v0.2.1)
   getTraces: (limit = 60) => requestJson(`/api/traces?limit=${limit}`),
   getLabOverview: () => requestJson("/api/lab/overview").catch(() => null),
+  getDay0Snapshot: () => requestJson("/api/lab/day0-snapshot").catch(() => null),
+  createDay0Snapshot: (allowMock = false) =>
+    requestJson("/api/lab/day0-snapshot", {
+      method: "POST",
+      body: JSON.stringify({ allowMock }),
+    }),
   getExperimentPatch: (id) =>
     requestJson(`/api/lab/experiments/${encodeURIComponent(id)}/patch`).catch(() => ({ diffText: "" })),
   runLabSuite: (suite = "all") =>
@@ -215,11 +247,21 @@ export const api = {
     }),
   runMemorySelfEvolution: (options = {}) =>
     requestJson("/api/lab/experiments/memory-retrieval", { method: "POST", body: JSON.stringify(options) }),
+  runCodeTrial: (payload) =>
+    requestJson("/api/lab/experiments/code-trial", { method: "POST", body: JSON.stringify(payload) }),
+  finishTrial: (id, action) =>
+    requestJson(`/api/lab/experiments/${encodeURIComponent(id)}/finish-trial`, {
+      method: "POST",
+      body: JSON.stringify({ action }),
+    }),
   promoteExperiment: (id, note) =>
     requestJson(`/api/lab/experiments/${encodeURIComponent(id)}/promote`, {
       method: "POST",
       body: JSON.stringify({ approveConfirmation: true, note }),
     }),
   rollbackExperiment: (id) =>
-    requestJson(`/api/lab/experiments/${encodeURIComponent(id)}/rollback`, { method: "POST", body: JSON.stringify({}) }),
+    requestJson(`/api/lab/experiments/${encodeURIComponent(id)}/rollback`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
 };

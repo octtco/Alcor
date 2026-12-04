@@ -14,25 +14,89 @@ function pct(val) {
 }
 
 const VERDICT_BADGE = {
-  improved: { cls: "sage", label: "✓ 显著提升 (improved)" },
+  improved: { cls: "sage", label: "✓ 有改善证据 (improved)" },
   no_gain: { cls: "subtle", label: "≈ 无显著增益 (no_gain)" },
   regressed: { cls: "crimson", label: "✗ 发生退化 (regressed)" },
-  inconclusive: { cls: "amber", label: "◌ 证据不足/待定 (inconclusive)" },
+  inconclusive: { cls: "amber", label: "◌ 观察中/证据不足 (inconclusive)" },
 };
 
 const DECISION_LABELS = {
-  promoted: "已晋升生效",
+  promoted: "Stable · 已转正生效",
+  live_trial: "Trial · 真实环境试运行中",
+  inconclusive_reverted: "证据不足 · 已默认退回基线",
   rolled_back: "已回滚",
-  candidate_pending: "待审批晋升",
+  candidate_pending: "Candidate · 待审批晋升",
   cooldown_tombstone: "死胡同冷却墓碑",
   rejected: "已拦截/拒绝",
   recorded: "基线记录已归档",
 };
 
 /**
+ * Renders the Day 0 Baseline status strip and Active Code Trial banner in RSI Lab.
+ */
+export function renderDay0AndTrialStrip(day0StripEl, trialBannerEl, day0Data, trialStatus, isMockCompanion, callbacks) {
+  if (trialBannerEl) {
+    const active = trialStatus?.activeTrial;
+    if (!active) {
+      trialBannerEl.classList.add("hidden");
+      trialBannerEl.innerHTML = "";
+    } else {
+      trialBannerEl.classList.remove("hidden");
+      const expId = typeof active === "string" ? active : active.expId || active.id;
+      const restartNote = trialStatus?.requiresRestart
+        ? " · 提示：源码已写入磁盘，重启服务后正式载入内存运行"
+        : " · 运行期连续 2 次未捕获异常将自动回滚原备份";
+      trialBannerEl.innerHTML = `
+        <div>
+          <strong>⚡ 单槽代码 Trial 正在试运行：<code>${escapeHtml(expId)}</code></strong>
+          <div class="version-item-sub">
+            位于 <code>src/agent/**</code> 单槽保护模式${restartNote}
+          </div>
+        </div>
+      `;
+      const actions = document.createElement("div");
+      actions.className = "version-actions";
+      actions.style.marginTop = "0";
+      actions.append(
+        makeBtn("◌ 证据不足退回原版", "small-btn", () => callbacks.onFinishTrial(expId, "revert_inconclusive")),
+        makeBtn("↺ Kernel 紧急回滚", "danger-btn", () => callbacks.onEmergencyRollback())
+      );
+      trialBannerEl.append(actions);
+    }
+  }
+
+  if (day0StripEl) {
+    const snap = day0Data?.snapshot;
+    if (snap && snap.createdAt) {
+      const fileCount = Object.keys(snap.files || {}).length;
+      const isMockSnap = Boolean(snap.mock ?? snap.isMock);
+      day0StripEl.innerHTML = `
+        <span>
+          <strong>⚑ Day 0 成长起点快照已封存：</strong>
+          共锁定 <code>${fileCount}</code> 份认知与源码文件哈希 + SQLite 基线 · 创建于 ${formatTime(snap.createdAt)}
+          ${isMockSnap ? '<span class="badge amber">Mock 桩快照</span>' : '<span class="badge sage">真实模型基线</span>'}
+        </span>
+        <span class="muted-inline">后续随时可用相同模型与任务对比 Day 0 vs 当前状态的累积成长收益</span>
+      `;
+    } else {
+      day0StripEl.innerHTML = `
+        <span>
+          <strong>⚑ Day 0 成长起点快照尚未封存</strong>
+          ${
+            isMockCompanion
+              ? '<span class="badge amber" style="margin-left:6px;">当前仍为 Mock 模式：请先在右上角填入真实模型 API Key 再封存起点快照</span>'
+              : '<span class="badge sage" style="margin-left:6px;">已接入真实模型，可立即点击右上角封存 Day 0 基线</span>'
+          }
+        </span>
+      `;
+    }
+  }
+}
+
+/**
  * Renders the top 4-card telemetry strip in the RSI Lab view.
  */
-export function renderLabTelemetry(container, status, modelSettings, labOverview, tracesData) {
+export function renderLabTelemetry(container, status, modelSettings, labOverview, tracesData, skillsCount = 0) {
   if (!container) return;
   const budget = status?.budget || tracesData?.budget;
   const fgSpent = budget
@@ -63,21 +127,20 @@ export function renderLabTelemetry(container, status, modelSettings, labOverview
   const turnCount = tracesData?.turnTraces?.length ?? 0;
   const wakeCount = tracesData?.wakeTraces?.length ?? 0;
   const expCount = labOverview?.records?.length ?? 0;
-  const tombCount = labOverview?.cooldownTombstones?.length ?? 0;
 
   container.innerHTML = `
     <div class="telemetry-card">
-      <div class="telemetry-kicker">DUAL-POOL BUDGET · 双预算池与缓存</div>
+      <div class="telemetry-kicker">DUAL-POOL BUDGET · 双池账单与缓存折扣</div>
       <div class="telemetry-main">
         前台 <strong>$${fgSpent.toFixed(4)}</strong> / $${Number(budget?.dailyLimitUsd ?? 2).toFixed(2)}
       </div>
       <div class="telemetry-sub">
-        研究池 $${resSpent.toFixed(4)} / $${Number(resPool.dailyLimitUsd ?? 0.2).toFixed(2)} · 缓存命中 ${pct(budget?.promptCacheHitRate)}
+        探索池 $${resSpent.toFixed(4)} / $${Number(resPool.dailyLimitUsd ?? 0.2).toFixed(2)} · 缓存命中 ${pct(budget?.promptCacheHitRate)}
       </div>
     </div>
 
     <div class="telemetry-card">
-      <div class="telemetry-kicker">3-SLOT ROUTER · 三槽位异构路由</div>
+      <div class="telemetry-kicker">3-SLOT ROUTER · 三槽位异构分工</div>
       <div class="telemetry-main">
         <code>${escapeHtml(compModel)}</code>
       </div>
@@ -87,22 +150,22 @@ export function renderLabTelemetry(container, status, modelSettings, labOverview
     </div>
 
     <div class="telemetry-card">
-      <div class="telemetry-kicker">PHYSICAL ISOLATION · 物理隔离探针</div>
+      <div class="telemetry-kicker">PHYSICAL ISOLATION · 沙箱与防变砖</div>
       <div class="telemetry-main ${sb?.passed ? "text-sage" : "text-amber"}">
         ${escapeHtml(sbLabel)}
       </div>
       <div class="telemetry-sub">
-        干净副本拷贝 · 0 API Key · <code>held_out</code> 留驻宿主内存
+        Kernel 最外层直通回滚 · 连续 2 次异常自动还原备份
       </div>
     </div>
 
     <div class="telemetry-card">
-      <div class="telemetry-kicker">FULL PROVENANCE · 全生命周期留痕</div>
+      <div class="telemetry-kicker">GROWTH LADDER · 顺路留痕与技能</div>
       <div class="telemetry-main">
-        <strong>${turnCount}</strong> 轮对话 · <strong>${wakeCount}</strong> 次唤醒
+        <strong>${skillsCount}</strong> 项自造 Skill · <strong>${expCount}</strong> 条实验
       </div>
       <div class="telemetry-sub">
-        演化账本 ${expCount} 条 · 死胡同冷却墓碑 ${tombCount} 座
+        对话留痕 ${turnCount} 轮 · 唤醒留痕 ${wakeCount} 次
       </div>
     </div>
   `;
@@ -110,9 +173,10 @@ export function renderLabTelemetry(container, status, modelSettings, labOverview
 
 function renderSplitMetricsTable(replaySummary) {
   if (!replaySummary || typeof replaySummary !== "object") return "";
-  const splits = ["dev", "frozen_regression", "held_out"].filter((k) => replaySummary[k]?.baseline && replaySummary[k]?.candidate);
+  const splits = ["dev", "frozen_regression", "held_out"].filter(
+    (k) => replaySummary[k]?.baseline && replaySummary[k]?.candidate
+  );
   if (splits.length === 0) {
-    // Ablation suite arm table fallback
     const arms = replaySummary.arms || replaySummary.variants;
     if (arms && typeof arms === "object") {
       const rows = Object.entries(arms)
@@ -169,7 +233,7 @@ function renderSplitMetricsTable(replaySummary) {
 }
 
 /**
- * Renders the Evolution Ledger cards (`ablation_suite` & `targeted_experiment`).
+ * Renders the Evolution Ledger cards (`ablation_suite` & `targeted_experiment` / `live_trial`).
  */
 export function renderEvolutionLedger(container, records, patchCache, callbacks) {
   container.innerHTML = "";
@@ -177,8 +241,8 @@ export function renderEvolutionLedger(container, records, patchCache, callbacks)
     container.innerHTML = `
       <div class="empty-card editorial-empty">
         <div class="empty-kicker">EVOLUTION LEDGER · 演化账本</div>
-        <strong>尚无消融评测或代码自修改实验记录</strong>
-        <p>点击上方按钮运行 <strong>Slice 06 四维受控消融套件</strong>，或触发 <strong>实验 A（<code>memory.ts</code> 中文双字词跨词检索与防复生自进化闭环）</strong>。无论成功或失败，所有候选补丁与冷却墓碑都会在此完整留痕。</p>
+        <strong>尚无消融评测或代码试运行记录</strong>
+        <p>平时无需烧钱跑评测，靠日常对话顺路记账即可；需要时可点上方运行 <strong>Slice 06 四组消融</strong> 或 <strong>L3 代码实验</strong>。所有补丁、试运行与默认退回记录均在此留痕。</p>
       </div>
     `;
     return;
@@ -189,12 +253,14 @@ export function renderEvolutionLedger(container, records, patchCache, callbacks)
     card.className = "ledger-card";
     const vBadge = VERDICT_BADGE[rec.verdict] || VERDICT_BADGE.inconclusive;
     const decLabel = DECISION_LABELS[rec.decision] || rec.decision;
-    const isCodeExp = rec.kind === "targeted_experiment";
+    const isCodeExp = rec.kind !== "ablation_suite";
 
     card.innerHTML = `
       <div class="ledger-head">
         <div>
-          <span class="badge ${isCodeExp ? "terracotta" : "subtle"}">${isCodeExp ? "L3 代码自进化实验" : "Slice 06 消融套件"}</span>
+          <span class="badge ${rec.decision === "live_trial" ? "terracotta" : isCodeExp ? "sage" : "subtle"}">
+            ${rec.decision === "live_trial" ? "⚡ 正在 Trial 试运行" : isCodeExp ? "L3 引擎代码实验" : "Slice 06 消融套件"}
+          </span>
           <strong class="ledger-title">${escapeHtml(rec.targetModule || rec.id)}</strong>
         </div>
         <div class="ledger-badges">
@@ -217,7 +283,7 @@ export function renderEvolutionLedger(container, records, patchCache, callbacks)
       const unitBar = document.createElement("div");
       unitBar.className = "unit-summary-bar";
       unitBar.innerHTML = `
-        <span><strong>Tier 1 沙箱单测：</strong>${
+        <span><strong>Tier 1 干净副本单测：</strong>${
           rec.unitSummary.exitCode !== undefined
             ? unitPass
               ? '<span class="text-sage">✓ 全部通过 (exit 0)</span>'
@@ -253,22 +319,22 @@ export function renderEvolutionLedger(container, records, patchCache, callbacks)
         diffWrap.innerHTML = renderDiffHtml(cachedDiff);
         card.append(diffWrap);
       } else {
-        actions.append(
-          makeBtn("查看归档补丁 Diff (.patch)", "small-btn", () => callbacks.onLoadPatch(rec.id))
-        );
+        actions.append(makeBtn("查看归档补丁 Diff (.patch)", "small-btn", () => callbacks.onLoadPatch(rec.id)));
       }
     }
 
-    if (isCodeExp && rec.decision === "candidate_pending" && rec.verdict === "improved") {
+    if (isCodeExp && rec.decision === "live_trial") {
       actions.append(
-        makeBtn("批准并应用晋升补丁 (Promote)", "primary-btn", () =>
-          callbacks.onPromote(rec.id, rec.approvalId)
-        )
+        makeBtn("✓ 确认转正为 Stable", "primary-btn", () => callbacks.onFinishTrial(rec.id, "promote")),
+        makeBtn("◌ 证据不足默认退回", "small-btn", () => callbacks.onFinishTrial(rec.id, "revert_inconclusive")),
+        makeBtn("立即回滚", "danger-btn", () => callbacks.onFinishTrial(rec.id, "rollback"))
+      );
+    } else if (isCodeExp && rec.decision === "candidate_pending" && rec.verdict === "improved") {
+      actions.append(
+        makeBtn("批准并应用晋升补丁 (Promote)", "primary-btn", () => callbacks.onPromote(rec.id, rec.approvalId))
       );
     } else if (isCodeExp && rec.decision === "promoted") {
-      actions.append(
-        makeBtn("一键回滚至原基线 (Rollback)", "danger-btn", () => callbacks.onRollback(rec.id))
-      );
+      actions.append(makeBtn("一键回滚至原基线 (Rollback)", "danger-btn", () => callbacks.onRollback(rec.id)));
     }
 
     if (actions.childNodes.length > 0) {
@@ -280,9 +346,9 @@ export function renderEvolutionLedger(container, records, patchCache, callbacks)
 }
 
 /**
- * Renders Full-Lifecycle Provenance sub-tabs (`turn_traces`, `wake_traces`, `audit_events`, `gaps & backoff`).
+ * Renders Full-Lifecycle Provenance sub-tabs (`turns`, `feedback`, `wake_queue`, `wakes`, `audit`).
  */
-export function renderProvenancePane(container, activeSubTab, tracesData) {
+export function renderProvenancePane(container, activeSubTab, tracesData, wakeEvents = [], callbacks = {}) {
   container.innerHTML = "";
   if (!tracesData) {
     container.innerHTML = `<div class="muted-inline">正在加载留痕数据…</div>`;
@@ -292,7 +358,7 @@ export function renderProvenancePane(container, activeSubTab, tracesData) {
   if (activeSubTab === "turns") {
     const list = tracesData.turnTraces || [];
     if (!list.length) {
-      container.innerHTML = `<div class="muted-inline">暂无对话推理留痕（turn_traces）。发送一条消息即可观察槽位、模型、认知文件哈希与召回记忆 ID 留痕。</div>`;
+      container.innerHTML = `<div class="muted-inline">暂无对话推理留痕（turn_traces）。</div>`;
       return;
     }
     for (const t of list) {
@@ -313,7 +379,7 @@ export function renderProvenancePane(container, activeSubTab, tracesData) {
         <div class="trace-row-sub">
           Token: in ${t.inputTokens} (cached ${t.cachedTokens}) / out ${t.outputTokens}
           · 召回记忆: ${(t.recalledMemoryIds || []).length ? t.recalledMemoryIds.map((id) => `<code>${escapeHtml(id)}</code>`).join(" ") : "无"}
-          ${t.outcomeSignal ? ` · 下游反馈: <span class="badge sage">${escapeHtml(t.outcomeSignal)}</span>` : ""}
+          ${t.outcomeSignal && t.outcomeSignal !== "normal" ? ` · 下游信号: <span class="badge amber">${escapeHtml(t.outcomeSignal)}</span>` : ""}
         </div>
         <div class="trace-row-sub">认知快照指纹: <code>${escapeHtml(hashes || "—")}</code></div>
       `;
@@ -322,10 +388,63 @@ export function renderProvenancePane(container, activeSubTab, tracesData) {
     return;
   }
 
+  if (activeSubTab === "feedback") {
+    const list = tracesData.feedbackEvents || [];
+    if (!list.length) {
+      container.innerHTML = `<div class="muted-inline">暂无自然对话反馈归因记录（观点分歧 disagreement 与改主意会自动与真错误剥离，防止训成顺从马屁精）。</div>`;
+      return;
+    }
+    for (const f of list) {
+      const div = document.createElement("div");
+      div.className = "trace-row";
+      const isNonError = f.kind === "disagreement" || f.kind === "requirement_change";
+      const isPos = f.kind === "positive_adoption";
+      div.innerHTML = `
+        <div class="trace-row-head">
+          <span>
+            <span class="badge ${isPos ? "sage" : isNonError ? "subtle" : "amber"}">${escapeHtml(f.kind)}</span>
+            <strong>${isNonError ? "观点讨论/需求变更（不计为错误）" : isPos ? "正向采纳信号" : "触发纠偏/重做归因"}</strong>
+          </span>
+          <span class="muted-inline">${formatTime(f.createdAt)}</span>
+        </div>
+        <div class="trace-row-sub">依据片段：${escapeHtml(f.evidence || "—")}</div>
+      `;
+      container.append(div);
+    }
+    return;
+  }
+
+  if (activeSubTab === "wake_queue") {
+    if (!wakeEvents || !wakeEvents.length) {
+      container.innerHTML = `<div class="muted-inline">当前没有待触发的自设延时闹钟（schedule_wakeup）或挂起唤醒事件。</div>`;
+      return;
+    }
+    for (const ev of wakeEvents) {
+      const div = document.createElement("div");
+      div.className = "trace-row";
+      div.innerHTML = `
+        <div class="trace-row-head">
+          <span>
+            <span class="badge ${ev.status === "pending" ? "terracotta" : "subtle"}">${escapeHtml(ev.kind)} · ${escapeHtml(ev.status)}</span>
+            <strong>${escapeHtml(ev.reason)}</strong>
+          </span>
+          <span class="muted-inline">预定时间: ${formatTime(ev.dueAt)}</span>
+        </div>
+      `;
+      if (ev.status === "pending" && callbacks.onCancelWakeEvent) {
+        div.append(
+          makeBtn("取消此闹钟", "ghost-btn tiny", () => callbacks.onCancelWakeEvent(ev.id))
+        );
+      }
+      container.append(div);
+    }
+    return;
+  }
+
   if (activeSubTab === "wakes") {
     const list = tracesData.wakeTraces || [];
     if (!list.length) {
-      container.innerHTML = `<div class="muted-inline">暂无后台唤醒留痕（wake_traces）。即便决定保持静默（silent），也会在此留下完整证据。</div>`;
+      container.innerHTML = `<div class="muted-inline">暂无历史唤醒留痕（wake_traces）。</div>`;
       return;
     }
     for (const w of list) {
@@ -342,33 +461,10 @@ export function renderProvenancePane(container, activeSubTab, tracesData) {
         <div class="trace-row-sub">
           原因: ${escapeHtml(w.reason || "—")}
           ${w.outputRef ? ` · 产出引用: <code>${escapeHtml(w.outputRef)}</code>` : ""}
-          ${(w.seedRefs || []).length ? ` · 种子经验: <code>${escapeHtml(w.seedRefs.join(", "))}</code>` : ""}
         </div>
       `;
       container.append(div);
     }
-    return;
-  }
-
-  if (activeSubTab === "gaps") {
-    const gaps = tracesData.capabilityGaps || [];
-    const backoffs = (tracesData.backoff || []).filter((b) => b.value);
-    let html = "";
-    if (backoffs.length) {
-      html += `<h5 style="margin:4px 0 8px;">主动触达指数退避状态 (${backoffs.length})</h5>`;
-      for (const b of backoffs) {
-        html += `<div class="trace-row"><strong>${escapeHtml(b.key)}</strong> <code>${escapeHtml(b.value)}</code></div>`;
-      }
-    }
-    html += `<h5 style="margin:8px 0;">能力缺口观测记录 (${gaps.length})</h5>`;
-    if (!gaps.length) {
-      html += `<div class="muted-inline">当前未记录未覆盖的能力缺口。</div>`;
-    } else {
-      for (const g of gaps) {
-        html += `<div class="trace-row"><strong>${escapeHtml(g.summary)}</strong><div class="trace-row-sub">${escapeHtml(g.rootCause || "")}</div></div>`;
-      }
-    }
-    container.innerHTML = html;
     return;
   }
 
@@ -389,13 +485,65 @@ export function renderProvenancePane(container, activeSubTab, tracesData) {
 }
 
 /**
- * Studio Drawer Tab 1: Identity Markdown (`SOUL.md / STYLE.md / USER.md / AGENTS.md`) live editor + Diff history
+ * Studio Drawer Tab: Self-Generated Local Skills (`data/assistant/skills/`)
+ */
+export function renderSkillsDrawer(container, skills, callbacks) {
+  container.innerHTML = "";
+  if (!skills || skills.length === 0) {
+    container.innerHTML = `
+      <div class="empty-card">
+        <strong>尚无自造或沉淀的本地技能（Skills）</strong>
+        <p>当她在日常协作或自主探索中提炼出可复用方法论或辅助脚本时，会自动保存在 <code>data/assistant/skills/</code> 下，按任务本地 Top-3 检索挂载，日常闲聊 0 Token 负担。</p>
+      </div>
+    `;
+    return;
+  }
+
+  for (const sk of skills) {
+    const item = document.createElement("div");
+    item.className = "version-item";
+    const isActive = sk.status === "active";
+    item.innerHTML = `
+      <div class="version-item-head">
+        <span>
+          <strong>${escapeHtml(sk.title)}</strong>
+          <code>${escapeHtml(sk.slug)}</code>
+        </span>
+        <span>
+          <span class="badge ${sk.kind === "method" ? "subtle" : "terracotta"}">${escapeHtml(sk.kind)}</span>
+          <span class="badge ${isActive ? "sage" : "amber"}">${escapeHtml(sk.status)} · v${sk.version}</span>
+        </span>
+      </div>
+      <div class="version-item-sub" style="margin-top:4px;">${escapeHtml(sk.description)}</div>
+      <div class="version-item-sub" style="margin-top:4px;">
+        调用 ${Number(sk.usedCount ?? 0)} 次 · 正向有帮助 ${Number(sk.helpfulCount ?? 0)} · 触发返工 ${Number(sk.unhelpfulCount ?? 0)}
+        ${sk.entryScript ? ` · 脚本: <code>${escapeHtml(sk.entryScript)}</code>` : ""}
+      </div>
+    `;
+
+    const actions = document.createElement("div");
+    actions.className = "version-actions";
+    actions.append(
+      makeBtn("查看/载入编辑", "small-btn", () => callbacks.onEditSkill(sk.slug)),
+      makeBtn(
+        isActive ? "置为休眠 (Dormant)" : "重新启用 (Active)",
+        "ghost-btn small",
+        () => callbacks.onToggleSkillStatus(sk.slug, isActive ? "dormant" : "active")
+      )
+    );
+    item.append(actions);
+    container.append(item);
+  }
+}
+
+/**
+ * Studio Drawer Tab: Identity Markdown (`SOUL.md / STYLE.md / USER.md / AGENTS.md`)
  */
 const DOC_GOVERNANCE_NOTES = {
-  "SOUL.md": "核心身份与底层价值观 · Agent 仅可发起带 SHA-256 Diff 的审批提案，用户在 UI 或本地编辑器直接修改立即生效。",
-  "STYLE.md": "自然表达与语气偏好 · 允许 Agent 在自省唤醒后做结构化微调（禁指令注入与外链），随时可一键回滚。",
-  "USER.md": "用户长期确认画像 · 与 SQLite 纠偏表双向同步：你在编辑器删掉或写「不再…」会自动记入防复生链。",
-  "AGENTS.md": "多步执行与研发协作纪律 · Work / Coding 会话仅注入本文件以保持中性高专注；核心修改需用户审批。",
+  "SOUL.md": "核心身份与价值观 · 自由研究档下允许她随经历自然演化（自动存不可变快照），审慎/均衡档下走 Diff 拍板。",
+  "STYLE.md": "自然表达与语气偏好 · 全档位允许自主微调（保存历史快照可一键回滚）。",
+  "USER.md": "用户长期确认画像 · 与 SQLite 纠偏表双向同步：删改会自动记入防复生链。",
+  "AGENTS.md": "多步执行与研发协作规矩 · Work / Coding 会话仅注入本文件以保持专注，不附带日常闲聊记录。",
 };
 
 export function renderIdentityDrawer(
@@ -480,9 +628,6 @@ export function renderIdentityDrawer(
   }
 }
 
-/**
- * Studio Drawer Helpers for Memories, Open Loops, Tools, MCP, Routines, Launchd & Backups
- */
 export function renderStudioMemories(loopsContainer, memoriesContainer, loops, memories, subjectFilter, callbacks) {
   loopsContainer.innerHTML = "";
   const open = (loops || []).filter((l) => l.status === "open");
@@ -522,13 +667,20 @@ export function renderStudioMemories(loopsContainer, memoriesContainer, loops, m
     const item = document.createElement("div");
     item.className = "version-item";
     const subj = m.subject === "agent" ? "助理札记/经验" : "关于用户";
+    const tierBadge =
+      m.tier === "raw_material"
+        ? '<span class="badge amber">L1 原始素材 (隔离池)</span>'
+        : m.tier === "tentative"
+        ? '<span class="badge subtle">L2 暂定观点</span>'
+        : "";
     item.innerHTML = `
       <div class="version-item-head">
         <span>
           <span class="badge ${m.subject === "agent" ? "terracotta" : "sage"}">${subj}</span>
           <strong>${escapeHtml(m.kind)}</strong>
+          ${tierBadge}
         </span>
-        <span class="badge subtle">${escapeHtml(m.confirmation)} · ${escapeHtml(m.dataClass)}</span>
+        <span class="badge subtle">${formatTime(m.createdAt)}</span>
       </div>
       <div class="version-item-sub" style="margin-top:4px;">${escapeHtml(m.content)}</div>
     `;

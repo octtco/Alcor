@@ -10,10 +10,12 @@ import {
   renderSpacesRail,
 } from "./render_views.js";
 import {
+  renderDay0AndTrialStrip,
   renderEvolutionLedger,
   renderIdentityDrawer,
   renderLabTelemetry,
   renderProvenancePane,
+  renderSkillsDrawer,
   renderStudioMemories,
   renderStudioSystem,
   renderStudioToolsAndMcp,
@@ -23,6 +25,14 @@ const state = {
   activeView: "chat",
   status: null,
   modelSettings: null,
+  autonomySettings: {
+    preset: "research",
+    autoApproveCoreIdentity: true,
+    autoTrialCodeEvolution: true,
+    warmCachePiggybackEnabled: true,
+    proactiveOutreachEnabled: false,
+  },
+  trialStatus: { activeTrial: null, canRollback: false },
 
   // Continuous Chat & Side Chats
   primarySessionId: null,
@@ -32,7 +42,7 @@ const state = {
   streaming: false,
 
   sideChats: [],
-  activeSideChat: null, // { sessionId, topic, spaceId, parentSessionId }
+  activeSideChat: null,
   sideMessages: [],
   sideStreaming: false,
 
@@ -40,7 +50,8 @@ const state = {
   moments: [],
   latestWakeTrace: null,
 
-  // Spaces & Unified Work/Coding Sessions
+  // Spaces (User Projects vs Her Study Room owner='agent') & Unified Worker
+  activeSpaceOwnerTab: "user",
   spaces: [],
   selectedSpaceId: null,
   selectedSpaceDetail: null,
@@ -48,9 +59,12 @@ const state = {
   selectedWorkId: null,
   selectedWorkDetail: null,
 
-  // Lab & Provenance
+  // Skills, Lab & Provenance
+  skills: [],
+  day0Data: null,
   labOverview: null,
   tracesData: null,
+  wakeEvents: [],
   activeProvenanceTab: "turns",
   patchCache: new Map(),
 
@@ -70,10 +84,13 @@ const els = {
   avatarGlyph: $("avatar-glyph"),
   assistantName: $("assistant-name"),
   identityPill: $("identity-pill"),
+  autonomyModePill: $("autonomy-mode-pill"),
   statusPill: $("status-pill"),
   momentsDot: $("moments-dot"),
   inboxCountBadge: $("inbox-count-badge"),
+  emergencyTrialRollbackBtn: $("emergency-trial-rollback-btn"),
   quickSetupKeyBtn: $("quick-setup-key-btn"),
+  openSkillsBtn: $("open-skills-btn"),
   openIdentityBtn: $("open-identity-btn"),
   openDrawerBtn: $("open-drawer-btn"),
 
@@ -100,10 +117,6 @@ const els = {
   chatInput: $("chat-input"),
   sendBtn: $("send-btn"),
   abortBtn: $("abort-btn"),
-  privacyConfirmBar: $("privacy-confirm-bar"),
-  privacyConfirmText: $("privacy-confirm-text"),
-  privacyConfirmSendBtn: $("privacy-confirm-send-btn"),
-  privacyConfirmCancelBtn: $("privacy-confirm-cancel-btn"),
 
   sideChatPane: $("side-chat-pane"),
   sideChatTitle: $("side-chat-title"),
@@ -124,19 +137,28 @@ const els = {
   momentsWakeBanner: $("moments-wake-banner"),
   momentsList: $("moments-list"),
 
-  // View 3: Spaces & Unified Worker
+  // View 3: Spaces & Her Study Room
+  spaceOwnerSwitcher: $("space-owner-switcher"),
   createSpaceForm: $("create-space-form"),
   spaceIconInput: $("space-icon-input"),
   spaceTitleInput: $("space-title-input"),
   spaceSubtitleInput: $("space-subtitle-input"),
+  spaceRepoFields: $("space-repo-fields"),
   spaceRepoInput: $("space-repo-input"),
+  spaceAccessSelect: $("space-access-select"),
+  spaceNetChk: $("space-net-chk"),
+  createSpaceSubmitBtn: $("create-space-submit-btn"),
+  spacesRailHeading: $("spaces-rail-heading"),
   spacesRailList: $("spaces-rail-list"),
   quickStandaloneWorkBtn: $("quick-standalone-work-btn"),
   standaloneWorkList: $("standalone-work-list"),
   spaceCanvasPane: $("space-canvas-pane"),
 
   // View 4: Lab
+  sealDay0Btn: $("seal-day0-btn"),
   refreshLabBtn: $("refresh-lab-btn"),
+  activeTrialBanner: $("active-trial-banner"),
+  day0StatusStrip: $("day0-status-strip"),
   labTelemetryStrip: $("lab-telemetry-strip"),
   runMemoryRsiBtn: $("run-memory-rsi-btn"),
   rsiNewEvidenceChk: $("rsi-new-evidence-chk"),
@@ -151,14 +173,14 @@ const els = {
   drawer: $("profile-drawer"),
   closeDrawerBtn: $("close-drawer-btn"),
 
-  identityDocPills: $("identity-doc-pills"),
-  identityGovHint: $("identity-gov-hint"),
-  identityEditorForm: $("identity-editor-form"),
-  toggleMdPreviewBtn: $("toggle-md-preview-btn"),
-  identityContentInput: $("identity-content-input"),
-  identityPreviewBox: $("identity-preview-box"),
-  identityRationaleInput: $("identity-rationale-input"),
-  identityVersionsList: $("identity-versions-list"),
+  // Autonomy & Models Pane
+  autonomyPresetBadge: $("autonomy-preset-badge"),
+  autonomyPresetCards: $("autonomy-preset-cards"),
+  autoCoreIdentityChk: $("auto-core-identity-chk"),
+  autoTrialCodeChk: $("auto-trial-code-chk"),
+  warmPiggybackChk: $("warm-piggyback-chk"),
+  cfgProactiveEnabled: $("cfg-proactive-enabled"),
+  saveAutonomyBtn: $("save-autonomy-btn"),
 
   connStatusSummary: $("conn-status-summary"),
   secretVaultForm: $("secret-vault-form"),
@@ -171,19 +193,43 @@ const els = {
   slotCompanionModel: $("slot-companion-model"),
   slotCompanionSecret: $("slot-companion-secret"),
   slotCompanionBaseUrl: $("slot-companion-baseurl"),
+  slotCompanionScope: $("slot-companion-scope"),
   slotWorkerProtocol: $("slot-worker-protocol"),
   slotWorkerVendor: $("slot-worker-vendor"),
   slotWorkerModel: $("slot-worker-model"),
   slotWorkerSecret: $("slot-worker-secret"),
   slotWorkerBaseUrl: $("slot-worker-baseurl"),
+  slotWorkerScope: $("slot-worker-scope"),
   slotUtilityProtocol: $("slot-utility-protocol"),
   slotUtilityModel: $("slot-utility-model"),
   slotUtilityBaseUrl: $("slot-utility-baseurl"),
+  slotUtilityScope: $("slot-utility-scope"),
   cfgResearchBudget: $("cfg-research-budget"),
   cfgProactiveCap: $("cfg-proactive-cap"),
-  cfgProactiveEnabled: $("cfg-proactive-enabled"),
   cfgWebDistillEnabled: $("cfg-web-distill-enabled"),
 
+  // Skills Pane
+  skillUpsertForm: $("skill-upsert-form"),
+  skillSlugInput: $("skill-slug-input"),
+  skillKindSelect: $("skill-kind-select"),
+  skillTitleInput: $("skill-title-input"),
+  skillDescInput: $("skill-desc-input"),
+  skillMdInput: $("skill-md-input"),
+  skillScriptName: $("skill-script-name"),
+  skillScriptContent: $("skill-script-content"),
+  skillsList: $("skills-list"),
+
+  // Identity Pane
+  identityDocPills: $("identity-doc-pills"),
+  identityGovHint: $("identity-gov-hint"),
+  identityEditorForm: $("identity-editor-form"),
+  toggleMdPreviewBtn: $("toggle-md-preview-btn"),
+  identityContentInput: $("identity-content-input"),
+  identityPreviewBox: $("identity-preview-box"),
+  identityRationaleInput: $("identity-rationale-input"),
+  identityVersionsList: $("identity-versions-list"),
+
+  // Memory, Tools & System Panes
   addLoopForm: $("add-loop-form"),
   loopTitleInput: $("loop-title-input"),
   openLoopsList: $("open-loops-list"),
@@ -206,12 +252,18 @@ const els = {
   toast: $("toast"),
 };
 
+const PRESET_LABELS = {
+  guarded: "审慎档",
+  balanced: "均衡档",
+  research: "自由研究档",
+};
+
 let toastTimer = null;
 function showToast(text) {
   els.toast.textContent = text;
   els.toast.classList.remove("hidden");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => els.toast.classList.add("hidden"), 3000);
+  toastTimer = setTimeout(() => els.toast.classList.add("hidden"), 3200);
 }
 
 function updatePresenceRing(modeOverride) {
@@ -225,7 +277,7 @@ function updatePresenceRing(modeOverride) {
     return;
   }
   const activeWork = (state.workSessions || []).some((w) => w.status === "active");
-  if (activeWork || (state.status?.pendingInboxCount ?? 0) > 0) {
+  if (activeWork || (state.status?.pendingInboxCount ?? 0) > 0 || state.trialStatus?.activeTrial) {
     els.presenceAvatar.className = "presence-avatar working";
     return;
   }
@@ -233,6 +285,14 @@ function updatePresenceRing(modeOverride) {
 }
 
 function updateTopStatus() {
+  // Always update Kernel emergency rollback visibility even if /api/status failed!
+  const hasTrial = Boolean(state.trialStatus?.activeTrial || state.trialStatus?.canRollback);
+  els.emergencyTrialRollbackBtn.classList.toggle("hidden", !hasTrial);
+
+  const preset = state.autonomySettings?.preset || "research";
+  els.autonomyModePill.textContent = PRESET_LABELS[preset] || preset;
+  els.autonomyModePill.className = `autonomy-pill${preset === "research" ? " research" : ""}`;
+
   if (!state.status) return;
   const { provider, restorePaused, restorePausedReason, pauseAllBackground, pendingInboxCount, activePersona } =
     state.status;
@@ -316,15 +376,23 @@ const msgCallbacks = {
   },
 };
 
-/* ==================== CHAT & SIDE CHATS ==================== */
+/* ==================== STATUS, CHAT & SIDE CHATS ==================== */
 async function refreshStatus() {
-  const [status, modelRes, idRes] = await Promise.all([
-    api.getStatus(),
+  const [trialStatus, status, modelRes, autoRes, idRes] = await Promise.all([
+    api.getTrialStatus(),
+    api.getStatus().catch((err) => {
+      // Even if src/agent routes fail, surface emergency rollback if available!
+      showToast(`状态接口异常：${err.message}`);
+      return null;
+    }),
     api.getModelSettings().catch(() => null),
+    api.getAutonomySettings(),
     api.listIdentity().catch(() => ({ documents: [] })),
   ]);
-  state.status = status;
+  state.trialStatus = trialStatus || { activeTrial: null, canRollback: false };
+  if (status) state.status = status;
   if (modelRes?.settings) state.modelSettings = modelRes.settings;
+  if (autoRes?.settings) state.autonomySettings = autoRes.settings;
   if (idRes?.documents) state.identityDocs = idRes.documents;
   updateTopStatus();
 }
@@ -334,20 +402,18 @@ async function refreshChatRailData() {
     api.getMainChat(),
     api.listSessions("bot"),
     api.listSideChats(),
-    api.listSpaces().catch(() => ({ spaces: [] })),
+    api.listSpaces("user").catch(() => ({ spaces: [] })),
   ]);
   state.primarySessionId = mainSession.id;
   state.sessions = sessions;
   state.sideChats = sideChats || [];
-  state.spaces = spaces || [];
 
   if (!state.activeSessionId) {
     state.activeSessionId = mainSession.id;
   }
 
-  // Populate Space selector inside Side Chat distill drawer
   els.distillSpaceSelect.innerHTML = `<option value="">不关联特定 Space</option>`;
-  for (const sp of state.spaces) {
+  for (const sp of spaces || []) {
     const opt = document.createElement("option");
     opt.value = sp.id;
     opt.textContent = `${sp.icon || "▣"} ${sp.title}`;
@@ -405,7 +471,7 @@ async function refreshMoments() {
   renderMomentsFeed(els.momentsList, els.momentsWakeBanner, state.moments, state.latestWakeTrace, {
     onReact: async (id, reaction) => {
       await api.reactMoment(id, reaction);
-      showToast(reaction === "resonated" ? "已记录共鸣（提升该类话题权重）" : "已标记无感（降低打扰权重）");
+      showToast(reaction === "resonated" ? "已记录共鸣" : "已标记无感");
       await refreshMoments();
     },
     onSideChat: async (moment) => {
@@ -415,20 +481,41 @@ async function refreshMoments() {
     },
     onToSpace: async (moment) => {
       const { detail } = await api.momentToSpace(moment.id);
+      state.activeSpaceOwnerTab = detail.space.owner || "user";
       state.selectedSpaceId = detail.space.id;
       switchPrimaryView("spaces");
-      showToast(`已将动态沉淀至 Space「${detail.space.title}」`);
+      showToast(`已将动态沉淀至空间「${detail.space.title}」`);
     },
   });
 }
 
-/* ==================== SPACES & UNIFIED WORKER ==================== */
+/* ==================== SPACES & HER STUDY ROOM ==================== */
+function syncSpaceOwnerFormUi() {
+  const isAgent = state.activeSpaceOwnerTab === "agent";
+  document.querySelectorAll(".owner-tab").forEach((b) =>
+    b.classList.toggle("active", b.dataset.spaceOwner === state.activeSpaceOwnerTab)
+  );
+  els.spaceIconInput.value = isAgent ? "✦" : "▣";
+  els.spaceTitleInput.placeholder = isAgent
+    ? "新增她的书房兴趣课题（如：漫画分镜与视觉叙事）…"
+    : "新建工程或课题 Space 名称…";
+  els.spaceRepoFields.classList.toggle("hidden", isAgent);
+  els.createSpaceSubmitBtn.textContent = isAgent ? "+ 放入她的书房" : "+ 创建工程空间";
+  els.spacesRailHeading.textContent = isAgent ? "她的书房课题（Active / Dormant 不限数）" : "我的长期工程空间";
+}
+
 async function refreshSpacesAndWork() {
-  const [{ spaces }, { sessions: workSessions }] = await Promise.all([api.listSpaces(), api.listWork()]);
+  syncSpaceOwnerFormUi();
+  const [{ spaces }, { sessions: workSessions }] = await Promise.all([
+    api.listSpaces(state.activeSpaceOwnerTab),
+    api.listWork(),
+  ]);
   state.spaces = spaces || [];
   state.workSessions = workSessions || [];
 
-  if (!state.selectedSpaceId && !state.selectedWorkId && state.spaces.length > 0) {
+  if (state.selectedSpaceId && !state.spaces.some((s) => s.id === state.selectedSpaceId)) {
+    state.selectedSpaceId = state.spaces[0]?.id || null;
+  } else if (!state.selectedSpaceId && !state.selectedWorkId && state.spaces.length > 0) {
     state.selectedSpaceId = state.spaces[0].id;
   }
 
@@ -447,6 +534,7 @@ async function refreshSpacesAndWork() {
     state.workSessions,
     state.selectedSpaceId,
     state.selectedWorkId,
+    state.activeSpaceOwnerTab,
     {
       onSelectSpace: (spaceId) => {
         state.selectedSpaceId = spaceId;
@@ -462,7 +550,7 @@ async function refreshSpacesAndWork() {
   renderSpaceCanvas(els.spaceCanvasPane, state.selectedSpaceDetail, state.selectedWorkDetail, {
     onEditRepoPath: async (space) => {
       const next = window.prompt(
-        "输入该 Space 绑定的独立代码仓库绝对路径（留空表示解绑；严禁指向运行数据目录）：",
+        "输入该 Space 绑定的本地代码仓库绝对路径（绑定即授权主对话只读查看，留空解绑）：",
         space.boundRepoPath || ""
       );
       if (next === null) return;
@@ -474,23 +562,52 @@ async function refreshSpacesAndWork() {
         showToast(`绑定失败：${err.message}`);
       }
     },
+    onToggleRepoAccess: async (space) => {
+      const nextMode = space.accessMode === "read_only" ? "read_write" : "read_only";
+      await api.updateSpace(space.id, { accessMode: nextMode });
+      showToast(`已切换仓库权限为 ${nextMode === "read_only" ? "仅只读参考" : "读写与测试"}`);
+      await refreshSpacesAndWork();
+    },
+    onToggleRepoNetwork: async (space) => {
+      await api.updateSpace(space.id, { allowTestNetwork: !space.allowTestNetwork });
+      showToast(!space.allowTestNetwork ? "已允许该空间测试联网" : "已关闭该空间测试联网");
+      await refreshSpacesAndWork();
+    },
     onToggleSpaceStatus: async (space) => {
       const nextStatus = space.status === "active" ? "paused" : "active";
       await api.updateSpace(space.id, { status: nextStatus });
       await refreshSpacesAndWork();
     },
+    onToggleDormant: async (space) => {
+      const nextStatus = space.status === "dormant" ? "active" : "dormant";
+      await api.updateSpace(space.id, { status: nextStatus });
+      showToast(nextStatus === "dormant" ? "已将该兴趣课题暂存休眠（随时可重拾）" : "已唤醒该书房课题继续深挖");
+      await refreshSpacesAndWork();
+    },
+    onBranchStudyTopic: async (space) => {
+      const { sideChat } = await api.createSideChat({
+        parentSessionId: state.primarySessionId,
+        spaceId: space.id,
+        topic: `聊聊书房课题：${space.title}`,
+      });
+      switchPrimaryView("chat");
+      await openSideChatDrawer(sideChat);
+    },
+    onPromoteStudyToUser: async (space) => {
+      await api.updateSpace(space.id, { owner: "user", icon: "▣" });
+      state.activeSpaceOwnerTab = "user";
+      state.selectedSpaceId = space.id;
+      showToast(`已将「${space.title}」升级为双方共创工程空间`);
+      await refreshSpacesAndWork();
+    },
     onAddStatusField: async (space) => {
-      const key = window.prompt("状态字段名称（如：当前分支 / 目标指标 / 阶段）：");
+      const key = window.prompt("状态字段名称（如：阶段 / 待验证假设）：");
       if (!key || !key.trim()) return;
-      const val = window.prompt(`「${key.trim()}」的当前值：`, "进行中");
+      const val = window.prompt(`「${key.trim()}」的值：`, "探索中");
       if (val === null) return;
-      try {
-        const nextFields = { ...(space.statusFields || {}), [key.trim()]: val.trim() };
-        await api.updateSpace(space.id, { statusFields: nextFields });
-        await refreshSpacesAndWork();
-      } catch (err) {
-        showToast(`添加字段失败：${err.message}`);
-      }
+      const nextFields = { ...(space.statusFields || {}), [key.trim()]: val.trim() };
+      await api.updateSpace(space.id, { statusFields: nextFields });
+      await refreshSpacesAndWork();
     },
     onDeleteStatusField: async (space, key) => {
       const nextFields = { ...(space.statusFields || {}) };
@@ -499,16 +616,12 @@ async function refreshSpacesAndWork() {
       await refreshSpacesAndWork();
     },
     onSaveChecklist: async (spaceId, checklist) => {
-      try {
-        await api.updateSpaceChecklist(spaceId, checklist);
-        await refreshSpacesAndWork();
-      } catch (err) {
-        showToast(`保存清单失败：${err.message}`);
-      }
+      await api.updateSpaceChecklist(spaceId, checklist);
+      await refreshSpacesAndWork();
     },
     onSaveBrief: async (spaceId, briefMarkdown) => {
       await api.updateSpace(spaceId, { briefMarkdown });
-      showToast("已保存空间简报");
+      showToast("已保存空间简报/笔记");
       await refreshSpacesAndWork();
     },
     onSpawnInSpace: async (spaceId, { profile, title, goal }) => {
@@ -536,58 +649,121 @@ async function refreshSpacesAndWork() {
       await openSideChatDrawer({ sessionId, topic, spaceId });
     },
     onControlWork: async (id, action, note) => {
-      try {
-        const { result } = await api.controlWork(id, action, note);
-        showToast(result.effectTiming || "操作已生效");
-        await refreshSpacesAndWork();
-      } catch (err) {
-        showToast(`控制失败：${err.message}`);
-      }
+      const { result } = await api.controlWork(id, action, note);
+      showToast(result.effectTiming || "操作已生效");
+      await refreshSpacesAndWork();
     },
   });
   updatePresenceRing();
 }
 
-/* ==================== SLICE 06 & L3 RSI LAB ==================== */
+/* ==================== SLICE 06, DAY 0 & SINGLE-SLOT TRIAL LAB ==================== */
+async function triggerEmergencyTrialRollback() {
+  if (!window.confirm("确认通过 Kernel 直通通道立即回滚当前 Trial 实验代码并恢复备份原文件？")) return;
+  try {
+    const res = await api.emergencyRollbackTrial();
+    showToast(res.rolledBack ? `✓ 已通过 Kernel 直通口安全回滚 (${res.experimentId})` : "当前没有待回滚的活跃 Trial");
+    await Promise.all([refreshStatus(), refreshLab()]);
+  } catch (err) {
+    showToast(`紧急回滚失败：${err.message}`);
+  }
+}
+
 async function refreshLab() {
-  const [overview, traces] = await Promise.all([
+  const [trialStatus, day0Data, overview, traces, wakeRes, skillsRes] = await Promise.all([
+    api.getTrialStatus(),
+    api.getDay0Snapshot(),
     api.getLabOverview(),
     api.getTraces(60).catch(() => null),
+    api.listWakeEvents(),
+    api.listSkills(),
   ]);
+  state.trialStatus = trialStatus || { activeTrial: null, canRollback: false };
+  state.day0Data = day0Data;
   state.labOverview = overview;
   state.tracesData = traces;
+  state.wakeEvents = wakeRes?.wakeEvents || wakeRes?.events || [];
+  state.skills = skillsRes?.skills || [];
+  updateTopStatus();
 
-  renderLabTelemetry(els.labTelemetryStrip, state.status, state.modelSettings, state.labOverview, state.tracesData);
+  const compSlot = state.modelSettings?.slots?.companion;
+  const isMock = compSlot ? Boolean(compSlot.isMock) : Boolean(state.status?.provider?.isMock);
+
+  const handleFinishTrial = async (expId, action) => {
+    try {
+      await api.finishTrial(expId, action);
+      showToast(
+        action === "promote"
+          ? "✓ 已将该 Trial 确认为 Stable 稳定版本"
+          : action === "revert_inconclusive"
+          ? "已标记为证据不足 (inconclusive) 并安全退回原基线"
+          : "已回滚该实验补丁"
+      );
+      await Promise.all([refreshStatus(), refreshLab()]);
+    } catch (err) {
+      showToast(`操作失败：${err.message}`);
+    }
+  };
+
+  renderDay0AndTrialStrip(
+    els.day0StatusStrip,
+    els.activeTrialBanner,
+    state.day0Data,
+    state.trialStatus,
+    isMock,
+    {
+      onFinishTrial: handleFinishTrial,
+      onEmergencyRollback: triggerEmergencyTrialRollback,
+    }
+  );
+
+  renderLabTelemetry(
+    els.labTelemetryStrip,
+    state.status,
+    state.modelSettings,
+    state.labOverview,
+    state.tracesData,
+    state.skills.length
+  );
+
   renderEvolutionLedger(els.evolutionLedgerList, overview?.records || [], state.patchCache, {
     onLoadPatch: async (expId) => {
       const res = await api.getExperimentPatch(expId);
       state.patchCache.set(expId, res.diffText || "（补丁文件为空或不可读）");
       await refreshLab();
     },
+    onFinishTrial: handleFinishTrial,
     onPromote: async (expId) => {
-      if (!window.confirm("确认核验基线 SHA-256 与补丁哈希一致后，将此改进晋升写入 src/agent/memory.ts（自动保留原文件备份）？")) {
+      if (!window.confirm("确认核验基线 SHA-256 与补丁哈希一致后，将此改进晋升写入源码（自动保留原文件备份）？")) {
         return;
       }
       try {
-        await api.promoteExperiment(expId, "用户在自进化实验室审阅并批准晋升");
-        showToast("✓ 已完成哈希复核并成功晋升候选补丁！");
+        await api.promoteExperiment(expId, "用户在自进化实验室批准晋升");
+        showToast("✓ 已完成哈希复核并成功晋升补丁！");
         await Promise.all([refreshLab(), refreshStatus(), refreshInbox()]);
       } catch (err) {
         showToast(`晋升失败：${err.message}`);
       }
     },
     onRollback: async (expId) => {
-      if (!window.confirm("确定一键回滚该自进化补丁并恢复备份基线文件？")) return;
+      if (!window.confirm("确定一键回滚该补丁并恢复备份基线源码？")) return;
       try {
         await api.rollbackExperiment(expId);
         showToast("已安全回滚至原基线源码");
-        await refreshLab();
+        await Promise.all([refreshLab(), refreshStatus()]);
       } catch (err) {
         showToast(`回滚失败：${err.message}`);
       }
     },
   });
-  renderProvenancePane(els.provenanceList, state.activeProvenanceTab, state.tracesData);
+
+  renderProvenancePane(els.provenanceList, state.activeProvenanceTab, state.tracesData, state.wakeEvents, {
+    onCancelWakeEvent: async (id) => {
+      await api.cancelWakeEvent(id);
+      showToast("已取消该延时唤醒闹钟");
+      await refreshLab();
+    },
+  });
 }
 
 /* ==================== OUT-OF-BAND INBOX ==================== */
@@ -607,54 +783,131 @@ async function refreshInbox() {
 
   renderInboxList(els.inboxList, approvals || [], pendingIdentityByApprovalId, {
     onApprove: async (id) => {
-      try {
-        await api.approveInbox(id, "Web 控制台确认批准");
-        showToast("已批准并执行");
-        await Promise.all([refreshInbox(), refreshStatus()]);
-      } catch (err) {
-        showToast(`批准失败：${err.message}`);
-      }
+      await api.approveInbox(id, "Web 控制台确认批准");
+      showToast("已批准并执行");
+      await Promise.all([refreshInbox(), refreshStatus()]);
     },
     onReject: async (id) => {
-      try {
-        await api.rejectInbox(id, "用户在 Web 控制台拒绝");
-        showToast("已拒绝该请求");
-        await Promise.all([refreshInbox(), refreshStatus(), refreshLab()]);
-      } catch (err) {
-        showToast(`拒绝失败：${err.message}`);
-      }
+      await api.rejectInbox(id, "用户在 Web 控制台拒绝");
+      showToast("已拒绝该请求");
+      await Promise.all([refreshInbox(), refreshStatus(), refreshLab()]);
     },
     onResolveUnknown: async (id, outcome) => {
-      try {
-        await api.resolveUnknown(id, outcome, `用户核实：${outcome}`);
-        showToast("已更新未知外部结果状态");
-        await Promise.all([refreshInbox(), refreshStatus()]);
-      } catch (err) {
-        showToast(`操作失败：${err.message}`);
-      }
+      await api.resolveUnknown(id, outcome, `用户核实：${outcome}`);
+      showToast("已更新未知外部结果状态");
+      await Promise.all([refreshInbox(), refreshStatus()]);
     },
     onResolveIdentityProposal: async (revId, decision) => {
-      try {
-        await api.resolveIdentityProposal(revId, decision);
-        showToast(decision === "approve" ? "已批准提案并写入磁盘 .md 文件" : "已拒绝该认知修改提案");
-        await Promise.all([refreshInbox(), refreshStatus(), refreshIdentityDrawer()]);
-      } catch (err) {
-        showToast(`处理提案失败：${err.message}`);
-      }
+      await api.resolveIdentityProposal(revId, decision);
+      showToast(decision === "approve" ? "已批准提案并写入磁盘 .md 文件" : "已拒绝该提案");
+      await Promise.all([refreshInbox(), refreshStatus(), refreshIdentityDrawer()]);
     },
     onPromoteExperiment: async (expId) => {
-      try {
-        await api.promoteExperiment(expId, "用户在待拍板中心批准代码晋升");
-        showToast("已批准并晋升自进化代码补丁");
-        await Promise.all([refreshInbox(), refreshStatus(), refreshLab()]);
-      } catch (err) {
-        showToast(`晋升失败：${err.message}`);
-      }
+      await api.promoteExperiment(expId, "用户在待拍板中心批准代码晋升");
+      showToast("已批准并晋升自进化代码补丁");
+      await Promise.all([refreshInbox(), refreshStatus(), refreshLab()]);
     },
   });
 }
 
 /* ==================== SECONDARY STUDIO DRAWER ==================== */
+function syncAutonomyUi() {
+  const a = state.autonomySettings || {};
+  const preset = a.preset || "research";
+  els.autonomyPresetBadge.textContent = preset;
+  document.querySelectorAll("#autonomy-preset-cards .preset-card").forEach((c) =>
+    c.classList.toggle("active", c.dataset.preset === preset)
+  );
+  els.autoCoreIdentityChk.checked = Boolean(a.autoApproveCoreIdentity);
+  els.autoTrialCodeChk.checked = Boolean(a.autoTrialCodeEvolution);
+  els.warmPiggybackChk.checked = a.warmCachePiggybackEnabled !== false;
+  els.cfgProactiveEnabled.checked = Boolean(a.proactiveOutreachEnabled);
+}
+
+async function refreshModelsDrawer() {
+  const [autoRes, { settings }, { connections }] = await Promise.all([
+    api.getAutonomySettings(),
+    api.getModelSettings(),
+    api.getConnections(),
+  ]);
+  if (autoRes?.settings) state.autonomySettings = autoRes.settings;
+  state.modelSettings = settings;
+  syncAutonomyUi();
+
+  const slots = settings.slots || {};
+  const storeLabel = connections.storeKind === "keychain" ? "macOS 钥匙串 (Keychain)" : "本机受限文件 (0600)";
+  els.connStatusSummary.innerHTML = `
+    <div class="version-item-sub">
+      <strong>密钥后端：</strong>${storeLabel} ·
+      <strong>Companion：</strong><code>${slots.companion?.protocol || "mock"} / ${slots.companion?.model || "—"}</code> ·
+      <strong>Worker：</strong><code>${slots.worker?.model || "跟随 Companion"}</code> ·
+      <strong>Utility：</strong><code>${slots.utility?.model || "跟随 Companion"}</code>
+    </div>
+  `;
+
+  if (slots.companion) {
+    els.slotCompanionProtocol.value =
+      slots.companion.protocol || (slots.companion.isMock ? "mock" : "openai_responses");
+    if (slots.companion.vendor) els.slotCompanionVendor.value = slots.companion.vendor;
+    if (document.activeElement !== els.slotCompanionModel) {
+      els.slotCompanionModel.value = slots.companion.model || "";
+    }
+    if (slots.companion.secretName) els.slotCompanionSecret.value = slots.companion.secretName;
+    if (document.activeElement !== els.slotCompanionBaseUrl) {
+      els.slotCompanionBaseUrl.value = slots.companion.baseUrl || "";
+    }
+    els.slotCompanionScope.value = slots.companion.channelDataScope || "full_trust";
+  }
+
+  els.slotWorkerProtocol.value = slots.worker?.protocol || "";
+  if (slots.worker?.vendor) els.slotWorkerVendor.value = slots.worker.vendor;
+  if (document.activeElement !== els.slotWorkerModel) {
+    els.slotWorkerModel.value = slots.worker?.protocol ? slots.worker.model || "" : "";
+  }
+  if (slots.worker?.secretName) els.slotWorkerSecret.value = slots.worker.secretName;
+  if (document.activeElement !== els.slotWorkerBaseUrl) {
+    els.slotWorkerBaseUrl.value = slots.worker?.baseUrl || "";
+  }
+  els.slotWorkerScope.value = slots.worker?.channelDataScope || "work_only";
+
+  els.slotUtilityProtocol.value = slots.utility?.protocol || "";
+  if (document.activeElement !== els.slotUtilityModel) {
+    els.slotUtilityModel.value = slots.utility?.protocol ? slots.utility.model || "" : "";
+  }
+  if (document.activeElement !== els.slotUtilityBaseUrl) {
+    els.slotUtilityBaseUrl.value = slots.utility?.baseUrl || "";
+  }
+  els.slotUtilityScope.value = slots.utility?.channelDataScope || "public_only";
+
+  els.cfgResearchBudget.value = Number(settings.researchDailyBudgetUsd ?? 0.2).toFixed(2);
+  els.cfgProactiveCap.value = String(settings.proactiveDailyCap ?? 2);
+  els.cfgWebDistillEnabled.checked = Boolean(settings.webUtilityDistillationEnabled);
+}
+
+async function refreshSkillsDrawer() {
+  const { skills } = await api.listSkills();
+  state.skills = skills || [];
+  renderSkillsDrawer(els.skillsList, state.skills, {
+    onEditSkill: async (slug) => {
+      const detail = await api.getSkill(slug);
+      els.skillSlugInput.value = detail.skill.slug;
+      els.skillKindSelect.value = detail.skill.kind || "method";
+      els.skillTitleInput.value = detail.skill.title || "";
+      els.skillDescInput.value = detail.skill.description || "";
+      els.skillMdInput.value = detail.markdown || "";
+      els.skillScriptName.value = detail.skill.entryScript || "";
+      els.skillScriptContent.value = detail.scriptContent || "";
+      els.skillUpsertForm.closest("details").open = true;
+      showToast(`已载入技能 ${slug} 到上方编辑框（保存将整篇重写并留快照）`);
+    },
+    onToggleSkillStatus: async (slug, status) => {
+      await api.patchSkill(slug, { status });
+      showToast(`已将技能 ${slug} 置为 ${status}`);
+      await refreshSkillsDrawer();
+    },
+  });
+}
+
 async function refreshIdentityDrawer() {
   const [{ documents }, docDetail] = await Promise.all([
     api.listIdentity(),
@@ -679,79 +932,17 @@ async function refreshIdentityDrawer() {
         refreshIdentityDrawer().catch(() => {});
       },
       onRollback: async (docKey, version) => {
-        try {
-          await api.rollbackIdentityDoc(docKey, version);
-          showToast(`已将 ${docKey} 回滚至 v${version}`);
-          await Promise.all([refreshIdentityDrawer(), refreshStatus()]);
-        } catch (err) {
-          showToast(`回滚失败：${err.message}`);
-        }
+        await api.rollbackIdentityDoc(docKey, version);
+        showToast(`已将 ${docKey} 回滚至 v${version}`);
+        await Promise.all([refreshIdentityDrawer(), refreshStatus()]);
       },
       onResolveProposal: async (revId, decision) => {
-        try {
-          await api.resolveIdentityProposal(revId, decision);
-          showToast(decision === "approve" ? "提案已批准生效" : "提案已拒绝");
-          await Promise.all([refreshIdentityDrawer(), refreshInbox(), refreshStatus()]);
-        } catch (err) {
-          showToast(`操作失败：${err.message}`);
-        }
+        await api.resolveIdentityProposal(revId, decision);
+        showToast(decision === "approve" ? "提案已批准生效" : "提案已拒绝");
+        await Promise.all([refreshIdentityDrawer(), refreshInbox(), refreshStatus()]);
       },
     }
   );
-}
-
-async function refreshModelsDrawer() {
-  const [{ settings }, { connections }] = await Promise.all([
-    api.getModelSettings(),
-    api.getConnections(),
-  ]);
-  state.modelSettings = settings;
-  const slots = settings.slots || {};
-
-  const storeLabel = connections.storeKind === "keychain" ? "macOS 钥匙串 (Keychain)" : "本机受限文件 (0600)";
-  els.connStatusSummary.innerHTML = `
-    <div class="version-item-sub">
-      <strong>密钥后端：</strong>${storeLabel} ·
-      <strong>Companion：</strong><code>${slots.companion?.protocol || "mock"} / ${slots.companion?.model || "—"}</code> ·
-      <strong>Worker：</strong><code>${slots.worker?.model || "跟随 Companion"}</code> ·
-      <strong>Utility：</strong><code>${slots.utility?.model || "跟随 Companion"}</code>
-    </div>
-  `;
-
-  if (slots.companion) {
-    els.slotCompanionProtocol.value = slots.companion.protocol || (slots.companion.isMock ? "mock" : "openai_responses");
-    if (slots.companion.vendor) els.slotCompanionVendor.value = slots.companion.vendor;
-    if (document.activeElement !== els.slotCompanionModel) {
-      els.slotCompanionModel.value = slots.companion.model || "";
-    }
-    if (slots.companion.secretName) els.slotCompanionSecret.value = slots.companion.secretName;
-    if (document.activeElement !== els.slotCompanionBaseUrl) {
-      els.slotCompanionBaseUrl.value = slots.companion.baseUrl || "";
-    }
-  }
-
-  els.slotWorkerProtocol.value = slots.worker?.protocol || "";
-  if (slots.worker?.vendor) els.slotWorkerVendor.value = slots.worker.vendor;
-  if (document.activeElement !== els.slotWorkerModel) {
-    els.slotWorkerModel.value = slots.worker?.protocol ? slots.worker.model || "" : "";
-  }
-  if (slots.worker?.secretName) els.slotWorkerSecret.value = slots.worker.secretName;
-  if (document.activeElement !== els.slotWorkerBaseUrl) {
-    els.slotWorkerBaseUrl.value = slots.worker?.baseUrl || "";
-  }
-
-  els.slotUtilityProtocol.value = slots.utility?.protocol || "";
-  if (document.activeElement !== els.slotUtilityModel) {
-    els.slotUtilityModel.value = slots.utility?.protocol ? slots.utility.model || "" : "";
-  }
-  if (document.activeElement !== els.slotUtilityBaseUrl) {
-    els.slotUtilityBaseUrl.value = slots.utility?.baseUrl || "";
-  }
-
-  els.cfgResearchBudget.value = Number(settings.researchDailyBudgetUsd ?? 0.2).toFixed(2);
-  els.cfgProactiveCap.value = String(settings.proactiveDailyCap ?? 2);
-  els.cfgProactiveEnabled.checked = Boolean(settings.proactiveOutreachEnabled);
-  els.cfgWebDistillEnabled.checked = Boolean(settings.webUtilityDistillationEnabled);
 }
 
 async function refreshMemoryDrawer() {
@@ -772,7 +963,7 @@ async function refreshMemoryDrawer() {
       },
       onCorrect: async (mem) => {
         const replacement = window.prompt(
-          `纠正这条记忆（写入纠偏表防止 USER.md 或蒸馏重新复生；留空表示仅否定）：\n原内容：${mem.content}`,
+          `纠正这条记忆（写入纠偏表防止复生；留空表示仅否定）：\n原内容：${mem.content}`,
           ""
         );
         if (replacement === null) return;
@@ -794,13 +985,9 @@ async function refreshToolsDrawer() {
   const [mcpData, toolsData] = await Promise.all([api.listMcp(), api.listTools()]);
   renderStudioToolsAndMcp(els.mcpList, els.toolsPolicyList, mcpData.servers, toolsData.tools, {
     onEnableMcp: async (id) => {
-      try {
-        const res = await api.enableMcp(id);
-        showToast(`已启用 MCP，发现 ${res.registeredTools.length} 个工具`);
-        await refreshToolsDrawer();
-      } catch (err) {
-        showToast(`启用失败：${err.message}`);
-      }
+      const res = await api.enableMcp(id);
+      showToast(`已启用 MCP，发现 ${res.registeredTools.length} 个工具`);
+      await refreshToolsDrawer();
     },
     onDisableMcp: async (id) => {
       await api.disableMcp(id);
@@ -833,22 +1020,14 @@ async function refreshSystemDrawer() {
     backupsData.backups,
     {
       onInstallLaunchd: async () => {
-        try {
-          await api.installLaunchd();
-          showToast("已生成并安装 macOS LaunchAgent 常驻服务");
-          await refreshSystemDrawer();
-        } catch (err) {
-          showToast(`安装失败：${err.message}`);
-        }
+        await api.installLaunchd();
+        showToast("已生成并安装 macOS LaunchAgent 常驻服务");
+        await refreshSystemDrawer();
       },
       onUninstallLaunchd: async () => {
-        try {
-          await api.uninstallLaunchd();
-          showToast("已卸载 macOS LaunchAgent");
-          await refreshSystemDrawer();
-        } catch (err) {
-          showToast(`卸载失败：${err.message}`);
-        }
+        await api.uninstallLaunchd();
+        showToast("已卸载 macOS LaunchAgent");
+        await refreshSystemDrawer();
       },
       onToggleRoutine: async (id, enabled) => {
         await api.toggleRoutine(id, enabled);
@@ -873,7 +1052,7 @@ async function refreshSystemDrawer() {
   );
 }
 
-function openStudioDrawer(tab = "identity") {
+function openStudioDrawer(tab = "models") {
   els.drawer.classList.remove("hidden");
   els.drawerBackdrop.classList.remove("hidden");
   switchStudioTab(tab);
@@ -887,8 +1066,9 @@ function closeStudioDrawer() {
 function switchStudioTab(tab) {
   document.querySelectorAll(".drawer-tab").forEach((t) => t.classList.toggle("active", t.dataset.drawerTab === tab));
   document.querySelectorAll(".drawer-pane").forEach((p) => p.classList.toggle("active", p.id === `pane-${tab}`));
-  if (tab === "identity") refreshIdentityDrawer().catch(() => {});
   if (tab === "models") refreshModelsDrawer().catch(() => {});
+  if (tab === "skills") refreshSkillsDrawer().catch(() => {});
+  if (tab === "identity") refreshIdentityDrawer().catch(() => {});
   if (tab === "memory") refreshMemoryDrawer().catch(() => {});
   if (tab === "tools") refreshToolsDrawer().catch(() => {});
   if (tab === "system") refreshSystemDrawer().catch(() => {});
@@ -947,7 +1127,6 @@ function connectWebSocket() {
       return;
     }
 
-    // Stream updates for Side Chat drawer if matching sessionId
     if (state.activeSideChat && ev.sessionId === state.activeSideChat.sessionId) {
       handleStreamEventForContainer(
         ev,
@@ -963,7 +1142,6 @@ function connectWebSocket() {
       return;
     }
 
-    // Stream updates for Main / Active Chat
     if (ev.sessionId === state.activeSessionId) {
       handleStreamEventForContainer(ev, state.messages, els.messageList, msgCallbacks, setStreamingUi);
     } else if (ev.type === "message.created") {
@@ -1014,9 +1192,12 @@ function bindEvents() {
   });
 
   els.presenceAvatar.addEventListener("click", () => openStudioDrawer("identity"));
+  els.autonomyModePill.addEventListener("click", () => openStudioDrawer("models"));
+  els.openSkillsBtn.addEventListener("click", () => openStudioDrawer("skills"));
   els.openIdentityBtn.addEventListener("click", () => openStudioDrawer("identity"));
   els.openDrawerBtn.addEventListener("click", () => openStudioDrawer("models"));
   els.quickSetupKeyBtn.addEventListener("click", () => openStudioDrawer("models"));
+  els.emergencyTrialRollbackBtn.addEventListener("click", triggerEmergencyTrialRollback);
   els.closeDrawerBtn.addEventListener("click", closeStudioDrawer);
   els.drawerBackdrop.addEventListener("click", closeStudioDrawer);
 
@@ -1051,46 +1232,7 @@ function bindEvents() {
     refreshChatRailData().catch(() => {});
   });
 
-  // Main Chat Submit + Local Sensitivity Confirmation
-  let pendingRestrictedContent = null;
-  const hidePrivacyConfirm = () => {
-    pendingRestrictedContent = null;
-    els.privacyConfirmBar.classList.add("hidden");
-  };
-
-  async function submitChatText(content, allowRestrictedModelEgress = false) {
-    if (!content || !state.activeSessionId || state.streaming) return;
-    setStreamingUi(true);
-    try {
-      const res = await api.sendMessage(state.activeSessionId, {
-        content,
-        autoClassify: true,
-        allowRestrictedModelEgress,
-      });
-      if (res.needsRestrictedConfirm) {
-        setStreamingUi(false);
-        pendingRestrictedContent = content;
-        els.privacyConfirmText.textContent =
-          res.summary || "检测到疑似私密内容，默认不外发至云端模型。是否仅本次授权发送？";
-        els.privacyConfirmBar.classList.remove("hidden");
-        return;
-      }
-      hidePrivacyConfirm();
-      els.chatInput.value = "";
-    } catch (err) {
-      setStreamingUi(false);
-      showToast(err.message);
-    }
-  }
-
-  els.privacyConfirmSendBtn.addEventListener("click", () => {
-    if (!pendingRestrictedContent) return;
-    const text = pendingRestrictedContent;
-    hidePrivacyConfirm();
-    submitChatText(text, true);
-  });
-  els.privacyConfirmCancelBtn.addEventListener("click", hidePrivacyConfirm);
-
+  // Main Chat Submit: Zero-Popup Direct Egress to Trusted Companion Model (blocks raw secrets only)
   els.chatInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
@@ -1100,8 +1242,20 @@ function bindEvents() {
   els.chatForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     const content = els.chatInput.value.trim();
-    if (!content) return;
-    await submitChatText(content, false);
+    if (!content || !state.activeSessionId || state.streaming) return;
+    const compScope = state.modelSettings?.slots?.companion?.channelDataScope || "full_trust";
+    setStreamingUi(true);
+    try {
+      await api.sendMessage(state.activeSessionId, {
+        content,
+        allowRestrictedModelEgress: compScope === "full_trust",
+      });
+      els.chatInput.value = "";
+    } catch (err) {
+      setStreamingUi(false);
+      showToast(err.message);
+      await refreshStatus();
+    }
   });
 
   els.abortBtn.addEventListener("click", async () => {
@@ -1125,7 +1279,10 @@ function bindEvents() {
     els.sideSendBtn.disabled = true;
     updatePresenceRing();
     try {
-      await api.sendMessage(state.activeSideChat.sessionId, { content });
+      await api.sendMessage(state.activeSideChat.sessionId, {
+        content,
+        allowRestrictedModelEgress: true,
+      });
       els.sideChatInput.value = "";
     } catch (err) {
       state.sideStreaming = false;
@@ -1145,65 +1302,69 @@ function bindEvents() {
         ? lastAssistant.content.slice(0, 240)
         : `完成关于「${state.activeSideChat.topic}」的支线讨论`;
     }
-    try {
-      await api.distillSideChat(state.activeSideChat.sessionId, {
-        summary,
-        toMemory: els.distillToMemory.checked,
-        spaceId: els.distillSpaceSelect.value || null,
-      });
-      els.distillSummaryInput.value = "";
-      els.distillDetails.open = false;
-      showToast("✦ 已将支线结论沉淀回流！");
-      await Promise.all([refreshChatRailData(), selectSession(state.activeSessionId)]);
-    } catch (err) {
-      showToast(`沉淀失败：${err.message}`);
-    }
+    await api.distillSideChat(state.activeSideChat.sessionId, {
+      summary,
+      toMemory: els.distillToMemory.checked,
+      spaceId: els.distillSpaceSelect.value || null,
+    });
+    els.distillSummaryInput.value = "";
+    els.distillDetails.open = false;
+    showToast("✦ 已将支线结论沉淀回流！");
+    await Promise.all([refreshChatRailData(), selectSession(state.activeSessionId)]);
   });
 
-  // Moments Wake Triggers
+  // Moments Exploration Triggers
   els.triggerFreeWakeBtn.addEventListener("click", async () => {
     els.triggerFreeWakeBtn.disabled = true;
-    els.triggerFreeWakeBtn.textContent = "思考中…";
+    els.triggerFreeWakeBtn.textContent = "自主探索中…";
     try {
       const { trace } = await api.triggerWake("free");
-      showToast(`自由唤醒完成：决策 = ${trace.decision}`);
+      showToast(`探索回合完成：决策 = ${trace.decision}`);
       await refreshMoments();
     } catch (err) {
       showToast(`唤醒失败：${err.message}`);
     } finally {
       els.triggerFreeWakeBtn.disabled = false;
-      els.triggerFreeWakeBtn.textContent = "✦ 自由唤醒思考";
+      els.triggerFreeWakeBtn.textContent = "✦ 触发一次自主探索 (Exploration Run)";
     }
   });
 
   els.triggerEventWakeBtn.addEventListener("click", async () => {
-    try {
-      const { trace } = await api.triggerWake("event");
-      showToast(`事件增量检查：${trace.decision} (${trace.reason})`);
-      await refreshMoments();
-    } catch (err) {
-      showToast(`检查失败：${err.message}`);
-    }
+    const { trace } = await api.triggerWake("event");
+    showToast(`事件队列处理：${trace.decision} (${trace.reason})`);
+    await refreshMoments();
   });
 
-  // Spaces & Standalone Work
+  // Spaces Owner Switcher (User Spaces vs Her Study Room)
+  document.querySelectorAll("#space-owner-switcher .owner-tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.activeSpaceOwnerTab = btn.dataset.spaceOwner;
+      state.selectedSpaceId = null;
+      refreshSpacesAndWork().catch(() => {});
+    });
+  });
+
   els.createSpaceForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
+      const isAgent = state.activeSpaceOwnerTab === "agent";
       const { space } = await api.createSpace({
-        icon: els.spaceIconInput.value.trim() || "▣",
+        owner: state.activeSpaceOwnerTab,
+        icon: els.spaceIconInput.value.trim() || (isAgent ? "✦" : "▣"),
         title: els.spaceTitleInput.value.trim(),
         subtitle: els.spaceSubtitleInput.value.trim(),
-        boundRepoPath: els.spaceRepoInput.value.trim() || null,
+        boundRepoPath: isAgent ? null : els.spaceRepoInput.value.trim() || null,
+        accessMode: isAgent ? "read_only" : els.spaceAccessSelect.value,
+        allowTestNetwork: isAgent ? false : els.spaceNetChk.checked,
       });
       els.spaceTitleInput.value = "";
       els.spaceSubtitleInput.value = "";
       els.spaceRepoInput.value = "";
       state.selectedSpaceId = space.id;
-      showToast(`已创建空间「${space.title}」`);
+      showToast(isAgent ? `已将「${space.title}」放入她的书房` : `已创建工程空间「${space.title}」`);
       await refreshSpacesAndWork();
     } catch (err) {
-      showToast(`创建空间失败：${err.message}`);
+      showToast(`创建失败：${err.message}`);
     }
   });
 
@@ -1222,8 +1383,32 @@ function bindEvents() {
     await refreshSpacesAndWork();
   });
 
-  // RSI Lab Controls
+  // RSI Lab Controls & Day 0 Baseline Snapshot
   els.refreshLabBtn.addEventListener("click", () => refreshLab().catch(() => {}));
+
+  els.sealDay0Btn.addEventListener("click", async () => {
+    const compSlot = state.modelSettings?.slots?.companion;
+    const isMock = compSlot ? Boolean(compSlot.isMock) : Boolean(state.status?.provider?.isMock);
+    let allowMock = false;
+    if (isMock) {
+      if (
+        !window.confirm(
+          "当前 Companion 仍处于离线 Mock 模式！正式研究强烈建议先配置真实模型 API Key 再封存 Day 0 起点。\n仍要强制创建测试用 Mock 快照吗？"
+        )
+      ) {
+        openStudioDrawer("models");
+        return;
+      }
+      allowMock = true;
+    }
+    try {
+      await api.createDay0Snapshot(allowMock);
+      showToast("⚑ 已成功封存 Day 0 成长起点快照！");
+      await refreshLab();
+    } catch (err) {
+      showToast(`封存 Day 0 快照失败：${err.message}`);
+    }
+  });
 
   document.querySelectorAll(".lab-suite-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -1252,7 +1437,7 @@ function bindEvents() {
       const res = await api.runMemorySelfEvolution({
         newEvidence: els.rsiNewEvidenceChk.checked,
       });
-      showToast(`实验结束：状态 = ${res.status}（已归档至演化账本）`);
+      showToast(`实验完成：状态 = ${res.status}（已记入演化账本）`);
       await Promise.all([refreshLab(), refreshStatus()]);
     } catch (err) {
       showToast(`实验触发失败：${err.message}`);
@@ -1266,7 +1451,12 @@ function bindEvents() {
     tab.addEventListener("click", () => {
       state.activeProvenanceTab = tab.dataset.provTab;
       document.querySelectorAll("#provenance-tabs .sub-tab").forEach((t) => t.classList.toggle("active", t === tab));
-      renderProvenancePane(els.provenanceList, state.activeProvenanceTab, state.tracesData);
+      renderProvenancePane(els.provenanceList, state.activeProvenanceTab, state.tracesData, state.wakeEvents, {
+        onCancelWakeEvent: async (id) => {
+          await api.cancelWakeEvent(id);
+          await refreshLab();
+        },
+      });
     });
   });
 
@@ -1284,6 +1474,61 @@ function bindEvents() {
   els.globalBgPauseToggle.addEventListener("change", async () => {
     await api.setBackgroundPause(els.globalBgPauseToggle.checked);
     await refreshStatus();
+  });
+
+  // Studio Drawer: Autonomy Presets & Sub-toggles
+  document.querySelectorAll("#autonomy-preset-cards .preset-card").forEach((card) => {
+    card.addEventListener("click", async () => {
+      const preset = card.dataset.preset;
+      try {
+        const res = await api.updateAutonomySettings({ preset });
+        if (res?.settings) state.autonomySettings = res.settings;
+        syncAutonomyUi();
+        updateTopStatus();
+        showToast(`已切换至「${PRESET_LABELS[preset] || preset}」预设`);
+      } catch (err) {
+        showToast(`切换预设失败：${err.message}`);
+      }
+    });
+  });
+
+  els.saveAutonomyBtn.addEventListener("click", async () => {
+    try {
+      const res = await api.updateAutonomySettings({
+        autoApproveCoreIdentity: els.autoCoreIdentityChk.checked,
+        autoTrialCodeEvolution: els.autoTrialCodeChk.checked,
+        warmCachePiggybackEnabled: els.warmPiggybackChk.checked,
+        proactiveOutreachEnabled: els.cfgProactiveEnabled.checked,
+      });
+      if (res?.settings) state.autonomySettings = res.settings;
+      syncAutonomyUi();
+      updateTopStatus();
+      showToast("✓ 自由度细项与热缓存顺风车策略已保存");
+    } catch (err) {
+      showToast(`保存失败：${err.message}`);
+    }
+  });
+
+  // Studio Drawer: Skills Upsert
+  els.skillUpsertForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const payload = {
+        slug: els.skillSlugInput.value.trim(),
+        kind: els.skillKindSelect.value,
+        title: els.skillTitleInput.value.trim(),
+        description: els.skillDescInput.value.trim(),
+        markdown: els.skillMdInput.value,
+        entryScript: els.skillScriptName.value.trim() || undefined,
+        scriptContent: els.skillScriptContent.value || undefined,
+      };
+      const { skill } = await api.upsertSkill(payload);
+      showToast(`✓ 已整篇写入技能 ${skill.slug} (v${skill.version})`);
+      els.skillUpsertForm.reset();
+      await refreshSkillsDrawer();
+    } catch (err) {
+      showToast(`保存技能失败：${err.message}`);
+    }
   });
 
   // Studio Drawer: Identity Editor
@@ -1335,15 +1580,18 @@ function bindEvents() {
   els.modelSlotsForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
-      const buildSlot = (proto, model, baseUrl, vendor, secretName) => {
+      const buildSlot = (proto, model, baseUrl, vendor, secretName, channelDataScope) => {
         if (!proto) return null;
-        if (proto === "mock") return { protocol: "mock", model: model || "mock-companion-v1" };
+        if (proto === "mock") {
+          return { protocol: "mock", model: model || "mock-companion-v1", channelDataScope };
+        }
         return {
           protocol: proto,
           model: model.trim(),
           baseUrl: baseUrl.trim() || undefined,
           vendor: vendor || undefined,
           secretName: secretName || undefined,
+          channelDataScope,
         };
       };
 
@@ -1353,7 +1601,8 @@ function bindEvents() {
           els.slotCompanionModel.value,
           els.slotCompanionBaseUrl.value,
           els.slotCompanionVendor.value,
-          els.slotCompanionSecret.value
+          els.slotCompanionSecret.value,
+          els.slotCompanionScope.value
         ),
         worker: els.slotWorkerProtocol.value
           ? buildSlot(
@@ -1361,14 +1610,18 @@ function bindEvents() {
               els.slotWorkerModel.value,
               els.slotWorkerBaseUrl.value,
               els.slotWorkerVendor.value,
-              els.slotWorkerSecret.value
+              els.slotWorkerSecret.value,
+              els.slotWorkerScope.value
             )
           : null,
         utility: els.slotUtilityProtocol.value
           ? buildSlot(
               els.slotUtilityProtocol.value,
               els.slotUtilityModel.value,
-              els.slotUtilityBaseUrl.value
+              els.slotUtilityBaseUrl.value,
+              undefined,
+              undefined,
+              els.slotUtilityScope.value
             )
           : null,
         researchDailyBudgetUsd: Number(els.cfgResearchBudget.value || 0.2),
@@ -1378,7 +1631,7 @@ function bindEvents() {
       };
 
       await api.updateModelSettings(payload);
-      showToast("✓ 三槽位模型路由与研究预算策略已热生效");
+      showToast("✓ 三槽位模型路由与渠道数据范围已热生效");
       await Promise.all([refreshModelsDrawer(), refreshStatus()]);
     } catch (err) {
       showToast(`保存槽位失败：${err.message}`);
@@ -1412,21 +1665,17 @@ function bindEvents() {
   // Studio Drawer: MCP & Backup
   els.addMcpForm.addEventListener("submit", async (e) => {
     e.preventDefault();
-    try {
-      const args = els.mcpArgsInput.value.trim() ? els.mcpArgsInput.value.trim().split(/\s+/) : [];
-      await api.registerMcp({
-        name: els.mcpNameInput.value.trim(),
-        command: els.mcpCmdInput.value.trim(),
-        args,
-      });
-      els.mcpNameInput.value = "";
-      els.mcpCmdInput.value = "";
-      els.mcpArgsInput.value = "";
-      showToast("已登记 MCP Server（默认禁用）");
-      await refreshToolsDrawer();
-    } catch (err) {
-      showToast(`登记失败：${err.message}`);
-    }
+    const args = els.mcpArgsInput.value.trim() ? els.mcpArgsInput.value.trim().split(/\s+/) : [];
+    await api.registerMcp({
+      name: els.mcpNameInput.value.trim(),
+      command: els.mcpCmdInput.value.trim(),
+      args,
+    });
+    els.mcpNameInput.value = "";
+    els.mcpCmdInput.value = "";
+    els.mcpArgsInput.value = "";
+    showToast("已登记 MCP Server（默认禁用）");
+    await refreshToolsDrawer();
   });
 
   els.createBackupBtn.addEventListener("click", async () => {
