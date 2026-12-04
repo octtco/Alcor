@@ -102,7 +102,9 @@ pre,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  flex-wrap: wrap;
+  row-gap: 8px;
+  column-gap: 14px;
   padding: 10px 20px;
   background: var(--bg-elevated);
   border-bottom: 1px solid var(--border-hairline);
@@ -114,7 +116,8 @@ pre,
   display: flex;
   align-items: center;
   gap: 12px;
-  min-width: 200px;
+  min-width: 0;
+  flex-shrink: 0;
 }
 
 .presence-avatar {
@@ -191,6 +194,7 @@ pre,
   display: flex;
   align-items: center;
   gap: 6px;
+  white-space: nowrap;
 }
 
 .identity-pill {
@@ -199,6 +203,8 @@ pre,
   border-radius: 999px;
   background: var(--bg-subtle);
   color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .autonomy-pill {
@@ -210,6 +216,8 @@ pre,
   color: var(--accent-sage);
   cursor: pointer;
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .autonomy-pill.research {
@@ -302,6 +310,13 @@ pre,
   padding: 4px;
   border-radius: 999px;
   border: 1px solid var(--border-hairline);
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.primary-nav::-webkit-scrollbar {
+  display: none;
 }
 
 .nav-tab {
@@ -318,6 +333,8 @@ pre,
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .nav-tab:hover {
@@ -350,6 +367,13 @@ pre,
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.topbar-actions button {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 /* ==================== BUTTONS & BADGES ==================== */
@@ -783,9 +807,10 @@ select {
 .composer-row textarea {
   flex: 1;
   resize: none;
-  min-height: 40px;
+  min-height: 46px;
   max-height: 160px;
-  padding: 9px 12px;
+  padding: 10px 12px;
+  line-height: 1.45;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-strong);
   background: var(--bg-canvas);
@@ -1663,6 +1688,21 @@ textarea,
 
 .mobile-only {
   display: none;
+}
+
+@media (max-width: 1120px) {
+  .topbar {
+    padding: 8px 14px;
+  }
+  .primary-nav {
+    order: 3;
+    width: 100%;
+    justify-content: space-between;
+  }
+  .nav-tab {
+    padding: 5px 10px;
+    font-size: 12.5px;
+  }
 }
 
 @media (max-width: 900px) {
