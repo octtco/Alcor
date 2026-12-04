@@ -3,332 +3,427 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Personal Agent · 本地自演化伙伴与研究工作台 (v0.2.1)</title>
+  <title>汐 · Personal Agent</title>
+  <script>
+    (() => {
+      const saved = localStorage.getItem("pa_theme");
+      const theme = saved === "dark" || saved === "light"
+        ? saved
+        : (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+      document.documentElement.dataset.theme = theme;
+    })();
+  </script>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
   <div class="app-shell">
-    <!-- Editorial Top Bar with Presence Ring, Autonomy Mode & Kernel Emergency Trial Rollback -->
-    <header class="topbar">
-      <div class="brand">
-        <button type="button" class="presence-avatar idle" id="presence-avatar" title="点击查看认知档案 (.md)">
-          <span class="avatar-ring"></span>
-          <span class="avatar-glyph" id="avatar-glyph">汐</span>
-        </button>
-        <div class="brand-text">
-          <div class="brand-title-row">
-            <strong id="assistant-name">汐（Xi）</strong>
-            <span class="identity-pill" id="identity-pill">SOUL v1</span>
-            <button type="button" class="autonomy-pill research" id="autonomy-mode-pill" title="点击调整自主权限档位">
-              自由研究档
-            </button>
-          </div>
-          <span class="status-pill" id="status-pill">连接中…</span>
-        </div>
-      </div>
+    <div class="sidebar-backdrop hidden" id="sidebar-backdrop"></div>
 
-      <nav class="primary-nav" aria-label="主视图导航">
-        <button type="button" class="nav-tab active" data-view="chat">对话</button>
-        <button type="button" class="nav-tab" data-view="moments">
-          她的动态 <span class="nav-dot hidden" id="moments-dot"></span>
-        </button>
-        <button type="button" class="nav-tab" data-view="spaces">空间与书房</button>
-        <button type="button" class="nav-tab" data-view="lab">自进化实验室</button>
-        <button type="button" class="nav-tab" data-view="inbox">
-          待拍板 <span class="nav-count hidden" id="inbox-count-badge">0</span>
-        </button>
-      </nav>
-
-      <div class="topbar-actions">
-        <button type="button" class="danger-btn hidden" id="emergency-trial-rollback-btn" title="Kernel 最外层直通回滚正在试运行的实验代码">
-          ↺ 紧急回滚 Trial 代码
-        </button>
-        <button type="button" class="small-btn accent-outline hidden" id="quick-setup-key-btn">配置真实模型</button>
-        <button type="button" class="ghost-btn" id="open-skills-btn">自造技能</button>
-        <button type="button" class="ghost-btn" id="open-identity-btn">认知档案 (.md)</button>
-        <button type="button" class="ghost-btn" id="open-drawer-btn">自由度与模型</button>
-      </div>
-    </header>
-
-    <!-- Honest Restore Pause / Global Background Pause Banners -->
-    <div class="alert-banner hidden" id="restore-banner">
-      <span id="restore-banner-text"></span>
-      <button type="button" class="banner-btn" id="clear-restore-pause-btn">我已核实，解除暂停</button>
-    </div>
-    <div class="alert-banner hidden" id="bg-pause-banner">
-      <span>全局后台暂停已开启：已停止 Routine、热缓存顺风车与自主唤醒调度。</span>
-      <button type="button" class="banner-btn" id="resume-bg-btn">恢复后台活动</button>
-    </div>
-
-    <main class="main-area">
-      <!-- ==================== VIEW 1: CONTINUOUS CHAT + SIDE CHATS ==================== -->
-      <section class="view active" id="view-chat">
-        <aside class="session-sidebar" id="session-sidebar">
-          <div class="sidebar-header">
-            <span>连续主线与对话</span>
-            <button type="button" class="small-btn" id="new-session-btn">+ 独立话题</button>
-          </div>
-          <ul class="session-list" id="session-list"></ul>
-
-          <div class="sidebar-header secondary-rail-head">
-            <span>⑂ 支线深聊 (Side Chats)</span>
-            <button type="button" class="ghost-btn tiny" id="quick-side-chat-btn">+ 新支线</button>
-          </div>
-          <ul class="session-list side-chat-list" id="side-chat-list"></ul>
-        </aside>
-
-        <div class="chat-panel">
-          <div class="chat-header">
-            <div class="chat-header-left">
-              <button type="button" class="mobile-only ghost-btn small" id="toggle-sessions-btn">目录</button>
-              <h2 id="active-session-title">主对话（连续流）</h2>
-              <span class="badge subtle" id="active-slot-badge">companion</span>
+    <!-- ==================== UNIFIED MUSE × GROKBOT LEFT RAIL ==================== -->
+    <aside class="app-sidebar" id="session-sidebar" aria-label="导航与对话列表">
+      <div class="rail-top">
+        <div class="companion-card">
+          <button type="button" class="presence-avatar idle" id="presence-avatar" title="查看认知档案 (.md)">
+            <span class="avatar-ring"></span>
+            <span class="avatar-orb"></span>
+            <span class="avatar-glyph" id="avatar-glyph">汐</span>
+          </button>
+          <div class="companion-meta">
+            <div class="companion-name-row">
+              <strong id="assistant-name">汐</strong>
+              <span class="status-dot-label" id="status-pill">连接中…</span>
             </div>
-            <div class="chat-header-right">
-              <button type="button" class="ghost-btn small" id="header-branch-btn" title="从当前脉络拉一条支线讨论">
-                ⑂ 拉支线讨论
+            <div class="companion-chips">
+              <span class="micro-chip" id="identity-pill">SOUL v1</span>
+              <button type="button" class="micro-chip interactive research" id="autonomy-mode-pill" title="点击切换自主权限档位">
+                自由研究档
               </button>
             </div>
           </div>
-
-          <div class="message-list" id="message-list"></div>
-
-          <form class="composer" id="chat-form">
-            <div class="composer-row">
-              <textarea
-                id="chat-input"
-                rows="1"
-                placeholder="自由畅聊、看项目代码或交代任务…（零弹窗直通主模型，仅自动防误粘明文私钥）"
-                autocomplete="off"
-              ></textarea>
-              <button type="button" class="danger-btn hidden" id="abort-btn">停止</button>
-              <button type="submit" class="primary-btn" id="send-btn">发送</button>
-            </div>
-          </form>
+          <button type="button" class="icon-btn" id="theme-toggle-btn" title="切换深色 / 浅色外观" aria-label="切换主题">
+            <svg class="icon-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+          </button>
         </div>
 
-        <!-- Split-Pane Side Chat Drawer -->
-        <aside class="side-chat-pane hidden" id="side-chat-pane" aria-label="支线深聊抽屉">
-          <div class="side-pane-head">
-            <div>
-              <div class="empty-kicker">SIDE CHAT · 局部支线深聊</div>
-              <strong id="side-chat-title">支线话题</strong>
+        <nav class="primary-nav" aria-label="主视图导航">
+          <button type="button" class="nav-tab active" data-view="chat">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+            <span>对话</span>
+          </button>
+          <button type="button" class="nav-tab" data-view="moments">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3L12 3Z"/></svg>
+            <span>她的动态</span>
+            <span class="nav-dot hidden" id="moments-dot"></span>
+          </button>
+          <button type="button" class="nav-tab" data-view="spaces">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="7" x="3" y="3" rx="1.5"/><rect width="7" height="7" x="14" y="3" rx="1.5"/><rect width="7" height="7" x="14" y="14" rx="1.5"/><rect width="7" height="7" x="3" y="14" rx="1.5"/></svg>
+            <span>空间与书房</span>
+          </button>
+          <button type="button" class="nav-tab" data-view="lab">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2v7.31"/><path d="M14 9.3V2"/><path d="M8.5 2h7"/><path d="M14 9.3a6.5 6.5 0 1 1-4 0"/><path d="M5.52 16h12.96"/></svg>
+            <span>实验室</span>
+          </button>
+          <button type="button" class="nav-tab" data-view="inbox">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
+            <span>待拍板</span>
+            <span class="nav-count hidden" id="inbox-count-badge">0</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="rail-scroll">
+        <div class="rail-section-head">
+          <span>对话</span>
+          <button type="button" class="icon-btn tiny" id="new-session-btn" title="新建独立话题">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
+        </div>
+        <ul class="session-list" id="session-list"></ul>
+
+        <div class="rail-section-head" style="margin-top: 14px;">
+          <span>支线深聊</span>
+          <button type="button" class="icon-btn tiny" id="quick-side-chat-btn" title="新建支线讨论">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
+        </div>
+        <ul class="session-list side-chat-list" id="side-chat-list"></ul>
+      </div>
+
+      <div class="rail-footer">
+        <button type="button" class="danger-btn full-width hidden" id="emergency-trial-rollback-btn" title="Kernel 最外层直通回滚正在试运行的实验代码">
+          紧急回滚代码 Trial
+        </button>
+        <button type="button" class="small-btn accent-outline full-width hidden" id="quick-setup-key-btn">
+          接入真实模型 API Key
+        </button>
+        <div class="rail-footer-links">
+          <button type="button" class="rail-foot-btn" id="open-skills-btn">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+            <span>技能</span>
+          </button>
+          <button type="button" class="rail-foot-btn" id="open-identity-btn">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>
+            <span>档案</span>
+          </button>
+          <button type="button" class="rail-foot-btn" id="open-drawer-btn">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <span>设置</span>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ==================== SERENE MAIN STAGE ==================== -->
+    <div class="stage-shell">
+      <div class="alert-banner hidden" id="restore-banner">
+        <span id="restore-banner-text"></span>
+        <button type="button" class="banner-btn" id="clear-restore-pause-btn">我已核实，解除暂停</button>
+      </div>
+      <div class="alert-banner hidden" id="bg-pause-banner">
+        <span>全局后台暂停已开启：已停止例行调度、顺风车与自主唤醒。</span>
+        <button type="button" class="banner-btn" id="resume-bg-btn">恢复后台</button>
+      </div>
+
+      <main class="main-area">
+        <!-- ==================== VIEW 1: CONTINUOUS CHAT + SIDE CHATS ==================== -->
+        <section class="view active" id="view-chat">
+          <div class="chat-panel">
+            <header class="stage-header">
+              <div class="stage-header-left">
+                <button type="button" class="icon-btn sidebar-toggle-btn" id="toggle-sessions-btn" title="展开/收起侧栏" aria-label="切换侧栏">
+                  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>
+                </button>
+                <h2 id="active-session-title">日常对话</h2>
+                <span class="quiet-model-chip" id="active-slot-badge">companion</span>
+              </div>
+              <div class="stage-header-right">
+                <button type="button" class="ghost-pill-btn" id="header-branch-btn" title="从当前脉络拉一条独立支线">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="6" x2="6" y1="3" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>
+                  <span>拉支线</span>
+                </button>
+              </div>
+            </header>
+
+            <div class="message-list" id="message-list"></div>
+
+            <div class="composer-dock">
+              <form class="composer-pill" id="chat-form">
+                <textarea
+                  id="chat-input"
+                  rows="1"
+                  placeholder="和汐聊点什么…"
+                  autocomplete="off"
+                ></textarea>
+                <div class="composer-bar">
+                  <div class="composer-left-hint">
+                    <span class="composer-subtle-note">Enter 发送 · Shift+Enter 换行</span>
+                  </div>
+                  <div class="composer-right-actions">
+                    <button type="button" class="circle-stop-btn hidden" id="abort-btn" title="停止生成" aria-label="停止生成">
+                      <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg>
+                    </button>
+                    <button type="submit" class="circle-send-btn" id="send-btn" title="发送消息" aria-label="发送">
+                      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19V5"/><path d="m5 12 7-7 7 7"/></svg>
+                    </button>
+                  </div>
+                </div>
+              </form>
             </div>
-            <button type="button" class="ghost-btn small" id="close-side-chat-btn">收起 ×</button>
           </div>
 
-          <div class="message-list compact-messages" id="side-message-list"></div>
-
-          <form class="side-composer" id="side-chat-form">
-            <div class="composer-row">
-              <textarea id="side-chat-input" rows="1" placeholder="在支线里展开细节讨论…"></textarea>
-              <button type="submit" class="primary-btn" id="side-send-btn">发送</button>
-            </div>
-          </form>
-
-          <details class="distill-box" id="distill-details">
-            <summary>✦ 沉淀支线结论回主线 / 记忆 / Space</summary>
-            <form id="distill-form" class="form-stack" style="margin-top:8px;">
-              <textarea
-                id="distill-summary-input"
-                rows="2"
-                placeholder="提炼一两句核心结论（留空则自动截取支线最新回复摘要）…"
-              ></textarea>
-              <div class="distill-options">
-                <label class="checkbox-inline">
-                  <input type="checkbox" id="distill-to-memory" checked />
-                  <span>同步写入长期记忆</span>
-                </label>
-                <select id="distill-space-select" class="slot-select">
-                  <option value="">不关联特定 Space</option>
-                </select>
+          <!-- Split-Pane Side Chat Drawer -->
+          <aside class="side-chat-pane hidden" id="side-chat-pane" aria-label="支线深聊抽屉">
+            <div class="side-pane-head">
+              <div>
+                <div class="empty-kicker">SIDE CHAT</div>
+                <strong id="side-chat-title">支线话题</strong>
               </div>
-              <button type="submit" class="primary-btn">确认沉淀并闭合支线</button>
+              <button type="button" class="icon-btn" id="close-side-chat-btn" title="收起支线">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+              </button>
+            </div>
+
+            <div class="message-list compact-messages" id="side-message-list"></div>
+
+            <form class="side-composer" id="side-chat-form">
+              <div class="composer-pill compact">
+                <textarea id="side-chat-input" rows="1" placeholder="展开支线讨论…"></textarea>
+                <button type="submit" class="circle-send-btn small" id="side-send-btn" title="发送">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19V5"/><path d="m5 12 7-7 7 7"/></svg>
+                </button>
+              </div>
             </form>
-          </details>
-        </aside>
-      </section>
 
-      <!-- ==================== VIEW 2: HER MOMENTS ("她的动态") ==================== -->
-      <section class="view" id="view-moments">
-        <div class="centered-page wide">
-          <div class="page-head split-head">
-            <div>
-              <div class="empty-kicker">EXPLORATION RUN &amp; INNER LIFE · 真探索回合与随想流</div>
-              <h2>她的动态（Moments）</h2>
-              <p>挂载网页阅读、书房深挖与自设闹钟工具的自主探索——默认热缓存顺风车沉淀，允许安静留白，禁伪造肉身经历。</p>
-            </div>
-            <div class="version-actions">
-              <button type="button" class="primary-btn" id="trigger-free-wake-btn">✦ 触发一次自主探索 (Exploration Run)</button>
-              <button type="button" class="small-btn" id="trigger-event-wake-btn">↻ 排空事件队列</button>
-            </div>
-          </div>
-
-          <div id="moments-wake-banner" class="wake-trace-strip"></div>
-          <div id="moments-list" class="moments-feed"></div>
-        </div>
-      </section>
-
-      <!-- ==================== VIEW 3: USER SPACES & HER STUDY ROOM ==================== -->
-      <section class="view" id="view-spaces">
-        <div class="split-page spaces-layout">
-          <div class="split-left">
-            <div class="owner-switcher" id="space-owner-switcher">
-              <button type="button" class="owner-tab active" data-space-owner="user">▣ 我的工程空间</button>
-              <button type="button" class="owner-tab" data-space-owner="agent">✦ 她的书房 (兴趣课题)</button>
-            </div>
-
-            <form id="create-space-form" class="compact-form">
-              <div class="inline-two">
-                <input type="text" id="space-icon-input" value="▣" maxlength="8" style="max-width:56px;text-align:center;" title="空间图标" />
-                <input type="text" id="space-title-input" placeholder="新建空间或课题名称…" required />
-              </div>
-              <input type="text" id="space-subtitle-input" placeholder="一句话副标题 / 当前关注问题（可选）" />
-              <div id="space-repo-fields">
-                <input type="text" id="space-repo-input" placeholder="绑定本地代码仓库绝对路径（可选，主对话可直接只读浏览）" />
-                <div class="inline-two" style="margin-top:6px;">
-                  <select id="space-access-select" class="slot-select">
-                    <option value="read_write">权限：读写与测试</option>
-                    <option value="read_only">权限：仅只读参考</option>
+            <details class="distill-box" id="distill-details">
+              <summary>沉淀支线结论回主线 / 记忆 / Space</summary>
+              <form id="distill-form" class="form-stack" style="margin-top:10px;">
+                <textarea
+                  id="distill-summary-input"
+                  rows="2"
+                  placeholder="提炼核心结论（留空则自动截取最新回复摘要）…"
+                ></textarea>
+                <div class="distill-options">
+                  <label class="checkbox-inline">
+                    <input type="checkbox" id="distill-to-memory" checked />
+                    <span>写入长期记忆</span>
+                  </label>
+                  <select id="distill-space-select" class="slot-select">
+                    <option value="">不关联 Space</option>
                   </select>
-                  <label class="checkbox-inline" style="white-space:nowrap;">
-                    <input type="checkbox" id="space-net-chk" />
-                    <span>允许测试联网</span>
+                </div>
+                <button type="submit" class="primary-btn">确认沉淀并闭合支线</button>
+              </form>
+            </details>
+          </aside>
+        </section>
+
+        <!-- ==================== VIEW 2: HER MOMENTS ==================== -->
+        <section class="view" id="view-moments">
+          <header class="stage-header mobile-view-header">
+            <div class="stage-header-left">
+              <button type="button" class="icon-btn sidebar-toggle-btn js-open-sidebar" aria-label="打开侧栏">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>
+              </button>
+              <h2>她的动态</h2>
+            </div>
+          </header>
+          <div class="centered-page wide">
+            <div class="page-head split-head">
+              <div>
+                <div class="empty-kicker">MOMENTS · 自主探索与随想</div>
+                <h2>她的动态</h2>
+                <p>默认通过热缓存顺风车沉淀真实阅读与思考；允许安静留白，禁止伪造肉身经历。</p>
+              </div>
+              <div class="version-actions">
+                <button type="button" class="primary-btn" id="trigger-free-wake-btn">触发自主探索</button>
+                <button type="button" class="small-btn" id="trigger-event-wake-btn">排空事件队列</button>
+              </div>
+            </div>
+
+            <div id="moments-wake-banner" class="wake-trace-strip"></div>
+            <div id="moments-list" class="moments-feed"></div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 3: SPACES & HER STUDY ROOM ==================== -->
+        <section class="view" id="view-spaces">
+          <header class="stage-header mobile-view-header">
+            <div class="stage-header-left">
+              <button type="button" class="icon-btn sidebar-toggle-btn js-open-sidebar" aria-label="打开侧栏">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>
+              </button>
+              <h2>空间与书房</h2>
+            </div>
+          </header>
+          <div class="split-page spaces-layout">
+            <div class="split-left">
+              <div class="owner-switcher" id="space-owner-switcher">
+                <button type="button" class="owner-tab active" data-space-owner="user">我的空间</button>
+                <button type="button" class="owner-tab" data-space-owner="agent">她的书房</button>
+              </div>
+
+              <details class="disclosure-card">
+                <summary>+ 新建空间或研究课题</summary>
+                <form id="create-space-form" class="compact-form">
+                  <div class="inline-two">
+                    <input type="text" id="space-icon-input" value="◈" maxlength="8" style="max-width:52px;text-align:center;" title="空间图标" />
+                    <input type="text" id="space-title-input" placeholder="空间或课题名称…" required />
+                  </div>
+                  <input type="text" id="space-subtitle-input" placeholder="一句话副标题（可选）" />
+                  <div id="space-repo-fields">
+                    <input type="text" id="space-repo-input" placeholder="绑定本地代码仓库路径（可选）" />
+                    <div class="inline-two" style="margin-top:6px;">
+                      <select id="space-access-select" class="slot-select">
+                        <option value="read_write">读写与测试</option>
+                        <option value="read_only">仅只读参考</option>
+                      </select>
+                      <label class="checkbox-inline" style="white-space:nowrap;">
+                        <input type="checkbox" id="space-net-chk" />
+                        <span>测试联网</span>
+                      </label>
+                    </div>
+                  </div>
+                  <button type="submit" class="primary-btn" id="create-space-submit-btn">创建空间</button>
+                </form>
+              </details>
+
+              <div class="subsection-head" style="margin-top:8px;">
+                <h4 id="spaces-rail-heading">我的长期空间</h4>
+              </div>
+              <div id="spaces-rail-list" class="card-stack"></div>
+
+              <div class="subsection-head" style="margin-top:14px;">
+                <h4>Work / Coding 会话</h4>
+                <button type="button" class="ghost-btn tiny" id="quick-standalone-work-btn">+ 新任务</button>
+              </div>
+              <div id="standalone-work-list" class="card-stack"></div>
+            </div>
+
+            <div class="split-right" id="space-canvas-pane"></div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 4: RSI RESEARCH LAB ==================== -->
+        <section class="view" id="view-lab">
+          <header class="stage-header mobile-view-header">
+            <div class="stage-header-left">
+              <button type="button" class="icon-btn sidebar-toggle-btn js-open-sidebar" aria-label="打开侧栏">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>
+              </button>
+              <h2>自进化实验室</h2>
+            </div>
+          </header>
+          <div class="lab-page">
+            <div class="page-head split-head">
+              <div>
+                <div class="empty-kicker">RESEARCH LAB · v0.2.1</div>
+                <h2>自进化实验室</h2>
+                <p>日常零成本留痕 · <code>Day 0</code> 成长快照 · 免重启 <code>Skills</code> · <code>src/agent/**</code> 单槽 Trial。</p>
+              </div>
+              <div class="version-actions">
+                <button type="button" class="small-btn" id="seal-day0-btn">封存 Day 0 快照</button>
+                <button type="button" class="small-btn" id="refresh-lab-btn">刷新</button>
+              </div>
+            </div>
+
+            <div id="active-trial-banner" class="trial-active-banner hidden"></div>
+            <div id="day0-status-strip" class="wake-trace-strip"></div>
+            <div id="lab-telemetry-strip" class="telemetry-grid"></div>
+
+            <div class="lab-bench-grid">
+              <div class="canvas-panel">
+                <div class="subsection-head">
+                  <h4>按需消融抽检（Slice 06）</h4>
+                  <span class="badge subtle">手动触发</span>
+                </div>
+                <p class="pane-desc">量化验证个性化防复生、跨任务迁移、元认知诚实度与人格稳定性。</p>
+                <div class="version-actions">
+                  <button type="button" class="primary-btn lab-suite-btn" data-suite="all">运行全部四组</button>
+                  <button type="button" class="small-btn lab-suite-btn" data-suite="personalization">个性化</button>
+                  <button type="button" class="small-btn lab-suite-btn" data-suite="capability_transfer">迁移</button>
+                  <button type="button" class="small-btn lab-suite-btn" data-suite="metacognition">诚实度</button>
+                  <button type="button" class="small-btn lab-suite-btn" data-suite="persona_regression">人格</button>
+                </div>
+              </div>
+
+              <div class="canvas-panel highlight-panel">
+                <div class="subsection-head">
+                  <h4>L3 引擎源码自演化</h4>
+                  <span class="badge accent">单槽 Trial 保护</span>
+                </div>
+                <p class="pane-desc">在物理隔离副本验证 <code>memory.ts</code> 与 <code>src/agent/**</code> 改进，支持 Kernel 外层一键回滚。</p>
+                <div class="version-actions">
+                  <button type="button" class="primary-btn" id="run-memory-rsi-btn">运行 memory.ts 检索实验</button>
+                  <label class="checkbox-inline">
+                    <input type="checkbox" id="rsi-new-evidence-chk" />
+                    <span>附带新证据</span>
                   </label>
                 </div>
               </div>
-              <button type="submit" class="primary-btn" id="create-space-submit-btn">+ 创建空间</button>
-            </form>
-
-            <div class="subsection-head" style="margin-top:4px;">
-              <h4 id="spaces-rail-heading">我的长期空间</h4>
             </div>
-            <div id="spaces-rail-list" class="card-stack"></div>
 
-            <div class="subsection-head" style="margin-top:10px;">
-              <h4>全部 Work / Coding 会话</h4>
-              <button type="button" class="ghost-btn tiny" id="quick-standalone-work-btn">+ 独立任务</button>
+            <div class="subsection-head" style="margin-top:8px;">
+              <h3>演化账本</h3>
             </div>
-            <div id="standalone-work-list" class="card-stack"></div>
-          </div>
+            <div id="evolution-ledger-list" class="card-stack"></div>
 
-          <div class="split-right" id="space-canvas-pane"></div>
-        </div>
-      </section>
-
-      <!-- ==================== VIEW 4: SLICE 06, DAY 0 SNAPSHOT & SINGLE-SLOT TRIAL LAB ==================== -->
-      <section class="view" id="view-lab">
-        <div class="lab-page">
-          <div class="page-head split-head">
-            <div>
-              <div class="empty-kicker">CONTROLLED SELF-EVOLUTION · 三层成长阶梯与代码单槽试运行实验室</div>
-              <h2>自进化实验室（RSI Lab · v0.2.1）</h2>
-              <p>日常顺路零成本记账 + <code>Day 0</code> 成长起点快照 + 免重启 <code>Skill</code> 演化 + <code>src/agent/**</code> 单槽 <code>Trial</code> 防变砖。</p>
-            </div>
-            <div class="version-actions">
-              <button type="button" class="small-btn" id="seal-day0-btn">⚑ 封存 Day 0 成长起点快照</button>
-              <button type="button" class="small-btn" id="refresh-lab-btn">↻ 刷新指标与留痕</button>
-            </div>
-          </div>
-
-          <!-- Active Code Trial Banner (hidden when no live_trial is active) -->
-          <div id="active-trial-banner" class="trial-active-banner hidden"></div>
-
-          <!-- Day 0 Baseline Status Strip -->
-          <div id="day0-status-strip" class="wake-trace-strip"></div>
-
-          <!-- Top 4-Card Telemetry Strip -->
-          <div id="lab-telemetry-strip" class="telemetry-grid"></div>
-
-          <!-- Experiment Control Bench -->
-          <div class="lab-bench-grid">
-            <div class="canvas-panel">
+            <div class="canvas-panel" style="margin-top:14px;">
               <div class="subsection-head">
-                <h4>按需抽检 · Slice 06 四维可控消融套件</h4>
-                <span class="badge subtle">平时不自动空转烧钱</span>
+                <h4>全链路留痕</h4>
+                <div class="sub-tabs" id="provenance-tabs">
+                  <button type="button" class="sub-tab active" data-prov-tab="turns">推理轨迹</button>
+                  <button type="button" class="sub-tab" data-prov-tab="feedback">反馈归因</button>
+                  <button type="button" class="sub-tab" data-prov-tab="wake_queue">自设闹钟</button>
+                  <button type="button" class="sub-tab" data-prov-tab="wakes">唤醒记录</button>
+                  <button type="button" class="sub-tab" data-prov-tab="audit">内核审计</button>
+                </div>
               </div>
-              <p class="pane-desc">仅在你想量化检验阶段性成果时手动点跑，验证个性化防复生、经验迁移、元认知诚实度与人格零退化。</p>
-              <div class="version-actions">
-                <button type="button" class="primary-btn lab-suite-btn" data-suite="all">▶ 按需运行四组消融</button>
-                <button type="button" class="small-btn lab-suite-btn" data-suite="personalization">个性化记忆</button>
-                <button type="button" class="small-btn lab-suite-btn" data-suite="capability_transfer">跨任务迁移</button>
-                <button type="button" class="small-btn lab-suite-btn" data-suite="metacognition">元认知诚实度</button>
-                <button type="button" class="small-btn lab-suite-btn" data-suite="persona_regression">人格零退化</button>
-              </div>
-            </div>
-
-            <div class="canvas-panel highlight-panel">
-              <div class="subsection-head">
-                <h4>L3 引擎源码自演化 · <code>src/agent/**</code> 干净副本实验与 Trial</h4>
-                <span class="badge terracotta">宿主算硬指标 · 禁自批 Stable</span>
-              </div>
-              <p class="pane-desc">
-                支持定向改进 <code>memory.ts</code> 中文检索或对 <code>src/agent/**</code> 发起单槽 <code>Trial</code> 试运行（内置连续异常自愈与 <code>Kernel</code> 最外层直通回滚）。
-              </p>
-              <div class="version-actions">
-                <button type="button" class="primary-btn" id="run-memory-rsi-btn">
-                  ⚡ 运行 memory.ts 检索自进化实验
-                </button>
-                <label class="checkbox-inline">
-                  <input type="checkbox" id="rsi-new-evidence-chk" />
-                  <span>附带新证据（豁免同指纹冷却墓碑）</span>
-                </label>
-              </div>
+              <div id="provenance-list" class="trace-list"></div>
             </div>
           </div>
+        </section>
 
-          <!-- Evolution Ledger -->
-          <div class="subsection-head" style="margin-top:6px;">
-            <h3>演化账本与补丁归档（evolution_ledger · Candidate / Trial / Stable）</h3>
-          </div>
-          <div id="evolution-ledger-list" class="card-stack"></div>
-
-          <!-- Full-Lifecycle Provenance Inspector -->
-          <div class="canvas-panel" style="margin-top:14px;">
-            <div class="subsection-head">
-              <h4>全链路可溯源留痕检视器（Provenance Inspector）</h4>
-              <div class="sub-tabs" id="provenance-tabs">
-                <button type="button" class="sub-tab active" data-prov-tab="turns">对话推理留痕</button>
-                <button type="button" class="sub-tab" data-prov-tab="feedback">反馈归因 (剥离分歧)</button>
-                <button type="button" class="sub-tab" data-prov-tab="wake_queue">自设闹钟与唤醒队列</button>
-                <button type="button" class="sub-tab" data-prov-tab="wakes">历史唤醒决策</button>
-                <button type="button" class="sub-tab" data-prov-tab="audit">内核审计账本</button>
-              </div>
+        <!-- ==================== VIEW 5: OUT-OF-BAND INBOX ==================== -->
+        <section class="view" id="view-inbox">
+          <header class="stage-header mobile-view-header">
+            <div class="stage-header-left">
+              <button type="button" class="icon-btn sidebar-toggle-btn js-open-sidebar" aria-label="打开侧栏">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>
+              </button>
+              <h2>待拍板</h2>
             </div>
-            <div id="provenance-list" class="trace-list"></div>
+          </header>
+          <div class="centered-page">
+            <div class="page-head">
+              <div class="empty-kicker">APPROVALS · 带外安全拍板</div>
+              <h2>待拍板</h2>
+              <p>自由研究档下日常演化自动放行；高危命令、审慎档提案与未知外部状态会汇总于此。</p>
+            </div>
+            <div id="inbox-list" class="card-stack"></div>
           </div>
-        </div>
-      </section>
-
-      <!-- ==================== VIEW 5: OUT-OF-BAND INBOX ==================== -->
-      <section class="view" id="view-inbox">
-        <div class="centered-page">
-          <div class="page-head">
-            <div class="empty-kicker">CRYPTOGRAPHICALLY BOUND APPROVALS · 带外安全拍板</div>
-            <h2>待拍板（Inbox）</h2>
-            <p>在自由研究档下日常认知与试运行均自动放行；仅审慎/均衡档提案、高危宿主机命令及未知外部结果会出现在此。</p>
-          </div>
-          <div id="inbox-list" class="card-stack"></div>
-        </div>
-      </section>
-    </main>
+        </section>
+      </main>
+    </div>
   </div>
 
-  <!-- ==================== SECONDARY STUDIO DRAWER ==================== -->
+  <!-- ==================== STUDIO SLIDE-OVER DRAWER ==================== -->
   <div class="drawer-backdrop hidden" id="drawer-backdrop"></div>
-  <aside class="drawer hidden" id="profile-drawer" aria-label="认知档案与系统设置">
+  <aside class="drawer hidden" id="profile-drawer" aria-label="设置与认知工作室">
     <div class="drawer-header">
       <div>
-        <div class="empty-kicker">RESEARCH STUDIO · 认知档案、技能与自由度设置</div>
-        <h3>认知档案 (.md) · 自造技能 · 多模型自由度</h3>
+        <div class="empty-kicker">STUDIO</div>
+        <h3>认知档案 · 技能 · 模型设置</h3>
       </div>
-      <button type="button" class="ghost-btn small" id="close-drawer-btn">关闭 ×</button>
+      <button type="button" class="icon-btn" id="close-drawer-btn" title="关闭">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
     </div>
 
     <div class="kill-switch-bar">
       <div>
         <strong>全局后台静默开关</strong>
-        <div class="version-item-sub">一键暂停全部 Routine、热缓存顺风车与自主唤醒</div>
+        <div class="version-item-sub">一键暂停例行任务、热缓存顺风车与自主唤醒</div>
       </div>
       <label class="switch-label">
         <input type="checkbox" id="global-bg-pause-toggle" />
@@ -337,87 +432,84 @@
     </div>
 
     <div class="drawer-tabs">
-      <button type="button" class="drawer-tab active" data-drawer-tab="models">自由度与多模型</button>
-      <button type="button" class="drawer-tab" data-drawer-tab="skills">自造技能 (Skills)</button>
-      <button type="button" class="drawer-tab" data-drawer-tab="identity">认知档案 (.md)</button>
-      <button type="button" class="drawer-tab" data-drawer-tab="memory">双主体记忆</button>
+      <button type="button" class="drawer-tab active" data-drawer-tab="models">模型与自由度</button>
+      <button type="button" class="drawer-tab" data-drawer-tab="skills">自造技能</button>
+      <button type="button" class="drawer-tab" data-drawer-tab="identity">认知档案</button>
+      <button type="button" class="drawer-tab" data-drawer-tab="memory">记忆库</button>
       <button type="button" class="drawer-tab" data-drawer-tab="tools">工具与 MCP</button>
       <button type="button" class="drawer-tab" data-drawer-tab="system">常驻与备份</button>
     </div>
 
-    <!-- Drawer Pane 1: Autonomy Presets + Channel Data Scope + 3-Slot Model Router -->
+    <!-- Drawer Pane 1: Autonomy & Models -->
     <div class="drawer-pane active" id="pane-models">
-      <!-- Autonomy Presets & Independent Sub-Toggles -->
       <div class="canvas-panel form-stack" style="margin-bottom:12px;">
         <div class="subsection-head">
-          <h4>自主权限档位（用户自选风险边界）</h4>
-          <span class="badge terracotta" id="autonomy-preset-badge">research</span>
+          <h4>自主权限档位</h4>
+          <span class="badge accent" id="autonomy-preset-badge">research</span>
         </div>
         <div class="preset-cards-row" id="autonomy-preset-cards">
           <button type="button" class="preset-card" data-preset="guarded">
-            <strong>审慎档 (Guarded)</strong>
-            <span>畅聊与只读免批；写项目、改 SOUL 与代码晋升需确认</span>
+            <strong>审慎档</strong>
+            <span>畅聊只读免批；改代码、SOUL 需确认</span>
           </button>
           <button type="button" class="preset-card" data-preset="balanced">
-            <strong>均衡档 (Balanced)</strong>
-            <span>项目内读写测试免批；SOUL 与代码晋升需 Diff 拍板</span>
+            <strong>均衡档</strong>
+            <span>项目读写免批；SOUL 与晋升需拍板</span>
           </button>
           <button type="button" class="preset-card active" data-preset="research">
-            <strong>自由研究档 (Research)</strong>
-            <span>SOUL 自主演化 + 过单测代码自动单槽 Trial 试跑</span>
+            <strong>自由研究档</strong>
+            <span>SOUL 自主演化 + 过单测自动进 Trial</span>
           </button>
         </div>
 
         <label class="checkbox-inline">
           <input type="checkbox" id="auto-core-identity-chk" checked />
-          <span>允许她直接自主演化 <code>SOUL.md / AGENTS.md</code>（自动保存快照可回滚）</span>
+          <span>允许自主演化 <code>SOUL.md / AGENTS.md</code>（保留快照可回滚）</span>
         </label>
         <label class="checkbox-inline">
           <input type="checkbox" id="auto-trial-code-chk" checked />
-          <span>允许过单测的 <code>src/agent/**</code> 改进免审批进入单槽 <code>Trial</code> 试运行</span>
+          <span>允许过单测的 <code>src/agent/**</code> 改进自动进入单槽 <code>Trial</code></span>
         </label>
         <label class="checkbox-inline">
           <input type="checkbox" id="warm-piggyback-chk" checked />
-          <span>启用 90s 防抖「热缓存顺风车成长」+ 18h 闲置每日 1 次独立轻唤醒</span>
+          <span>启用 90s 防抖「热缓存顺风车」+ 18h 闲置每日轻唤醒</span>
         </label>
         <label class="checkbox-inline">
           <input type="checkbox" id="cfg-proactive-enabled" />
           <span>允许重要进展主动在主对话轻声提醒</span>
         </label>
-        <button type="button" class="small-btn" id="save-autonomy-btn">保存自由度与顺风车设置</button>
+        <button type="button" class="small-btn" id="save-autonomy-btn">保存自由度设置</button>
       </div>
 
       <div id="conn-status-summary" class="info-card" style="margin-bottom:10px;"></div>
 
-      <!-- Keychain Secret Vault -->
       <form id="secret-vault-form" class="canvas-panel form-stack" style="margin-bottom:12px;">
         <h4>macOS 钥匙串密钥保险箱</h4>
         <div class="inline-two">
           <select id="secret-key-select" class="slot-select">
-            <option value="OPENAI_API_KEY">OPENAI_API_KEY (OpenAI / DeepSeek / OpenRouter)</option>
+            <option value="OPENAI_API_KEY">OPENAI_API_KEY (OpenAI)</option>
             <option value="GEMINI_API_KEY">GEMINI_API_KEY (Google Gemini)</option>
             <option value="ANTHROPIC_API_KEY">ANTHROPIC_API_KEY (Claude)</option>
-            <option value="CUSTOM_RELAY_API_KEY">CUSTOM_RELAY_API_KEY (自定义中转)</option>
-            <option value="TELEGRAM_BOT_TOKEN">TELEGRAM_BOT_TOKEN (Telegram 随身入口)</option>
+            <option value="CUSTOM_RELAY_API_KEY">CUSTOM_RELAY_API_KEY (DeepSeek / OpenRouter / 中转)</option>
+            <option value="TELEGRAM_BOT_TOKEN">TELEGRAM_BOT_TOKEN (Telegram)</option>
           </select>
-          <button type="button" class="ghost-btn small" id="delete-secret-btn">清除选中密钥</button>
+          <button type="button" class="ghost-btn small" id="delete-secret-btn">清除密钥</button>
         </div>
         <div class="inline-add-row">
           <input type="password" id="secret-value-input" placeholder="输入真实 API Key 存入钥匙串…" autocomplete="off" />
-          <button type="submit" class="primary-btn">存入钥匙串</button>
+          <button type="submit" class="primary-btn">存入</button>
         </div>
       </form>
 
-      <!-- 3-Slot Router Form with Plain-Language Channel Data Scope -->
       <form id="model-slots-form" class="form-stack">
         <div class="slot-config-card">
-          <div class="slot-title"><strong>1. Companion 陪伴与思考主槽位</strong> <span>（日常对话、动态、书房探索、SOUL/Skill 执笔）</span></div>
+          <div class="slot-title"><strong>1. Companion 主槽位</strong> <span>对话、动态、书房探索与执笔</span></div>
           <div class="inline-two">
             <select id="slot-companion-protocol" class="slot-select">
-              <option value="mock">mock（离线演示桩）</option>
+              <option value="mock">mock（离线演示）</option>
               <option value="openai_responses">openai_responses</option>
-              <option value="chat_completions">chat_completions (Gemini/DeepSeek/OpenRouter)</option>
-              <option value="anthropic">anthropic (Messages API)</option>
+              <option value="chat_completions">chat_completions</option>
+              <option value="anthropic">anthropic</option>
             </select>
             <select id="slot-companion-vendor" class="slot-select">
               <option value="openai">vendor: openai</option>
@@ -428,7 +520,7 @@
             </select>
           </div>
           <div class="inline-two">
-            <input type="text" id="slot-companion-model" placeholder="模型名（如 gemini-2.5-pro / claude-sonnet-4-5）" />
+            <input type="text" id="slot-companion-model" placeholder="模型名（如 gpt-5 / claude-sonnet-4-5）" />
             <select id="slot-companion-secret" class="slot-select">
               <option value="OPENAI_API_KEY">Key: OPENAI_API_KEY</option>
               <option value="GEMINI_API_KEY">Key: GEMINI_API_KEY</option>
@@ -438,19 +530,19 @@
           </div>
           <div class="inline-two">
             <input type="url" id="slot-companion-baseurl" placeholder="自定义 Base URL（可选）" />
-            <select id="slot-companion-scope" class="slot-select" title="该渠道可接收的数据范围">
-              <option value="full_trust">数据范围：完整信任（对话+个人记忆+项目）</option>
-              <option value="work_only">数据范围：仅工作资料（不带私人记忆）</option>
-              <option value="public_only">数据范围：仅公开资料</option>
+            <select id="slot-companion-scope" class="slot-select">
+              <option value="full_trust">范围：完整信任</option>
+              <option value="work_only">范围：仅工作资料</option>
+              <option value="public_only">范围：仅公开资料</option>
             </select>
           </div>
         </div>
 
         <div class="slot-config-card">
-          <div class="slot-title"><strong>2. Worker 编码与深研槽位</strong> <span>（天然不传日常闲聊流，既防串味又省 Token）</span></div>
+          <div class="slot-title"><strong>2. Worker 编码深研槽位</strong> <span>独立上下文，不带日常闲聊</span></div>
           <div class="inline-two">
             <select id="slot-worker-protocol" class="slot-select">
-              <option value="">跟随 Companion 槽位</option>
+              <option value="">跟随 Companion</option>
               <option value="mock">mock</option>
               <option value="openai_responses">openai_responses</option>
               <option value="chat_completions">chat_completions</option>
@@ -465,7 +557,7 @@
             </select>
           </div>
           <div class="inline-two">
-            <input type="text" id="slot-worker-model" placeholder="模型名（如 gpt-5 / claude-sonnet-4-5）" />
+            <input type="text" id="slot-worker-model" placeholder="模型名（可选）" />
             <select id="slot-worker-secret" class="slot-select">
               <option value="OPENAI_API_KEY">Key: OPENAI_API_KEY</option>
               <option value="GEMINI_API_KEY">Key: GEMINI_API_KEY</option>
@@ -476,18 +568,18 @@
           <div class="inline-two">
             <input type="url" id="slot-worker-baseurl" placeholder="自定义 Base URL（可选）" />
             <select id="slot-worker-scope" class="slot-select">
-              <option value="work_only" selected>数据范围：仅工作资料（任务+项目代码，不带私人记忆）</option>
-              <option value="full_trust">数据范围：完整信任</option>
-              <option value="public_only">数据范围：仅公开资料</option>
+              <option value="work_only" selected>范围：仅工作资料</option>
+              <option value="full_trust">范围：完整信任</option>
+              <option value="public_only">范围：仅公开资料</option>
             </select>
           </div>
         </div>
 
         <div class="slot-config-card">
-          <div class="slot-title"><strong>3. Utility 廉价打杂槽位</strong> <span>（网页粗筛清洗，可挂免费层/便宜中转，不碰灵魂与记忆）</span></div>
+          <div class="slot-title"><strong>3. Utility 轻量清洗槽位</strong> <span>网页清洗与机械摘要</span></div>
           <div class="inline-two">
             <select id="slot-utility-protocol" class="slot-select">
-              <option value="">跟随 Companion 槽位</option>
+              <option value="">跟随 Companion</option>
               <option value="mock">mock</option>
               <option value="openai_responses">openai_responses</option>
               <option value="chat_completions">chat_completions</option>
@@ -502,7 +594,7 @@
             </select>
           </div>
           <div class="inline-two">
-            <input type="text" id="slot-utility-model" placeholder="轻量模型名（如 gemini-2.5-flash / deepseek-chat）" />
+            <input type="text" id="slot-utility-model" placeholder="轻量模型名（可选）" />
             <select id="slot-utility-secret" class="slot-select">
               <option value="OPENAI_API_KEY">Key: OPENAI_API_KEY</option>
               <option value="GEMINI_API_KEY">Key: GEMINI_API_KEY</option>
@@ -513,97 +605,93 @@
           <div class="inline-two">
             <input type="url" id="slot-utility-baseurl" placeholder="自定义 Base URL（可选）" />
             <select id="slot-utility-scope" class="slot-select">
-              <option value="public_only" selected>数据范围：仅公开资料（物理切断个人记忆与对话）</option>
-              <option value="work_only">数据范围：仅工作资料</option>
-              <option value="full_trust">数据范围：完整信任</option>
+              <option value="public_only" selected>范围：仅公开资料</option>
+              <option value="work_only">范围：仅工作资料</option>
+              <option value="full_trust">范围：完整信任</option>
             </select>
           </div>
         </div>
 
         <div class="slot-config-card">
-          <div class="slot-title"><strong>后台每日预算封顶</strong> <span>（Kernel 硬执行，绝不在 Prompt 叮嘱省钱）</span></div>
+          <div class="slot-title"><strong>后台预算封顶</strong> <span>Kernel 硬执行</span></div>
           <div class="inline-two">
             <label>
-              <span>后台研究与探索日预算上限 (USD)</span>
+              <span>后台研究日预算上限 (USD)</span>
               <input type="number" id="cfg-research-budget" step="0.05" min="0" max="50" value="0.20" />
             </label>
             <label>
-              <span>每日主动搭话上限 (条)</span>
+              <span>每日主动提醒上限 (条)</span>
               <input type="number" id="cfg-proactive-cap" step="1" min="0" max="20" value="2" />
             </label>
           </div>
           <label class="checkbox-inline">
             <input type="checkbox" id="cfg-web-distill-enabled" />
-            <span>抓取外部网页时启用 Utility 槽位做无工具只读清洗</span>
+            <span>抓取外部网页时启用 Utility 槽位做只读清洗</span>
           </label>
         </div>
 
-        <button type="submit" class="primary-btn">保存三槽位路由与渠道范围（热生效）</button>
+        <button type="submit" class="primary-btn">保存模型路由与渠道范围</button>
       </form>
     </div>
 
-    <!-- Drawer Pane 2: Self-Generated Local Skills (data/assistant/skills/) -->
+    <!-- Drawer Pane 2: Skills -->
     <div class="drawer-pane" id="pane-skills">
-      <p class="pane-desc">
-        <strong>免重启自造技能层（L2 能力压缩）</strong>：日常 System Prompt <strong>0 目录注入</strong>，仅按任务本地检索挂载 <code>Top-3</code>；支持纯方法型 <code>SKILL.md</code> 与沙箱脚本型，强制整篇重写防流水账膨胀。
-      </p>
+      <p class="pane-desc">日常对话 0 目录注入，按任务本地匹配挂载 Top-3；整篇重写并自动保留快照。</p>
 
       <details class="canvas-panel" style="margin-bottom:12px;">
-        <summary style="cursor:pointer;font-weight:600;">+ 手动创建或整篇重写一个本地 Skill</summary>
+        <summary style="cursor:pointer;font-weight:600;">+ 创建或重写本地 Skill</summary>
         <form id="skill-upsert-form" class="form-stack" style="margin-top:10px;">
           <div class="inline-two">
-            <input type="text" id="skill-slug-input" placeholder="slug 标识（如 paper-synthesis）" pattern="[a-z0-9-]{2,60}" required />
+            <input type="text" id="skill-slug-input" placeholder="slug（如 paper-synthesis）" pattern="[a-z0-9-]{2,60}" required />
             <select id="skill-kind-select" class="slot-select">
-              <option value="method">method（纯方法论 SKILL.md）</option>
-              <option value="script">script（附带沙箱可执行脚本）</option>
-              <option value="hybrid">hybrid（方法 + 辅助脚本）</option>
+              <option value="method">method（方法 SKILL.md）</option>
+              <option value="script">script（沙箱脚本）</option>
+              <option value="hybrid">hybrid（方法 + 脚本）</option>
             </select>
           </div>
-          <input type="text" id="skill-title-input" placeholder="技能标题（如：论文对比与增量归纳法）" required />
-          <input type="text" id="skill-desc-input" placeholder="触发场景简述（供本地按需检索匹配）" required />
-          <textarea id="skill-md-input" rows="5" class="mono-textarea" placeholder="# 技能步骤与核心增量经验（只记基础模型不知道的增量）…" required></textarea>
+          <input type="text" id="skill-title-input" placeholder="技能标题" required />
+          <input type="text" id="skill-desc-input" placeholder="触发场景简述（供按需检索匹配）" required />
+          <textarea id="skill-md-input" rows="5" class="mono-textarea" placeholder="# 增量步骤与边界经验…" required></textarea>
           <div class="inline-two">
             <input type="text" id="skill-script-name" placeholder="可选脚本文件名（如 run.ts）" />
           </div>
-          <textarea id="skill-script-content" rows="3" class="mono-textarea" placeholder="可选沙箱脚本源码（留空则纯 Markdown 方法型）…"></textarea>
-          <button type="submit" class="primary-btn">整篇写入并生成快照</button>
+          <textarea id="skill-script-content" rows="3" class="mono-textarea" placeholder="可选沙箱脚本源码…"></textarea>
+          <button type="submit" class="primary-btn">写入并生成快照</button>
         </form>
       </details>
 
       <div id="skills-list" class="version-list"></div>
     </div>
 
-    <!-- Drawer Pane 3: Identity Markdown Files (SOUL / STYLE / USER / AGENTS) -->
+    <!-- Drawer Pane 3: Identity Markdown -->
     <div class="drawer-pane" id="pane-identity">
-      <p class="pane-desc">
-        <strong>磁盘文件即真源（Disk-Authoritative）</strong>：位于 <code>data/assistant/identity/</code>，你直接用外部编辑器改也会自动生成快照并同步纠偏链。
-      </p>
+      <p class="pane-desc">磁盘 <code>data/assistant/identity/</code> 为唯一真源，外部编辑器修改也会自动留痕。</p>
       <div id="identity-doc-pills" class="doc-pills-row"></div>
       <div id="identity-gov-hint" class="info-card" style="margin:8px 0;"></div>
 
       <form id="identity-editor-form" class="form-stack">
         <div class="subsection-head">
-          <span>文件内容编辑器</span>
-          <button type="button" class="ghost-btn tiny" id="toggle-md-preview-btn">切换 Markdown 预览</button>
+          <span>文件内容</span>
+          <button type="button" class="ghost-btn tiny" id="toggle-md-preview-btn">切换预览</button>
         </div>
         <textarea id="identity-content-input" rows="10" class="mono-textarea" required></textarea>
         <div id="identity-preview-box" class="canvas-panel md-body hidden"></div>
-        <input type="text" id="identity-rationale-input" placeholder="修改原因备注（可选，记入版本快照）" />
-        <button type="submit" class="primary-btn">写回磁盘并生成不可变快照</button>
+        <input type="text" id="identity-rationale-input" placeholder="修改原因备注（可选）" />
+        <button type="submit" class="primary-btn">写回磁盘并留存快照</button>
       </form>
 
       <div class="subsection">
-        <h4>历史快照、提案与 Diff 回滚</h4>
+        <h4>历史快照与 Diff 回滚</h4>
         <div id="identity-versions-list" class="version-list"></div>
       </div>
     </div>
 
-    <!-- Drawer Pane 4: Bidirectional Memory (User vs Agent Subject + L1 Raw Material) -->
+    <!-- Drawer Pane 4: Memory -->
     <div class="drawer-pane" id="pane-memory">
       <div class="subsection" style="margin-top:0;">
-        <h4>未闭环事项（open_loops）</h4>
+        <h4>未闭环事项</h4>
         <form id="add-loop-form" class="inline-add-row" style="margin-top:6px;">
-          <input type="text" id="loop-title-input" placeholder="新增一件待跟进事项…" required />
+          <input type="text" id="loop-title-input" placeholder="新增待跟进事项…" required />
           <button type="submit" class="small-btn">添加</button>
         </form>
         <div id="open-loops-list" class="version-list" style="margin-top:8px;"></div>
@@ -611,57 +699,57 @@
 
       <div class="subsection">
         <div class="subsection-head">
-          <h4>分层双主体记忆库（默认检索自动隔离 L1 原始网页素材）</h4>
+          <h4>分层双主体记忆库</h4>
         </div>
         <div class="sub-tabs" id="memory-subject-tabs" style="margin-bottom:8px;">
           <button type="button" class="sub-tab active" data-mem-subj="all">全部</button>
-          <button type="button" class="sub-tab" data-mem-subj="user">关于用户</button>
-          <button type="button" class="sub-tab" data-mem-subj="agent">助理札记与经验</button>
+          <button type="button" class="sub-tab" data-mem-subj="user">关于我</button>
+          <button type="button" class="sub-tab" data-mem-subj="agent">她的札记</button>
         </div>
         <form id="search-memory-form" class="inline-add-row" style="margin-bottom:8px;">
-          <input type="text" id="memory-search-input" placeholder="输入中文关键词测试检索（如：头疼 缓解）…" />
+          <input type="text" id="memory-search-input" placeholder="搜索记忆关键词…" />
           <button type="submit" class="small-btn">检索</button>
         </form>
         <div id="memories-list" class="version-list"></div>
       </div>
     </div>
 
-    <!-- Drawer Pane 5: Tools & Two-Tier MCP -->
+    <!-- Drawer Pane 5: Tools & MCP -->
     <div class="drawer-pane" id="pane-tools">
       <div class="subsection" style="margin-top:0;">
-        <h4>两层信任本地 MCP Server</h4>
+        <h4>本地 MCP Server</h4>
         <form id="add-mcp-form" class="form-stack" style="margin:8px 0;">
-          <input type="text" id="mcp-name-input" placeholder="Server 名称（如 notes_mcp）" required />
+          <input type="text" id="mcp-name-input" placeholder="Server 名称" required />
           <div class="inline-two">
-            <input type="text" id="mcp-cmd-input" placeholder="启动命令（如 bun / npx）" required />
+            <input type="text" id="mcp-cmd-input" placeholder="命令（bun / npx）" required />
             <input type="text" id="mcp-args-input" placeholder="参数（空格分隔）" />
           </div>
-          <button type="submit" class="small-btn">登记 MCP Server（默认禁用）</button>
+          <button type="submit" class="small-btn">登记 MCP（默认禁用）</button>
         </form>
         <div id="mcp-list" class="version-list"></div>
       </div>
 
       <div class="subsection">
-        <h4>工具四档权限（主对话已开放只读代码浏览与 Grep）</h4>
+        <h4>工具权限策略</h4>
         <div id="tools-policy-list" class="version-list"></div>
       </div>
     </div>
 
-    <!-- Drawer Pane 6: macOS Launchd Daemon, Routines & SQLite Backups -->
+    <!-- Drawer Pane 6: Launchd & Backups -->
     <div class="drawer-pane" id="pane-system">
       <div class="subsection" style="margin-top:0;">
-        <h4>macOS 开机常驻守护（LaunchAgent）</h4>
+        <h4>macOS 开机常驻（LaunchAgent）</h4>
         <div id="launchd-card" class="info-card"></div>
       </div>
 
       <div class="subsection">
-        <h4>主动例行调度（Routines）</h4>
+        <h4>例行调度</h4>
         <div id="routines-list" class="version-list"></div>
       </div>
 
       <div class="subsection">
         <div class="subsection-head">
-          <h4>SQLite 一致性快照备份（VACUUM INTO）</h4>
+          <h4>SQLite 一致性备份</h4>
           <button type="button" class="small-btn" id="create-backup-btn">立即备份</button>
         </div>
         <div id="backup-list" class="version-list"></div>

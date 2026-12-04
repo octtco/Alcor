@@ -96,6 +96,8 @@ const els = {
   openSkillsBtn: $("open-skills-btn"),
   openIdentityBtn: $("open-identity-btn"),
   openDrawerBtn: $("open-drawer-btn"),
+  themeToggleBtn: $("theme-toggle-btn"),
+  sidebarBackdrop: $("sidebar-backdrop"),
 
   restoreBanner: $("restore-banner"),
   restoreBannerText: $("restore-banner-text"),
@@ -300,7 +302,7 @@ function updateTopStatus() {
 
   const preset = state.autonomySettings?.preset || "research";
   els.autonomyModePill.textContent = PRESET_LABELS[preset] || preset;
-  els.autonomyModePill.className = `autonomy-pill${preset === "research" ? " research" : ""}`;
+  els.autonomyModePill.className = `micro-chip interactive${preset === "research" ? " research" : ""}`;
 
   if (!state.status) return;
   const { provider, restorePaused, restorePausedReason, pauseAllBackground, pendingInboxCount, activePersona } =
@@ -319,8 +321,8 @@ function updateTopStatus() {
   const compSlot = state.modelSettings?.slots?.companion;
   const displayModel = compSlot?.model || provider.model;
   const isMock = compSlot ? compSlot.isMock : provider.isMock;
-  els.statusPill.textContent = isMock ? `在线 · Mock (${displayModel})` : `在线 · ${displayModel}`;
-  els.activeSlotBadge.textContent = `companion · ${displayModel}`;
+  els.statusPill.textContent = isMock ? "离线 Mock" : "在线";
+  els.activeSlotBadge.textContent = displayModel;
   els.quickSetupKeyBtn.classList.toggle("hidden", !isMock);
 
   els.restoreBannerText.textContent =
@@ -336,8 +338,30 @@ function updateTopStatus() {
   updatePresenceRing();
 }
 
+function closeMobileSidebar() {
+  els.sessionSidebar?.classList.remove("open");
+  els.sidebarBackdrop?.classList.add("hidden");
+}
+
+function toggleSidebar() {
+  if (window.innerWidth <= 880) {
+    const willOpen = !els.sessionSidebar.classList.contains("open");
+    els.sessionSidebar.classList.toggle("open", willOpen);
+    els.sidebarBackdrop?.classList.toggle("hidden", !willOpen);
+  } else {
+    document.querySelector(".app-shell")?.classList.toggle("sidebar-collapsed");
+  }
+}
+
+function autoResizeTextarea(el) {
+  if (!el) return;
+  el.style.height = "auto";
+  el.style.height = `${Math.min(el.scrollHeight, 170)}px`;
+}
+
 function switchPrimaryView(viewName) {
   state.activeView = viewName;
+  closeMobileSidebar();
   document.querySelectorAll(".nav-tab").forEach((t) => t.classList.toggle("active", t.dataset.view === viewName));
   document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${viewName}`));
   if (viewName === "moments") {
@@ -447,11 +471,12 @@ async function refreshChatRailData() {
 async function selectSession(sessionId) {
   const seq = ++state.sessionLoadSeq;
   state.activeSessionId = sessionId;
-  els.sessionSidebar.classList.remove("open");
+  if (state.activeView !== "chat") switchPrimaryView("chat");
+  else closeMobileSidebar();
   const data = await api.getSessionMessages(sessionId);
   if (seq !== state.sessionLoadSeq || state.activeSessionId !== sessionId) return;
   const isPrimary = sessionId === state.primarySessionId;
-  els.activeSessionTitle.textContent = isPrimary ? `✦ ${data.session.title || "主对话（连续流）"}` : data.session.title;
+  els.activeSessionTitle.textContent = isPrimary ? (data.session.title || "日常对话") : data.session.title;
   state.messages = data.messages || [];
   renderMessages(els.messageList, state.messages, msgCallbacks);
   setStreamingUi(Boolean(data.active));
@@ -461,6 +486,8 @@ async function selectSession(sessionId) {
 async function openSideChatDrawer(sideChat) {
   const seq = ++state.sideChatLoadSeq;
   state.activeSideChat = sideChat;
+  if (state.activeView !== "chat") switchPrimaryView("chat");
+  else closeMobileSidebar();
   els.sideChatTitle.textContent = sideChat.topic || "支线深聊";
   if (sideChat.spaceId) els.distillSpaceSelect.value = sideChat.spaceId;
   els.sideChatPane.classList.remove("hidden");
@@ -1242,7 +1269,21 @@ function bindEvents() {
     tab.addEventListener("click", () => switchStudioTab(tab.dataset.drawerTab));
   });
 
-  els.toggleSessionsBtn.addEventListener("click", () => els.sessionSidebar.classList.toggle("open"));
+  els.toggleSessionsBtn?.addEventListener("click", toggleSidebar);
+  document.querySelectorAll(".js-open-sidebar").forEach((btn) => {
+    btn.addEventListener("click", toggleSidebar);
+  });
+  els.sidebarBackdrop?.addEventListener("click", closeMobileSidebar);
+
+  els.themeToggleBtn?.addEventListener("click", () => {
+    const current = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+    const next = current === "dark" ? "light" : "dark";
+    document.documentElement.dataset.theme = next;
+    localStorage.setItem("pa_theme", next);
+  });
+
+  els.chatInput.addEventListener("input", () => autoResizeTextarea(els.chatInput));
+  els.sideChatInput.addEventListener("input", () => autoResizeTextarea(els.sideChatInput));
 
   els.newSessionBtn.addEventListener("click", async () => {
     const title = window.prompt("新建独立话题标题：", "专项讨论");
@@ -1288,6 +1329,7 @@ function bindEvents() {
         allowRestrictedModelEgress: compScope === "full_trust",
       });
       els.chatInput.value = "";
+      autoResizeTextarea(els.chatInput);
     } catch (err) {
       setStreamingUi(false);
       showToast(err.message);

@@ -43,14 +43,14 @@ export function buildFactCardNode(card) {
   box.className = `fact-card status-${escapeHtml(card.status || "info")}`;
   box.innerHTML = `
     <div class="fact-card-head">
-      <strong>系统事实记录 · ${escapeHtml(card.title || "执行摘要")}</strong>
+      <strong>${escapeHtml(card.title || "执行摘要")}</strong>
       <span class="badge">${escapeHtml(card.status || "done")}</span>
     </div>
     <div class="fact-card-counts">
       <span>成功 ${Number(card.succeededCount ?? 0)}</span>
       <span>失败 ${Number(card.failedCount ?? 0)}</span>
-      <span>进行中/待批 ${Number(card.pendingCount ?? 0)}</span>
-      <span>未知待核 ${Number(card.unknownCount ?? 0)}</span>
+      <span>待批 ${Number(card.pendingCount ?? 0)}</span>
+      ${Number(card.unknownCount ?? 0) > 0 ? `<span>待核 ${Number(card.unknownCount)}</span>` : ""}
     </div>
   `;
 
@@ -110,18 +110,18 @@ export function renderChatRail(
     titleRow.className = "session-item-head";
     const title = document.createElement("span");
     title.className = "session-item-title";
-    title.textContent = isPrimary ? `✦ ${s.title || "主对话（连续流）"}` : s.title;
+    title.textContent = isPrimary ? (s.title || "日常对话") : s.title;
     titleRow.append(title);
-    if (isPrimary) {
-      const pin = document.createElement("span");
-      pin.className = "badge subtle";
-      pin.textContent = "连续主线";
-      titleRow.append(pin);
+    if (s.dataClass === "restricted") {
+      const lock = document.createElement("span");
+      lock.className = "badge amber";
+      lock.textContent = "受限";
+      titleRow.append(lock);
     }
 
     const meta = document.createElement("span");
     meta.className = "session-item-meta";
-    meta.textContent = `${formatTime(s.updatedAt)} · ${s.dataClass}`;
+    meta.textContent = isPrimary ? "连续主线" : formatTime(s.updatedAt);
 
     btn.append(titleRow, meta);
     li.append(btn);
@@ -130,7 +130,7 @@ export function renderChatRail(
 
   sideChatsContainer.innerHTML = "";
   if (!sideChats || sideChats.length === 0) {
-    sideChatsContainer.innerHTML = `<li class="rail-empty">点击任意消息旁的「⑂ 拉支线」可开启局部深聊，不污染主线上下文。</li>`;
+    sideChatsContainer.innerHTML = `<li class="rail-empty">可在任意消息下点「拉支线」展开局部深聊</li>`;
     return;
   }
 
@@ -256,8 +256,8 @@ export function createMessageNode(msg, callbacks = {}) {
 
   if (callbacks.allowBranch && msg.status === "committed") {
     const branchBtn = makeBtn(
-      "⑂ 拉支线",
-      "branch-trigger-btn",
+      "拉支线",
+      "msg-action-link",
       () => callbacks.onBranchFromMessage?.(msg),
       "围绕这条消息开启独立 Side Chat 深聊"
     );
