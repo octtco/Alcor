@@ -28,6 +28,13 @@ const MIME_TYPES: Record<string, string> = {
   ".ico": "image/x-icon",
 };
 
+export function isAllowedLocalOrigin(req: Request): boolean {
+  const origin = req.headers.get("Origin");
+  if (!origin) return true;
+  try { return ["localhost", "127.0.0.1", "[::1]", "::1"].includes(new URL(origin).hostname); }
+  catch { return false; }
+}
+
 function serveStaticFile(webDir: string, pathname: string): Response {
   const safeRelative = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
   const resolvedRoot = path.resolve(webDir);
@@ -83,12 +90,15 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
       const url = new URL(req.url);
 
       if (url.pathname === "/ws") {
+        if (!isAllowedLocalOrigin(req)) return Response.json({ error: "Forbidden cross-origin request" }, { status: 403 });
         const upgraded = bunServer.upgrade(req);
         if (upgraded) return undefined;
         return new Response("WebSocket upgrade failed", { status: 400 });
       }
 
       if (url.pathname.startsWith("/api/")) {
+        if (req.method !== "GET" && req.method !== "HEAD" && !isAllowedLocalOrigin(req))
+          return Response.json({ error: "Forbidden cross-origin request" }, { status: 403 });
         const kernelResponse = await options.trialGuard?.handleRequest(req, url);
         if (kernelResponse) return kernelResponse;
         return handleApiRequest(req, url, options.deps);

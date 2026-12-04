@@ -8,7 +8,7 @@ export class FeedbackAnalyzer {
   classify(content: string): FeedbackKind | null {
     if (/我不同意|我觉得另(?:一|种)|不同看法|另一个观点|I disagree/i.test(content)) return "disagreement";
     if (/改成|需求变了|现在改为|换个要求|instead|change (?:the )?requirement/i.test(content)) return "requirement_change";
-    if (/你说错了|事实是|实际上是|不是.*而是|incorrect|factually wrong/i.test(content)) return "factual_correction";
+    if (/你说错了|事实是|实际上是|搞错了|答错了|incorrect|factually wrong/i.test(content)) return "factual_correction";
     if (/没看清|理解错|不是我的意思|忽略了.*上下文|misunderstood/i.test(content)) return "context_mismatch";
     if (/再试一次|重试|重新来|try again/i.test(content)) return "retry_request";
     if (/以后请|我更喜欢|偏好|prefer/i.test(content)) return "preference_feedback";
@@ -23,11 +23,11 @@ export class FeedbackAnalyzer {
         this.db.getMessage(trace.messageId)?.role === "assistant");
     const now = new Date().toISOString();
     this.db.raw.transaction(() => {
-      this.db.raw.query(`INSERT OR IGNORE INTO feedback_events
+      const inserted = this.db.raw.query(`INSERT OR IGNORE INTO feedback_events
         (id,session_id,source_message_id,target_turn_trace_id,kind,evidence,created_at) VALUES (?,?,?,?,?,?,?)`)
         .run(`feedback_${crypto.randomUUID()}`, message.sessionId, message.id, target?.id ?? null,
           kind, message.content.slice(0, 500), now);
-      if (!target) return;
+      if (!target || inserted.changes === 0) return;
       if (["factual_correction", "context_mismatch", "retry_request"].includes(kind))
         this.db.updateTurnTraceSignal(target.id, "user_corrected");
       const used = Array.isArray(target.metadata.usedSkills) ? target.metadata.usedSkills.filter((s): s is string => typeof s === "string") : [];

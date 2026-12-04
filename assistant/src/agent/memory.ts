@@ -752,12 +752,14 @@ export class MemoryStore {
           resultDataClass: "personal",
         },
         execute: async (args, ctx) => {
+          if (ctx.channelDataScope === "public_only") throw new Error("Memory search unavailable in public-only scope.");
           const sess = this.db.getSession(ctx.sessionId);
           const maxDataClass: StoredDataClass = sess?.channel.startsWith("telegram")
             ? "personal"
             : sess?.dataClass ?? "personal";
           const results = this.searchMemories(String(args.query), {
-            kinds: typeof args.kind === "string" ? [args.kind as MemoryKind] : undefined,
+            kinds: ctx.channelDataScope === "work_only" ? ["task_lesson"] :
+              typeof args.kind === "string" ? [args.kind as MemoryKind] : undefined,
             maxDataClass,
             limit: 8,
           });

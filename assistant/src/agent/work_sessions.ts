@@ -71,8 +71,6 @@ export class WorkSessionManager {
     kind?: "markdown" | "text" | "json" | "file_ref";
     content: string;
     dataClass?: StoredDataClass;
-    profile?: "general" | "coding";
-    spaceId?: string | null;
   }): ArtifactRecord {
     const now = new Date().toISOString();
     const session = this.db.getSession(params.sessionId);
@@ -123,6 +121,8 @@ export class WorkSessionManager {
     title: string;
     goal: string;
     dataClass?: StoredDataClass;
+    profile?: "general" | "coding";
+    spaceId?: string | null;
   }): { workSession: SessionRecord; completion: Promise<void> } {
     if (this.db.getState("restore_paused") === "true") {
       throw new Error("数据库恢复暂停期间禁止新建后台事务，请先核实并解除暂停。");
@@ -167,6 +167,8 @@ export class WorkSessionManager {
             workSessionId: workSession.id,
             title: safeTitle,
             status: "active",
+            profile: spec.profile ?? "general",
+            spaceId: workSession.spaceId ?? params.spaceId ?? null,
           },
         },
       });
@@ -407,6 +409,8 @@ export class WorkSessionManager {
             workSessionId: updatedSession.id,
             title: updatedSession.title,
             status: finalStatus,
+            profile: spec.profile ?? "general",
+            spaceId: updatedSession.spaceId ?? null,
           },
         },
       });

@@ -20,6 +20,9 @@ export class InferenceProxy {
     return this.run(request, tools);
   }
   private async run(request: InferenceRequest, tools?: ToolDescriptor[]): Promise<InferenceReply> {
+    if (request.dataClass !== undefined && !["public", "personal", "restricted"].includes(request.dataClass))
+      throw new Error("Invalid inference data class");
+    if (request.context && request.dataClass === undefined) throw new Error("Inference context requires explicit dataClass");
     const current = this.gateway.getSlotInfo("worker");
     if (`${current.name}/${current.model}` !== this.fingerprint) throw new Error("Experiment model changed");
     const texts = [request.prompt, request.instructions ?? "", request.context ?? ""];

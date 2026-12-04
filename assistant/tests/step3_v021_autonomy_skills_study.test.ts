@@ -17,6 +17,9 @@ import { KernelToolGateway } from "../src/kernel/tool_gateway.ts";
 import { BudgetLedger } from "../src/kernel/budget.ts";
 import { KernelGateway } from "../src/kernel/gateway.ts";
 import { MockModelProvider } from "../src/agent/providers/mock.ts";
+import { ModelSettingsManager } from "../src/agent/model_settings.ts";
+import { CredentialBroker, type ManagedSecretName, type SecretStoreBackend } from "../src/kernel/cred_broker.ts";
+import { MacOSSeatbeltSandboxRunner } from "../src/kernel/sandbox.ts";
 import { TrialGuard } from "../src/kernel/trial_guard.ts";
 import { LabRunner } from "../src/eval/lab_runner.ts";
 import { AssistantRuntime } from "../src/agent/runtime.ts";
@@ -24,6 +27,7 @@ import { PersonaStore } from "../src/agent/persona.ts";
 import type { ModelProvider, ModelProviderRequest, ModelStreamChunk } from "../src/types.ts";
 import { handleV021Routes } from "../src/agent/server/routes_v021.ts";
 import { handleMuseRoutes } from "../src/agent/server/routes_muse.ts";
+import { isAllowedLocalOrigin } from "../src/agent/server/server.ts";
 import type { ApiRouterDeps } from "../src/agent/server/routes_core.ts";
 import type { SandboxRunner } from "../src/kernel/sandbox.ts";
 
@@ -145,6 +149,35 @@ describe("v0.2.1 autonomy, skills, study and trial", () => {
     expect(captured.at(-1)?.messages.map((m) => m.content)).toEqual(["public task"]);
   });
 
+  test("Telegram excludes restricted history and secrets never enter message storage", async () => {
+    const db = database(), captured: ModelProviderRequest[] = [];
+    const provider: ModelProvider = { name: "capture", model: "test", isMock: true,
+      async *stream(request) { captured.push(request); yield { type: "completed", text: "ok",
+        usage: { inputTokens: 1, cachedTokens: 0, outputTokens: 1, estimatedCostUsd: 0 } }; } };
+    const gateway = new KernelGateway({ db, budget: new BudgetLedger(db, { dailyLimitUsd: 10, turnLimitUsd: 1,
+      researchDailyLimitUsd: 5 }), provider, maxOutputTokensCap: 400 });
+    const session = db.createSession({ channel: "telegram:123" });
+    const runtime = new AssistantRuntime({ db, gateway, personaStore: new PersonaStore(db), trustedConversationEgress: true });
+    db.insertMessage({ sessionId: session.id, role: "user", status: "committed", content: "restricted history", dataClass: "restricted" });
+    const before = db.listMessages(session.id).length;
+    expect(() => runtime.sendMessage({ sessionId: session.id, content: "我的 key 是 sk-proj-abcdefghijklmnopqrstuvwxyz9999" }))
+      .toThrow(/rejected before storage/);
+    expect(db.listMessages(session.id)).toHaveLength(before);
+    const result = await runtime.sendMessage({ sessionId: session.id, content: "public followup", dataClass: "public" }).completion;
+    expect(result.error).toBeUndefined();
+    expect(captured.at(-1)?.messages.some((m) => m.content.includes("restricted history"))).toBe(false);
+  });
+
+  test("local Origin gate rejects remote browser origins without blocking CLI requests", () => {
+    const request = (origin?: string) => new Request("http://localhost/api/kernel/rollback-trial",
+      { headers: origin ? { Origin: origin } : {} });
+    expect(isAllowedLocalOrigin(request())).toBe(true);
+    expect(isAllowedLocalOrigin(request("http://localhost:3000"))).toBe(true);
+    expect(isAllowedLocalOrigin(request("http://[::1]:3000"))).toBe(true);
+    expect(isAllowedLocalOrigin(request("https://evil.example"))).toBe(false);
+    expect(isAllowedLocalOrigin(request("not-a-url"))).toBe(false);
+  });
+
   test("bot reads bound code and grep; read-only Space blocks coding_write", async () => {
     const db = database(), spaces = new SpaceStore(db), repo = temp();
     fs.writeFileSync(path.join(repo, "example.ts"), "const alpha = 1;\nconst beta = alpha;");
@@ -157,6 +190,12 @@ describe("v0.2.1 autonomy, skills, study and trial", () => {
     expect(await tools.find((t) => t.descriptor.name === "coding_read")!.execute({ path: "example.ts" }, ctx)).toMatchObject({ output: { content: "const alpha = 1;\nconst beta = alpha;" } });
     await expect(tools.find((t) => t.descriptor.name === "coding_write")!.execute({ path: "example.ts", content: "no" }, ctx))
       .rejects.toThrow(/Work Session/);
+    await expect(tools.find((t) => t.descriptor.name === "coding_test")!.execute({ command: "bun" }, ctx))
+      .rejects.toThrow(/Work Session/);
+    const work = db.createSession({ kind: "work", taskSpecJson: JSON.stringify({ profile: "coding" }) });
+    db.updateSessionLockMetadata(work.id, { lockedSlot: null, lockedProvider: null, lockedModel: null, spaceId: space.id });
+    await expect(tools.find((t) => t.descriptor.name === "coding_test")!.execute({ command: "bun" },
+      { ...ctx, sessionId: work.id })).rejects.toThrow("Space is read-only.");
   });
 
   test("skills inject only matching top three, load counts, whole-file revisions and snapshots", () => {
@@ -170,6 +209,56 @@ describe("v0.2.1 autonomy, skills, study and trial", () => {
     skills.update("coding-0", { markdown: "# 编码技巧\nReplacement" });
     expect(skills.read("coding-0").markdown).not.toContain("Original");
     expect(fs.readdirSync(path.join(skills.directory, "coding-0", "snapshots"))).toHaveLength(1);
+  });
+
+  test("skill scripts run from isolated copies, never production skills", async () => {
+    const db = database(), inspected: string[] = [];
+    const sandbox: SandboxRunner = { ...fakeSandbox, run: async (spec) => {
+      const dir = spec.allowedWorkDirs![0]!;
+      inspected.push(dir);
+      expect(dir.startsWith(db.dataDir)).toBe(false);
+      expect(spec.cwd).toBe(dir);
+      expect(fs.readFileSync(path.join(dir, "SKILL.md"), "utf8")).toBe("# Isolated");
+      expect(fs.existsSync(path.join(dir, "entry.ts"))).toBe(true);
+      return { exitCode: 0, stdout: "ok", stderr: "", timedOut: false };
+    } };
+    const store = new SkillStore(db, sandbox);
+    expect(() => store.upsert({ slug: "missing", title: "Missing", description: "Missing", markdown: "# Missing",
+      kind: "script", entryScript: "entry.ts" })).toThrow(/entryScript/);
+    store.upsert({ slug: "isolated", title: "Isolated", description: "Isolated", markdown: "# Isolated",
+      kind: "script", entryScript: "entry.ts", scriptContent: "console.log('ok')" });
+    const run = store.createTools().find((t) => t.descriptor.name === "skill_run_script")!;
+    expect((await run.execute({ slug: "isolated" }, { sessionId: db.createSession().id, idempotencyKey: "skill" })).output)
+      .toMatchObject({ exitCode: 0 });
+    expect(fs.existsSync(inspected[0]!)).toBe(false);
+    if (process.platform === "darwin") {
+      const real = new MacOSSeatbeltSandboxRunner({ productionDataDir: db.dataDir,
+        repoKernelDir: path.resolve(import.meta.dir, "../src/kernel"), repoEvalDir: path.resolve(import.meta.dir, "../src/eval") });
+      if ((await real.probe()).passed) {
+        const result = await new SkillStore(db, real).createTools().find((t) => t.descriptor.name === "skill_run_script")!
+          .execute({ slug: "isolated" }, { sessionId: db.createSession().id, idempotencyKey: "real" });
+        expect((result.output as { stdout: string }).stdout).toContain("ok");
+      }
+    }
+  });
+
+  test("default workspace coding tests use a disposable copy outside production data", async () => {
+    const db = database(), spaces = new SpaceStore(db), workspace = path.join(db.dataDir, "workspace");
+    fs.mkdirSync(workspace);
+    fs.writeFileSync(path.join(workspace, "sample.ts"), "original");
+    let isolated = "";
+    const sandbox: SandboxRunner = { ...fakeSandbox, run: async (spec) => {
+      isolated = spec.allowedWorkDirs![0]!;
+      expect(isolated.startsWith(db.dataDir)).toBe(false);
+      expect(fs.readFileSync(path.join(isolated, "sample.ts"), "utf8")).toBe("original");
+      fs.writeFileSync(path.join(isolated, "sample.ts"), "test changed");
+      return { exitCode: 0, stdout: "ok", stderr: "", timedOut: false };
+    } };
+    const session = db.createSession({ kind: "work", taskSpecJson: JSON.stringify({ profile: "coding" }) });
+    const tool = new CodingTools(db, spaces, sandbox).createTools().find((t) => t.descriptor.name === "coding_test")!;
+    await tool.execute({ command: "bun" }, { sessionId: session.id, idempotencyKey: "test" });
+    expect(fs.readFileSync(path.join(workspace, "sample.ts"), "utf8")).toBe("original");
+    expect(fs.existsSync(isolated)).toBe(false);
   });
 
   test("REST skills, wake events, autonomy and Space owner filtering expose the persisted state", async () => {
@@ -212,6 +301,13 @@ describe("v0.2.1 autonomy, skills, study and trial", () => {
     expect(wake.leaseDueEvents(now)[0]).toHaveLength(25);
     expect(wake.leaseDueEvents(now)).toEqual([]);
     expect(() => wake.enqueueWakeEvent({ kind: "followup_timer", dueAt: new Date(now.getTime() + 59_000).toISOString(), reason: "soon" }, now)).toThrow(/60 seconds/);
+    const offset = wake.enqueueWakeEvent({ kind: "state_delta", dueAt: "2026-01-01T08:00:00+08:00", reason: "offset" }, now);
+    expect(offset.dueAt).toBe("2026-01-01T00:00:00.000Z");
+    expect(wake.leaseDueEvents(now)[0]?.[0]?.id).toBe(offset.id);
+    const future = wake.enqueueWakeEvent({ kind: "followup_timer", dueAt: new Date(Date.now() + 120_000).toISOString(), reason: "later" });
+    expect(() => wake.reschedule(future.id, "invalid")).toThrow(/60 seconds/);
+    const later = new Date(now.getTime() + 11 * 60_000);
+    expect(wake.leaseDueEvents(later)[0]?.some((event) => event.id === offset.id)).toBe(true);
   });
 
   test("disagreement is recorded without correction; factual correction attributes used skill", () => {
@@ -224,7 +320,9 @@ describe("v0.2.1 autonomy, skills, study and trial", () => {
     const disagree = db.insertMessage({ sessionId: session.id, role: "user", status: "committed", content: "我不同意这个观点" });
     feedback.analyze(disagree);
     expect(db.listTurnTraces(1)[0]?.outcomeSignal).toBe("normal");
+    expect(feedback.classify("我的观点不是效率优先，而是质量优先")).toBeNull();
     const correction = db.insertMessage({ sessionId: session.id, role: "user", status: "committed", content: "你说错了，事实是另一件事" });
+    feedback.analyze(correction);
     feedback.analyze(correction);
     expect(db.listTurnTraces(1)[0]?.outcomeSignal).toBe("user_corrected");
     expect(new SkillStore(db, fakeSandbox).get(skill.slug)?.unhelpfulCount).toBe(1);
@@ -235,7 +333,7 @@ describe("v0.2.1 autonomy, skills, study and trial", () => {
     const db = database(), root = temp(), agentDir = path.join(root, "src", "agent");
     fs.mkdirSync(agentDir, { recursive: true });
     fs.writeFileSync(path.join(agentDir, "sample.ts"), "original");
-    const guard = new TrialGuard(db, root), archive = path.join(db.dataDir, "lab_archive");
+    let guard = new TrialGuard(db, root); const archive = path.join(db.dataDir, "lab_archive");
     fs.mkdirSync(archive);
     const activate = (id: string) => {
       fs.writeFileSync(path.join(agentDir, "sample.ts"), "candidate");
@@ -253,11 +351,78 @@ describe("v0.2.1 autonomy, skills, study and trial", () => {
       new URL("http://local/api/kernel/rollback-trial")))?.status).toBe(200);
     expect(fs.readFileSync(path.join(agentDir, "sample.ts"), "utf8")).toBe("original");
     activate("exp_b");
+    guard = new TrialGuard(db, root);
+    guard.markBootedWithActiveTrial();
+    guard.recordRuntimeException(new SyntaxError("Invalid JSON"));
     guard.recordRuntimeException(new Error("crash one"));
     expect(guard.getActiveTrial()).toBe("exp_b");
     guard.recordRuntimeException(new Error("crash two"));
     expect(guard.getActiveTrial()).toBeNull();
     expect(fs.readFileSync(path.join(agentDir, "sample.ts"), "utf8")).toBe("original");
+  });
+
+  test("model credentials stay vendor-specific and inherited slot scope survives secret deletion", async () => {
+    const db = database(), keys = new Map<ManagedSecretName, string>();
+    const secretStore: SecretStoreBackend = { kind: "local_file", get: (name) => keys.get(name) ?? null,
+      set: (name, value) => { keys.set(name, value); }, delete: (name) => { keys.delete(name); } };
+    const broker = new CredentialBroker({}, { store: secretStore });
+    const budget = new BudgetLedger(db, { dailyLimitUsd: 10, turnLimitUsd: 1, researchDailyLimitUsd: 5 });
+    const gateway = new KernelGateway({ db, budget, provider: new MockModelProvider(), maxOutputTokensCap: 400 });
+    const manager = new ModelSettingsManager(db, gateway, broker, budget);
+    broker.setManagedSecret("OPENAI_API_KEY", "openai-only-secret");
+    const deepseek = { protocol: "chat_completions" as const, vendor: "deepseek" as const, model: "deepseek-test" };
+    expect(() => manager.updateSettings({ worker: deepseek })).toThrow(/CUSTOM_RELAY_API_KEY/);
+    broker.setManagedSecret("CUSTOM_RELAY_API_KEY", "relay-secret");
+    manager.updateSettings({ worker: deepseek, slotScopes: { worker: "public_only" } });
+    expect(gateway.getSlotInfo("worker")).toMatchObject({ inherited: false, channelDataScope: "public_only" });
+    const pinned = db.createSession({ kind: "work" });
+    gateway.pinWorkerSession(pinned.id);
+    manager.deleteSecret("CUSTOM_RELAY_API_KEY");
+    expect(gateway.getSlotInfo("worker")).toMatchObject({ inherited: true, channelDataScope: "public_only" });
+    const stream = gateway.streamModel({ sessionId: pinned.id, roleSlot: "worker", instructions: "Task",
+      messages: [{ role: "user", content: "public", dataClass: "public" }], maxOutputTokens: 64 });
+    await expect((async () => { for await (const _ of stream) { /* drain */ } })()).rejects.toThrow(/locked/);
+    manager.updateSettings({ worker: null, slotScopes: { worker: "work_only" } });
+    const restarted = new KernelGateway({ db, budget, provider: new MockModelProvider(), maxOutputTokensCap: 400 });
+    new ModelSettingsManager(db, restarted, broker, budget).reload();
+    expect(restarted.getSlotInfo("worker")).toMatchObject({ inherited: true, channelDataScope: "work_only" });
+    expect(manager.getSettings().slots.worker.channelDataScope).toBe("work_only");
+  });
+
+  test("general code trial promotes only after boot with post-boot evidence and can roll back", async () => {
+    const db = database(), root = temp(), agentDir = path.join(root, "src", "agent");
+    fs.mkdirSync(agentDir, { recursive: true });
+    const target = path.join(agentDir, "sample.ts"), name = "src/agent/sample.ts";
+    fs.writeFileSync(target, "original");
+    const gateway = new KernelGateway({ db, budget: new BudgetLedger(db), provider: new MockModelProvider(), maxOutputTokensCap: 400 });
+    const session = db.createSession();
+    const trace = (latencyMs: number, outcomeSignal: "normal" | "error" = "normal") => db.insertTurnTrace({
+      sessionId: session.id, messageId: null, roleSlot: "companion", provider: "mock", model: "mock",
+      identityHashes: {}, recalledMemoryIds: [], queryPreview: "trial", dataClass: "public",
+      inputTokens: 1, cachedTokens: 0, outputTokens: 1, costUsd: 0, latencyMs, outcomeSignal, metadata: { pool: "foreground" } });
+    for (let i = 0; i < 3; i++) trace(100);
+    const id = "exp_a1", archive = path.join(db.dataDir, "lab_archive");
+    fs.mkdirSync(archive);
+    const digest = (value: string) => Bun.CryptoHasher.hash("sha256", value, "hex");
+    fs.writeFileSync(path.join(archive, `${id}.backup.json`), JSON.stringify({ experimentId: id, files: {
+      [name]: { content: "original", hash: digest("original"), candidateHash: digest("candidate") } } }));
+    db.raw.query(`INSERT INTO evolution_ledger (id,kind,decision,created_at,replay_summary_json)
+      VALUES (?,'targeted_experiment','live_trial',?,?)`).run(id, new Date(Date.now() - 60_000).toISOString(),
+        JSON.stringify({ hostBaseline: { latency_ms: 100, error_rate: 0 },
+          targetMetrics: { latency_ms: { baseline: 100, direction: "lower" } } }));
+    let guard = new TrialGuard(db, root);
+    guard.activate(id);
+    fs.writeFileSync(target, "candidate");
+    let lab = new LabRunner(db, gateway, fakeSandbox, new SideEffectLedger(db), root, guard);
+    expect(() => lab.finishTrial(id, "promote")).toThrow(/restart required/);
+    guard = new TrialGuard(db, root);
+    guard.markBootedWithActiveTrial();
+    lab = new LabRunner(db, gateway, fakeSandbox, new SideEffectLedger(db), root, guard);
+    expect(() => lab.finishTrial(id, "promote")).toThrow(/objective evidence/);
+    for (let i = 0; i < 3; i++) trace(50);
+    expect(lab.finishTrial(id, "promote")?.decision).toBe("promoted");
+    expect(lab.rollbackExperiment(id)?.decision).toBe("rolled_back");
+    expect(fs.readFileSync(target, "utf8")).toBe("original");
   });
 
   test("Lab code trial stages multi-file backup and refuses self-promotion without objective metrics", async () => {
@@ -275,7 +440,7 @@ describe("v0.2.1 autonomy, skills, study and trial", () => {
     expect("requiresRestart" in result && result.requiresRestart).toBe(true);
     const id = result.experiment!.id;
     expect(Object.keys(JSON.parse(fs.readFileSync(path.join(db.dataDir, "lab_archive", `${id}.backup.json`), "utf8")).files)).toHaveLength(2);
-    await expect(Promise.resolve().then(() => lab.finishTrial(id, "promote"))).rejects.toThrow(/objective evidence/);
+    await expect(Promise.resolve().then(() => lab.finishTrial(id, "promote"))).rejects.toThrow(/restart required/);
     expect(lab.finishTrial(id, "revert_inconclusive")?.decision).toBe("inconclusive_reverted");
     expect(fs.readFileSync(path.join(root, a), "utf8")).not.toContain("// trial");
   });
@@ -285,9 +450,13 @@ describe("v0.2.1 autonomy, skills, study and trial", () => {
     new IdentityStore(db, new SideEffectLedger(db));
     const lab = new LabRunner(db, gateway, fakeSandbox, new SideEffectLedger(db));
     expect(() => lab.createDay0Snapshot()).toThrow(/Mock companion/);
+    const baselineDir = path.join(db.dataDir, "day0_baseline");
+    fs.mkdirSync(baselineDir);
+    fs.writeFileSync(path.join(baselineDir, "assistant.sqlite"), "stale partial snapshot");
     const snapshot = lab.createDay0Snapshot(true);
     expect(snapshot.mock).toBe(true);
     expect(Object.keys(snapshot.files)).toContain("identity/SOUL.md");
-    expect(fs.existsSync(path.join(db.dataDir, "day0_baseline", "assistant.sqlite"))).toBe(true);
+    expect(fs.statSync(path.join(baselineDir, "assistant.sqlite")).size).toBeGreaterThan(100);
+    expect(snapshot.modelSlots.worker).toMatchObject({ inherited: true, channelDataScope: "work_only" });
   });
 });

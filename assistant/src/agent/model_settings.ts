@@ -14,7 +14,8 @@ export interface ModelSlotSetting { protocol: "mock" | "openai_responses" | "cha
   allowCrossProviderRestricted?: boolean; channelDataScope?: ChannelDataScope }
 export interface ModelSettings { companion?: ModelSlotSetting | null; worker?: ModelSlotSetting | null;
   utility?: ModelSlotSetting | null; researchDailyBudgetUsd?: number; proactiveOutreachEnabled?: boolean;
-  proactiveDailyCap?: number; webUtilityDistillationEnabled?: boolean }
+  proactiveDailyCap?: number; webUtilityDistillationEnabled?: boolean;
+  slotScopes?: Partial<Record<ModelRoleSlot, ChannelDataScope>> }
 const slots: ModelRoleSlot[] = ["companion", "worker", "utility"];
 export const defaultChannelScope = (slot: ModelRoleSlot): ChannelDataScope =>
   slot === "companion" ? "full_trust" : slot === "worker" ? "work_only" : "public_only";
@@ -28,7 +29,8 @@ export class ModelSettingsManager {
     if (setting.vendor && !["openai", "gemini", "deepseek", "openrouter", "custom_relay"].includes(setting.vendor))
       throw new Error("Unknown model vendor.");
     const secret = setting.secretName ?? (setting.protocol === "anthropic" ? "ANTHROPIC_API_KEY" :
-      setting.vendor === "gemini" ? "GEMINI_API_KEY" : setting.vendor === "custom_relay" ? "CUSTOM_RELAY_API_KEY" : "OPENAI_API_KEY");
+      setting.vendor === "gemini" ? "GEMINI_API_KEY" :
+        ["deepseek", "openrouter", "custom_relay"].includes(setting.vendor ?? "") ? "CUSTOM_RELAY_API_KEY" : "OPENAI_API_KEY");
     if (!secrets.includes(secret)) throw new Error("Unknown secret name.");
     const apiKey = this.broker.getProviderApiKey(secret);
     if (!apiKey) throw new Error(`Missing credential: ${secret}`);
@@ -47,7 +49,7 @@ export class ModelSettingsManager {
     const raw = this.db.getState("model_slots_v02");
     const saved = raw ? JSON.parse(raw) as ModelSettings : {};
     return { slots: Object.fromEntries(slots.map((slot) => [slot, { ...saved[slot], ...this.gateway.getSlotInfo(slot),
-      channelDataScope: saved[slot]?.channelDataScope ?? defaultChannelScope(slot),
+      channelDataScope: this.gateway.getChannelDataScope(slot),
       secretPresent: saved[slot]?.secretName ? this.broker.getProviderSecretStatus(saved[slot]!.secretName!).present : undefined }])),
       researchDailyBudgetUsd: saved.researchDailyBudgetUsd ?? this.budget.getSummary().researchPool.dailyLimitUsd,
       proactiveOutreachEnabled: this.db.getState("proactive_outreach_enabled") === "true",
@@ -58,19 +60,25 @@ export class ModelSettingsManager {
     if (patch.companion === null) throw new Error("Companion slot cannot be removed.");
     const saved = JSON.parse(this.db.getState("model_slots_v02") || "{}") as ModelSettings;
     const next: ModelSettings = { ...saved };
-    const providers = new Map<ModelRoleSlot, { provider: ModelProvider; allowCrossProviderRestricted: boolean } | null>();
+    const providers = new Map<ModelRoleSlot, { provider: ModelProvider; allowCrossProviderRestricted: boolean;
+      channelDataScope: ChannelDataScope } | null>();
+    const scopes = { ...saved.slotScopes, ...patch.slotScopes };
+    for (const scope of Object.values(scopes))
+      if (scope && !["full_trust", "work_only", "public_only"].includes(scope)) throw new Error("Invalid channel data scope.");
     for (const slot of slots) if (patch[slot] !== undefined) {
       const setting = patch[slot];
       if (setting?.channelDataScope && !["full_trust", "work_only", "public_only"].includes(setting.channelDataScope))
         throw new Error("Invalid channel data scope.");
+      if (setting?.channelDataScope) scopes[slot] = setting.channelDataScope;
       next[slot] = setting ? { protocol: setting.protocol, model: setting.model, baseUrl: setting.baseUrl,
         vendor: setting.vendor, secretName: setting.secretName,
         allowCrossProviderRestricted: setting.allowCrossProviderRestricted === true,
-        channelDataScope: setting.channelDataScope ?? defaultChannelScope(slot) } : null;
+        channelDataScope: scopes[slot] ?? defaultChannelScope(slot) } : null;
       providers.set(slot, setting ? { provider: this.createProvider(setting),
         allowCrossProviderRestricted: setting.allowCrossProviderRestricted === true,
-        channelDataScope: setting.channelDataScope ?? defaultChannelScope(slot) } : null);
+        channelDataScope: scopes[slot] ?? defaultChannelScope(slot) } : null);
     }
+    next.slotScopes = scopes;
     if (patch.proactiveDailyCap !== undefined && (!Number.isInteger(patch.proactiveDailyCap) || patch.proactiveDailyCap < 0 || patch.proactiveDailyCap > 20))
       throw new Error("Invalid outreach daily cap.");
     if (patch.researchDailyBudgetUsd !== undefined) this.budget.setResearchDailyLimit(patch.researchDailyBudgetUsd);
@@ -92,16 +100,23 @@ export class ModelSettingsManager {
         payload: { slots: [...providers.keys()], researchBudgetChanged: patch.researchDailyBudgetUsd !== undefined } });
     })();
     for (const [slot, provider] of providers) this.gateway.setSlotConfig(slot, provider);
+    for (const slot of slots) if (scopes[slot]) this.gateway.setSlotScope(slot, scopes[slot]);
     return this.getSettings();
   }
   reload(): void {
     const saved = JSON.parse(this.db.getState("model_slots_v02") || "{}") as ModelSettings;
     if (saved.researchDailyBudgetUsd !== undefined) this.budget.setResearchDailyLimit(saved.researchDailyBudgetUsd);
+    for (const slot of slots) if (saved.slotScopes?.[slot] || saved[slot]?.channelDataScope)
+      this.gateway.setSlotScope(slot, saved.slotScopes?.[slot] ?? saved[slot]!.channelDataScope!);
     for (const slot of slots) if (saved[slot] !== undefined) {
       try { const setting = saved[slot]; this.gateway.setSlotConfig(slot, setting ? {
         provider: this.createProvider(setting), allowCrossProviderRestricted: setting.allowCrossProviderRestricted === true,
-        channelDataScope: setting.channelDataScope ?? defaultChannelScope(slot) } : null);
-      } catch (err) { this.db.appendAuditEvent({ eventType: "settings.slot_unavailable", actor: "kernel",
+        channelDataScope: saved.slotScopes?.[slot] ?? setting.channelDataScope ?? defaultChannelScope(slot) } : null);
+      } catch (err) {
+        if (slot === "companion") this.gateway.setSlotConfig(slot, { provider: new MockModelProvider(),
+          channelDataScope: this.gateway.getChannelDataScope(slot) });
+        else this.gateway.setSlotConfig(slot, null);
+        this.db.appendAuditEvent({ eventType: "settings.slot_unavailable", actor: "kernel",
         payload: { slot, error: err instanceof Error ? err.message : String(err) } }); }
     }
   }

@@ -41,11 +41,12 @@ describe("Step 0: v0.2 kernel, providers and Seatbelt", () => {
     const dir = tempDir();
     const oldMigrations = path.join(dir, "old");
     fs.mkdirSync(oldMigrations);
-    for (const file of fs.readdirSync(migrationsDir).filter((name) => /^[0-5]\d\d_/.test(name))) {
+    for (const file of fs.readdirSync(migrationsDir).filter((name) => /^00[1-5]_/.test(name))) {
       fs.copyFileSync(path.join(migrationsDir, file), path.join(oldMigrations, file));
     }
     const dataDir = path.join(dir, "data");
     const oldDb = new KernelDatabase({ dataDir, migrationsDir: oldMigrations });
+    expect(oldDb.getAppliedMigrations().at(-1)?.version).toBe(5);
     const oldSession = oldDb.createSession({ kind: "bot" });
     oldDb.raw.query("INSERT INTO memories (id, kind, content, created_at, updated_at) VALUES ('m1', 'fact', 'old', ?, ?)")
       .run(new Date().toISOString(), new Date().toISOString());
@@ -164,6 +165,19 @@ describe("Step 0: v0.2 kernel, providers and Seatbelt", () => {
       type: "completed", text: "Hello", toolCalls: [{ callId: "tool_1", name: "lookup", argumentsJson: '{"id":1}' }],
       usage: { inputTokens: 160, cachedTokens: 40, outputTokens: 30 },
     });
+  });
+
+  test("stream EOF without protocol completion fails instead of reporting success", async () => {
+    const request = { instructions: "Task", messages: [{ role: "user" as const, content: "Hi" }], maxOutputTokens: 100 };
+    const chat = new OpenAIChatCompletionsProvider({ apiKey: "test", model: "m", fetchImpl: fakeSse([
+      { choices: [{ delta: { content: "partial" } }] },
+    ]) });
+    await expect(drain(chat.stream(request))).rejects.toThrow(/ended prematurely/);
+    const anthropic = new AnthropicMessagesProvider({ apiKey: "test", model: "m", fetchImpl: fakeSse([
+      { type: "message_start", message: { id: "m", usage: { input_tokens: 1 } } },
+      { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "partial" } },
+    ]) });
+    await expect(drain(anthropic.stream(request))).rejects.toThrow(/ended prematurely/);
   });
 
   test("three slots inherit, cross-vendor restricted data needs two grants, and every call traces", async () => {

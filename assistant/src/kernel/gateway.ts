@@ -41,6 +41,7 @@ export function minimizeWorkerContext(messages: readonly ModelInputMessage[]): M
 /** All model calls pass through this controlled egress, budget, and provenance boundary. */
 export class KernelGateway {
   private readonly slots = new Map<ModelRoleSlot, SlotConfig>();
+  private readonly slotScopes = new Map<ModelRoleSlot, ChannelDataScope>();
   private readonly lockedProviders = new Map<string, SlotConfig>();
   private readonly maxOutputTokensCap: number;
   private readonly defaultReserveUsd: number;
@@ -53,8 +54,19 @@ export class KernelGateway {
 
   public setSlotConfig(slot: ModelRoleSlot, config: SlotConfig | null): void {
     if (slot === "companion" && !config) throw new Error("Companion provider cannot be removed.");
+    const previous = this.slots.get(slot);
+    if (previous && previous.provider !== config?.provider)
+      for (const [sessionId, locked] of this.lockedProviders)
+        if (locked.provider === previous.provider) this.lockedProviders.delete(sessionId);
+    if (config?.channelDataScope) this.slotScopes.set(slot, config.channelDataScope);
     if (config) this.slots.set(slot, config);
     else this.slots.delete(slot);
+  }
+
+  public setSlotScope(slot: ModelRoleSlot, scope: ChannelDataScope): void {
+    this.slotScopes.set(slot, scope);
+    const config = this.slots.get(slot);
+    if (config) this.slots.set(slot, { ...config, channelDataScope: scope });
   }
 
   public getSlotInfo(slot: ModelRoleSlot): { name: string; model: string; isMock: boolean; inherited: boolean;
@@ -69,11 +81,12 @@ export class KernelGateway {
   }
 
   public getChannelDataScope(slot: ModelRoleSlot): ChannelDataScope {
-    return this.slots.get(slot)?.channelDataScope ?? (slot === "companion" ? "full_trust" : slot === "worker" ? "work_only" : "public_only");
+    return this.slots.get(slot)?.channelDataScope ?? this.slotScopes.get(slot) ??
+      (slot === "companion" ? "full_trust" : slot === "worker" ? "work_only" : "public_only");
   }
 
   public setProvider(provider: ModelProvider): void {
-    this.setSlotConfig("companion", { provider });
+    this.setSlotConfig("companion", { provider, channelDataScope: this.getChannelDataScope("companion") });
   }
 
   public pinWorkerSession(sessionId: string): { name: string; model: string } {

@@ -74,6 +74,7 @@ export class AnthropicMessagesProvider implements ModelProvider {
     let inputTokens = 0;
     let cachedTokens = 0;
     let outputTokens = 0;
+    let sawMessageStop = false;
     for await (const frame of parseSseStream(response.body, request.signal)) {
       const event = object(JSON.parse(frame.data) as unknown);
       const kind = typeof event.type === "string" ? event.type : frame.event;
@@ -117,8 +118,12 @@ export class AnthropicMessagesProvider implements ModelProvider {
       } else if (kind === "message_delta") {
         const usage = object(event.usage);
         if (usage.output_tokens !== undefined) outputTokens = Number(usage.output_tokens);
+      } else if (kind === "message_stop") {
+        sawMessageStop = true;
       }
     }
+    if (request.signal?.aborted) throw new DOMException("Stream aborted", "AbortError");
+    if (!sawMessageStop) throw new Error("Anthropic stream ended prematurely before message_stop.");
     const usage: ModelUsage = {
       inputTokens, cachedTokens, outputTokens,
       estimatedCostUsd: Number((((inputTokens - cachedTokens) * this.pricing.inputPerMillion +

@@ -38,6 +38,7 @@ export interface RuntimeOptions {
   trialGuard?: TrialGuard;
   trustedConversationEgress?: boolean;
   onForegroundActivity?: (completed: boolean) => void;
+  onTurnFailed?: (sessionId: string) => void;
   contextAugmenter?: (params: {
     session: SessionRecord;
     userQuery: string;
@@ -76,6 +77,7 @@ export interface TurnResult {
 type EventListener = (event: RuntimeEvent) => void;
 
 const STREAM_FLUSH_INTERVAL_MS = 150;
+export const EXECUTION_PROTOCOL_PREFIX = INVARIABLE_EXECUTION_PROTOCOL;
 
 function deriveSafeTitle(content: string, sessionId: string, isRestricted: boolean): string {
   if (isRestricted) {
@@ -155,6 +157,7 @@ export class AssistantRuntime {
   private readonly trialGuard?: TrialGuard;
   private readonly trustedConversationEgress: boolean;
   private readonly onForegroundActivity?: RuntimeOptions["onForegroundActivity"];
+  private readonly onTurnFailed?: RuntimeOptions["onTurnFailed"];
   private readonly activeControllers = new Map<string, AbortController>();
   private readonly listeners = new Set<EventListener>();
 
@@ -174,6 +177,7 @@ export class AssistantRuntime {
     this.trialGuard = options.trialGuard;
     this.trustedConversationEgress = options.trustedConversationEgress === true;
     this.onForegroundActivity = options.onForegroundActivity;
+    this.onTurnFailed = options.onTurnFailed;
   }
 
   public subscribe(listener: EventListener): () => void {
@@ -235,6 +239,8 @@ export class AssistantRuntime {
     }
 
     const localScan = classifyLocalSensitivity(trimmed);
+    if (localScan.level === "secret")
+      throw new EgressBlockedError("Message contains sensitive secret patterns and was rejected before storage.", "secret");
     const autoDetectedRestricted = localScan.level === "restricted";
     const messageDataClass: StoredDataClass =
       input.dataClass === "restricted" || autoDetectedRestricted
@@ -267,6 +273,8 @@ export class AssistantRuntime {
         allowRestrictedModelEgress: input.allowRestrictedModelEgress,
       })
     ).catch((error) => {
+      this.toolGateway?.clearTurn(session.id);
+      this.onTurnFailed?.(session.id);
       try { this.trialGuard?.recordRuntimeException(error); } catch { /* preserve original error */ }
       throw error;
     });
@@ -276,10 +284,12 @@ export class AssistantRuntime {
 
   private buildModelContext(sessionId: string, upToMessageId: string): ModelInputMessage[] {
     const all = this.db.listMessages(sessionId);
+    const telegram = this.db.getSession(sessionId)?.channel.startsWith("telegram") === true;
     const context: ModelInputMessage[] = [];
 
     for (const msg of all) {
       if (msg.role !== "user" && msg.role !== "assistant") continue;
+      if (telegram && msg.dataClass === "restricted" && msg.id !== upToMessageId) continue;
       if (msg.status === "committed") {
         context.push({
           role: msg.role,
@@ -310,7 +320,7 @@ export class AssistantRuntime {
     const scope = this.gateway.getChannelDataScope(session.kind === "work" ? "worker" : "companion");
     let instructions = this.identityStore
       ? this.identityStore.compileSystemInstructions(session.kind === "work"
-        ? this.personaStore.compileSystemInstructions(persona, "work") : INVARIABLE_EXECUTION_PROTOCOL, session.kind)
+        ? this.personaStore.compileSystemInstructions(persona, "work") : EXECUTION_PROTOCOL_PREFIX, session.kind)
       : this.personaStore.compileSystemInstructions(persona, session.kind);
     if (scope === "work_only" || scope === "public_only")
       instructions = instructions.replace(/\n\[USER\.md\][\s\S]*?(?=\n\[(?:SOUL|STYLE|AGENTS)\.md\]|$)/, "");
@@ -363,7 +373,8 @@ export class AssistantRuntime {
     const controller = new AbortController();
     this.activeControllers.set(session.id, controller);
 
-    const enabledTools = this.toolGateway ? this.toolGateway.listDescriptors(false) : [];
+    const enabledTools = this.toolGateway ? this.toolGateway.listDescriptors(false)
+      .filter((tool) => scope !== "public_only" || !["memory_search", "memory_save_raw"].includes(tool.name)) : [];
     const executedTools: ToolExecutionRecord[] = [];
     let accumulated = "";
     let lastFlushAt = Date.now();
@@ -442,6 +453,13 @@ export class AssistantRuntime {
         // Execute sequential tool calls strictly through KernelToolGateway
         let hitApprovalGate = false;
         for (const call of pendingCalls) {
+          if (scope === "public_only" && ["memory_search", "memory_save_raw"].includes(call.name)) {
+            items.push({ type: "function_call", callId: call.callId, name: call.name,
+              argumentsJson: call.argumentsJson || "{}", dataClass: "public" });
+            items.push({ type: "function_call_output", callId: call.callId,
+              output: "Memory tools unavailable in public-only scope.", dataClass: "public" });
+            continue;
+          }
           let parsedArgs: Record<string, unknown> = {};
           try {
             const parsed = JSON.parse(call.argumentsJson || "{}");
@@ -465,6 +483,7 @@ export class AssistantRuntime {
             messageId: assistantMessage.id,
             channel: session.channel,
             contextDataClasses: [userMessage.dataClass, ...contextDataClasses],
+            channelDataScope: scope,
           });
           executedTools.push(outcome.execution);
 
@@ -576,6 +595,8 @@ export class AssistantRuntime {
       return { assistantMessage, toolExecutions: executedTools, factCard, aborted: false, error: errorText };
     } finally {
       this.toolGateway?.clearTurn(session.id, assistantMessage.id);
+      if (assistantMessage.status !== "committed") this.toolGateway?.clearTurn(session.id);
+      if (assistantMessage.status !== "committed") this.onTurnFailed?.(session.id);
       if (this.activeControllers.get(session.id) === controller) {
         this.activeControllers.delete(session.id);
       }

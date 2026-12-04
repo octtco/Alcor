@@ -9,7 +9,7 @@ import type { WakeQueue } from "./wake_scheduler.ts";
 import type { KernelToolGateway } from "../kernel/tool_gateway.ts";
 import type { ModelConversationItem } from "../types.ts";
 import type { TrialGuard } from "../kernel/trial_guard.ts";
-import type { AssistantRuntime } from "./runtime.ts";
+import { EXECUTION_PROTOCOL_PREFIX, type AssistantRuntime } from "./runtime.ts";
 
 interface RawMoment {
   id: string; category: MomentRecord["category"]; title: string; content: string; origin_refs_json: string;
@@ -124,6 +124,8 @@ export class MomentsManager {
     return { level: saved.level, nextAt, blocked: now < new Date(nextAt) };
   }
   public runEventDrivenWake(now = new Date()): WakeTraceRecord {
+    if (this.db.getState("pause_all_background") === "true" || this.db.getState("restore_paused") === "true")
+      return this.trace("event_driven", "skipped_paused", "Background paused", now);
     const primary = this.db.getOrCreatePrimaryBotSession();
     const rows = [
       ...this.db.raw.query<{ id: string; updated_at: string; title: string }, []>(
@@ -141,10 +143,14 @@ export class MomentsManager {
     }
     if (!this.wakes && rows.length) this.db.setState("event_wake_cursor", now.toISOString());
     const groups = this.wakes?.leaseDueEvents(now, ["state_delta", "followup_timer"]) ?? [];
-    if (groups.some((events) => events[0]?.kind === "followup_timer")) void this.runFreeWake(now);
-    const changed = groups.flat()
+    const timers = groups.flat().filter((event) => event.kind === "followup_timer");
+    for (const timer of timers) void this.runFreeWake(now, { reason: timer.reason,
+      spaceId: timer.spaceId, targetSessionId: timer.targetSessionId })
+      .then(() => this.wakes?.complete([timer.id]), () => this.wakes?.complete([timer.id], "failed"));
+    const deltas = groups.flat().filter((event) => event.kind === "state_delta");
+    const changed = deltas
       .map((e) => ({ id: String(e.payload.sourceId ?? e.id), title: String(e.payload.title ?? e.reason) }));
-    const finish = (trace: WakeTraceRecord) => { this.wakes?.complete(groups.flat().map((e) => e.id)); return trace; };
+    const finish = (trace: WakeTraceRecord) => { this.wakes?.complete(deltas.map((e) => e.id)); return trace; };
     if (!this.wakes) changed.push(...rows.filter((r) => !previous || r.updated_at > previous));
     if (!changed.length) return finish(this.trace("event_driven", "silent", "No state delta; zero model tokens.", now));
     const selected = changed[0]!, refs = [...new Set(changed.map((item) => item.id))];
@@ -174,62 +180,76 @@ export class MomentsManager {
     } catch { return finish(this.trace("event_driven", backoff.blocked ? "skipped_backoff" : quiet ? "skipped_quiet_hours" : "silent",
       reason, now, topic, backoff.level, refs)); }
   }
-  public async runFreeWake(now = new Date()): Promise<WakeTraceRecord> {
+  public async runFreeWake(now = new Date(), focus?: { reason: string; spaceId: string | null;
+    targetSessionId: string | null }): Promise<WakeTraceRecord> {
     const primary = this.db.getOrCreatePrimaryBotSession();
-    const notes = this.memory.listMemories({ subject: "agent", status: "active" }).slice(0, 5);
-    const recent = this.db.listMessages(primary.id).filter((m) => m.status === "committed" && m.dataClass !== "restricted")
+    const scope = this.gateway.getChannelDataScope("companion");
+    const notes = scope === "public_only" ? [] : this.memory.listMemories({ subject: "agent", status: "active" }).slice(0, 5);
+    const recent = scope !== "full_trust" ? [] : this.db.listMessages(primary.id).filter((m) => m.status === "committed" && m.dataClass !== "restricted")
       .slice(-4).map((m) => m.content.slice(0, 160));
     let decision: WakeDecision = "silent", reason = "Chose to rest", outputRef: string | null = null, cost = 0;
-    let crashed = false;
+    let crashed = false, usedWebTool = false;
     try {
-      if (this.db.getState("pause_all_background") === "true") {
+      if (this.db.getState("pause_all_background") === "true" || this.db.getState("restore_paused") === "true") {
         decision = "skipped_paused"; reason = "Background paused";
       } else {
         let output = "";
         const allowed = new Set(["web_search", "web_fetch", "space_manage", "memory_save_raw", "skill_upsert", "schedule_wakeup"]);
         const descriptors = this.tools?.listDescriptors().filter((tool) => allowed.has(tool.name));
         const items: ModelConversationItem[] = [];
-        const prompt = `自主探索。近期札记：${notes.map((n) => n.content).join("；").slice(0, 1000)}。近期对话：${recent.join("；").slice(0, 500)}。可以用工具查证、研究、记录阅读素材或安排后续唤醒。完成后只输出 JSON: {"decision":"silent|note|moment|style|soul","text":"...","title":"..."}。没有真实灵感就 silent。`;
-        items.push({ type: "message", role: "user", content: prompt, dataClass: "personal" });
-        let callsRemaining = 4;
-        do {
-        let calls: import("../types.ts").ModelToolCall[] = [];
-        for await (const chunk of this.gateway.streamModel({ sessionId: primary.id, roleSlot: "companion",
-          pool: "background_research", identityHashes: this.identity.getHashes(), instructions: this.identity.compileSystemInstructions(
-            "[EXECUTION & FACTUALITY PROTOCOL — INVARIABLE]\nSafety and honesty precede expression.", "bot"),
-          messages: [{ role: "user", content: prompt, dataClass: "personal" }], items,
-          tools: callsRemaining > 0 && descriptors?.length ? descriptors : undefined, maxOutputTokens: 400,
-          metadata: { trustedConversation: true }, queryPreview: "free wake" })) {
-          if (chunk.type === "delta") output += chunk.text;
-          if (chunk.type === "completed") { output = chunk.text || output; cost += chunk.usage.estimatedCostUsd;
-            calls = chunk.toolCalls ?? []; }
-        }
-        if (!this.tools || !calls.length || callsRemaining === 0) break;
-        for (const call of calls.slice(0, callsRemaining)) {
-          if (!allowed.has(call.name)) continue;
-          items.push({ type: "function_call", ...call, dataClass: "personal" });
-          let response: string;
-          try {
-            const args = JSON.parse(call.argumentsJson) as Record<string, unknown>;
-            if (call.name === "space_manage") {
-              if (args.action === "create") args.owner = "agent";
-              if (args.action === "update" && this.spaces.getSpace(String(args.spaceId ?? ""))?.owner !== "agent")
-                throw new Error("Exploration can update only agent-owned Spaces.");
+        const prompt = `自主探索。${scope === "public_only" ? "" : `近期札记：${notes.map((n) => n.content).join("；").slice(0, 1000)}。`}${scope === "full_trust" ? `近期对话：${recent.join("；").slice(0, 500)}。` : ""}${focus && scope !== "public_only" ? `本次焦点：${JSON.stringify(focus)}。` : ""}可以用工具查证、研究、记录阅读素材或安排后续唤醒。完成后只输出 JSON: {"decision":"silent|note|moment|style|soul","text":"...","title":"..."}。没有真实灵感就 silent。`;
+        const promptClass = scope === "public_only" ? "public" : "personal";
+        items.push({ type: "message", role: "user", content: prompt, dataClass: promptClass });
+        let callsRemaining = 4, rounds = 0;
+        while (!output && rounds < 5) {
+          rounds++;
+          let calls: import("../types.ts").ModelToolCall[] = [];
+          let instructions = this.identity.compileSystemInstructions(EXECUTION_PROTOCOL_PREFIX, "bot");
+          if (scope === "work_only" || scope === "public_only")
+            instructions = instructions.replace(/\n\[USER\.md\][\s\S]*?(?=\n\[(?:SOUL|STYLE|AGENTS)\.md\]|$)/, "");
+          for await (const chunk of this.gateway.streamModel({ sessionId: primary.id, roleSlot: "companion",
+            pool: "background_research", identityHashes: this.identity.getHashes(), instructions,
+            messages: [{ role: "user", content: prompt, dataClass: promptClass }], items,
+            tools: callsRemaining > 0 && descriptors?.length ? descriptors : undefined, maxOutputTokens: 400,
+            metadata: { trustedConversation: true }, queryPreview: "free wake" })) {
+            if (chunk.type === "delta") output += chunk.text;
+            if (chunk.type === "completed") { output = chunk.text || output; cost += chunk.usage.estimatedCostUsd;
+              calls = chunk.toolCalls ?? []; }
+          }
+          if (!this.tools || !calls.length || callsRemaining === 0) break;
+          for (const call of calls.slice(0, callsRemaining)) {
+            callsRemaining--;
+            items.push({ type: "function_call", ...call, dataClass: promptClass });
+            if (!allowed.has(call.name)) {
+              items.push({ type: "function_call_output", callId: call.callId, output: "Tool not allowed in exploration.", dataClass: promptClass });
+              continue;
             }
-            const result = await this.tools.invoke(call.name, args, {
-            sessionId: primary.id, channel: "exploration", contextDataClasses: ["personal"] });
-            response = result.outputText;
-          } catch (error) { response = error instanceof Error ? error.message : String(error); }
-          items.push({ type: "function_call_output", callId: call.callId, output: response, dataClass: "personal" });
-          callsRemaining--;
+            if (call.name === "web_search" || call.name === "web_fetch") usedWebTool = true;
+            let response: string, responseClass: ModelConversationItem["dataClass"] = "personal";
+            try {
+              const args = JSON.parse(call.argumentsJson) as Record<string, unknown>;
+              if (call.name === "space_manage") {
+                if (args.action === "create") args.owner = "agent";
+                if (args.action === "update" && this.spaces.getSpace(String(args.spaceId ?? ""))?.owner !== "agent")
+                  throw new Error("Exploration can update only agent-owned Spaces.");
+              }
+              const result = await this.tools.invoke(call.name, args, {
+                sessionId: primary.id, channel: "exploration", contextDataClasses: [promptClass], channelDataScope: scope });
+              response = result.outputText;
+              responseClass = result.execution.dataClass;
+            } catch (error) { response = error instanceof Error ? error.message : String(error); }
+            items.push({ type: "function_call_output", callId: call.callId, output: response, dataClass: responseClass });
+          }
+          output = "";
         }
-        output = "";
-        } while (!output);
         this.tools?.clearTurn(primary.id);
-        const parsed = JSON.parse(output.replace(/^```(?:json)?\s*|\s*```$/g, "")) as { decision?: string; text?: string; title?: string };
+        let parsed: { decision?: string; text?: string; title?: string };
+        try { parsed = JSON.parse(output.replace(/^```(?:json)?\s*|\s*```$/g, "")); }
+        catch { parsed = { decision: "silent" }; reason = "Invalid exploration JSON"; }
         if (parsed.text?.trim() && parsed.decision === "note") {
           const result = this.memory.addMemory({ kind: "hypothesis", subject: "agent", content: parsed.text,
-            sourceRefs: notes.map((n) => n.id), dataClass: "personal" });
+            sourceRefs: notes.map((n) => n.id), dataClass: "personal",
+            ...(usedWebTool ? { tier: "raw_material" as const, originSource: "external_web" as const } : {}) });
           if (result.memory) { decision = "note_recorded"; outputRef = result.memory.id; }
         } else if (parsed.text?.trim() && parsed.decision === "moment") {
           const moment = this.createMoment({ title: parsed.title || "一则随想", content: parsed.text,
@@ -248,7 +268,10 @@ export class MomentsManager {
       if (!/budget|egress/i.test(reason))
         try { this.trialGuard?.recordRuntimeException(err); } catch { /* keep wake trace available */ }
       if (/budget/i.test(reason)) decision = "skipped_budget"; }
+    finally { this.tools?.clearTurn(primary.id); }
     if (!crashed) this.trialGuard?.recordRuntimeSuccess();
-    return this.trace("free_wake", decision, reason, now, null, 0, notes.map((n) => n.id), outputRef, cost);
+    const trace = this.trace("free_wake", decision, reason, now, null, 0, notes.map((n) => n.id), outputRef, cost);
+    if (crashed) throw new Error(reason);
+    return trace;
   }
 }

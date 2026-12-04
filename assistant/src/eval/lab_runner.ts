@@ -157,8 +157,12 @@ export class LabRunner {
   public assertCandidatePaths(changes: Changes): void { this.validate(changes); }
   private measuredMetrics(since?: string): Record<string, number> | null {
     const rows = this.db.raw.query<{ latency_ms: number; cost_usd: number; outcome_signal: string }, string[]>(
-      `SELECT latency_ms,cost_usd,outcome_signal FROM turn_traces WHERE role_slot='companion'
-       ${since ? "AND created_at>=?" : ""} ORDER BY created_at DESC LIMIT 100`).all(...(since ? [since] : []));
+      `SELECT latency_ms,cost_usd,outcome_signal FROM (
+        SELECT latency_ms,cost_usd,outcome_signal,created_at,ROW_NUMBER() OVER (
+          PARTITION BY COALESCE(message_id,id) ORDER BY created_at DESC,rowid DESC) AS turn_rank
+        FROM turn_traces WHERE role_slot='companion'
+        AND COALESCE(json_extract(metadata_json,'$.pool'),'')!='background_research'
+        ${since ? "AND created_at>=?" : ""}) WHERE turn_rank=1 ORDER BY created_at DESC LIMIT 100`).all(...(since ? [since] : []));
     if (rows.length < 3) return null;
     return { latency_ms: rows.reduce((sum, r) => sum + r.latency_ms, 0) / rows.length,
       cost_usd: rows.reduce((sum, r) => sum + r.cost_usd, 0) / rows.length,
@@ -242,13 +246,24 @@ export class LabRunner {
       throw new Error("Active trial not found.");
     if (action === "rollback") { this.trialGuard.rollback(); return getEvolution(this.db, id); }
     if (action === "revert_inconclusive") {
-      this.trialGuard.rollback();
-      return updateEvolution(this.db, id, { decision: "inconclusive_reverted", verdict: "inconclusive" });
+      this.trialGuard.rollback("inconclusive_reverted");
+      return getEvolution(this.db, id);
     }
+    if (this.trialGuard.requiresRestart()) throw new Error("Trial candidate has not been loaded yet; restart required before promotion.");
+    const startedAt = this.trialGuard.getTrialStartedAt();
+    if (!startedAt) throw new Error("Trial candidate boot timestamp missing; restart required before promotion.");
+    const backup = JSON.parse(fs.readFileSync(path.join(this.archive, `${id}.backup.json`), "utf8")) as TrialBackup;
+    if (backup.experimentId !== id || !Object.keys(backup.files).length) throw new Error("Trial backup invalid.");
+    this.validate(Object.fromEntries(Object.entries(backup.files).map(([name, file]) => [name, file.content])));
+    for (const [name, file] of Object.entries(backup.files))
+      if (hash(file.content) !== file.hash || hash(fs.readFileSync(path.join(this.sourceRoot, name), "utf8")) !== file.candidateHash)
+        throw new Error("Trial candidate changed; cannot promote.");
     const scores = row.replaySummary as { targetMetrics?: Record<string, { baseline: number; direction: "higher" | "lower" }>;
       guardrailMetrics?: Record<string, { baseline: number; direction: "higher" | "lower" }>;
       hostBaseline?: Record<string, number> | null };
-    const hostCandidate = this.measuredMetrics(row.createdAt);
+    const guardrails = scores.guardrailMetrics && Object.keys(scores.guardrailMetrics).length ? scores.guardrailMetrics
+      : { error_rate: { baseline: scores.hostBaseline?.error_rate ?? 0, direction: "lower" as const } };
+    const hostCandidate = this.measuredMetrics(startedAt);
     const valid = (metrics: typeof scores.targetMetrics, observed: Record<string, number> | undefined, strict: boolean) =>
       !!metrics && Object.keys(metrics).length > 0 && Object.entries(metrics).every(([key, metric]) => {
         const value = observed?.[key];
@@ -258,8 +273,7 @@ export class LabRunner {
           : metric.direction === "lower" && (strict ? value < baseline : value <= baseline);
       });
     if (!valid(scores.targetMetrics, hostCandidate ?? undefined, true) ||
-      scores.guardrailMetrics && Object.keys(scores.guardrailMetrics).length &&
-        !valid(scores.guardrailMetrics, hostCandidate ?? undefined, false))
+      !valid(guardrails, hostCandidate ?? undefined, false))
       throw new Error("Insufficient objective evidence for promotion; revert inconclusive trial.");
     this.trialGuard.clear(id);
     return updateEvolution(this.db, id, { decision: "promoted", verdict: "improved",
@@ -289,9 +303,12 @@ export class LabRunner {
     collect(path.join(this.db.dataDir, "identity"), "identity");
     collect(path.join(this.sourceRoot, "src", "agent"), "src/agent");
     const backup = path.join(dir, "assistant.sqlite");
+    if (fs.existsSync(backup)) fs.unlinkSync(backup);
     this.db.raw.exec(`VACUUM INTO '${backup.replaceAll("'", "''")}'`);
+    const savedSlots = JSON.parse(this.db.getState("model_slots_v02") || "{}") as Record<string, unknown>;
     const manifest = { createdAt: new Date().toISOString(), mock: this.gateway.getSlotInfo("companion").isMock,
-      files, modelSlots: JSON.parse(this.db.getState("model_slots_v02") || "{}"), sqliteBackup: "assistant.sqlite" };
+      files, modelSlots: Object.fromEntries((["companion", "worker", "utility"] as const).map((slot) =>
+        [slot, { ...(savedSlots[slot] as object ?? {}), ...this.gateway.getSlotInfo(slot) }])), sqliteBackup: "assistant.sqlite" };
     fs.writeFileSync(path.join(dir, "manifest.json"), JSON.stringify(manifest, null, 2), { flag: "wx", mode: 0o600 });
     return manifest;
   }
@@ -514,6 +531,7 @@ export class LabRunner {
     } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
   }
   public promoteExperiment(id: string) {
+    if (this.trialGuard?.getActiveTrial()) throw new Error("Active code trial must finish before legacy promotion.");
     const row = getEvolution(this.db, id);
     if (!row || row.decision !== "candidate_pending" || row.verdict !== "improved" || !row.approvalId)
       throw new Error("Experiment not eligible for promotion");
@@ -534,6 +552,29 @@ export class LabRunner {
   public rollbackExperiment(id: string) {
     const row = getEvolution(this.db, id);
     if (!row || row.decision !== "promoted") throw new Error("Experiment not promoted");
+    const generalBackup = path.join(this.archive, `${id}.backup.json`);
+    if (fs.existsSync(generalBackup)) {
+      if (this.trialGuard?.getActiveTrial() === id) {
+        this.trialGuard.rollback();
+        return getEvolution(this.db, id);
+      }
+      const backup = JSON.parse(fs.readFileSync(generalBackup, "utf8")) as TrialBackup;
+      if (backup.experimentId !== id || !Object.keys(backup.files).length) throw new Error("Trial backup invalid.");
+      this.validate(Object.fromEntries(Object.entries(backup.files).map(([name, file]) => [name, file.content])));
+      const staged: Array<{ target: string; temp: string }> = [];
+      try {
+        for (const [name, file] of Object.entries(backup.files)) {
+          const target = path.join(this.sourceRoot, name);
+          if (hash(file.content) !== file.hash || hash(fs.readFileSync(target, "utf8")) !== file.candidateHash)
+            throw new Error("Promoted source has changed");
+          const temp = `${target}.${crypto.randomUUID()}.tmp`;
+          fs.writeFileSync(temp, file.content, { flag: "wx", mode: 0o600 });
+          staged.push({ target, temp });
+        }
+        for (const { target, temp } of staged) fs.renameSync(temp, target);
+      } finally { for (const { temp } of staged) if (fs.existsSync(temp)) fs.unlinkSync(temp); }
+      return updateEvolution(this.db, id, { decision: "rolled_back" });
+    }
     const target = path.join(this.sourceRoot, TARGET);
     const changes = JSON.parse(fs.readFileSync(path.join(this.archive, `${row.id}.candidate.json`), "utf8")) as Changes;
     if (hash(fs.readFileSync(target, "utf8")) !== hash(changes[TARGET]!)) throw new Error("Promoted source has changed");

@@ -166,7 +166,9 @@ export function renderChatRail(
 export function createMessageNode(msg, callbacks = {}) {
   const wrapper = document.createElement("article");
   const isProactive = Boolean(msg.metadata?.proactive);
-  const isDistilled = Boolean(msg.metadata?.sideChatId || msg.metadata?.distilledFromSideChat);
+  const isDistilled = Boolean(
+    msg.metadata?.sideChatDistillation || msg.metadata?.sideChatId || msg.metadata?.distilledFromSideChat
+  );
   wrapper.className = `msg ${msg.role}${msg.status === "error" ? " error" : ""}${isProactive ? " proactive" : ""}${isDistilled ? " distilled-note" : ""}`;
   wrapper.dataset.messageId = msg.id;
 
@@ -214,7 +216,7 @@ export function createMessageNode(msg, callbacks = {}) {
     meta.append(tag);
   }
 
-  if (msg.metadata?.sideChatId) {
+  if (isDistilled) {
     const scTag = document.createElement("span");
     scTag.className = "badge terracotta";
     scTag.textContent = "⑂ 支线沉淀";
@@ -910,6 +912,14 @@ export function renderInboxList(container, approvals, pendingIdentityByApprovalI
         ),
         makeBtn("拒绝提案", "danger-btn", () => callbacks.onResolveIdentityProposal(identityRev.id, "reject"))
       );
+    } else if (docKey || apr.toolName === "identity_proposal") {
+      const warn = document.createElement("span");
+      warn.className = "muted-inline";
+      warn.textContent = "身份提案详情未就绪，已禁用通用审批以防落盘脱节。";
+      actions.append(warn);
+      if (callbacks.onRetryInbox) {
+        actions.append(makeBtn("重试加载提案", "small-btn", () => callbacks.onRetryInbox()));
+      }
     } else if (expId) {
       actions.append(
         makeBtn("批准晋升并应用补丁", "primary-btn", () => callbacks.onPromoteExperiment(expId, apr.id)),

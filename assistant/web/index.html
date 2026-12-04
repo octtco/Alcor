@@ -493,7 +493,22 @@
               <option value="chat_completions">chat_completions</option>
               <option value="anthropic">anthropic</option>
             </select>
+            <select id="slot-utility-vendor" class="slot-select">
+              <option value="openai">vendor: openai</option>
+              <option value="gemini">vendor: gemini</option>
+              <option value="deepseek">vendor: deepseek</option>
+              <option value="openrouter">vendor: openrouter</option>
+              <option value="custom_relay">vendor: custom_relay</option>
+            </select>
+          </div>
+          <div class="inline-two">
             <input type="text" id="slot-utility-model" placeholder="轻量模型名（如 gemini-2.5-flash / deepseek-chat）" />
+            <select id="slot-utility-secret" class="slot-select">
+              <option value="OPENAI_API_KEY">Key: OPENAI_API_KEY</option>
+              <option value="GEMINI_API_KEY">Key: GEMINI_API_KEY</option>
+              <option value="ANTHROPIC_API_KEY">Key: ANTHROPIC_API_KEY</option>
+              <option value="CUSTOM_RELAY_API_KEY">Key: CUSTOM_RELAY_API_KEY</option>
+            </select>
           </div>
           <div class="inline-two">
             <input type="url" id="slot-utility-baseurl" placeholder="自定义 Base URL（可选）" />

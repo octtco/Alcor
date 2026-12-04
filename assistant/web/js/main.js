@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { renderMarkdownHtml } from "./markdown.js";
+import { escapeHtml, renderMarkdownHtml } from "./markdown.js";
 import {
   createMessageNode,
   renderChatRail,
@@ -38,13 +38,16 @@ const state = {
   primarySessionId: null,
   sessions: [],
   activeSessionId: null,
+  sessionLoadSeq: 0,
   messages: [],
   streaming: false,
 
   sideChats: [],
   activeSideChat: null,
+  sideChatLoadSeq: 0,
   sideMessages: [],
   sideStreaming: false,
+  wsHasConnectedOnce: false,
 
   // Moments
   moments: [],
@@ -201,7 +204,9 @@ const els = {
   slotWorkerBaseUrl: $("slot-worker-baseurl"),
   slotWorkerScope: $("slot-worker-scope"),
   slotUtilityProtocol: $("slot-utility-protocol"),
+  slotUtilityVendor: $("slot-utility-vendor"),
   slotUtilityModel: $("slot-utility-model"),
+  slotUtilitySecret: $("slot-utility-secret"),
   slotUtilityBaseUrl: $("slot-utility-baseurl"),
   slotUtilityScope: $("slot-utility-scope"),
   cfgResearchBudget: $("cfg-research-budget"),
@@ -286,8 +291,12 @@ function updatePresenceRing(modeOverride) {
 
 function updateTopStatus() {
   // Always update Kernel emergency rollback visibility even if /api/status failed!
+  const trialUnavailable = Boolean(state.trialStatus?.unavailable);
   const hasTrial = Boolean(state.trialStatus?.activeTrial || state.trialStatus?.canRollback);
-  els.emergencyTrialRollbackBtn.classList.toggle("hidden", !hasTrial);
+  els.emergencyTrialRollbackBtn.classList.toggle("hidden", !hasTrial && !trialUnavailable);
+  els.emergencyTrialRollbackBtn.textContent = trialUnavailable
+    ? "⚠ 状态不可达 · 尝试紧急回滚"
+    : "↺ 紧急回滚代码 Trial";
 
   const preset = state.autonomySettings?.preset || "research";
   els.autonomyModePill.textContent = PRESET_LABELS[preset] || preset;
@@ -436,9 +445,11 @@ async function refreshChatRailData() {
 }
 
 async function selectSession(sessionId) {
+  const seq = ++state.sessionLoadSeq;
   state.activeSessionId = sessionId;
   els.sessionSidebar.classList.remove("open");
   const data = await api.getSessionMessages(sessionId);
+  if (seq !== state.sessionLoadSeq || state.activeSessionId !== sessionId) return;
   const isPrimary = sessionId === state.primarySessionId;
   els.activeSessionTitle.textContent = isPrimary ? `✦ ${data.session.title || "主对话（连续流）"}` : data.session.title;
   state.messages = data.messages || [];
@@ -448,12 +459,16 @@ async function selectSession(sessionId) {
 }
 
 async function openSideChatDrawer(sideChat) {
+  const seq = ++state.sideChatLoadSeq;
   state.activeSideChat = sideChat;
   els.sideChatTitle.textContent = sideChat.topic || "支线深聊";
   if (sideChat.spaceId) els.distillSpaceSelect.value = sideChat.spaceId;
   els.sideChatPane.classList.remove("hidden");
   const data = await api.getSessionMessages(sideChat.sessionId);
+  if (seq !== state.sideChatLoadSeq || state.activeSideChat?.sessionId !== sideChat.sessionId) return;
   state.sideMessages = data.messages || [];
+  state.sideStreaming = Boolean(data.active);
+  els.sideSendBtn.disabled = state.sideStreaming;
   renderMessages(els.sideMessageList, state.sideMessages, { allowBranch: false });
   await refreshChatRailData();
   els.sideChatInput.focus();
@@ -759,8 +774,12 @@ async function refreshLab() {
 
   renderProvenancePane(els.provenanceList, state.activeProvenanceTab, state.tracesData, state.wakeEvents, {
     onCancelWakeEvent: async (id) => {
-      await api.cancelWakeEvent(id);
-      showToast("已取消该延时唤醒闹钟");
+      try {
+        const res = await api.cancelWakeEvent(id);
+        showToast(res?.cancelled ? "已取消该延时唤醒闹钟" : "该闹钟已被领取或已失效，未能取消");
+      } catch (err) {
+        showToast(`取消闹钟失败：${err.message}`);
+      }
       await refreshLab();
     },
   });
@@ -807,6 +826,9 @@ async function refreshInbox() {
       showToast("已批准并晋升自进化代码补丁");
       await Promise.all([refreshInbox(), refreshStatus(), refreshLab()]);
     },
+    onRetryInbox: () => {
+      refreshInbox().catch((err) => showToast(`重新加载待拍板中心失败：${err.message}`));
+    },
   });
 }
 
@@ -838,10 +860,10 @@ async function refreshModelsDrawer() {
   const storeLabel = connections.storeKind === "keychain" ? "macOS 钥匙串 (Keychain)" : "本机受限文件 (0600)";
   els.connStatusSummary.innerHTML = `
     <div class="version-item-sub">
-      <strong>密钥后端：</strong>${storeLabel} ·
-      <strong>Companion：</strong><code>${slots.companion?.protocol || "mock"} / ${slots.companion?.model || "—"}</code> ·
-      <strong>Worker：</strong><code>${slots.worker?.model || "跟随 Companion"}</code> ·
-      <strong>Utility：</strong><code>${slots.utility?.model || "跟随 Companion"}</code>
+      <strong>密钥后端：</strong>${escapeHtml(storeLabel)} ·
+      <strong>Companion：</strong><code>${escapeHtml(slots.companion?.protocol || "mock")} / ${escapeHtml(slots.companion?.model || "—")}</code> ·
+      <strong>Worker：</strong><code>${escapeHtml(slots.worker?.inherited ? "跟随 Companion" : slots.worker?.model || "跟随 Companion")}</code> ·
+      <strong>Utility：</strong><code>${escapeHtml(slots.utility?.inherited ? "跟随 Companion" : slots.utility?.model || "跟随 Companion")}</code>
     </div>
   `;
 
@@ -871,9 +893,11 @@ async function refreshModelsDrawer() {
   els.slotWorkerScope.value = slots.worker?.channelDataScope || "work_only";
 
   els.slotUtilityProtocol.value = slots.utility?.protocol || "";
+  if (slots.utility?.vendor) els.slotUtilityVendor.value = slots.utility.vendor;
   if (document.activeElement !== els.slotUtilityModel) {
     els.slotUtilityModel.value = slots.utility?.protocol ? slots.utility.model || "" : "";
   }
+  if (slots.utility?.secretName) els.slotUtilitySecret.value = slots.utility.secretName;
   if (document.activeElement !== els.slotUtilityBaseUrl) {
     els.slotUtilityBaseUrl.value = slots.utility?.baseUrl || "";
   }
@@ -1079,7 +1103,20 @@ function connectWebSocket() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(`${proto}//${location.host}/ws`);
 
-  ws.addEventListener("open", () => updatePresenceRing());
+  ws.addEventListener("open", () => {
+    const isReconnect = state.wsHasConnectedOnce;
+    state.wsHasConnectedOnce = true;
+    updatePresenceRing();
+    if (isReconnect) {
+      refreshStatus().catch(() => {});
+      if (state.activeSessionId) {
+        selectSession(state.activeSessionId).catch(() => {});
+      }
+      if (state.activeSideChat) {
+        openSideChatDrawer(state.activeSideChat).catch(() => {});
+      }
+    }
+  });
   ws.addEventListener("close", () => {
     updatePresenceRing("offline");
     els.statusPill.textContent = "连接断开 · 重连中…";
@@ -1619,11 +1656,16 @@ function bindEvents() {
               els.slotUtilityProtocol.value,
               els.slotUtilityModel.value,
               els.slotUtilityBaseUrl.value,
-              undefined,
-              undefined,
+              els.slotUtilityVendor.value,
+              els.slotUtilitySecret.value,
               els.slotUtilityScope.value
             )
           : null,
+        slotScopes: {
+          companion: els.slotCompanionScope.value || "full_trust",
+          worker: els.slotWorkerScope.value || "work_only",
+          utility: els.slotUtilityScope.value || "public_only",
+        },
         researchDailyBudgetUsd: Number(els.cfgResearchBudget.value || 0.2),
         proactiveDailyCap: Number(els.cfgProactiveCap.value || 2),
         proactiveOutreachEnabled: els.cfgProactiveEnabled.checked,
@@ -1688,12 +1730,39 @@ function bindEvents() {
 async function init() {
   bindEvents();
   await Promise.all([refreshStatus(), refreshChatRailData()]);
-  if (state.activeSessionId) {
-    await selectSession(state.activeSessionId);
+  const params = new URLSearchParams(location.search);
+  const authToken = params.get("auth_token");
+  let deepSessionId = params.get("session");
+  let targetView = params.get("view");
+
+  if (authToken) {
+    try {
+      const verified = await api.verifyAuthToken(authToken);
+      if (verified?.valid) {
+        if (verified.sessionId) deepSessionId = verified.sessionId;
+        if (verified.scope === "inbox") targetView = "inbox";
+      } else {
+        showToast(`快捷链接已失效：${verified?.reason || "token 无效"}`);
+      }
+    } catch (err) {
+      showToast(`验证快捷链接失败：${err.message}`);
+    }
+    params.delete("auth_token");
+    const cleanQuery = params.toString();
+    history.replaceState(null, "", cleanQuery ? `${location.pathname}?${cleanQuery}` : location.pathname);
   }
 
-  const params = new URLSearchParams(location.search);
-  const targetView = params.get("view");
+  const initialSessionId = deepSessionId || state.activeSessionId;
+  if (initialSessionId) {
+    try {
+      await selectSession(initialSessionId);
+    } catch {
+      if (state.primarySessionId && initialSessionId !== state.primarySessionId) {
+        await selectSession(state.primarySessionId);
+      }
+    }
+  }
+
   if (targetView && ["chat", "moments", "spaces", "lab", "inbox"].includes(targetView)) {
     switchPrimaryView(targetView);
   }

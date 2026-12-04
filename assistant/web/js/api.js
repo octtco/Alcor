@@ -22,9 +22,16 @@ export const api = {
 
   // Kernel Outermost Emergency Trial Guard (survives src/agent runtime errors)
   getTrialStatus: () =>
-    requestJson("/api/kernel/trial-status").catch(() => ({ activeTrial: null, canRollback: false })),
+    requestJson("/api/kernel/trial-status").catch((err) => ({
+      activeTrial: null,
+      canRollback: false,
+      unavailable: true,
+      error: err instanceof Error ? err.message : String(err),
+    })),
   emergencyRollbackTrial: () =>
     requestJson("/api/kernel/rollback-trial", { method: "POST", body: JSON.stringify({}) }),
+  verifyAuthToken: (token) =>
+    requestJson(`/api/auth/verify?token=${encodeURIComponent(token)}`),
 
   // Autonomy Presets, Sub-toggles & 3-Slot Model Router (v0.2.1)
   getAutonomySettings: () => requestJson("/api/settings/autonomy").catch(() => null),

@@ -38,6 +38,8 @@ export async function handleCapabilityRoutes(
     const id = decodeURIComponent(approveMatch[1]!);
     const body = await readJsonBody<{ note?: string }>(req).catch(() => ({ note: undefined }));
     const pending = deps.toolGateway.ledger.getApproval(id);
+    if (pending?.details?.docKey || (pending as typeof pending & { toolName?: string } | null)?.toolName === "identity_proposal")
+      return errorResponse("Identity proposals must be approved via /api/identity/proposals/:id/approve", 400);
     if (pending?.kind === "confirmation" && !pending.toolExecutionId) {
       const approval = deps.toolGateway.ledger.resolveApproval(id, "approved", body.note);
       deps.runtime.emit({ type: "inbox.updated", approvalId: id });

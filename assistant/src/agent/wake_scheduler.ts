@@ -17,9 +17,10 @@ export class WakeQueue {
     "SELECT * FROM wake_events ORDER BY created_at DESC,rowid DESC LIMIT ?").all(Math.min(500, Math.max(1, limit))).map((r) => this.map(r)); }
   enqueueWakeEvent(input: { kind: WakeEventKind; dueAt: string; targetSessionId?: string | null;
     spaceId?: string | null; dedupeKey?: string | null; reason: string; payload?: Record<string, unknown> }, now = new Date()): WakeEvent {
+    const dueMs = Date.parse(input.dueAt);
     if (!["state_delta", "followup_timer", "warm_piggyback", "quiet_day_wake"].includes(input.kind) ||
-      !Number.isFinite(Date.parse(input.dueAt)) || !input.reason?.trim()) throw new Error("Invalid wake event.");
-    if (input.kind === "followup_timer" && Date.parse(input.dueAt) - now.getTime() < 60_000)
+      !Number.isFinite(dueMs) || !input.reason?.trim()) throw new Error("Invalid wake event.");
+    if (input.kind === "followup_timer" && dueMs - now.getTime() < 60_000)
       throw new Error("Wakeup must be at least 60 seconds in the future.");
     return this.db.raw.transaction(() => {
       if (input.dedupeKey) {
@@ -34,13 +35,15 @@ export class WakeQueue {
       }
       const id = `wake_${crypto.randomUUID()}`, stamp = now.toISOString();
       this.db.raw.query(`INSERT INTO wake_events (id,kind,due_at,target_session_id,space_id,dedupe_key,reason,payload_json,created_at,updated_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?)`).run(id, input.kind, input.dueAt, input.targetSessionId ?? null,
+        VALUES (?,?,?,?,?,?,?,?,?,?)`).run(id, input.kind, new Date(dueMs).toISOString(), input.targetSessionId ?? null,
         input.spaceId ?? null, input.dedupeKey ?? null, input.reason, JSON.stringify(input.payload ?? {}), stamp, stamp);
       return this.map(this.db.raw.query<RawWake, [string]>("SELECT * FROM wake_events WHERE id=?").get(id)!);
     }).immediate();
   }
   leaseDueEvents(now = new Date(), kinds?: WakeEventKind[]): WakeEvent[][] {
     return this.db.raw.transaction(() => {
+      this.db.raw.query("UPDATE wake_events SET status='pending',leased_at=NULL,updated_at=? WHERE status='leased' AND leased_at<=?")
+        .run(now.toISOString(), new Date(now.getTime() - 10 * 60_000).toISOString());
       const rows = this.db.raw.query<RawWake, string[]>(
         `SELECT * FROM wake_events WHERE status='pending' AND due_at<=? ${kinds?.length
           ? `AND kind IN (${kinds.map(() => "?").join(",")})` : ""} ORDER BY due_at,rowid`)
@@ -64,9 +67,10 @@ export class WakeQueue {
   cancel(id: string): boolean { return this.db.raw.query("UPDATE wake_events SET status='cancelled',updated_at=? WHERE id=? AND status='pending'")
     .run(new Date().toISOString(), id).changes > 0; }
   reschedule(id: string, dueAt: string): WakeEvent {
-    if (Date.parse(dueAt) - Date.now() < 60_000) throw new Error("Wakeup must be at least 60 seconds in the future.");
+    const dueMs = Date.parse(dueAt);
+    if (!Number.isFinite(dueMs) || dueMs - Date.now() < 60_000) throw new Error("Wakeup must be at least 60 seconds in the future.");
     const changed = this.db.raw.query("UPDATE wake_events SET due_at=?,updated_at=? WHERE id=? AND kind='followup_timer' AND status='pending'")
-      .run(dueAt, new Date().toISOString(), id).changes;
+      .run(new Date(dueMs).toISOString(), new Date().toISOString(), id).changes;
     if (!changed) throw new Error("Pending wakeup not found.");
     return this.map(this.db.raw.query<RawWake, [string]>("SELECT * FROM wake_events WHERE id=?").get(id)!);
   }

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import type { SandboxRunner } from "../../kernel/sandbox.ts";
 import type { ToolHandler } from "../../kernel/tool_gateway.ts";
@@ -31,9 +32,12 @@ export class CodingTools {
     while (!fs.existsSync(ancestor)) ancestor = path.dirname(ancestor);
     const real = path.join(fs.realpathSync(ancestor), path.relative(ancestor, candidate));
     const kernelDir = path.resolve(import.meta.dir, "../../kernel");
+    const evalDir = path.resolve(import.meta.dir, "../../eval");
     const production = fs.realpathSync(this.db.dataDir);
     if (!within(real, root) || within(real, path.join(production, "identity")) ||
-      within(real, kernelDir) || real === path.join(production, "assistant.sqlite") ||
+      [kernelDir, evalDir, ...["lab_archive", "day0_baseline", "skills", "backups"]
+        .map((name) => path.join(production, name))].some((protectedDir) => within(real, protectedDir)) ||
+      real === path.join(production, "assistant.sqlite") ||
       /assistant\.sqlite(?:-wal|-shm)?$/.test(real))
       throw new Error("Coding access to protected path denied.");
     if (fs.existsSync(real) && fs.statSync(real).isFile() && fs.statSync(real).nlink > 1)
@@ -112,13 +116,23 @@ export class CodingTools {
         parameters: { type: "object", properties: { command: { type: "string" }, args: { type: "array", items: { type: "string" } },
           cwd: { type: "string" } }, required: ["command"], additionalProperties: false } },
         execute: async (args, ctx) => {
+          if (this.db.getSession(ctx.sessionId)?.kind !== "work") throw new Error("Coding tests require a coding Work Session.");
+          if (this.space(ctx.sessionId)?.accessMode === "read_only") throw new Error("Space is read-only.");
           const root = this.root(ctx.sessionId), cwd = this.resolve(ctx.sessionId, String(args.cwd ?? "."));
           const probe = await this.sandbox.probe();
           if (!probe.passed) throw new Error(`Sandbox unavailable: ${probe.reason ?? "probe failed"}`);
-          const result = await this.sandbox.run({ profile: "coding_workspace", command: String(args.command),
-            args: Array.isArray(args.args) ? args.args.map(String) : [], cwd, allowedWorkDirs: [root], timeoutMs: 30_000,
-            allowNetwork: Boolean(this.space(ctx.sessionId)?.allowTestNetwork) });
-          return { output: result };
+          const production = fs.realpathSync(this.db.dataDir);
+          if (root === production) throw new Error("Coding test root cannot include production data.");
+          const isolated = within(root, production);
+          const tempDir = isolated ? fs.mkdtempSync(path.join(os.tmpdir(), "pa-worktest-")) : null;
+          try {
+            if (tempDir) fs.cpSync(root, tempDir, { recursive: true });
+            return { output: await this.sandbox.run({ profile: "coding_workspace", command: String(args.command),
+              args: Array.isArray(args.args) ? args.args.map(String) : [],
+              cwd: tempDir ? path.join(tempDir, path.relative(root, cwd)) : cwd,
+              allowedWorkDirs: [tempDir ?? root], timeoutMs: 30_000,
+              allowNetwork: Boolean(this.space(ctx.sessionId)?.allowTestNetwork) }) };
+          } finally { if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true }); }
         } },
     ];
   }

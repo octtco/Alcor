@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 import { createHash } from "node:crypto";
 import type { KernelDatabase } from "../kernel/db.ts";
 import type { SandboxRunner } from "../kernel/sandbox.ts";
@@ -71,7 +72,9 @@ export class SkillStore {
     if (entryScript && (entryScript === "SKILL.md" || !entryScript.endsWith(".ts"))) throw new Error("Invalid entry script.");
     if (entryScript) this.file(slug, entryScript);
     if (kind !== "method" && !entryScript) throw new Error("Script skill requires entryScript.");
-    if (kind !== "method" && !previous && !input.scriptContent) throw new Error("New script skill requires scriptContent.");
+    if (kind !== "method" && !input.scriptContent?.trim() && (!entryScript || !fs.existsSync(this.file(slug, entryScript)) ||
+      !fs.statSync(this.file(slug, entryScript)).isFile())) throw new Error("Script skill requires readable entryScript or scriptContent.");
+    if (kind !== "method" && !input.scriptContent?.trim() && entryScript) fs.accessSync(this.file(slug, entryScript), fs.constants.R_OK);
     const file = this.file(slug, "SKILL.md"), dir = path.dirname(file);
     if (previous) this.read(slug);
     const snapshots = path.join(dir, "snapshots");
@@ -144,10 +147,14 @@ export class SkillStore {
           if (skill.status !== "active" || !skill.entryScript) throw new Error("Active script skill required.");
           const probe = await this.sandbox.probe();
           if (!probe.passed) throw new Error(`Sandbox unavailable: ${probe.reason}`);
-          const dir = path.join(this.directory, skill.slug);
-          return { output: await this.sandbox.run({ profile: "coding_workspace", command: process.execPath,
-            args: ["run", this.file(skill.slug, skill.entryScript), ...(Array.isArray(args.args) ? args.args.map(String) : [])],
-            cwd: dir, allowedWorkDirs: [dir], allowNetwork: false, timeoutMs: 30_000 }) };
+          const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-skill-"));
+          try {
+            fs.copyFileSync(this.file(skill.slug, skill.entryScript), path.join(tempDir, skill.entryScript));
+            fs.copyFileSync(this.file(skill.slug, "SKILL.md"), path.join(tempDir, "SKILL.md"));
+            return { output: await this.sandbox.run({ profile: "coding_workspace", command: process.execPath,
+              args: ["run", path.join(tempDir, skill.entryScript), ...(Array.isArray(args.args) ? args.args.map(String) : [])],
+              cwd: tempDir, allowedWorkDirs: [tempDir], allowNetwork: false, timeoutMs: 30_000 }) };
+          } finally { fs.rmSync(tempDir, { recursive: true, force: true }); }
         } },
     ];
   }

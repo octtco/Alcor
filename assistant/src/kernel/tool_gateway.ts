@@ -16,6 +16,7 @@ export interface ToolExecutionContext {
   messageId?: string | null;
   channel: string;
   contextDataClasses: readonly DataClass[];
+  channelDataScope?: import("../types.ts").ChannelDataScope;
   idempotencyKey?: string;
   allowPersonalExternalSearch?: boolean;
 }
@@ -24,7 +25,7 @@ export interface ToolHandler {
   readonly descriptor: ToolDescriptor;
   execute(
     args: Record<string, unknown>,
-    ctx: { sessionId: string; idempotencyKey: string }
+    ctx: { sessionId: string; idempotencyKey: string; channelDataScope?: import("../types.ts").ChannelDataScope }
   ): Promise<{ output: unknown; dataClass?: StoredDataClass }>;
   /**
    * Optional auto-verifier for side-effecting tools when outcome is `unknown` (e.g. network timeout / restart).
@@ -316,7 +317,7 @@ export class KernelToolGateway {
       dataClass: descriptor.resultDataClass,
     });
 
-    return this.runPersistedExecution(planned, handler, idempotencyKey);
+    return this.runPersistedExecution(planned, handler, idempotencyKey, ctx.channelDataScope);
   }
 
   /**
@@ -442,7 +443,8 @@ export class KernelToolGateway {
   private async runPersistedExecution(
     plannedOrApproved: ToolExecutionRecord,
     handler: ToolHandler,
-    idempotencyKey: string
+    idempotencyKey: string,
+    channelDataScope?: import("../types.ts").ChannelDataScope
   ): Promise<ToolInvokeOutcome> {
     const pending = this.ledger.transitionExecution(plannedOrApproved.id, "pending");
 
@@ -450,6 +452,7 @@ export class KernelToolGateway {
       const res = await handler.execute(pending.args, {
         sessionId: pending.sessionId,
         idempotencyKey,
+        channelDataScope,
       });
 
       const completed = this.ledger.transitionExecution(pending.id, "completed", {

@@ -213,7 +213,8 @@ export function bootstrapAssistant(
   let moments: MomentsManager;
   let piggybackTimer: ReturnType<typeof setTimeout> | undefined;
   let quietTimer: ReturnType<typeof setInterval> | undefined;
-  const lastInteraction = { at: Date.now() };
+  const savedInteraction = Date.parse(db.getState("last_user_interaction_at") ?? "");
+  const lastInteraction = { at: Number.isFinite(savedInteraction) ? savedInteraction : Date.now() };
   const runtime = new AssistantRuntime({
     db,
     gateway,
@@ -222,13 +223,16 @@ export function bootstrapAssistant(
     toolGateway,
     feedback,
     trialGuard,
+    onTurnFailed: (sessionId) => { skills.consumeUsed(sessionId); },
     trustedConversationEgress: true,
     onForegroundActivity: (completed) => {
       lastInteraction.at = Date.now();
       if (piggybackTimer) clearTimeout(piggybackTimer);
       if (!completed || overrides.disableBackgroundTimers || !autonomy.getSettings().warmCachePiggybackEnabled) return;
       piggybackTimer = setTimeout(() => {
-        if (runtime.getConcurrencyStats().activeTotal > 0) return;
+        if (!autonomy.getSettings().warmCachePiggybackEnabled || routines.isGlobalBackgroundPaused() ||
+          db.getState("restore_paused") === "true" || Date.now() - lastInteraction.at > 5 * 60_000 ||
+          runtime.getConcurrencyStats().activeTotal > 0) return;
         const now = new Date();
         wakeQueue.enqueueWakeEvent({ kind: "warm_piggyback", dueAt: now.toISOString(),
           reason: "Foreground conversation settled", dedupeKey: `piggyback:${lastInteraction.at}` }, now);
@@ -248,6 +252,7 @@ export function bootstrapAssistant(
       return text ? { text, recalledMemoryIds: memory?.recalledMemoryIds ?? [], dataClass: memory?.dataClass ?? "public" } : null;
     },
     onTurnCompleted: (params) => {
+      const usedSkills = skills.consumeUsed(params.session.id);
       if (params.session.isPrimary) moments?.resetOutreachBackoff();
       if (params.toolExecutions.some((e) => e.status === "failed")) {
         const signal = params.toolExecutions.some((e) => e.status === "completed") ? "retried" : "tool_failed";
@@ -257,11 +262,16 @@ export function bootstrapAssistant(
       if (!routines.isGlobalBackgroundPaused()) {
         memoryStore.learnFromCompletedTurn(params);
       }
-      const usedSkills = skills.consumeUsed(params.session.id);
       if (usedSkills.length) for (const trace of db.listTurnTraces(20, params.session.id))
         if (trace.messageId === params.assistantMessage.id) db.raw.query("UPDATE turn_traces SET metadata_json=? WHERE id=?")
           .run(JSON.stringify({ ...trace.metadata, usedSkills }), trace.id);
     },
+  });
+  runtime.subscribe((event) => {
+    if (event.type === "message.created" && event.message.role === "user") {
+      lastInteraction.at = Date.now();
+      db.setState("last_user_interaction_at", new Date(lastInteraction.at).toISOString());
+    }
   });
 
   const workSessions = new WorkSessionManager(db, sideEffectLedger, runtime, gateway);
@@ -452,13 +462,20 @@ export function bootstrapAssistant(
     },
   });
 
+  if (trialGuard.getActiveTrial()) {
+    if (trialGuard.isExpired()) trialGuard.rollback("inconclusive_reverted");
+    else trialGuard.markBootedWithActiveTrial();
+  }
+
   if (!overrides.disableBackgroundTimers) {
     routines.start(60_000);
     quietTimer = setInterval(() => {
       const settings = autonomy.getSettings(), now = new Date();
-      if (db.getState("pause_all_background") !== "true") moments.runEventDrivenWake(now);
+      if (trialGuard.isExpired(now)) trialGuard.rollback("inconclusive_reverted");
+      if (db.getState("pause_all_background") !== "true" && db.getState("restore_paused") !== "true")
+        moments.runEventDrivenWake(now);
       if (Date.now() - lastInteraction.at < settings.quietDayWakeHours * 3600_000 ||
-        db.getState("pause_all_background") === "true") return;
+        db.getState("pause_all_background") === "true" || db.getState("restore_paused") === "true") return;
       const key = `quiet_day:${now.toISOString().slice(0, 10)}`;
       if (db.getState(key)) return;
       db.setState(key, now.toISOString());
@@ -536,7 +553,21 @@ if (import.meta.main) {
   }
 
   const runEval = process.argv.includes("--run-eval");
-  const app = bootstrapAssistant(runEval ? { ...config, port: 0 } : config, { disableBackgroundTimers: runEval });
+  let app: BootstrappedAssistant;
+  try { app = bootstrapAssistant(runEval ? { ...config, port: 0 } : config, { disableBackgroundTimers: runEval }); }
+  catch (error) {
+    try {
+      const db = new KernelDatabase({ dataDir: config.dataDir, migrationsDir: config.migrationsDir, maxBackups: config.maxBackups });
+      try {
+        const guard = new TrialGuard(db), id = guard.getActiveTrial();
+        if (id) {
+          guard.rollback("rolled_back");
+          db.appendAuditEvent({ eventType: "trial.auto_rolled_back_on_boot_error", actor: "kernel", payload: { id } });
+        }
+      } finally { db.close(); }
+    } catch (rollbackError) { console.error("[assistant] Trial boot rollback failed:", rollbackError); }
+    throw error;
+  }
   if (runEval) {
     try { console.log(JSON.stringify(await app.ablationSuites.run(), null, 2)); }
     finally { app.shutdown(); }

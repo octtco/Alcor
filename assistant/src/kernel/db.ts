@@ -237,11 +237,11 @@ export class KernelDatabase {
         this._db
           .query("INSERT INTO schema_migrations (version, filename, applied_at) VALUES (?, ?, ?)")
           .run(migration.version, migration.filename, nowIso());
+        if (this._db.query("PRAGMA foreign_key_check").all().length)
+          throw new Error(`Migration ${migration.version} foreign key check failed.`);
       });
       try { runMigration(); }
       finally { if (migration.version === 7) this._db.exec("PRAGMA foreign_keys = ON;"); }
-      if (migration.version === 7 && this._db.query("PRAGMA foreign_key_check").all().length)
-        throw new Error("v0.2.1 migration foreign key check failed.");
     }
   }
 

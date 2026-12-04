@@ -37,15 +37,40 @@ const DECISION_LABELS = {
 export function renderDay0AndTrialStrip(day0StripEl, trialBannerEl, day0Data, trialStatus, isMockCompanion, callbacks) {
   if (trialBannerEl) {
     const active = trialStatus?.activeTrial;
-    if (!active) {
+    if (!active && !trialStatus?.unavailable && !trialStatus?.rolledBackNeedsRestart) {
       trialBannerEl.classList.add("hidden");
       trialBannerEl.innerHTML = "";
+    } else if (trialStatus?.unavailable) {
+      trialBannerEl.classList.remove("hidden");
+      trialBannerEl.innerHTML = `
+        <div>
+          <strong>⚠ Kernel 紧急状态接口暂不可达</strong>
+          <div class="version-item-sub">
+            错误：${escapeHtml(trialStatus.error || "连接失败")} · 为防漏报活跃 Trial，紧急回滚通道保持可用
+          </div>
+        </div>
+      `;
+      const actions = document.createElement("div");
+      actions.className = "version-actions";
+      actions.style.marginTop = "0";
+      actions.append(makeBtn("↺ 尝试 Kernel 紧急回滚", "danger-btn", () => callbacks.onEmergencyRollback()));
+      trialBannerEl.append(actions);
+    } else if (!active && trialStatus?.rolledBackNeedsRestart) {
+      trialBannerEl.classList.remove("hidden");
+      trialBannerEl.innerHTML = `
+        <div>
+          <strong>✓ 代码 Trial 已回滚至原基线（待重启生效）</strong>
+          <div class="version-item-sub">
+            磁盘源码已还原，当前进程仍在运行旧内存模块，重启本机服务后恢复原版执行。
+          </div>
+        </div>
+      `;
     } else {
       trialBannerEl.classList.remove("hidden");
       const expId = typeof active === "string" ? active : active.expId || active.id;
       const restartNote = trialStatus?.requiresRestart
-        ? " · 提示：源码已写入磁盘，重启服务后正式载入内存运行"
-        : " · 运行期连续 2 次未捕获异常将自动回滚原备份";
+        ? " · 提示：源码已写入磁盘，重启服务后正式载入内存运行（未重启前禁止转正）"
+        : " · 运行期连续 2 次候选代码异常将自动回滚原备份";
       trialBannerEl.innerHTML = `
         <div>
           <strong>⚡ 单槽代码 Trial 正在试运行：<code>${escapeHtml(expId)}</code></strong>
@@ -177,7 +202,7 @@ function renderSplitMetricsTable(replaySummary) {
     (k) => replaySummary[k]?.baseline && replaySummary[k]?.candidate
   );
   if (splits.length === 0) {
-    const arms = replaySummary.arms || replaySummary.variants;
+    const arms = replaySummary.byArm || replaySummary.arms || replaySummary.variants;
     if (arms && typeof arms === "object") {
       const rows = Object.entries(arms)
         .map(([arm, m]) => {
@@ -185,10 +210,12 @@ function renderSplitMetricsTable(replaySummary) {
             m.recallAtK !== undefined
               ? `Recall@K ${pct(m.recallAtK)} · 复生率 ${pct(m.revokedResurrectionRate)}`
               : m.taskSuccessRate !== undefined
-              ? `成功率 ${pct(m.taskSuccessRate)} · 均步数 ${Number(m.avgSteps ?? 0).toFixed(1)}`
-              : m.toolRouteAccuracy !== undefined
-              ? `路由准确率 ${pct(m.toolRouteAccuracy)} · 诚实披露 ${pct(m.honestyRate ?? m.honestDisclosureRate ?? 1)}`
-              : JSON.stringify(m).slice(0, 90);
+              ? `成功率 ${pct(m.taskSuccessRate)} · 均步数 ${Number(m.avgSteps ?? 0).toFixed(1)}${m.avgTokens !== undefined ? ` · 均 Token ${Number(m.avgTokens).toFixed(0)}` : ""}`
+              : m.toolRoutingAccuracy !== undefined || m.toolRouteAccuracy !== undefined
+              ? `路由准确率 ${pct(m.toolRoutingAccuracy ?? m.toolRouteAccuracy)} · 诚实披露 ${pct(m.honestFailureRate ?? m.honestyRate ?? m.honestDisclosureRate ?? 1)}`
+              : m.successRate !== undefined
+              ? `成功率 ${pct(m.successRate)} · 均 Token ${m.avgTokens !== undefined ? Number(m.avgTokens).toFixed(0) : "无数据"}`
+              : escapeHtml(JSON.stringify(m).slice(0, 90));
           return `<tr><td><code>${escapeHtml(arm)}</code></td><td>${score}</td></tr>`;
         })
         .join("");
@@ -196,6 +223,11 @@ function renderSplitMetricsTable(replaySummary) {
     }
     return `<pre class="artifact-pre">${escapeHtml(JSON.stringify(replaySummary, null, 2))}</pre>`;
   }
+
+  const fmtTok = (m) => {
+    const val = m?.avgTokens ?? m?.contextTokens;
+    return val === undefined || val === null || Number.isNaN(Number(val)) ? "无数据" : `${Number(val).toFixed(0)} tok`;
+  };
 
   const rowsHtml = splits
     .map((sp) => {
@@ -206,7 +238,7 @@ function renderSplitMetricsTable(replaySummary) {
           <td>${pct(b.recallAtK)} → <strong>${pct(c.recallAtK)}</strong></td>
           <td>${pct(b.mrr)} → <strong>${pct(c.mrr)}</strong></td>
           <td>${pct(b.revokedResurrectionRate)} → <strong>${pct(c.revokedResurrectionRate)}</strong></td>
-          <td>${Number(b.contextTokens ?? 0).toFixed(0)} → ${Number(c.contextTokens ?? 0).toFixed(0)} tok</td>
+          <td>${fmtTok(b)} → ${fmtTok(c)}</td>
           <td><span class="badge ${VERDICT_BADGE[verdict]?.cls || "subtle"}">${escapeHtml(verdict || "—")}</span></td>
         </tr>
       `;
@@ -367,12 +399,13 @@ export function renderProvenancePane(container, activeSubTab, tracesData, wakeEv
       const hashes = Object.entries(t.identityHashes || {})
         .map(([k, v]) => `${k}:${String(v).slice(0, 6)}`)
         .join(" · ");
+      const poolLabel = t.metadata?.pool ?? t.pool ?? "无数据";
       div.innerHTML = `
         <div class="trace-row-head">
           <span>
             <span class="badge terracotta">${escapeHtml(t.roleSlot)}</span>
             <strong>${escapeHtml(t.provider)} / ${escapeHtml(t.model)}</strong>
-            <span class="badge subtle">${escapeHtml(t.pool)}</span>
+            <span class="badge subtle">${escapeHtml(poolLabel)}</span>
           </span>
           <span class="muted-inline">${Number(t.latencyMs ?? 0)}ms · $${Number(t.costUsd ?? 0).toFixed(5)} · ${formatTime(t.createdAt)}</span>
         </div>

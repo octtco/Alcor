@@ -67,9 +67,9 @@ export class OpenAIChatCompletionsProvider implements ModelProvider {
     let text = "";
     let responseId: string | undefined;
     let usage: ModelUsage = { inputTokens: 0, cachedTokens: 0, outputTokens: 0, estimatedCostUsd: 0 };
-    let done = false;
+    let sawDone = false, sawFinishReason = false;
     for await (const frame of parseSseStream(response.body, request.signal)) {
-      if (frame.data === "[DONE]") { done = true; break; }
+      if (frame.data === "[DONE]") { sawDone = true; break; }
       const event: unknown = JSON.parse(frame.data);
       const chunk = object(event);
       if (object(chunk.error).message) throw new Error(`Chat Completions stream error: ${String(object(chunk.error).message)}`);
@@ -87,6 +87,7 @@ export class OpenAIChatCompletionsProvider implements ModelProvider {
       }
       const choices = Array.isArray(chunk.choices) ? chunk.choices : [];
       for (const choice of choices) {
+        if (object(choice).finish_reason != null) sawFinishReason = true;
         const delta = object(object(choice).delta);
         if (typeof delta.content === "string") {
           text += delta.content;
@@ -107,7 +108,8 @@ export class OpenAIChatCompletionsProvider implements ModelProvider {
         }
       }
     }
-    if (!done && request.signal?.aborted) throw new DOMException("Stream aborted", "AbortError");
+    if (request.signal?.aborted) throw new DOMException("Stream aborted", "AbortError");
+    if (!sawDone && !sawFinishReason) throw new Error("Chat Completions stream ended prematurely before completion.");
     const toolCalls = [...calls.entries()].sort(([a], [b]) => a - b).map(([, call]) => call);
     for (const call of toolCalls) yield { type: "tool_call", call };
     yield { type: "completed", text, toolCalls: toolCalls.length ? toolCalls : undefined, usage, responseId };
