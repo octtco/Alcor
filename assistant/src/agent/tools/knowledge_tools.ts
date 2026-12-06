@@ -212,7 +212,7 @@ function searchDirectories(directories: string[], query: string, policy: ReturnT
   return matches;
 }
 
-export function createKnowledgeReadTool(opts: { getAuthorizedDirs: () => string[]; productionDataDir: string }): ToolHandler {
+export function createKnowledgeReadTool(opts: { getAuthorizedDirs: (sessionId: string) => string[]; productionDataDir: string }): ToolHandler {
   return {
     descriptor: {
       name: "knowledge_read",
@@ -234,9 +234,9 @@ export function createKnowledgeReadTool(opts: { getAuthorizedDirs: () => string[
       egressTarget: "local",
       resultDataClass: "personal",
     },
-    async execute(args) {
+    async execute(args, ctx) {
       const policy = hostReadPolicy(opts);
-      const roots = [...new Set(opts.getAuthorizedDirs().flatMap((root) => {
+      const roots = [...new Set(opts.getAuthorizedDirs(ctx.sessionId).flatMap((root) => {
         try {
           const canonical = safeDirectory(root, policy);
           return policy.isBroadRoot(canonical) ? [] : [canonical];

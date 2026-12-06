@@ -317,11 +317,13 @@ describe("Harness rolling compaction", () => {
     const source = path.resolve(import.meta.dir, "../migrations");
     fs.mkdirSync(migrationsDir);
     const migration = "011_harness_compaction.sql";
-    for (const file of fs.readdirSync(source).filter((name) => name !== migration)) {
+    for (const file of fs.readdirSync(source).filter((name) => Number(name.split("_")[0]) < 11)) {
       fs.copyFileSync(path.join(source, file), path.join(migrationsDir, file));
     }
     const old = new KernelDatabase({ dataDir, migrationsDir });
-    const session = old.createSession({ kind: "bot" });
+    const session = { id: "sess_before_011" };
+    old.raw.query(`INSERT INTO sessions (id, kind, title, status, created_at, updated_at)
+      VALUES (?, 'bot', 'Before migration', 'active', datetime('now'), datetime('now'))`).run(session.id);
     const message = addMessage(old, session.id, "user", "Before migration");
     const trace = new TelemetryStore(old).recordSpan({
       traceId: "before-011", taskKind: "main_chat", spanKind: "turn", name: "original span",

@@ -46,7 +46,7 @@ const fakeSandbox: SandboxRunner = {
 describe("v0.2.1 autonomy, skills, study and trial", () => {
   test("007 upgrades existing rows and widens Space/trial states without broken foreign keys", () => {
     const db = database();
-    expect(db.getAppliedMigrations().map((migration) => migration.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    expect(db.getAppliedMigrations().map((migration) => migration.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
     expect(db.raw.query("PRAGMA foreign_key_check").all()).toEqual([]);
     const space = new SpaceStore(db).createSpace({ title: "书房", owner: "agent", status: "dormant" });
     expect(space).toMatchObject({ owner: "agent", status: "dormant", accessMode: "read_write", allowTestNetwork: false });
@@ -61,7 +61,11 @@ describe("v0.2.1 autonomy, skills, study and trial", () => {
     for (const name of fs.readdirSync(migrations).filter((file) => /^00[1-6]_/.test(file)))
       fs.copyFileSync(path.join(migrations, name), path.join(oldMigrations, name));
     const old = new KernelDatabase({ dataDir, migrationsDir: oldMigrations });
-    const parent = old.createSession(), child = old.createSession({ channel: "web_sidechat" });
+    const parent = { id: "sess_parent" }, child = { id: "sess_child" };
+    const insertSession = old.raw.query(`INSERT INTO sessions (id,kind,title,status,channel,created_at,updated_at)
+      VALUES (?,'bot','Legacy','active',?,datetime('now'),datetime('now'))`);
+    insertSession.run(parent.id, "web");
+    insertSession.run(child.id, "web_sidechat");
     old.raw.query(`INSERT INTO spaces (id,title,created_at,updated_at) VALUES ('old_space','Legacy',?,?)`)
       .run(new Date().toISOString(), new Date().toISOString());
     old.raw.query(`INSERT INTO side_chats (session_id,parent_session_id,space_id,topic,created_at,updated_at)

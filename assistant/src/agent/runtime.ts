@@ -69,7 +69,7 @@ export interface RuntimeOptions {
   telemetry?: TelemetryStore;
   resolveTaskKind?: (session: SessionRecord) => TelemetryTaskKind;
   trustedConversationEgress?: boolean;
-  onForegroundActivity?: (completed: boolean) => void;
+  onForegroundActivity?: (completed: boolean, session: SessionRecord) => void;
   onTurnFailed?: (sessionId: string) => void;
   contextAugmenter?: (params: {
     session: SessionRecord;
@@ -404,6 +404,7 @@ export class AssistantRuntime {
       throw new Error(`Session not found: ${input.sessionId}`);
     }
 
+    this.db.assertActiveBot(session.botId);
     if (session.kind === "work" && this.db.getState("restore_paused") === "true") {
       throw new Error("Background work sessions are paused after database restore; verify state and resume first.");
     }
@@ -463,7 +464,7 @@ export class AssistantRuntime {
   }
 
   private queueTurn(session: SessionRecord, userMessage: MessageRecord, allowRestrictedModelEgress?: boolean): Promise<TurnResult> {
-    if (session.kind === "bot") this.onForegroundActivity?.(false);
+    if (session.kind === "bot") this.onForegroundActivity?.(false, session);
     const priority: ConcurrencyPriority = session.kind === "bot" ? "foreground" : "background";
 
     return this.concurrency.runInSession(session.id, priority, () =>
@@ -566,11 +567,11 @@ export class AssistantRuntime {
     const effectiveMaxSteps = session.kind === "work" ? this.maxWorkerToolSteps : this.maxToolSteps;
     let instructions = this.identityStore
       ? this.identityStore.compileSystemInstructions(session.kind === "work"
-        ? this.personaStore.compileSystemInstructions(persona, "work") : EXECUTION_PROTOCOL_PREFIX, session.kind)
+        ? this.personaStore.compileSystemInstructions(persona, "work") : EXECUTION_PROTOCOL_PREFIX, session.kind, session.botId)
       : this.personaStore.compileSystemInstructions(persona, session.kind);
     if (scope === "work_only" || scope === "public_only")
       instructions = instructions.replace(/\n\[USER\.md\][\s\S]*?(?=\n\[(?:SOUL|STYLE|AGENTS)\.md\]|$)/, "");
-    const identityHashes = this.identityStore?.getHashes() ?? this.readIdentityHashes();
+    const identityHashes = this.identityStore?.getHashes(session.botId) ?? this.readIdentityHashes();
     let recalledMemoryIds: string[] = [];
     const contextDataClasses: StoredDataClass[] = [];
     const turnDynamicContext: string[] = [];
@@ -779,7 +780,7 @@ export class AssistantRuntime {
     try {
       if (session.kind === "work" && harnessMode !== "legacy_tools" && this.sandboxWorkspace) {
         try {
-          const ctx = this.sandboxWorkspace.resolveContext(session.spaceId);
+          const ctx = this.sandboxWorkspace.resolveContext(session.spaceId, session.botId);
           const visiblePath = (file: string) => scope === "public_only" ? "(available through tools)" : JSON.stringify(file);
           if (scope !== "public_only") contextDataClasses.push("personal");
           instructions += `\n\n[SANDBOX RUNTIME]
@@ -1056,7 +1057,7 @@ In isolated_copy mode, sandbox_propose_diff submits changes for host-side review
           if (execution) executedTools.push(execution);
           if (approval) {
             turnApprovals.push(approval);
-            this.emit({ type: "inbox.updated", approvalId: approval.id });
+            this.emit({ type: "inbox.updated", approvalId: approval.id, botId: session.botId });
             hitApprovalGate = true;
           }
           admissions.push({ toolName: call.name, admission });
@@ -1149,7 +1150,7 @@ In isolated_copy mode, sandbox_propose_diff submits changes for host-side review
         }
       }
       this.trialGuard?.recordRuntimeSuccess();
-      if (session.kind === "bot") this.onForegroundActivity?.(true);
+      if (session.kind === "bot") this.onForegroundActivity?.(true, session);
 
       return {
         assistantMessage,

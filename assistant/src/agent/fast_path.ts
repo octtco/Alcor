@@ -1,5 +1,6 @@
 import type { KernelDatabase } from "../kernel/db.ts";
 import type { ToolHandler } from "../kernel/tool_gateway.ts";
+import { DEFAULT_BOT_ID } from "../types.ts";
 import type { FastPathRuleRecord, FastPathStats, ThreadSubscriptionRecord, TriggerEventRecord } from "../types.ts";
 import type { AssistantRuntime } from "./runtime.ts";
 import type { SpaceStore } from "./spaces.ts";
@@ -118,13 +119,17 @@ export class FastPathRouter {
     return this.deps.db.raw.query("DELETE FROM fast_path_rules WHERE id=?").run(id).changes > 0;
   }
 
-  subscribeThread(input: SubscriptionInput): ThreadSubscriptionRecord {
+  subscribeThread(input: SubscriptionInput, botId?: string): ThreadSubscriptionRecord {
     const source = normalizeSource(input.source);
     const threadKey = checkedText(input.threadKey, "thread key", 160);
     const worker = this.deps.db.getSession(input.workSessionId);
-    if (worker?.kind !== "work") throw new Error("Worker session not found.");
+    if (worker?.kind !== "work" || (botId !== undefined && worker.botId !== botId)) throw new Error("Worker session not found.");
     const spaceId = input.spaceId === undefined ? worker.spaceId : input.spaceId;
-    if (spaceId !== null && !this.deps.spaces.getSpace(spaceId)) throw new Error("Space not found.");
+    if (spaceId !== null && !this.deps.spaces.getSpace(spaceId, worker.botId)) throw new Error("Space not found.");
+    const previous = this.deps.db.raw.query<{ bot_id: string }, [string, string]>(
+      "SELECT s.bot_id FROM thread_subscriptions t JOIN sessions s ON s.id=t.work_session_id WHERE t.source=? AND t.thread_key=?"
+    ).get(source, threadKey);
+    if (previous && previous.bot_id !== worker.botId) throw new Error("Thread belongs to another bot.");
     const title = checkedText(input.title ?? "", "title", 200, false);
     const id = `thread_${crypto.randomUUID()}`, now = new Date().toISOString();
     return this.deps.db.raw.query<ThreadSubscriptionRecord, (string | null)[]>(
@@ -136,11 +141,12 @@ export class FastPathRouter {
       .get(id, source, threadKey, worker.id, spaceId, title, now, now, input.title === undefined ? null : title)!;
   }
 
-  listSubscriptions(status?: string): ThreadSubscriptionRecord[] {
+  listSubscriptions(status?: string, botId?: string): ThreadSubscriptionRecord[] {
     if (status !== undefined) this.checkSubscriptionStatus(status);
     return this.deps.db.raw.query<ThreadSubscriptionRecord, string[]>(
-      `SELECT ${SUBSCRIPTION_COLUMNS} FROM thread_subscriptions ${status === undefined ? "" : "WHERE status=?"}
-       ORDER BY updated_at DESC,rowid DESC`).all(...(status === undefined ? [] : [status]));
+      `SELECT ${SUBSCRIPTION_COLUMNS} FROM thread_subscriptions WHERE 1=1 ${status === undefined ? "" : "AND status=?"}
+       ${botId === undefined ? "" : "AND work_session_id IN (SELECT id FROM sessions WHERE bot_id=?)"}
+       ORDER BY updated_at DESC,rowid DESC`).all(...(status === undefined ? [] : [status]), ...(botId === undefined ? [] : [botId]));
   }
 
   updateSubscriptionStatus(id: string, status: string): ThreadSubscriptionRecord {
@@ -273,12 +279,15 @@ export class FastPathRouter {
         }, required: ["action"], additionalProperties: false },
         defaultPermission: "auto_allow", sideEffect: true, egressTarget: "local", resultDataClass: "personal",
       },
-      execute: async (args) => {
-        if (args.action === "list") return { output: this.listSubscriptions() };
+      execute: async (args, ctx) => {
+        const botId = this.deps.db.getSession(ctx.sessionId)?.botId ?? DEFAULT_BOT_ID;
+        if (args.action === "list") return { output: this.listSubscriptions(undefined, botId) };
         if (args.action === "subscribe") return { output: this.subscribeThread({
           source: String(args.source ?? ""), threadKey: String(args.threadKey ?? ""), workSessionId: String(args.workSessionId ?? ""),
           spaceId: args.spaceId as string | undefined, title: args.title as string | undefined,
-        }) };
+        }, botId) };
+        if (!this.listSubscriptions(undefined, botId).some((sub) => sub.id === args.subscriptionId))
+          throw new Error("Thread subscription not found.");
         return { output: this.updateSubscriptionStatus(String(args.subscriptionId ?? ""), args.action === "pause" ? "paused" : "closed") };
       },
     }];

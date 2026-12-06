@@ -1,4 +1,5 @@
 import type { KernelDatabase } from "../kernel/db.ts";
+import { DEFAULT_BOT_ID } from "../types.ts";
 import type { SideChatRecord } from "../types.ts";
 import type { AssistantRuntime } from "./runtime.ts";
 import type { MemoryStore } from "./memory.ts";
@@ -17,25 +18,28 @@ export class SideChatManager {
       spaceId: r.space_id, topic: r.topic, status: r.status, distilledSummary: r.distilled_summary,
       distilledRefs: JSON.parse(r.distilled_refs_json), createdAt: r.created_at, updatedAt: r.updated_at };
   }
-  listSideChats(parentSessionId?: string): SideChatRecord[] {
-    const rows = parentSessionId
-      ? this.db.raw.query<RawSide, [string]>("SELECT * FROM side_chats WHERE parent_session_id=? ORDER BY created_at DESC").all(parentSessionId)
-      : this.db.raw.query<RawSide, []>("SELECT * FROM side_chats ORDER BY created_at DESC LIMIT 100").all();
+  listSideChats(parentSessionId?: string, botId?: string): SideChatRecord[] {
+    const rows = this.db.raw.query<RawSide, string[]>(
+      `SELECT c.* FROM side_chats c JOIN sessions s ON s.id=c.parent_session_id
+       WHERE 1=1 ${parentSessionId ? "AND c.parent_session_id=?" : ""} ${botId === undefined ? "" : "AND s.bot_id=?"}
+       ORDER BY c.created_at DESC ${parentSessionId ? "" : "LIMIT 100"}`
+    ).all(...(parentSessionId ? [parentSessionId] : []), ...(botId === undefined ? [] : [botId]));
     return rows.map((r) => this.map(r));
   }
   getSideChat(id: string): SideChatRecord | null {
     const r = this.db.raw.query<RawSide, [string]>("SELECT * FROM side_chats WHERE session_id=?").get(id);
     return r ? this.map(r) : null;
   }
-  createSideChat(input: { parentSessionId?: string; anchorMessageId?: string | null; spaceId?: string | null; topic: string }): SideChatRecord {
-    const parentId = input.parentSessionId ?? this.db.getOrCreatePrimaryBotSession().id;
+  createSideChat(input: { botId?: string; parentSessionId?: string; anchorMessageId?: string | null; spaceId?: string | null; topic: string }): SideChatRecord {
+    const parentId = input.parentSessionId ?? this.db.getOrCreatePrimaryBotSession(input.botId ?? DEFAULT_BOT_ID).id;
     const parent = this.db.getSession(parentId);
+    if (input.botId !== undefined && parent?.botId !== input.botId) throw new Error("Parent session not found.");
     if (!parent || parent.kind !== "bot" || !input.topic?.trim()) throw new Error("Valid bot parent and topic required.");
     if (input.anchorMessageId && this.db.getMessage(input.anchorMessageId)?.sessionId !== parentId)
       throw new Error("Anchor message does not belong to parent.");
-    if (input.spaceId && !this.spaces.getSpace(input.spaceId)) throw new Error("Space not found.");
+    if (input.spaceId && !this.spaces.getSpace(input.spaceId, parent.botId)) throw new Error("Space not found.");
     const session = this.db.createSession({ kind: "bot", channel: "web_sidechat", title: input.topic.slice(0, 80),
-      dataClass: parent.dataClass });
+      dataClass: parent.dataClass, botId: parent.botId });
     const now = new Date().toISOString();
     this.db.raw.query(`INSERT INTO side_chats (session_id,parent_session_id,anchor_message_id,space_id,topic,created_at,updated_at)
       VALUES (?,?,?,?,?,?,?)`).run(session.id, parentId, input.anchorMessageId ?? null, input.spaceId ?? null,
@@ -46,21 +50,24 @@ export class SideChatManager {
     this.runtime.emit({ type: "side_chat.updated", sideChat: side });
     return side;
   }
-  distillSideChat(id: string, input: { summary: string; toMemory?: boolean; spaceId?: string | null }): SideChatRecord {
+  distillSideChat(id: string, input: { summary: string; toMemory?: boolean; spaceId?: string | null }, botId?: string): SideChatRecord {
     const side = this.getSideChat(id), summary = input.summary?.trim();
     if (!side || !summary || summary.length > 5000) throw new Error("Side chat or summary invalid.");
-    const parent = this.db.getSession(side.parentSessionId)!;
+    const parent = this.db.getSession(side.parentSessionId);
+    if (!parent || this.db.getSession(id)?.botId !== parent.botId ||
+      (botId !== undefined && parent.botId !== botId)) throw new Error("Side chat not found.");
+    this.db.assertActiveBot(parent.botId);
     const spaceId = input.spaceId ?? side.spaceId;
-    if (spaceId && !this.spaces.getSpace(spaceId)) throw new Error("Space not found.");
+    if (spaceId && !this.spaces.getSpace(spaceId, parent.botId)) throw new Error("Space not found.");
     const refs = this.db.listMessages(id).filter((m) => m.status === "committed").map((m) => m.id);
     const message = this.db.insertMessage({ sessionId: side.parentSessionId, role: "assistant", status: "committed",
       content: `支线「${side.topic}」结论：${summary}`, dataClass: parent.dataClass,
       metadata: { sideChatDistillation: { sessionId: id, anchorMessageId: side.anchorMessageId, messageRefs: refs, spaceId } } });
     this.runtime.emit({ type: "message.created", sessionId: parent.id, message });
-    if (input.toMemory) this.memory.addMemory({ kind: "hypothesis", content: summary, sourceRefs: [`side_chat:${id}`, ...refs],
+    if (input.toMemory) this.memory.addMemory({ botId: parent.botId, originSource: "side_chat", kind: "hypothesis", content: summary, sourceRefs: [`side_chat:${id}`, ...refs],
       dataClass: parent.dataClass });
     if (spaceId) {
-      const space = this.spaces.getSpace(spaceId)!;
+      const space = this.spaces.getSpace(spaceId, parent.botId)!;
       this.spaces.updateSpace(spaceId, { briefMarkdown: `${space.briefMarkdown}\n\n### ${side.topic}\n${summary}`.trim() });
     }
     this.db.raw.query(`UPDATE side_chats SET status='distilled',distilled_summary=?,distilled_refs_json=?,

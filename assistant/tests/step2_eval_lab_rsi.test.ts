@@ -244,7 +244,7 @@ describe("Step 2: physically isolated research lab", () => {
     expect(events).toEqual([approval.id, inboxApproval.id]);
 
     let toolApprovalCalled = false;
-    const toolDeps = { toolGateway: { ledger: { getApproval: () => ({ kind: "tool_approval", toolExecutionId: "tex_1" }) },
+    const toolDeps = { db, toolGateway: { ledger: { getApproval: () => ({ kind: "tool_approval", sessionId: session.id, toolExecutionId: "tex_1" }) },
       approveAndExecute: async () => { toolApprovalCalled = true; return { status: "completed" }; } },
       runtime: { emit: (event: { approvalId: string }) => { events.push(event.approvalId); } } } as unknown as ApiRouterDeps;
     const toolUrl = new URL("http://localhost/api/inbox/apr_tool/approve");

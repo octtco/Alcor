@@ -16,8 +16,8 @@ export class CodingTools {
     const session = this.db.getSession(sessionId);
     if (!session || session.kind === "work" && JSON.parse(session.taskSpecJson ?? "{}").profile !== "coding")
       throw new Error("Coding tools require a coding Work Session or bot conversation.");
-    return session.spaceId ? this.spaces.getSpace(session.spaceId) : session.kind === "bot"
-      ? this.spaces.listSpaces().find((space) => space.status === "active" && space.boundRepoPath) : null;
+    return session.spaceId ? this.spaces.getSpace(session.spaceId, session.botId) : session.kind === "bot"
+      ? this.spaces.listSpaces("all", session.botId).find((space) => space.status === "active" && space.boundRepoPath) : null;
   }
   private root(sessionId: string): string {
     const repo = this.space(sessionId)?.boundRepoPath;

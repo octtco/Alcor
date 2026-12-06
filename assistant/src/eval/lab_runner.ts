@@ -108,12 +108,12 @@ export function generateMockMemoryCandidate(source: string): string {
         ? Array.from({ length: word.length - 1 }, (_, i) => word.slice(i, i + 2)) : [word]))];
       const ranked = this.db.raw.query<RawMemoryRow, Array<string | number>>(
         \`SELECT m.* FROM memories m JOIN memory_cjk_terms t ON t.memory_id = m.id
-         WHERE m.status = 'active' AND t.term IN (\${terms.map(() => '?').join(',')})
+         WHERE m.bot_id = ? AND m.status = 'active' AND t.term IN (\${terms.map(() => '?').join(',')})
          AND m.data_class IN (\${[...allowedClasses].map(() => '?').join(',')})
          \${options.subject ? \"AND m.subject = ?\" : \"\"}
          \${options.kinds?.length ? \`AND m.kind IN (\${options.kinds.map(() => '?').join(',')})\` : \"\"}
          GROUP BY m.id HAVING COUNT(DISTINCT t.term) = ?
-         ORDER BY m.updated_at DESC LIMIT ?\`).all(...terms, ...allowedClasses,
+         ORDER BY m.updated_at DESC LIMIT ?\`).all(botId, ...terms, ...allowedClasses,
            ...(options.subject ? [options.subject] : []), ...(options.kinds ?? []), terms.length, limit);
       const rankedIds = new Set(ranked.map((row) => row.id));
       candidates = [...ranked.map((row) => this.mapMemory(row)), ...candidates.filter((row) => !rankedIds.has(row.id))];

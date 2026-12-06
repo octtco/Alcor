@@ -1,3 +1,4 @@
+import { DEFAULT_BOT_ID } from "../types.ts";
 import type { KernelDatabase } from "../kernel/db.ts";
 import type { SideEffectLedger } from "../kernel/side_effects.ts";
 import type { ToolHandler } from "../kernel/tool_gateway.ts";
@@ -112,20 +113,16 @@ export class WorkSessionManager {
     return row ? this.mapArtifact(row) : null;
   }
 
-  public listArtifacts(sessionId?: string): ArtifactRecord[] {
-    const rows = sessionId
-      ? this.db.raw
-          .query<RawArtifactRow, [string]>(
-            "SELECT * FROM artifacts WHERE session_id = ? ORDER BY updated_at DESC"
-          )
-          .all(sessionId)
-      : this.db.raw
-          .query<RawArtifactRow, []>("SELECT * FROM artifacts ORDER BY updated_at DESC LIMIT 100")
-          .all();
-    return rows.map((r) => this.mapArtifact(r));
+  public listArtifacts(sessionId?: string, botId?: string): ArtifactRecord[] {
+    return this.db.raw.query<RawArtifactRow, string[]>(
+      `SELECT a.* FROM artifacts a JOIN sessions s ON s.id=a.session_id
+       WHERE 1=1 ${sessionId ? "AND a.session_id=?" : ""} ${botId === undefined ? "" : "AND s.bot_id=?"}
+       ORDER BY a.updated_at DESC ${sessionId ? "" : "LIMIT 100"}`
+    ).all(...(sessionId ? [sessionId] : []), ...(botId === undefined ? [] : [botId])).map((r) => this.mapArtifact(r));
   }
 
   public spawnWorkSession(params: {
+    botId?: string;
     parentSessionId?: string | null;
     title: string;
     goal: string;
@@ -140,7 +137,10 @@ export class WorkSessionManager {
     if (this.db.getState("pause_all_background") === "true") {
       throw new Error("全局后台暂停开关已开启，暂不启动新的后台事务。");
     }
-    if (params.spaceId && !this.db.raw.query<{ id: string }, [string]>("SELECT id FROM spaces WHERE id=?").get(params.spaceId))
+    const parent = params.parentSessionId ? this.db.getSession(params.parentSessionId) : null;
+    const botId = params.botId ?? parent?.botId ?? DEFAULT_BOT_ID;
+    if (params.parentSessionId && parent?.botId !== botId) throw new Error("Parent session not found.");
+    if (params.spaceId && !this.db.raw.query("SELECT 1 FROM spaces WHERE id=? AND bot_id=?").get(params.spaceId, botId))
       throw new Error("Space not found.");
 
     const dataClass: StoredDataClass = params.dataClass ?? "personal";
@@ -157,6 +157,7 @@ export class WorkSessionManager {
     const workSession = this.db.raw.transaction(() => {
       const session = this.db.createSession({
         kind: "work",
+        botId,
         title: safeTitle,
         channel: "work",
         dataClass,
@@ -618,9 +619,12 @@ export class WorkSessionManager {
           egressTarget: "local",
           resultDataClass: "personal",
         },
-        execute: async (args) => {
+        execute: async (args, ctx) => {
+          const workerId = String(args.workSessionId);
+          const botId = this.db.getSession(ctx.sessionId)?.botId ?? DEFAULT_BOT_ID;
+          if (this.db.getSession(workerId)?.botId !== botId) throw new Error("Work session not found.");
           const res = this.controlWorkSession(
-            String(args.workSessionId),
+            workerId,
             args.action as "update" | "pause" | "cancel" | "resume",
             typeof args.note === "string" ? args.note : undefined
           );

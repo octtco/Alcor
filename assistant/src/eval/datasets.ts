@@ -68,7 +68,7 @@ export function buildEvaluationDatasets(db: KernelDatabase | null, cutoffAt: str
   if (db && options.includeLocalHistory !== false) {
     const rows = db.raw.query<{ id: string; content: string; kind: string; data_class: string;
       status: string; created_at: string; updated_at: string }, [string, string]>(
-      "SELECT id, content, kind, data_class, status, created_at, updated_at FROM memories WHERE data_class != 'restricted' AND created_at <= ? AND updated_at <= ? ORDER BY created_at, id LIMIT 200"
+      "SELECT id, content, kind, data_class, status, created_at, updated_at FROM memories WHERE bot_id = 'primary' AND data_class != 'restricted' AND created_at <= ? AND updated_at <= ? ORDER BY created_at, id LIMIT 200"
     ).all(cutoffAt, cutoffAt);
     const eligible = rows.filter((row) => !detectInlineSecretPattern([row.content]));
     const boundaries = [Math.max(1, Math.floor(eligible.length * 0.6)), Math.max(1, Math.floor(eligible.length * 0.8))];

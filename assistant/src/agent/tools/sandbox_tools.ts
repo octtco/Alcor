@@ -40,10 +40,14 @@ export class SandboxTools {
 
   createTools(): ToolHandler[] {
     const { db, spaces, sandbox, sandboxWorkspace: workspace } = this.deps;
-    const spaceId = (sessionId: string) => {
+    const sessionFor = (sessionId: string) => {
       const session = db.getSession(sessionId);
       if (!session) throw new Error("Session not found.");
-      return session.spaceId;
+      return session;
+    };
+    const resolveContext = (sessionId: string) => {
+      const session = sessionFor(sessionId);
+      return workspace.resolveContext(session.spaceId, session.botId);
     };
     const common = { defaultPermission: "auto_allow" as const, egressTarget: "local" as const,
       resultDataClass: "personal" as const };
@@ -58,7 +62,7 @@ export class SandboxTools {
           const command = requiredString(args.command, "command", 8000);
           const timeout = intArg(args.timeout_s, 60, 1, 300, "timeout_s");
           await this.requireSandbox();
-          const sandboxContext = workspace.resolveContext(spaceId(ctx.sessionId));
+          const sandboxContext = resolveContext(ctx.sessionId);
           const { mode, workDir, allowedWorkDirs, readOnlyDirs, allowNetwork } = sandboxContext;
           const cwd = args.cwd === undefined ? sandboxContext.cwd : workspace.resolvePath(
             sandboxContext.cwd, requiredString(args.cwd, "cwd"), true);
@@ -85,7 +89,7 @@ export class SandboxTools {
             path: { type: "string" }, startLine: { type: "integer", minimum: 1 }, maxLines: { type: "integer", minimum: 1, maximum: 500 },
           } } },
         execute: async (args, ctx) => {
-          const context = workspace.resolveContext(spaceId(ctx.sessionId));
+          const context = resolveContext(ctx.sessionId);
           const name = requiredString(args.path, "path");
           const startLine = intArg(args.startLine, 1, 1, Number.MAX_SAFE_INTEGER, "startLine");
           const maxLines = intArg(args.maxLines, 200, 1, 500, "maxLines");
@@ -115,7 +119,7 @@ export class SandboxTools {
             path: { type: "string" }, oldText: { type: "string" }, newText: { type: "string" }, content: { type: "string" },
           } } },
         execute: async (args, ctx) => {
-          const context = workspace.resolveContext(spaceId(ctx.sessionId));
+          const context = resolveContext(ctx.sessionId);
           if (context.mode === "read_only") throw new Error("Space is read-only.");
           workspace.assertIdle(context.workDir);
           const name = requiredString(args.path, "path");
@@ -141,8 +145,9 @@ export class SandboxTools {
         descriptor: { ...common, name: "sandbox_propose_diff", description: "提交沙箱差异，等待宿主侧审核和应用。", sideEffect: false,
           parameters: { type: "object", additionalProperties: false, properties: { summary: { type: "string" } } } },
         execute: async (args, ctx) => {
-          const id = spaceId(ctx.sessionId);
-          if (!id || !spaces.getSpace(id)) throw new Error("Delivery requires a bound Space.");
+          const session = sessionFor(ctx.sessionId);
+          const id = session.spaceId;
+          if (!id || !spaces.getSpace(id, session.botId)) throw new Error("Delivery requires a bound Space.");
           if (args.summary !== undefined && typeof args.summary !== "string") throw new Error("Invalid delivery summary.");
           const delivery = workspace.proposeDelivery(id, { sessionId: ctx.sessionId, summary: args.summary });
           return { output: { deliveryId: delivery.id, changedFiles: delivery.changedFiles, summary: delivery.summary,

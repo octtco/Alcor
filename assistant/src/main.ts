@@ -42,11 +42,13 @@ import { SideEffectLedger } from "./kernel/side_effects.ts";
 import { KernelToolGateway } from "./kernel/tool_gateway.ts";
 import { TelemetryStore } from "./kernel/telemetry.ts";
 import { TrialGuard } from "./kernel/trial_guard.ts";
+import { DEFAULT_BOT_ID } from "./types.ts";
+import type { ApiRouterDeps } from "./agent/server/routes.ts";
 import type { ModelProvider, RecoveryReport } from "./types.ts";
 import { LabRunner } from "./eval/lab_runner.ts";
 import { AblationSuites } from "./eval/suites.ts";
 
-export interface BootstrappedAssistant {
+export interface BootstrappedAssistant<Server = RunningAssistantServer> {
   config: AssistantConfig;
   db: KernelDatabase;
   backupService: BackupService;
@@ -81,7 +83,8 @@ export interface BootstrappedAssistant {
   routines: RoutineScheduler;
   telegram: TelegramAdapter | null;
   recoveryReport: RecoveryReport;
-  server: RunningAssistantServer;
+  server: Server;
+  apiDeps: ApiRouterDeps;
   shutdown: () => void;
 }
 
@@ -127,21 +130,22 @@ function createModelProvider(
   return new MockModelProvider();
 }
 
-/**
- * Composition root wiring Kernel (Slices 01–05) and Agent with strict one-way boundaries:
- * `kernel/` never imports from `agent/`; all external model/tool/network/credential calls pass through Kernel gates.
- */
+type BootstrapOverrides = {
+  provider?: ModelProvider;
+  pimBackend?: PimBackend;
+  secretStore?: SecretStoreBackend;
+  env?: Record<string, string | undefined>;
+  disableBackgroundTimers?: boolean;
+  sandboxRoot?: string;
+};
+
+/** Composition root for the Kernel and Agent. External calls pass through Kernel gates. */
+export function bootstrapAssistant(config: AssistantConfig, overrides: BootstrapOverrides & { disableHttpServer: true }): BootstrappedAssistant<null>;
+export function bootstrapAssistant(config?: AssistantConfig, overrides?: BootstrapOverrides): BootstrappedAssistant;
 export function bootstrapAssistant(
   config: AssistantConfig = loadConfig(),
-  overrides: {
-    provider?: ModelProvider;
-    pimBackend?: PimBackend;
-    secretStore?: SecretStoreBackend;
-    env?: Record<string, string | undefined>;
-    disableBackgroundTimers?: boolean;
-    sandboxRoot?: string;
-  } = {}
-): BootstrappedAssistant {
+  overrides: BootstrapOverrides & { disableHttpServer?: boolean } = {},
+): BootstrappedAssistant<RunningAssistantServer | null> {
   const startedAt = new Date().toISOString();
   const env = overrides.env ?? process.env;
 
@@ -219,9 +223,10 @@ export function bootstrapAssistant(
   const spaces = new SpaceStore(db);
   toolGateway.registerTool(createKnowledgeReadTool({
     productionDataDir: db.dataDir,
-    getAuthorizedDirs: () => {
+    getAuthorizedDirs: (sessionId) => {
+      const botId = db.getSession(sessionId)?.botId ?? DEFAULT_BOT_ID;
       const { readOnlyKnowledgeDirs, allowReadBoundSpaces } = autonomy.getSettings();
-      const boundDirs = allowReadBoundSpaces ? spaces.listSpaces().flatMap((space) => space.boundRepoPath ? [space.boundRepoPath] : []) : [];
+      const boundDirs = allowReadBoundSpaces ? spaces.listSpaces("all", botId).flatMap((space) => space.boundRepoPath ? [space.boundRepoPath] : []) : [];
       return [...readOnlyKnowledgeDirs, ...boundDirs];
     },
   }));
@@ -254,12 +259,13 @@ export function bootstrapAssistant(
       if (session.kind !== "bot") return null;
       const inline = (value: string) => value.replace(/[\r\n\u2028\u2029]/g, " ").slice(0, 160);
       const label = (value: string) => JSON.stringify(inline(value).slice(0, 80));
-      const activeSpaces = spaces.listSpaces().filter((space) => space.status === "active").slice(0, 3);
-      const workers = db.listSessions("work").filter((worker) => worker.status === "active" || worker.status === "paused").slice(0, 3);
-      const deliveries = db.raw.query<{ id: string; spaceId: string; fileCount: number }, []>(
-        `SELECT id,space_id AS spaceId,json_array_length(changed_files_json) AS fileCount FROM sandbox_deliveries
-         WHERE status='pending' ORDER BY created_at DESC,rowid DESC LIMIT 3`).all();
-      const subscriptions = fastPath.listSubscriptions("active").slice(0, 3);
+      const activeSpaces = spaces.listSpaces("all", session.botId).filter((space) => space.status === "active").slice(0, 3);
+      const workers = db.listSessions("work", { botId: session.botId }).filter((worker) => worker.status === "active" || worker.status === "paused").slice(0, 3);
+      const deliveries = db.raw.query<{ id: string; spaceId: string; fileCount: number }, [string]>(
+        `SELECT d.id,d.space_id AS spaceId,json_array_length(d.changed_files_json) AS fileCount
+         FROM sandbox_deliveries d JOIN spaces sp ON sp.id=d.space_id
+         WHERE d.status='pending' AND sp.bot_id=? ORDER BY d.created_at DESC,d.rowid DESC LIMIT 3`).all(session.botId);
+      const subscriptions = fastPath.listSubscriptions("active", session.botId).slice(0, 3);
       const lines = [
         activeSpaces.map((space) => {
           const restricted = space.dataClass === "restricted";
@@ -284,7 +290,7 @@ export function bootstrapAssistant(
     },
     onTurnFailed: (sessionId) => { skills.consumeUsed(sessionId); },
     trustedConversationEgress: true,
-    onForegroundActivity: (completed) => {
+    onForegroundActivity: (completed, session) => {
       lastInteraction.at = Date.now();
       if (piggybackTimer) clearTimeout(piggybackTimer);
       if (!completed || overrides.disableBackgroundTimers || !autonomy.getSettings().warmCachePiggybackEnabled) return;
@@ -293,10 +299,11 @@ export function bootstrapAssistant(
           db.getState("restore_paused") === "true" || Date.now() - lastInteraction.at > 5 * 60_000 ||
           runtime.getConcurrencyStats().activeTotal > 0) return;
         const now = new Date();
-        wakeQueue.enqueueWakeEvent({ kind: "warm_piggyback", dueAt: now.toISOString(),
+        if (db.getBot(session.botId)?.status !== "active") return;
+        wakeQueue.enqueueWakeEvent({ botId: session.botId, kind: "warm_piggyback", dueAt: now.toISOString(),
           reason: "Foreground conversation settled", dedupeKey: `piggyback:${lastInteraction.at}` }, now);
-        const batches = wakeQueue.leaseDueEvents(now, ["warm_piggyback"]);
-        void moments.runFreeWake(now).then(() => wakeQueue.complete(batches.flat().map((e) => e.id)))
+        const batches = wakeQueue.leaseDueEvents(now, ["warm_piggyback"], session.botId);
+        void moments.runFreeWake(now, undefined, session.botId).then(() => wakeQueue.complete(batches.flat().map((e) => e.id)))
           .catch(() => wakeQueue.complete(batches.flat().map((e) => e.id), "failed"));
       }, autonomy.getSettings().piggybackDebounceSeconds * 1000);
       piggybackTimer.unref?.();
@@ -305,14 +312,14 @@ export function bootstrapAssistant(
     maxOutputTokens: config.maxOutputTokens,
     contextAugmenter: (params) => {
       const memory = memoryStore.buildContextAugmentationWithRefs(params);
-      const relevant = skills.searchRelevantSkills(params.userQuery);
+      const relevant = skills.searchRelevantSkills(params.userQuery, 3, params.session.botId);
       const text = [memory?.text, relevant.length ? `[RELEVANT SKILLS — load on demand]\n${relevant.map((s) =>
         `- ${s.slug}: ${s.title} — ${s.description}`).join("\n")}` : ""].filter(Boolean).join("\n\n");
       return text ? { text, recalledMemoryIds: memory?.recalledMemoryIds ?? [], dataClass: memory?.dataClass ?? "public" } : null;
     },
     onTurnCompleted: (params) => {
       const usedSkills = skills.consumeUsed(params.session.id);
-      if (params.session.isPrimary) moments?.resetOutreachBackoff();
+      if (params.session.isPrimary) moments?.resetOutreachBackoff(params.session.botId);
       if (params.toolExecutions.some((e) => e.status === "failed")) {
         const signal = params.toolExecutions.some((e) => e.status === "completed") ? "retried" : "tool_failed";
         for (const trace of db.listTurnTraces(20, params.session.id))
@@ -470,48 +477,45 @@ export function bootstrapAssistant(
     return snapshot;
   };
 
-  const server = createAssistantServer({
-    host: config.host,
-    port: config.port,
-    webDir: config.webDir,
-    deps: {
-      db,
-      backupService,
-      credBroker,
-      gateway,
-      toolGateway,
-      workspace,
-      personaStore,
-      runtime,
-      workSessions,
-      mcpManager,
-      memoryStore,
-      routines,
-      identity,
-      modelSettings,
-      autonomy,
-      skills,
-      wakeQueue,
-      fastPath,
-      feedback,
-      telemetry,
-      spaces,
-      sandbox,
-      sandboxWorkspace,
-      sideChats,
-      moments,
-      launchd,
-      labRunner,
-      ablationSuites,
-      getConnectionSettings,
-      updateConnectionSettings,
-      clearConnectionSecret,
-      recoveryReport,
-      startedAt,
-    },
-    trialGuard,
+  const apiDeps: ApiRouterDeps = {
+    db,
+    backupService,
+    credBroker,
+    gateway,
+    toolGateway,
+    workspace,
+    personaStore,
+    runtime,
+    workSessions,
+    mcpManager,
+    memoryStore,
+    routines,
+    identity,
+    modelSettings,
+    autonomy,
+    skills,
+    wakeQueue,
+    fastPath,
+    feedback,
+    telemetry,
+    spaces,
+    sandbox,
+    sandboxWorkspace,
+    sideChats,
+    moments,
+    launchd,
+    labRunner,
+    ablationSuites,
+    getConnectionSettings,
+    updateConnectionSettings,
+    clearConnectionSecret,
+    recoveryReport,
+    startedAt,
+  };
+  const server = overrides.disableHttpServer ? null : createAssistantServer({
+    host: config.host, port: config.port, webDir: config.webDir, deps: apiDeps, trialGuard,
   });
-  serverUrl = server.url;
+  if (server) serverUrl = server.url;
 
   reloadTelegramAdapter();
 
@@ -539,8 +543,9 @@ export function bootstrapAssistant(
     quietTimer = setInterval(() => {
       const settings = autonomy.getSettings(), now = new Date();
       if (trialGuard.isExpired(now)) trialGuard.rollback("inconclusive_reverted");
-      if (db.getState("pause_all_background") !== "true" && db.getState("restore_paused") !== "true")
-        moments.runEventDrivenWake(now);
+      if (db.getState("pause_all_background") !== "true" && db.getState("restore_paused") !== "true") {
+        for (const bot of db.listBots()) moments.runEventDrivenWake(now, bot.id);
+      }
       if (Date.now() - lastInteraction.at < settings.quietDayWakeHours * 3600_000 ||
         db.getState("pause_all_background") === "true" || db.getState("restore_paused") === "true") return;
       const key = `quiet_day:${now.toISOString().slice(0, 10)}`;
@@ -563,7 +568,7 @@ export function bootstrapAssistant(
     if (quietTimer) clearInterval(quietTimer);
     mcpManager.closeAll();
     runtime.abortAll();
-    server.stop();
+    server?.stop();
     db.close();
   };
 
@@ -603,6 +608,7 @@ export function bootstrapAssistant(
     telegram,
     recoveryReport,
     server,
+    apiDeps,
     shutdown,
   };
 }

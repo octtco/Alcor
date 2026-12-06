@@ -2,6 +2,7 @@ import type { PermissionMode, StoredDataClass } from "../../types.ts";
 import { EgressBlockedError } from "../../kernel/gateway.ts";
 import type { MemoryKind } from "../memory.ts";
 import type { McpTrustLevel } from "../tools/mcp_client.ts";
+import { resolveBotId } from "./bot_scope.ts";
 import { errorResponse, jsonResponse, readJsonBody } from "./http_helpers.ts";
 import type { ApiRouterDeps } from "./routes_core.ts";
 
@@ -21,6 +22,17 @@ export async function handleCapabilityRoutes(
   const { pathname } = url;
   const method = req.method.toUpperCase();
 
+  const botId = () => resolveBotId(req, url, deps);
+  const requireApproval = (id: string, scope: string) => {
+    const approval = deps.toolGateway.ledger.getApproval(id);
+    if (!approval || deps.db.getSession(approval.sessionId)?.botId !== scope) throw new Error("Approval not found.");
+    return approval;
+  };
+  const requireWork = (id: string) => {
+    const session = deps.db.getSession(id);
+    if (session?.kind !== "work" || session.botId !== botId()) throw new Error("Work session not found.");
+  };
+
   // --- Inbox Approvals (Slice 02) ---
   if (method === "GET" && pathname === "/api/inbox") {
     const status = url.searchParams.get("status");
@@ -29,8 +41,8 @@ export async function handleCapabilityRoutes(
         ? status
         : undefined;
     return jsonResponse({
-      approvals: deps.toolGateway.ledger.listApprovals(validStatus),
-      unknownExecutions: deps.toolGateway.ledger.listUnknownExecutions(),
+      approvals: deps.toolGateway.ledger.listApprovals(validStatus, botId()),
+      unknownExecutions: deps.toolGateway.ledger.listUnknownExecutions(botId()),
     });
   }
 
@@ -38,16 +50,17 @@ export async function handleCapabilityRoutes(
   if (method === "POST" && approveMatch) {
     const id = decodeURIComponent(approveMatch[1]!);
     const body = await readJsonBody<{ note?: string; continueInChat?: boolean } | null>(req).catch(() => null) ?? {};
-    const pending = deps.toolGateway.ledger.getApproval(id);
+    const scope = botId();
+    const pending = requireApproval(id, scope);
     if (pending?.details?.docKey || (pending as typeof pending & { toolName?: string } | null)?.toolName === "identity_proposal")
       return errorResponse("Identity proposals must be approved via /api/identity/proposals/:id/approve", 400);
     if (pending?.kind === "confirmation" && !pending.toolExecutionId) {
       const approval = deps.toolGateway.ledger.resolveApproval(id, "approved", body.note);
-      deps.runtime.emit({ type: "inbox.updated", approvalId: id });
+      deps.runtime.emit({ type: "inbox.updated", approvalId: id, botId: scope });
       return jsonResponse({ approval });
     }
     const outcome = await deps.toolGateway.approveAndExecute(id, body.note);
-    deps.runtime.emit({ type: "inbox.updated", approvalId: id });
+    deps.runtime.emit({ type: "inbox.updated", approvalId: id, botId: scope });
     if (body.continueInChat === true && outcome.execution.status === "completed") {
       const targetSession = deps.db.getSession(outcome.execution.sessionId);
       if (targetSession?.kind === "bot") {
@@ -71,8 +84,10 @@ export async function handleCapabilityRoutes(
   if (method === "POST" && rejectMatch) {
     const id = decodeURIComponent(rejectMatch[1]!);
     const body = await readJsonBody<{ note?: string }>(req).catch(() => ({ note: undefined }));
+    const scope = botId();
+    requireApproval(id, scope);
     const approval = deps.toolGateway.rejectApproval(id, body.note);
-    deps.runtime.emit({ type: "inbox.updated", approvalId: id });
+    deps.runtime.emit({ type: "inbox.updated", approvalId: id, botId: scope });
     return jsonResponse({ approval });
   }
 
@@ -83,15 +98,18 @@ export async function handleCapabilityRoutes(
     if (body.outcome !== "completed" && body.outcome !== "failed") {
       return errorResponse("`outcome` must be 'completed' or 'failed'.", 400);
     }
+    const scope = botId();
+    requireApproval(id, scope);
     const res = deps.toolGateway.resolveUnknownManually(id, body.outcome, body.note);
-    deps.runtime.emit({ type: "inbox.updated", approvalId: id });
+    deps.runtime.emit({ type: "inbox.updated", approvalId: id, botId: scope });
     return jsonResponse(res);
   }
 
   // --- Work Sessions & Artifacts (Slice 03) ---
   if (method === "GET" && pathname === "/api/work") {
-    const sessions = deps.db.listSessions("work");
-    const artifacts = deps.workSessions.listArtifacts();
+    const scope = botId();
+    const sessions = deps.db.listSessions("work", { botId: scope });
+    const artifacts = deps.workSessions.listArtifacts(undefined, scope);
     return jsonResponse({ sessions, artifacts });
   }
 
@@ -108,6 +126,7 @@ export async function handleCapabilityRoutes(
       return errorResponse("`title` and `goal` are required.", 400);
     }
     const { workSession, completion } = deps.workSessions.spawnWorkSession({
+      botId: botId(),
       parentSessionId: body.parentSessionId ?? null,
       title: body.title,
       goal: body.goal,
@@ -126,6 +145,7 @@ export async function handleCapabilityRoutes(
   const workDetailMatch = /^\/api\/work\/([^/]+)$/.exec(pathname);
   if (method === "GET" && workDetailMatch) {
     const id = decodeURIComponent(workDetailMatch[1]!);
+    requireWork(id);
     return jsonResponse({ detail: deps.workSessions.getWorkSessionDetail(id) });
   }
 
@@ -141,13 +161,14 @@ export async function handleCapabilityRoutes(
     ) {
       return errorResponse("`action` must be update | pause | cancel | resume.", 400);
     }
+    requireWork(id);
     const result = deps.workSessions.controlWorkSession(id, body.action, body.note);
     return jsonResponse({ result });
   }
 
   if (method === "GET" && pathname === "/api/artifacts") {
     const sessionId = url.searchParams.get("sessionId") ?? undefined;
-    return jsonResponse({ artifacts: deps.workSessions.listArtifacts(sessionId) });
+    return jsonResponse({ artifacts: deps.workSessions.listArtifacts(sessionId, botId()) });
   }
 
   // --- Tool Policies (Slice 02) ---
@@ -218,14 +239,15 @@ export async function handleCapabilityRoutes(
 
   // --- Bidirectional Growth: Memories, Corrections & Open Loops (Slice 04) ---
   if (method === "GET" && pathname === "/api/memories") {
+    const scope = botId();
     const q = url.searchParams.get("q");
     const kind = url.searchParams.get("kind") as MemoryKind | null;
     const memories = q
-      ? deps.memoryStore.searchMemories(q, { kinds: kind ? [kind] : undefined, maxDataClass: "restricted", limit: 30 })
-      : deps.memoryStore.listMemories({ kind: kind ?? undefined, status: "active" });
+      ? deps.memoryStore.searchMemories(q, { botId: scope, kinds: kind ? [kind] : undefined, maxDataClass: "restricted", limit: 30 })
+      : deps.memoryStore.listMemories({ botId: scope, kind: kind ?? undefined, status: "active" });
     return jsonResponse({
       memories,
-      corrections: deps.memoryStore.listCorrections(),
+      corrections: deps.memoryStore.listCorrections(scope),
     });
   }
 
@@ -238,6 +260,7 @@ export async function handleCapabilityRoutes(
       dataClass?: string;
     }>(req);
     const res = deps.memoryStore.addMemory({
+      botId: botId(),
       kind: body.kind ?? "preference",
       content: String(body.content ?? ""),
       scope: body.scope ?? null,
@@ -251,14 +274,14 @@ export async function handleCapabilityRoutes(
   if (method === "POST" && memCorrectMatch) {
     const id = decodeURIComponent(memCorrectMatch[1]!);
     const body = await readJsonBody<{ correctedTruth?: string }>(req).catch(() => ({ correctedTruth: undefined }));
-    const res = deps.memoryStore.correctMemory(id, { correctedTruth: body.correctedTruth });
+    const res = deps.memoryStore.correctMemory(id, { correctedTruth: body.correctedTruth }, botId());
     return jsonResponse(res);
   }
 
   const memPurgeMatch = /^\/api\/memories\/([^/]+)\/privacy-purge$/.exec(pathname);
   if (method === "DELETE" && memPurgeMatch) {
     const id = decodeURIComponent(memPurgeMatch[1]!);
-    return jsonResponse(deps.memoryStore.privacyPurgeMemory(id));
+    return jsonResponse(deps.memoryStore.privacyPurgeMemory(id, botId()));
   }
 
   const memFeedbackMatch = /^\/api\/memories\/([^/]+)\/feedback$/.exec(pathname);
@@ -268,17 +291,18 @@ export async function handleCapabilityRoutes(
     if (body.outcome !== "helpful" && body.outcome !== "unhelpful") {
       return errorResponse("`outcome` must be 'helpful' or 'unhelpful'.", 400);
     }
-    return jsonResponse({ memory: deps.memoryStore.recordLessonOutcome(id, body.outcome, body.counterExample) });
+    return jsonResponse({ memory: deps.memoryStore.recordLessonOutcome(id, body.outcome, body.counterExample, botId()) });
   }
 
   if (method === "GET" && pathname === "/api/open-loops") {
-    return jsonResponse({ loops: deps.memoryStore.listOpenLoops() });
+    return jsonResponse({ loops: deps.memoryStore.listOpenLoops(undefined, botId()) });
   }
 
   if (method === "POST" && pathname === "/api/open-loops") {
     const body = await readJsonBody<{ title?: string; details?: string; dueAt?: string }>(req);
     if (!body.title?.trim()) return errorResponse("`title` is required.", 400);
     const loop = deps.memoryStore.addOpenLoop({
+      botId: botId(),
       title: body.title,
       details: body.details,
       dueAt: body.dueAt ?? null,
@@ -294,7 +318,7 @@ export async function handleCapabilityRoutes(
     if (body.status !== "open" && body.status !== "done" && body.status !== "dismissed") {
       return errorResponse("`status` must be open | done | dismissed.", 400);
     }
-    return jsonResponse({ loop: deps.memoryStore.updateOpenLoopStatus(id, body.status) });
+    return jsonResponse({ loop: deps.memoryStore.updateOpenLoopStatus(id, body.status, botId()) });
   }
 
   // --- Proactive Routines (Slice 05) ---

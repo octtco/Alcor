@@ -29,6 +29,7 @@ import type { WakeQueue } from "../wake_scheduler.ts";
 import type { FastPathRouter } from "../fast_path.ts";
 import type { FeedbackAnalyzer } from "../feedback.ts";
 import type { LabRunner } from "../../eval/lab_runner.ts";
+import { resolveBotId } from "./bot_scope.ts";
 import { errorResponse, jsonResponse, readJsonBody } from "./http_helpers.ts";
 
 export interface ConnectionSettingsSnapshot {
@@ -118,13 +119,15 @@ export async function handleCoreRoutes(
 
   // --- System Status & Controls ---
   if (method === "GET" && pathname === "/api/status") {
+    const botId = resolveBotId(req, url, deps);
+    const activeBot = deps.db.getBot(botId)!;
     const provider = deps.gateway.getProviderInfo();
     const cred = deps.credBroker.getOpenAIStatus();
     const persona = deps.personaStore.getActive();
     const restorePaused = deps.db.getState("restore_paused") === "true";
     const restorePausedReason = deps.db.getState("restore_paused_reason") || null;
     const pauseAllBackground = deps.routines.isGlobalBackgroundPaused();
-    const pendingInboxCount = deps.toolGateway.ledger.listApprovals("pending").length;
+    const pendingInboxCount = deps.toolGateway.ledger.listApprovals("pending", botId).length;
 
     const conn = deps.getConnectionSettings();
 
@@ -143,8 +146,9 @@ export async function handleCoreRoutes(
       restorePausedReason,
       pauseAllBackground,
       pendingInboxCount,
+      activeBot,
       fastPathStats: deps.fastPath?.getStats() ?? null,
-      pendingDeliveriesCount: deps.sandboxWorkspace?.listDeliveries({ status: "pending" }).length ?? 0,
+      pendingDeliveriesCount: deps.sandboxWorkspace?.listDeliveries({ status: "pending", botId }).length ?? 0,
       sandbox: {
         backend: deps.sandbox?.backendKind ?? "seatbelt",
         probePassed: deps.sandbox?.getProbeResult()?.passed ?? null,
@@ -207,7 +211,7 @@ export async function handleCoreRoutes(
   if (method === "GET" && pathname === "/api/sessions") {
     const kindParam = url.searchParams.get("kind");
     const kind = kindParam === "bot" || kindParam === "work" ? kindParam : undefined;
-    return jsonResponse({ sessions: deps.db.listSessions(kind) });
+    return jsonResponse({ sessions: deps.db.listSessions(kind, { botId: resolveBotId(req, url, deps) }) });
   }
 
   if (method === "POST" && pathname === "/api/sessions") {
@@ -218,6 +222,7 @@ export async function handleCoreRoutes(
       channel?: string;
     }>(req);
     const session = deps.db.createSession({
+      botId: resolveBotId(req, url, deps),
       title: typeof body.title === "string" ? body.title : undefined,
       kind: parseSessionKind(body.kind),
       dataClass: parseDataClass(body.dataClass) ?? "personal",
@@ -230,6 +235,7 @@ export async function handleCoreRoutes(
   if (sessionMessagesMatch) {
     const sessionId = decodeURIComponent(sessionMessagesMatch[1]!);
     const isSteerRoute = sessionMessagesMatch[2] === "steer";
+    if (deps.db.getSession(sessionId)?.botId !== resolveBotId(req, url, deps)) return errorResponse("Session not found", 404);
     if (method === "GET" && !isSteerRoute) {
       const session = deps.db.getSession(sessionId);
       if (!session) return errorResponse("Session not found", 404);
@@ -267,7 +273,6 @@ export async function handleCoreRoutes(
         }
       }
       if (!content.trim() && !images.length) return errorResponse("Message content cannot be empty.", 400);
-      if (!deps.db.getSession(sessionId)) return errorResponse("Session not found", 404);
 
       // Zero-overhead local sensitivity check before storing or dispatching to cloud models
       const localScan = classifyLocalSensitivity([content, ...images.map(({ basename }) => basename)].join("\n"));
@@ -332,6 +337,7 @@ export async function handleCoreRoutes(
   const sessionAbortMatch = /^\/api\/sessions\/([^/]+)\/abort$/.exec(pathname);
   if (method === "POST" && sessionAbortMatch) {
     const sessionId = decodeURIComponent(sessionAbortMatch[1]!);
+    if (deps.db.getSession(sessionId)?.botId !== resolveBotId(req, url, deps)) return errorResponse("Session not found", 404);
     return jsonResponse({ sessionId, aborted: deps.runtime.abortSession(sessionId) });
   }
 
@@ -405,9 +411,10 @@ export async function handleCoreRoutes(
   // --- Audit & Capability Gaps ---
   if (method === "GET" && pathname === "/api/audit") {
     const limit = Number(url.searchParams.get("limit") ?? 50);
+    const botId = resolveBotId(req, url, deps);
     return jsonResponse({
-      events: deps.db.listAuditEvents(Number.isFinite(limit) ? limit : 50),
-      capabilityGaps: deps.memoryStore.listCapabilityGaps(),
+      events: deps.db.listAuditEvents(Number.isFinite(limit) ? limit : 50, botId),
+      capabilityGaps: deps.memoryStore.listCapabilityGaps(botId),
     });
   }
 

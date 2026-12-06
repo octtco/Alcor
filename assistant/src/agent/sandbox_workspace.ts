@@ -1,8 +1,9 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import type { KernelDatabase } from "../kernel/db.ts";
+import { validateBotId, type KernelDatabase } from "../kernel/db.ts";
 import { sandboxProtectedPaths } from "../kernel/sandbox.ts";
+import { DEFAULT_BOT_ID } from "../types.ts";
 import type { SandboxDeliveryRecord, SpaceRecord, SpaceSandboxMode } from "../types.ts";
 import type { SpaceStore } from "./spaces.ts";
 
@@ -87,12 +88,17 @@ export class SandboxWorkspaceManager {
       throw new Error("Sandbox root overlaps a protected directory.");
   }
 
-  resolveContext(spaceId: string | null): SandboxContext {
+  resolveContext(spaceId: string | null, botId?: string): SandboxContext {
     const space = spaceId === null ? null : this.requireSpace(spaceId);
+    if (botId !== undefined) {
+      validateBotId(botId);
+      this.db.assertActiveBot(botId);
+      if (space && space.botId !== botId) throw new Error("Space not found for bot.");
+    }
     const boundRepoPath = space?.boundRepoPath ?? null;
     const base = { allowNetwork: Boolean(space?.allowTestNetwork), boundRepoPath, strategy: null, baseRef: null };
     if (!space || !boundRepoPath) {
-      const workDir = this.scratch(spaceId ?? "default");
+      const workDir = this.scratch(spaceId ?? (botId && botId !== DEFAULT_BOT_ID ? `bot-${botId}` : "default"));
       return { ...base, mode: "scratch", workDir, cwd: workDir, allowedWorkDirs: [workDir], readOnlyDirs: [] };
     }
     if (space.accessMode === "read_only" || space.sandboxMode === "read_only") {
@@ -188,6 +194,9 @@ export class SandboxWorkspaceManager {
   }
 
   proposeDelivery(spaceId: string, opts: { sessionId?: string | null; summary?: string } = {}): SandboxDeliveryRecord {
+    const space = this.requireSpace(spaceId);
+    if (opts.sessionId != null && this.db.getSession(opts.sessionId)?.botId !== space.botId)
+      throw new Error("Session not found for delivery.");
     const diff = this.computeDiff(spaceId);
     if (!diff.canDeliver || !diff.strategy || !diff.targetRepoPath) throw new Error("Delivery requires an isolated_copy Space with a bound repository.");
     if (!diff.hasChanges) throw new Error("No sandbox changes to deliver.");
@@ -203,14 +212,16 @@ export class SandboxWorkspaceManager {
     return this.getDelivery(id)!;
   }
 
-  listDeliveries(filter: { spaceId?: string; status?: string } = {}): SandboxDeliveryRecord[] {
-    return this.db.raw.query<DeliveryRow, [string | null, string | null]>(`${deliverySelect}
-      WHERE space_id=COALESCE(?,space_id) AND status=COALESCE(?,status) ORDER BY created_at DESC, rowid DESC`)
-      .all(filter.spaceId ?? null, filter.status ?? null).map(mapDelivery);
+  listDeliveries(filter: { spaceId?: string; status?: string; botId?: string } = {}): SandboxDeliveryRecord[] {
+    return this.db.raw.query<DeliveryRow, (string | null)[]>(`${deliverySelect}
+      ${filter.botId === undefined ? "" : "JOIN spaces sp ON sp.id=d.space_id"}
+      WHERE d.space_id=COALESCE(?,d.space_id) AND d.status=COALESCE(?,d.status)
+      ${filter.botId === undefined ? "" : "AND sp.bot_id=?"} ORDER BY d.created_at DESC, d.rowid DESC`)
+      .all(filter.spaceId ?? null, filter.status ?? null, ...(filter.botId === undefined ? [] : [filter.botId])).map(mapDelivery);
   }
 
   getDelivery(id: string): SandboxDeliveryRecord | null {
-    const row = this.db.raw.query<DeliveryRow, [string]>(`${deliverySelect} WHERE id=?`).get(id);
+    const row = this.db.raw.query<DeliveryRow, [string]>(`${deliverySelect} WHERE d.id=?`).get(id);
     return row ? mapDelivery(row) : null;
   }
 
@@ -321,7 +332,7 @@ export class SandboxWorkspaceManager {
 
   private audit(action: "proposed" | "applied" | "discarded" | "failed", id: string, spaceId: string, sessionId: string | null) {
     this.db.appendAuditEvent({ eventType: `sandbox.delivery_${action}`, actor: action === "proposed" && sessionId ? "agent" : "user",
-      sessionId, dataClass: this.requireSpace(spaceId).dataClass, payload: { id, spaceId } });
+      sessionId, dataClass: this.requireSpace(spaceId).dataClass, payload: { id, spaceId, botId: this.requireSpace(spaceId).botId } });
   }
 
   private finish(delivery: SandboxDeliveryRecord, status: "applied" | "discarded" | "failed", backup: string | null = null, error: string | null = null) {
@@ -505,10 +516,10 @@ export class SandboxWorkspaceManager {
   }
 }
 
-const deliverySelect = `SELECT id,space_id AS spaceId,session_id AS sessionId,sandbox_dir AS sandboxDir,
-  target_repo_path AS targetRepoPath,strategy,base_ref AS baseRef,summary,diff_text AS diffText,
-  changed_files_json AS changedFilesJson,status,approval_id AS approvalId,applied_backup_path AS appliedBackupPath,
-  error_text AS errorText,created_at AS createdAt,resolved_at AS resolvedAt FROM sandbox_deliveries`;
+const deliverySelect = `SELECT d.id,d.space_id AS spaceId,d.session_id AS sessionId,d.sandbox_dir AS sandboxDir,
+  d.target_repo_path AS targetRepoPath,d.strategy,d.base_ref AS baseRef,d.summary,d.diff_text AS diffText,
+  d.changed_files_json AS changedFilesJson,d.status,d.approval_id AS approvalId,d.applied_backup_path AS appliedBackupPath,
+  d.error_text AS errorText,d.created_at AS createdAt,d.resolved_at AS resolvedAt FROM sandbox_deliveries d`;
 type DeliveryRow = Omit<SandboxDeliveryRecord, "changedFiles"> & { changedFilesJson: string };
 function mapDelivery({ changedFilesJson, ...delivery }: DeliveryRow): SandboxDeliveryRecord {
   return { ...delivery, changedFiles: JSON.parse(changedFilesJson) as string[] };

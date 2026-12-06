@@ -424,7 +424,7 @@ test("binds inline elevation to the exact arguments and continues chat after app
     expect(app.db.getMessage(continuedMessageId)).toMatchObject({ role: "user",
       content: expect.stringContaining("approved note content"), dataClass: "restricted" });
     expect(requests[2]!.messages.at(-1)?.content).toContain("请基于上述已批准获取的内容");
-    expect(events).toContainEqual({ type: "inbox.updated", approvalId: approval!.id });
+    expect(events).toContainEqual(expect.objectContaining({ type: "inbox.updated", approvalId: approval!.id, botId: "primary" }));
   } finally {
     release.resolve();
     await app.runtime.waitForSessionIdle(session.id);

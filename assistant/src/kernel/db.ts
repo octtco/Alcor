@@ -1,8 +1,10 @@
 import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import path from "node:path";
+import { DEFAULT_BOT_ID } from "../types.ts";
 import type {
   AuditActor,
+  BotRecord,
   AuditEventRecord,
   MessageRecord,
   MessageRole,
@@ -34,8 +36,41 @@ export interface SessionCompaction {
   updatedAt: string;
 }
 
+interface RawBotRow {
+  id: string;
+  name: string;
+  bio: string;
+  color_key: string;
+  status: BotRecord["status"];
+  is_default: number;
+  created_at: string;
+  updated_at: string;
+}
+
+type BotProfile = { name: string; bio?: string; colorKey?: string };
+
+const botColors = new Set(["terracotta", "cobalt", "misty-indigo", "smoked-iris", "plum", "espresso", "graphite", "ink"]);
+
+export function validateBotId(id: string): void {
+  if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(id)) throw new Error("Invalid bot ID.");
+}
+
+function botProfile(input: BotProfile) {
+  const { name, bio = "", colorKey = "terracotta" } = input;
+  if (typeof name !== "string" || !name.trim() || name.trim().length > 60) throw new Error("Invalid bot name.");
+  if (typeof bio !== "string" || bio.length > 240) throw new Error("Invalid bot bio.");
+  if (!botColors.has(colorKey)) throw new Error("Invalid bot color key.");
+  return { name: name.trim(), bio, colorKey };
+}
+
+function mapBot(row: RawBotRow): BotRecord {
+  return { id: row.id, name: row.name, bio: row.bio, colorKey: row.color_key, status: row.status,
+    isDefault: row.is_default === 1, createdAt: row.created_at, updatedAt: row.updated_at };
+}
+
 interface RawSessionRow {
   id: string;
+  bot_id: string;
   kind: SessionKind;
   title: string;
   status: SessionStatus;
@@ -241,7 +276,8 @@ export class KernelDatabase {
 
     for (const migration of pending) {
       const sql = fs.readFileSync(migration.fullPath, "utf8");
-      if (migration.version === 7) this._db.exec("PRAGMA foreign_keys = OFF;");
+      const rebuildsTables = migration.version === 7 || migration.version === 12;
+      if (rebuildsTables) this._db.exec("PRAGMA foreign_keys = OFF;");
       const runMigration = this._db.transaction(() => {
         this._db.exec(sql);
         this._db
@@ -251,7 +287,7 @@ export class KernelDatabase {
           throw new Error(`Migration ${migration.version} foreign key check failed.`);
       });
       try { runMigration(); }
-      finally { if (migration.version === 7) this._db.exec("PRAGMA foreign_keys = ON;"); }
+      finally { if (rebuildsTables) this._db.exec("PRAGMA foreign_keys = ON;"); }
     }
   }
 
@@ -285,6 +321,55 @@ export class KernelDatabase {
     });
   }
 
+  public listBots(includeArchived = false): BotRecord[] {
+    return this._db.query<RawBotRow, []>(
+      `SELECT * FROM bots ${includeArchived ? "" : "WHERE status = 'active'"} ORDER BY is_default DESC, created_at ASC, id ASC`
+    ).all().map(mapBot);
+  }
+
+  public getBot(botId: string): BotRecord | null {
+    const row = this._db.query<RawBotRow, [string]>("SELECT * FROM bots WHERE id = ?").get(botId);
+    return row ? mapBot(row) : null;
+  }
+
+  public assertActiveBot(botId = DEFAULT_BOT_ID): BotRecord {
+    const bot = this.getBot(botId);
+    if (bot?.status !== "active") throw new Error(`Bot not found: ${botId}`);
+    return bot;
+  }
+
+  public createBot(input: BotProfile & { id?: string }): BotRecord {
+    const id = input.id ?? `bot_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    validateBotId(id);
+    const { name, bio, colorKey } = botProfile(input);
+    const now = nowIso();
+    return this._db.transaction(() => {
+      this._db.query("INSERT INTO bots (id, name, bio, color_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
+        .run(id, name, bio, colorKey, now, now);
+      const session = this.getOrCreatePrimaryBotSession(id);
+      this.appendAuditEvent({ eventType: "bot.created", sessionId: session.id, actor: "user", payload: { botId: id } });
+      return this.getBot(id)!;
+    }).immediate();
+  }
+
+  public updateBot(botId: string, patch: Partial<BotProfile>): BotRecord {
+    const existing = this.assertActiveBot(botId);
+    const { name, bio, colorKey } = botProfile({ ...existing, ...patch });
+    this._db.query("UPDATE bots SET name = ?, bio = ?, color_key = ?, updated_at = ? WHERE id = ?")
+      .run(name, bio, colorKey, nowIso(), botId);
+    return this.getBot(botId)!;
+  }
+
+  public archiveBot(botId: string): BotRecord {
+    if (botId === DEFAULT_BOT_ID) throw new Error("Default primary bot cannot be archived.");
+    return this._db.transaction(() => {
+      this.assertActiveBot(botId);
+      this._db.query("UPDATE bots SET status = 'archived', updated_at = ? WHERE id = ?").run(nowIso(), botId);
+      this.appendAuditEvent({ eventType: "bot.archived", actor: "user", payload: { botId } });
+      return this.getBot(botId)!;
+    }).immediate();
+  }
+
   // --- Sessions Repository ---
 
   public createSession(params: {
@@ -294,10 +379,14 @@ export class KernelDatabase {
     channel?: string;
     dataClass?: StoredDataClass;
     taskSpecJson?: string | null;
+    botId?: string;
   } = {}): SessionRecord {
+    const botId = params.botId ?? DEFAULT_BOT_ID;
+    this.assertActiveBot(botId);
     const now = nowIso();
     const record: SessionRecord = {
       id: params.id ?? `sess_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`,
+      botId,
       kind: params.kind ?? "bot",
       title: params.title?.trim() || "新对话",
       status: "active",
@@ -316,11 +405,12 @@ export class KernelDatabase {
 
     this._db
       .query(
-        `INSERT INTO sessions (id, kind, title, status, channel, data_class, revision, task_spec_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO sessions (id, bot_id, kind, title, status, channel, data_class, revision, task_spec_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         record.id,
+        record.botId,
         record.kind,
         record.title,
         record.status,
@@ -342,27 +432,27 @@ export class KernelDatabase {
     return row ? this.mapSession(row) : null;
   }
 
-  public listSessions(kind?: SessionKind, options: { includeSideChats?: boolean } = {}): SessionRecord[] {
-    const rows = kind
-      ? this._db
-          .query<RawSessionRow, [SessionKind]>(
-            `SELECT * FROM sessions WHERE kind = ? ${kind === "bot" && !options.includeSideChats ? "AND channel != 'web_sidechat'" : ""} ORDER BY updated_at DESC`
-          )
-          .all(kind)
-      : this._db.query<RawSessionRow, []>("SELECT * FROM sessions ORDER BY updated_at DESC").all();
-    return rows.map((r) => this.mapSession(r));
+  public listSessions(kind?: SessionKind, options: { includeSideChats?: boolean; botId?: string } = {}): SessionRecord[] {
+    const conditions: string[] = [], args: string[] = [];
+    if (kind) { conditions.push("kind = ?"); args.push(kind); }
+    if (kind === "bot" && !options.includeSideChats) conditions.push("channel != 'web_sidechat'");
+    if (options.botId !== undefined) { conditions.push("bot_id = ?"); args.push(options.botId); }
+    const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+    return this._db.query<RawSessionRow, string[]>(`SELECT * FROM sessions ${where} ORDER BY updated_at DESC`)
+      .all(...args).map((row) => this.mapSession(row));
   }
 
-  public getOrCreatePrimaryBotSession(): SessionRecord {
+  public getOrCreatePrimaryBotSession(botId = DEFAULT_BOT_ID): SessionRecord {
     return this._db.transaction(() => {
-      const primary = this._db.query<RawSessionRow, []>(
-        "SELECT * FROM sessions WHERE kind = 'bot' AND is_primary = 1 AND channel != 'web_sidechat' LIMIT 1"
-      ).get();
+      this.assertActiveBot(botId);
+      const primary = this._db.query<RawSessionRow, [string]>(
+        "SELECT * FROM sessions WHERE kind = 'bot' AND bot_id = ? AND is_primary = 1 AND channel != 'web_sidechat' LIMIT 1"
+      ).get(botId);
       if (primary) return this.mapSession(primary);
-      const existing = this._db.query<RawSessionRow, []>(
-        "SELECT * FROM sessions WHERE kind = 'bot' AND channel = 'web' ORDER BY created_at ASC LIMIT 1"
-      ).get();
-      const session = existing ? this.mapSession(existing) : this.createSession({ title: "日常对话", channel: "web" });
+      const existing = this._db.query<RawSessionRow, [string]>(
+        "SELECT * FROM sessions WHERE kind = 'bot' AND bot_id = ? AND channel = 'web' ORDER BY created_at ASC LIMIT 1"
+      ).get(botId);
+      const session = existing ? this.mapSession(existing) : this.createSession({ botId, title: "日常对话", channel: "web" });
       this._db.query("UPDATE sessions SET is_primary = 1 WHERE id = ?").run(session.id);
       return { ...session, isPrimary: true };
     }).immediate();
@@ -374,6 +464,9 @@ export class KernelDatabase {
     lockedModel: string | null;
     spaceId?: string | null;
   }): SessionRecord {
+    if (lock.spaceId != null && !this._db.query(
+      "SELECT 1 FROM spaces sp JOIN sessions s ON s.bot_id = sp.bot_id WHERE sp.id = ? AND s.id = ?"
+    ).get(lock.spaceId, sessionId)) throw new Error("Space not found for session.");
     this._db.query(
       `UPDATE sessions SET locked_slot = ?, locked_provider = ?, locked_model = ?,
        space_id = COALESCE(?, space_id), revision = revision + 1, updated_at = ? WHERE id = ?`
@@ -414,6 +507,7 @@ export class KernelDatabase {
   private mapSession(row: RawSessionRow): SessionRecord {
     return {
       id: row.id,
+      botId: row.bot_id,
       kind: row.kind,
       title: row.title,
       status: row.status,
@@ -588,11 +682,13 @@ export class KernelDatabase {
     };
   }
 
-  public listAuditEvents(limit = 50): AuditEventRecord[] {
+  public listAuditEvents(limit = 50, botId?: string): AuditEventRecord[] {
     const safeLimit = Math.min(Math.max(1, Math.floor(limit)), 500);
     const rows = this._db
-      .query<RawAuditRow, [number]>("SELECT * FROM audit_events ORDER BY id DESC LIMIT ?")
-      .all(safeLimit);
+      .query<RawAuditRow, (string | number)[]>(`SELECT a.* FROM audit_events a
+        ${botId === undefined ? "" : "LEFT JOIN sessions s ON s.id=a.session_id WHERE COALESCE(s.bot_id, json_extract(a.payload_json, '$.botId'), ?) = ?"}
+        ORDER BY a.id DESC LIMIT ?`)
+      .all(...(botId === undefined ? [] : [DEFAULT_BOT_ID, botId]), safeLimit);
     return rows.map((r) => ({
       id: r.id,
       eventType: r.event_type,
@@ -630,11 +726,14 @@ export class KernelDatabase {
     this._db.query("UPDATE turn_traces SET outcome_signal = ? WHERE id = ?").run(outcomeSignal, id);
   }
 
-  public listTurnTraces(limit = 50, sessionId?: string): TurnTraceRecord[] {
+  public listTurnTraces(limit = 50, sessionId?: string, botId?: string): TurnTraceRecord[] {
     const safeLimit = Math.min(Math.max(1, Math.floor(limit)), 500);
-    const rows = sessionId
-      ? this._db.query<RawTurnTraceRow, [string, number]>("SELECT * FROM turn_traces WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?").all(sessionId, safeLimit)
-      : this._db.query<RawTurnTraceRow, [number]>("SELECT * FROM turn_traces ORDER BY created_at DESC, rowid DESC LIMIT ?").all(safeLimit);
+    const rows = this._db.query<RawTurnTraceRow, (string | number)[]>(`
+      SELECT t.* FROM turn_traces t ${botId === undefined ? "" : "LEFT JOIN sessions s ON s.id=t.session_id"}
+      WHERE 1=1 ${sessionId ? "AND t.session_id=?" : ""}
+      ${botId === undefined ? "" : "AND COALESCE(s.bot_id, ?) = ?"}
+      ORDER BY t.created_at DESC, t.rowid DESC LIMIT ?`
+    ).all(...(sessionId ? [sessionId] : []), ...(botId === undefined ? [] : [DEFAULT_BOT_ID, botId]), safeLimit);
     return rows.map((row) => ({
       id: row.id, sessionId: row.session_id, messageId: row.message_id, roleSlot: row.role_slot,
       provider: row.provider, model: row.model, identityHashes: Object.fromEntries(
@@ -646,20 +745,20 @@ export class KernelDatabase {
     }));
   }
 
-  public insertWakeTrace(params: Omit<WakeTraceRecord, "id" | "createdAt"> & { id?: string }): WakeTraceRecord {
+  public insertWakeTrace(params: Omit<WakeTraceRecord, "id" | "createdAt"> & { id?: string }, botId = DEFAULT_BOT_ID): WakeTraceRecord {
     const trace: WakeTraceRecord = { ...params, id: params.id ?? `wake_${crypto.randomUUID()}`, createdAt: nowIso() };
     this._db.query(
-      `INSERT INTO wake_traces (id, wake_kind, decision, channel_topic, backoff_level, seed_refs_json,
-       reason, output_ref, cost_usd, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(trace.id, trace.wakeKind, trace.decision, trace.channelTopic, trace.backoffLevel,
+      `INSERT INTO wake_traces (id, bot_id, wake_kind, decision, channel_topic, backoff_level, seed_refs_json,
+       reason, output_ref, cost_usd, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(trace.id, botId, trace.wakeKind, trace.decision, trace.channelTopic, trace.backoffLevel,
       JSON.stringify(trace.seedRefs), trace.reason, trace.outputRef, trace.costUsd, trace.createdAt);
     return trace;
   }
 
-  public listWakeTraces(limit = 50): WakeTraceRecord[] {
-    const rows = this._db.query<RawWakeTraceRow, [number]>(
-      "SELECT * FROM wake_traces ORDER BY created_at DESC, rowid DESC LIMIT ?"
-    ).all(Math.min(Math.max(1, Math.floor(limit)), 500));
+  public listWakeTraces(limit = 50, botId?: string): WakeTraceRecord[] {
+    const rows = this._db.query<RawWakeTraceRow, (string | number)[]>(
+      `SELECT * FROM wake_traces ${botId === undefined ? "" : "WHERE bot_id=?"} ORDER BY created_at DESC, rowid DESC LIMIT ?`
+    ).all(...(botId === undefined ? [] : [botId]), Math.min(Math.max(1, Math.floor(limit)), 500));
     return rows.map((row) => ({
       id: row.id, wakeKind: row.wake_kind, decision: row.decision, channelTopic: row.channel_topic,
       backoffLevel: row.backoff_level, seedRefs: parseStringArray(row.seed_refs_json),

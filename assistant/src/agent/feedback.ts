@@ -17,7 +17,8 @@ export class FeedbackAnalyzer {
   }
   analyze(message: MessageRecord): void {
     const kind = this.classify(message.content);
-    if (!kind) return;
+    const botId = this.db.getSession(message.sessionId)?.botId;
+    if (!kind || !botId) return;
     const target = this.db.listTurnTraces(30, message.sessionId)
       .find((trace) => trace.messageId && trace.messageId !== message.id &&
         this.db.getMessage(trace.messageId)?.role === "assistant");
@@ -33,11 +34,12 @@ export class FeedbackAnalyzer {
       const used = Array.isArray(target.metadata.usedSkills) ? target.metadata.usedSkills.filter((s): s is string => typeof s === "string") : [];
       const field = kind === "positive_adoption" ? "helpful_count" :
         ["factual_correction", "context_mismatch", "retry_request"].includes(kind) ? "unhelpful_count" : null;
-      if (field) for (const slug of used) this.db.raw.query(`UPDATE skills_index SET ${field}=${field}+1 WHERE slug=?`).run(slug);
+      if (field) for (const slug of used) this.db.raw.query(`UPDATE skills_index SET ${field}=${field}+1 WHERE bot_id=? AND slug=?`).run(botId, slug);
     })();
   }
-  list(limit = 50) { return this.db.raw.query<Record<string, unknown>, [number]>(
-    "SELECT * FROM feedback_events ORDER BY created_at DESC,rowid DESC LIMIT ?").all(Math.min(500, Math.max(1, limit)))
+  list(limit = 50, botId?: string) { return this.db.raw.query<Record<string, unknown>, (string | number)[]>(
+    `SELECT f.* FROM feedback_events f ${botId === undefined ? "" : "JOIN sessions s ON s.id=f.session_id WHERE s.bot_id=?"}
+     ORDER BY f.created_at DESC,f.rowid DESC LIMIT ?`).all(...(botId === undefined ? [] : [botId]), Math.min(500, Math.max(1, limit)))
     .map((r) => ({ id: r.id, sessionId: r.session_id, sourceMessageId: r.source_message_id,
       targetTurnTraceId: r.target_turn_trace_id, kind: r.kind, evidence: r.evidence, createdAt: r.created_at })); }
 }

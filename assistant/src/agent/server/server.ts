@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Server, ServerWebSocket } from "bun";
 import { type ApiRouterDeps, handleApiRequest } from "./routes.ts";
+import { resolveBotId, eventBotId } from "./bot_scope.ts";
 import type { TrialGuard } from "../../kernel/trial_guard.ts";
 
 export interface AssistantServerOptions {
@@ -13,7 +14,7 @@ export interface AssistantServerOptions {
 }
 
 export interface RunningAssistantServer {
-  server: Server<undefined>;
+  server: Server<{ botId: string }>;
   url: string;
   stop: () => void;
 }
@@ -70,11 +71,13 @@ function serveStaticFile(webDir: string, pathname: string): Response {
  * Subscribes to `AssistantRuntime` events and fans them out to connected WebSocket clients.
  */
 export function createAssistantServer(options: AssistantServerOptions): RunningAssistantServer {
-  const sockets = new Set<ServerWebSocket<undefined>>();
+  const sockets = new Set<ServerWebSocket<{ botId: string }>>();
 
   const unsubscribe = options.deps.runtime.subscribe((event) => {
+    const botId = eventBotId(event, options.deps);
     const serialized = JSON.stringify(event);
     for (const ws of sockets) {
+      if (botId !== null && ws.data.botId !== botId) continue;
       try {
         ws.send(serialized);
       } catch {
@@ -83,7 +86,7 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
     }
   });
 
-  const server = Bun.serve<undefined>({
+  const server = Bun.serve<{ botId: string }>({
     hostname: options.host,
     port: options.port,
     async fetch(req, bunServer) {
@@ -91,7 +94,10 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
 
       if (url.pathname === "/ws") {
         if (!isAllowedLocalOrigin(req)) return Response.json({ error: "Forbidden cross-origin request" }, { status: 403 });
-        const upgraded = bunServer.upgrade(req);
+        let botId: string;
+        try { botId = resolveBotId(req, url, options.deps); }
+        catch { return Response.json({ error: "Bot not found." }, { status: 404 }); }
+        const upgraded = bunServer.upgrade(req, { data: { botId } });
         if (upgraded) return undefined;
         return new Response("WebSocket upgrade failed", { status: 400 });
       }

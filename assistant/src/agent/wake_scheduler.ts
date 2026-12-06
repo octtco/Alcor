@@ -1,4 +1,5 @@
 import type { KernelDatabase } from "../kernel/db.ts";
+import { DEFAULT_BOT_ID } from "../types.ts";
 import type { ToolHandler } from "../kernel/tool_gateway.ts";
 
 export type WakeEventKind = "state_delta" | "followup_timer" | "warm_piggyback" | "quiet_day_wake";
@@ -13,10 +14,16 @@ export class WakeQueue {
   private map(r: RawWake): WakeEvent { return { id: r.id, kind: r.kind, status: r.status, dueAt: r.due_at,
     leasedAt: r.leased_at, targetSessionId: r.target_session_id, spaceId: r.space_id, dedupeKey: r.dedupe_key,
     reason: r.reason, payload: JSON.parse(r.payload_json), createdAt: r.created_at, updatedAt: r.updated_at }; }
-  list(limit = 100): WakeEvent[] { return this.db.raw.query<RawWake, [number]>(
-    "SELECT * FROM wake_events ORDER BY created_at DESC,rowid DESC LIMIT ?").all(Math.min(500, Math.max(1, limit))).map((r) => this.map(r)); }
-  enqueueWakeEvent(input: { kind: WakeEventKind; dueAt: string; targetSessionId?: string | null;
+  list(limit = 100, botId = DEFAULT_BOT_ID): WakeEvent[] { return this.db.raw.query<RawWake, [string, number]>(
+    "SELECT * FROM wake_events WHERE bot_id=? ORDER BY created_at DESC,rowid DESC LIMIT ?").all(botId, Math.min(500, Math.max(1, limit))).map((r) => this.map(r)); }
+  enqueueWakeEvent(input: { kind: WakeEventKind; botId?: string; dueAt: string; targetSessionId?: string | null;
     spaceId?: string | null; dedupeKey?: string | null; reason: string; payload?: Record<string, unknown> }, now = new Date()): WakeEvent {
+    const session = input.targetSessionId ? this.db.getSession(input.targetSessionId) : null;
+    const space = input.spaceId ? this.db.raw.query<{ bot_id: string }, [string]>("SELECT bot_id FROM spaces WHERE id=?").get(input.spaceId) : null;
+    const botId = input.botId ?? session?.botId ?? space?.bot_id ?? DEFAULT_BOT_ID;
+    this.db.assertActiveBot(botId);
+    if ((input.targetSessionId && session?.botId !== botId) || (input.spaceId && space?.bot_id !== botId))
+      throw new Error("Wake target not found for bot.");
     const dueMs = Date.parse(input.dueAt);
     if (!["state_delta", "followup_timer", "warm_piggyback", "quiet_day_wake"].includes(input.kind) ||
       !Number.isFinite(dueMs) || !input.reason?.trim()) throw new Error("Invalid wake event.");
@@ -24,30 +31,30 @@ export class WakeQueue {
       throw new Error("Wakeup must be at least 60 seconds in the future.");
     return this.db.raw.transaction(() => {
       if (input.dedupeKey) {
-        const existing = this.db.raw.query<RawWake, [string]>(
-          "SELECT * FROM wake_events WHERE dedupe_key=? AND status IN ('pending','leased')").get(input.dedupeKey);
+        const existing = this.db.raw.query<RawWake, [string, string]>(
+          "SELECT * FROM wake_events WHERE bot_id=? AND dedupe_key=? AND status IN ('pending','leased')").get(botId, input.dedupeKey);
         if (existing) return this.map(existing);
       }
       if (input.kind === "followup_timer") {
-        const count = this.db.raw.query<{ n: number }, []>(
-          "SELECT COUNT(*) AS n FROM wake_events WHERE kind='followup_timer' AND status IN ('pending','leased')").get()!.n;
+        const count = this.db.raw.query<{ n: number }, [string]>(
+          "SELECT COUNT(*) AS n FROM wake_events WHERE bot_id=? AND kind='followup_timer' AND status IN ('pending','leased')").get(botId)!.n;
         if (count >= 20) throw new Error("Active wakeup limit reached (20).");
       }
       const id = `wake_${crypto.randomUUID()}`, stamp = now.toISOString();
-      this.db.raw.query(`INSERT INTO wake_events (id,kind,due_at,target_session_id,space_id,dedupe_key,reason,payload_json,created_at,updated_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?)`).run(id, input.kind, new Date(dueMs).toISOString(), input.targetSessionId ?? null,
+      this.db.raw.query(`INSERT INTO wake_events (id,bot_id,kind,due_at,target_session_id,space_id,dedupe_key,reason,payload_json,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(id, botId, input.kind, new Date(dueMs).toISOString(), input.targetSessionId ?? null,
         input.spaceId ?? null, input.dedupeKey ?? null, input.reason, JSON.stringify(input.payload ?? {}), stamp, stamp);
       return this.map(this.db.raw.query<RawWake, [string]>("SELECT * FROM wake_events WHERE id=?").get(id)!);
     }).immediate();
   }
-  leaseDueEvents(now = new Date(), kinds?: WakeEventKind[]): WakeEvent[][] {
+  leaseDueEvents(now = new Date(), kinds?: WakeEventKind[], botId = DEFAULT_BOT_ID): WakeEvent[][] {
     return this.db.raw.transaction(() => {
-      this.db.raw.query("UPDATE wake_events SET status='pending',leased_at=NULL,updated_at=? WHERE status='leased' AND leased_at<=?")
-        .run(now.toISOString(), new Date(now.getTime() - 10 * 60_000).toISOString());
+      this.db.raw.query("UPDATE wake_events SET status='pending',leased_at=NULL,updated_at=? WHERE bot_id=? AND status='leased' AND leased_at<=?")
+        .run(now.toISOString(), botId, new Date(now.getTime() - 10 * 60_000).toISOString());
       const rows = this.db.raw.query<RawWake, string[]>(
-        `SELECT * FROM wake_events WHERE status='pending' AND due_at<=? ${kinds?.length
+        `SELECT * FROM wake_events WHERE bot_id=? AND status='pending' AND due_at<=? ${kinds?.length
           ? `AND kind IN (${kinds.map(() => "?").join(",")})` : ""} ORDER BY due_at,rowid`)
-        .all(now.toISOString(), ...(kinds ?? []));
+        .all(botId, now.toISOString(), ...(kinds ?? []));
       for (const row of rows) this.db.raw.query("UPDATE wake_events SET status='leased',leased_at=?,updated_at=? WHERE id=?")
         .run(now.toISOString(), now.toISOString(), row.id);
       const grouped: WakeEvent[][] = [], deltas: WakeEvent[] = [];
@@ -64,13 +71,13 @@ export class WakeQueue {
     for (const id of ids) this.db.raw.query("UPDATE wake_events SET status=?,updated_at=? WHERE id=? AND status='leased'")
       .run(status, new Date().toISOString(), id);
   }
-  cancel(id: string): boolean { return this.db.raw.query("UPDATE wake_events SET status='cancelled',updated_at=? WHERE id=? AND status='pending'")
-    .run(new Date().toISOString(), id).changes > 0; }
-  reschedule(id: string, dueAt: string): WakeEvent {
+  cancel(id: string, botId = DEFAULT_BOT_ID): boolean { return this.db.raw.query("UPDATE wake_events SET status='cancelled',updated_at=? WHERE id=? AND bot_id=? AND status='pending'")
+    .run(new Date().toISOString(), id, botId).changes > 0; }
+  reschedule(id: string, dueAt: string, botId = DEFAULT_BOT_ID): WakeEvent {
     const dueMs = Date.parse(dueAt);
     if (!Number.isFinite(dueMs) || dueMs - Date.now() < 60_000) throw new Error("Wakeup must be at least 60 seconds in the future.");
-    const changed = this.db.raw.query("UPDATE wake_events SET due_at=?,updated_at=? WHERE id=? AND kind='followup_timer' AND status='pending'")
-      .run(new Date(dueMs).toISOString(), new Date().toISOString(), id).changes;
+    const changed = this.db.raw.query("UPDATE wake_events SET due_at=?,updated_at=? WHERE id=? AND bot_id=? AND kind='followup_timer' AND status='pending'")
+      .run(new Date(dueMs).toISOString(), new Date().toISOString(), id, botId).changes;
     if (!changed) throw new Error("Pending wakeup not found.");
     return this.map(this.db.raw.query<RawWake, [string]>("SELECT * FROM wake_events WHERE id=?").get(id)!);
   }
@@ -86,11 +93,11 @@ export class WakeQueue {
           spaceId: args.spaceId ? String(args.spaceId) : null }) }) },
       { descriptor: { ...common, name: "cancel_wakeup", description: "取消未触发的闹钟。",
         parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false } },
-        execute: async (args) => ({ output: { cancelled: this.cancel(String(args.id)) } }) },
+        execute: async (args, ctx) => ({ output: { cancelled: this.cancel(String(args.id), this.db.getSession(ctx.sessionId)?.botId) } }) },
       { descriptor: { ...common, name: "reschedule_wakeup", description: "重新安排未触发的闹钟。",
         parameters: { type: "object", properties: { id: { type: "string" }, dueAt: { type: "string" } },
           required: ["id", "dueAt"], additionalProperties: false } },
-        execute: async (args) => ({ output: this.reschedule(String(args.id), String(args.dueAt)) }) },
+        execute: async (args, ctx) => ({ output: this.reschedule(String(args.id), String(args.dueAt), this.db.getSession(ctx.sessionId)?.botId) }) },
     ];
   }
 }

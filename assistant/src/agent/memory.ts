@@ -1,5 +1,6 @@
 import type { KernelDatabase } from "../kernel/db.ts";
 import type { ToolHandler } from "../kernel/tool_gateway.ts";
+import { DEFAULT_BOT_ID } from "../types.ts";
 import type { MemorySubject, MessageRecord, SessionRecord, StoredDataClass, ToolExecutionRecord } from "../types.ts";
 
 export type MemoryKind = "fact" | "preference" | "hypothesis" | "principle" | "task_lesson";
@@ -10,6 +11,7 @@ export type MemoryOrigin = "conversation" | "external_web" | "exploration" | "si
 
 export interface MemoryRecord {
   id: string;
+  botId: string;
   subject: MemorySubject;
   tier: MemoryTier;
   originSource: MemoryOrigin;
@@ -30,6 +32,7 @@ export interface MemoryRecord {
 
 export interface CorrectionRecord {
   id: string;
+  botId: string;
   memoryId: string | null;
   rejectedClaim: string;
   correctedTruth: string | null;
@@ -39,6 +42,7 @@ export interface CorrectionRecord {
 
 export interface OpenLoopRecord {
   id: string;
+  botId: string;
   title: string;
   details: string;
   sourceRef: string | null;
@@ -52,6 +56,7 @@ export interface OpenLoopRecord {
 
 interface RawMemoryRow {
   id: string;
+  bot_id: string;
   subject: MemorySubject;
   tier: MemoryTier;
   origin_source: MemoryOrigin;
@@ -72,6 +77,7 @@ interface RawMemoryRow {
 
 interface RawOpenLoopRow {
   id: string;
+  bot_id: string;
   title: string;
   details: string;
   source_ref: string | null;
@@ -152,7 +158,10 @@ export class MemoryStore {
     subject?: MemorySubject;
     tier?: MemoryTier;
     originSource?: MemoryOrigin;
+    botId?: string;
   }): { memory: MemoryRecord | null; skippedReason?: string } {
+    const botId = input.botId ?? DEFAULT_BOT_ID;
+    this.db.assertActiveBot(botId);
     const content = input.content.trim();
     if (!content) return { memory: null, skippedReason: "empty_content" };
 
@@ -162,14 +171,14 @@ export class MemoryStore {
         eventType: "memory.untrusted_escalation_blocked",
         actor: "kernel",
         dataClass: "restricted",
-        payload: { kind: input.kind, preview: content.slice(0, 80) },
+        payload: { botId, kind: input.kind, preview: content.slice(0, 80) },
       });
       return { memory: null, skippedReason: "blocked_security_escalation" };
     }
 
     // Check active correction evidence to prevent resurrecting a user-rejected misconception
     const normalized = normalizeClaim(content);
-    const corrections = input.subject === "agent" ? [] : this.listCorrections();
+    const corrections = input.subject === "agent" ? [] : this.listCorrections(botId);
     for (const c of corrections) {
       const rejNorm = normalizeClaim(c.rejectedClaim);
       if (rejNorm && (normalized === rejNorm || normalized.includes(rejNorm) || rejNorm.includes(normalized))) {
@@ -177,14 +186,14 @@ export class MemoryStore {
           eventType: "memory.resurrection_blocked_by_correction",
           actor: "kernel",
           dataClass: "public",
-          payload: { correctionId: c.id, kind: input.kind },
+          payload: { botId, correctionId: c.id, kind: input.kind },
         });
         return { memory: null, skippedReason: "blocked_by_correction_evidence" };
       }
     }
 
     // Deduplicate identical active memory
-    const active = this.listMemories({ status: "active" });
+    const active = this.listMemories({ status: "active", botId });
     const existing = active.find(
       (m) => m.subject === (input.subject ?? "user") && m.tier === (input.tier ?? "long_term") &&
         m.kind === input.kind && normalizeClaim(m.content) === normalized
@@ -203,13 +212,14 @@ export class MemoryStore {
       this.db.raw
         .query(
           `INSERT INTO memories (
-             id, kind, content, scope, counter_examples_json, source_refs_json,
+             id, bot_id, kind, content, scope, counter_examples_json, source_refs_json,
              confirmation, status, data_class, helpful_count, unhelpful_count,
              created_at, updated_at, last_confirmed_at, subject, tier, origin_source
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, 0, 0, ?, ?, ?, ?, ?, ?)`
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, 0, 0, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           id,
+          botId,
           input.kind,
           content,
           scope,
@@ -232,16 +242,16 @@ export class MemoryStore {
     return { memory: this.getMemory(id)! };
   }
 
-  public getMemory(id: string): MemoryRecord | null {
+  public getMemory(id: string, botId?: string): MemoryRecord | null {
     const row = this.db.raw
-      .query<RawMemoryRow, [string]>("SELECT * FROM memories WHERE id = ?")
-      .get(id);
+      .query<RawMemoryRow, string[]>(`SELECT * FROM memories WHERE id = ? ${botId === undefined ? "" : "AND bot_id = ?"}`)
+      .get(id, ...(botId === undefined ? [] : [botId]));
     return row ? this.mapMemory(row) : null;
   }
 
-  public listMemories(filter: { kind?: MemoryKind; status?: MemoryStatus; subject?: MemorySubject } = {}): MemoryRecord[] {
-    let sql = "SELECT * FROM memories WHERE 1=1";
-    const params: string[] = [];
+  public listMemories(filter: { kind?: MemoryKind; status?: MemoryStatus; subject?: MemorySubject; botId?: string } = {}): MemoryRecord[] {
+    let sql = "SELECT * FROM memories WHERE bot_id = ?";
+    const params = [filter.botId ?? DEFAULT_BOT_ID];
     if (filter.kind) {
       sql += " AND kind = ?";
       params.push(filter.kind);
@@ -259,8 +269,9 @@ export class MemoryStore {
   public searchMemories(
     query: string,
     options: { kinds?: MemoryKind[]; maxDataClass?: StoredDataClass; limit?: number; subject?: MemorySubject;
-      includeRawMaterial?: boolean } = {}
+      includeRawMaterial?: boolean; botId?: string } = {}
   ): MemoryRecord[] {
+    const botId = options.botId ?? DEFAULT_BOT_ID;
     const limit = Math.min(Math.max(1, options.limit ?? 8), 30);
     const ftsQuery = buildFtsQuery(query);
     const allowedClasses =
@@ -277,12 +288,12 @@ export class MemoryStore {
           .query<RawMemoryRow, Array<string | number>>(
             `SELECT m.* FROM memories_fts f
              JOIN memories m ON m.id = f.memory_id
-             WHERE memories_fts MATCH ? AND m.status = 'active' ${options.includeRawMaterial ? "" : "AND m.tier != 'raw_material'"}
+             WHERE memories_fts MATCH ? AND m.bot_id = ? AND m.status = 'active' ${options.includeRawMaterial ? "" : "AND m.tier != 'raw_material'"}
              ${options.subject ? "AND m.subject = ?" : ""}
              ORDER BY rank ASC
              LIMIT ?`
           )
-          .all(...(options.subject ? [ftsQuery, options.subject, limit * 2] : [ftsQuery, limit * 2]));
+          .all(ftsQuery, botId, ...(options.subject ? [options.subject] : []), limit * 2);
         candidates = rows.map((r) => this.mapMemory(r));
       } catch {
         candidates = [];
@@ -296,12 +307,12 @@ export class MemoryStore {
       const fallbackRows = this.db.raw
         .query<RawMemoryRow, Array<string | number>>(
           `SELECT * FROM memories
-           WHERE status = 'active' ${options.includeRawMaterial ? "" : "AND tier != 'raw_material'"}
+           WHERE bot_id = ? AND status = 'active' ${options.includeRawMaterial ? "" : "AND tier != 'raw_material'"}
            AND (content LIKE ? OR COALESCE(scope, '') LIKE ?)
            ${options.subject ? "AND subject = ?" : ""}
            ORDER BY updated_at DESC LIMIT ?`
         )
-        .all(...(options.subject ? [likeTerm, likeTerm, options.subject, limit * 2] : [likeTerm, likeTerm, limit * 2]));
+        .all(botId, likeTerm, likeTerm, ...(options.subject ? [options.subject] : []), limit * 2);
       for (const r of fallbackRows) {
         if (!existingIds.has(r.id)) {
           candidates.push(this.mapMemory(r));
@@ -323,9 +334,10 @@ export class MemoryStore {
    */
   public correctMemory(
     memoryId: string,
-    input: { correctedTruth?: string; reason?: string }
+    input: { correctedTruth?: string; reason?: string },
+    botId?: string
   ): { correction: CorrectionRecord; replacement?: MemoryRecord | null } {
-    const existing = this.getMemory(memoryId);
+    const existing = this.getMemory(memoryId, botId);
     if (!existing) throw new Error(`Memory not found: ${memoryId}`);
 
     const now = new Date().toISOString();
@@ -339,11 +351,12 @@ export class MemoryStore {
 
       this.db.raw
         .query(
-          `INSERT INTO corrections (id, memory_id, rejected_claim, corrected_truth, keywords, created_at)
-           VALUES (?, ?, ?, ?, ?, ?)`
+          `INSERT INTO corrections (id, bot_id, memory_id, rejected_claim, corrected_truth, keywords, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           corrId,
+          existing.botId,
           memoryId,
           existing.content,
           input.correctedTruth?.trim() || null,
@@ -355,7 +368,7 @@ export class MemoryStore {
         eventType: "memory.corrected",
         actor: "user",
         dataClass: existing.dataClass,
-        payload: { memoryId, correctionId: corrId, hasReplacement: Boolean(input.correctedTruth?.trim()) },
+        payload: { botId: existing.botId, memoryId, correctionId: corrId, hasReplacement: Boolean(input.correctedTruth?.trim()) },
       });
     });
     tx();
@@ -364,6 +377,7 @@ export class MemoryStore {
     let replacement: MemoryRecord | null = null;
     if (input.correctedTruth?.trim()) {
       const added = this.addMemory({
+        botId: existing.botId,
         kind: existing.kind,
         content: input.correctedTruth.trim(),
         scope: existing.scope,
@@ -374,16 +388,16 @@ export class MemoryStore {
       replacement = added.memory;
     }
 
-    const correction = this.listCorrections().find((c) => c.id === corrId)!;
+    const correction = this.listCorrections(existing.botId).find((c) => c.id === corrId)!;
     return { correction, replacement };
   }
 
-  public recordRevokedClaim(claim: string, reason: string): void {
+  public recordRevokedClaim(claim: string, reason: string, botId = DEFAULT_BOT_ID): void {
     const content = claim.trim();
     if (content.length < 3) return;
-    const existing = this.listCorrections().some((c) => c.rejectedClaim === content);
+    const existing = this.listCorrections(botId).some((c) => c.rejectedClaim === content);
     if (existing) return;
-    const matches = this.listMemories({ status: "active", subject: "user" })
+    const matches = this.listMemories({ status: "active", subject: "user", botId })
       .filter((m) => normalizeClaim(m.content).includes(normalizeClaim(content)) || normalizeClaim(content).includes(normalizeClaim(m.content)));
     const now = new Date().toISOString();
     this.db.raw.transaction(() => {
@@ -392,16 +406,16 @@ export class MemoryStore {
         this.db.raw.query("DELETE FROM memories_fts WHERE memory_id = ?").run(memory.id);
         this.markRelatedTraces(memory, "user_corrected");
       }
-      this.db.raw.query(`INSERT INTO corrections (id, memory_id, rejected_claim, corrected_truth, keywords, created_at)
-        VALUES (?, NULL, ?, ?, ?, ?)`).run(`cor_${crypto.randomUUID()}`, content, reason, extractKeywords(content), now);
+      this.db.raw.query(`INSERT INTO corrections (id, bot_id, memory_id, rejected_claim, corrected_truth, keywords, created_at)
+        VALUES (?, ?, NULL, ?, ?, ?, ?)`).run(`cor_${crypto.randomUUID()}`, botId, content, reason, extractKeywords(content), now);
       this.db.appendAuditEvent({ eventType: "memory.user_md_revoked", actor: "user", dataClass: "personal",
-        payload: { claim: content, affectedMemoryIds: matches.map((m) => m.id) } });
+        payload: { botId, claim: content, affectedMemoryIds: matches.map((m) => m.id) } });
     })();
   }
 
   private markRelatedTraces(memory: MemoryRecord, signal: "user_corrected" | "tool_failed" | "retried"): void {
     const refs = new Set(memory.sourceRefs.filter((r) => r.startsWith("session:")).map((r) => r.slice(8)));
-    for (const trace of this.db.listTurnTraces(100))
+    for (const trace of this.db.listTurnTraces(100, undefined, memory.botId))
       if (trace.recalledMemoryIds.includes(memory.id) || (trace.sessionId && refs.has(trace.sessionId)))
         this.db.updateTurnTraceSignal(trace.id, signal);
   }
@@ -410,8 +424,8 @@ export class MemoryStore {
    * Privacy Purge: completely erases the memory, FTS entry, and any associated correction records
    * (NEVER keeps deleted private content under the excuse of anti-resurrection!).
    */
-  public privacyPurgeMemory(memoryId: string): { purged: boolean } {
-    const existing = this.getMemory(memoryId);
+  public privacyPurgeMemory(memoryId: string, botId?: string): { purged: boolean } {
+    const existing = this.getMemory(memoryId, botId);
     if (!existing) return { purged: false };
 
     const tx = this.db.raw.transaction(() => {
@@ -422,7 +436,7 @@ export class MemoryStore {
         eventType: "memory.privacy_purged",
         actor: "user",
         dataClass: "public",
-        payload: { memoryId, purged: true },
+        payload: { botId: existing.botId, memoryId, purged: true },
       });
     });
     tx();
@@ -432,9 +446,10 @@ export class MemoryStore {
   public recordLessonOutcome(
     memoryId: string,
     outcome: "helpful" | "unhelpful",
-    counterExample?: string
+    counterExample?: string,
+    botId?: string
   ): MemoryRecord {
-    const existing = this.getMemory(memoryId);
+    const existing = this.getMemory(memoryId, botId);
     if (!existing) throw new Error(`Memory not found: ${memoryId}`);
     const now = new Date().toISOString();
     const nextCounter = counterExample?.trim()
@@ -462,22 +477,24 @@ export class MemoryStore {
     return this.getMemory(memoryId)!;
   }
 
-  public listCorrections(): CorrectionRecord[] {
+  public listCorrections(botId = DEFAULT_BOT_ID): CorrectionRecord[] {
     const rows = this.db.raw
       .query<
         {
           id: string;
+          bot_id: string;
           memory_id: string | null;
           rejected_claim: string;
           corrected_truth: string | null;
           keywords: string;
           created_at: string;
         },
-        []
-      >("SELECT * FROM corrections ORDER BY created_at DESC LIMIT 200")
-      .all();
+        [string]
+      >("SELECT * FROM corrections WHERE bot_id = ? ORDER BY created_at DESC LIMIT 200")
+      .all(botId);
     return rows.map((r) => ({
       id: r.id,
+      botId: r.bot_id,
       memoryId: r.memory_id,
       rejectedClaim: r.rejected_claim,
       correctedTruth: r.corrected_truth,
@@ -515,6 +532,7 @@ export class MemoryStore {
       const okTools = Array.from(new Set(succeeded.map((s) => s.toolName))).join(", ");
       const lesson = `当 ${failTools} 执行失败（如：${(failed[0]?.errorText ?? "未知错误").slice(0, 80)}）时，改用或补充 ${okTools} 路径可顺利完成同类任务。`;
       const added = this.addMemory({
+        botId: params.session.botId,
         kind: "task_lesson",
         content: lesson,
         scope: okTools,
@@ -550,8 +568,8 @@ export class MemoryStore {
    * Trigger 3 (Low-frequency consolidation):
    * Deduplicates active memories and retires consistently unhelpful task_lessons.
    */
-  public runConsolidation(): { retiredUnhelpful: number; mergedDuplicates: number } {
-    const active = this.listMemories({ status: "active" });
+  public runConsolidation(botId = DEFAULT_BOT_ID): { retiredUnhelpful: number; mergedDuplicates: number } {
+    const active = this.listMemories({ status: "active", botId });
     const seen = new Map<string, MemoryRecord>();
     let retiredUnhelpful = 0;
     let mergedDuplicates = 0;
@@ -616,13 +634,14 @@ export class MemoryStore {
         : "restricted";
 
     if (params.scope === "public_only") return null;
-    const matched = this.searchMemories(params.userQuery, { maxDataClass, limit: 5, subject: "user",
+    const botId = params.session.botId ?? DEFAULT_BOT_ID;
+    const matched = this.searchMemories(params.userQuery, { botId, maxDataClass, limit: 5, subject: "user",
       kinds: params.scope === "work_only" ? ["task_lesson"] : undefined });
-    const topLessons = this.listMemories({ kind: "task_lesson", status: "active", subject: "user" })
+    const topLessons = this.listMemories({ kind: "task_lesson", status: "active", subject: "user", botId })
       .filter((m) => m.tier !== "raw_material")
       .filter((m) => (maxDataClass === "public" ? m.dataClass === "public" : maxDataClass === "personal" ? m.dataClass !== "restricted" : true))
       .slice(0, 3);
-    const activePrefs = (params.scope === "work_only" ? [] : this.listMemories({ kind: "preference", status: "active", subject: "user" }))
+    const activePrefs = (params.scope === "work_only" ? [] : this.listMemories({ kind: "preference", status: "active", subject: "user", botId }))
       .filter((m) => m.tier !== "raw_material")
       .filter((m) => m.confirmation === "confirmed")
       .filter((m) => (maxDataClass === "public" ? m.dataClass === "public" : maxDataClass === "personal" ? m.dataClass !== "restricted" : true))
@@ -651,21 +670,25 @@ export class MemoryStore {
 
   public addOpenLoop(input: {
     title: string;
+    botId?: string;
     details?: string;
     sourceRef?: string | null;
     confirmation?: MemoryConfirmation;
     dueAt?: string | null;
     dataClass?: StoredDataClass;
   }): OpenLoopRecord {
+    const botId = input.botId ?? DEFAULT_BOT_ID;
+    this.db.assertActiveBot(botId);
     const now = new Date().toISOString();
     const id = `loop_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
     this.db.raw
       .query(
-        `INSERT INTO open_loops (id, title, details, source_ref, confirmation, status, due_at, data_class, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)`
+        `INSERT INTO open_loops (id, bot_id, title, details, source_ref, confirmation, status, due_at, data_class, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)`
       )
       .run(
         id,
+        botId,
         input.title.trim().slice(0, 160),
         (input.details ?? "").trim().slice(0, 600),
         input.sourceRef ?? null,
@@ -678,29 +701,28 @@ export class MemoryStore {
     return this.getOpenLoop(id)!;
   }
 
-  public getOpenLoop(id: string): OpenLoopRecord | null {
-    const row = this.db.raw.query<RawOpenLoopRow, [string]>("SELECT * FROM open_loops WHERE id = ?").get(id);
+  public getOpenLoop(id: string, botId?: string): OpenLoopRecord | null {
+    const row = this.db.raw.query<RawOpenLoopRow, string[]>(`SELECT * FROM open_loops WHERE id = ? ${botId === undefined ? "" : "AND bot_id = ?"}`)
+      .get(id, ...(botId === undefined ? [] : [botId]));
     return row ? this.mapOpenLoop(row) : null;
   }
 
-  public listOpenLoops(status?: "open" | "done" | "dismissed"): OpenLoopRecord[] {
-    const rows = status
-      ? this.db.raw
-          .query<RawOpenLoopRow, [string]>("SELECT * FROM open_loops WHERE status = ? ORDER BY updated_at DESC LIMIT 100")
-          .all(status)
-      : this.db.raw.query<RawOpenLoopRow, []>("SELECT * FROM open_loops ORDER BY updated_at DESC LIMIT 100").all();
+  public listOpenLoops(status?: OpenLoopRecord["status"], botId = DEFAULT_BOT_ID): OpenLoopRecord[] {
+    const rows = this.db.raw.query<RawOpenLoopRow, string[]>(
+      `SELECT * FROM open_loops WHERE bot_id = ? ${status ? "AND status = ?" : ""} ORDER BY updated_at DESC LIMIT 100`
+    ).all(botId, ...(status ? [status] : []));
     return rows.map((r) => this.mapOpenLoop(r));
   }
 
-  public updateOpenLoopStatus(id: string, status: "open" | "done" | "dismissed"): OpenLoopRecord {
+  public updateOpenLoopStatus(id: string, status: OpenLoopRecord["status"], botId = DEFAULT_BOT_ID): OpenLoopRecord {
     const now = new Date().toISOString();
-    this.db.raw.query("UPDATE open_loops SET status = ?, updated_at = ? WHERE id = ?").run(status, now, id);
-    const updated = this.getOpenLoop(id);
+    this.db.raw.query("UPDATE open_loops SET status = ?, updated_at = ? WHERE id = ? AND bot_id = ?").run(status, now, id, botId);
+    const updated = this.getOpenLoop(id, botId);
     if (!updated) throw new Error(`Open loop not found: ${id}`);
     return updated;
   }
 
-  public listCapabilityGaps(): Array<{
+  public listCapabilityGaps(botId?: string): Array<{
     id: string;
     sessionId: string | null;
     summary: string;
@@ -711,9 +733,11 @@ export class MemoryStore {
     const rows = this.db.raw
       .query<
         { id: string; session_id: string | null; summary: string; root_cause: string | null; status: string; created_at: string },
-        []
-      >("SELECT * FROM capability_gaps ORDER BY created_at DESC LIMIT 50")
-      .all();
+        string[]
+      >(`SELECT g.* FROM capability_gaps g
+        ${botId === undefined ? "" : "LEFT JOIN sessions s ON s.id=g.session_id WHERE COALESCE(s.bot_id, ?) = ?"}
+        ORDER BY g.created_at DESC LIMIT 50`)
+      .all(...(botId === undefined ? [] : [DEFAULT_BOT_ID, botId]));
     return rows.map((r) => ({
       id: r.id,
       sessionId: r.session_id,
@@ -731,6 +755,7 @@ export class MemoryStore {
           sourceRef: { type: "string", maxLength: 500 } }, required: ["content"], additionalProperties: false },
         defaultPermission: "auto_allow", sideEffect: true, egressTarget: "local", resultDataClass: "personal" },
         execute: async (args, ctx) => ({ output: this.addMemory({ kind: "hypothesis", subject: "agent",
+          botId: this.db.getSession(ctx.sessionId)?.botId ?? DEFAULT_BOT_ID,
           content: String(args.content), tier: "raw_material", originSource: "external_web",
           sourceRefs: args.sourceRef ? [String(args.sourceRef)] : [`session:${ctx.sessionId}`] }) }) },
       {
@@ -758,6 +783,7 @@ export class MemoryStore {
             ? "personal"
             : sess?.dataClass ?? "personal";
           const results = this.searchMemories(String(args.query), {
+            botId: sess?.botId ?? DEFAULT_BOT_ID,
             kinds: ctx.channelDataScope === "work_only" ? ["task_lesson"] :
               typeof args.kind === "string" ? [args.kind as MemoryKind] : undefined,
             maxDataClass,
@@ -791,6 +817,7 @@ export class MemoryStore {
         execute: async (args, ctx) => {
           const sess = this.db.getSession(ctx.sessionId);
           const res = this.addMemory({
+            botId: sess?.botId ?? DEFAULT_BOT_ID,
             kind: args.kind as MemoryKind,
             content: String(args.content),
             scope: typeof args.scope === "string" ? args.scope : null,
@@ -822,11 +849,12 @@ export class MemoryStore {
           egressTarget: "local",
           resultDataClass: "personal",
         },
-        execute: async (args) => {
+        execute: async (args, ctx) => {
           const updated = this.recordLessonOutcome(
             String(args.memoryId),
             args.outcome as "helpful" | "unhelpful",
-            typeof args.counterExample === "string" ? args.counterExample : undefined
+            typeof args.counterExample === "string" ? args.counterExample : undefined,
+            this.db.getSession(ctx.sessionId)?.botId ?? DEFAULT_BOT_ID
           );
           return { output: updated, dataClass: updated.dataClass };
         },
@@ -853,16 +881,18 @@ export class MemoryStore {
           resultDataClass: "personal",
         },
         execute: async (args, ctx) => {
+          const sess = this.db.getSession(ctx.sessionId);
+          const botId = sess?.botId ?? DEFAULT_BOT_ID;
           const action = String(args.action);
           if (action === "list") {
-            return { output: { loops: this.listOpenLoops("open") }, dataClass: "personal" };
+            return { output: { loops: this.listOpenLoops("open", botId) }, dataClass: "personal" };
           }
           if (action === "add") {
             if (typeof args.title !== "string" || !args.title.trim()) {
               throw new Error("`title` is required for action=add.");
             }
-            const sess = this.db.getSession(ctx.sessionId);
             const loop = this.addOpenLoop({
+              botId,
               title: args.title,
               details: typeof args.details === "string" ? args.details : "",
               sourceRef: `session:${ctx.sessionId}`,
@@ -874,7 +904,8 @@ export class MemoryStore {
           if (!args.loopId) throw new Error("`loopId` is required.");
           const updated = this.updateOpenLoopStatus(
             String(args.loopId),
-            action === "done" ? "done" : "dismissed"
+            action === "done" ? "done" : "dismissed",
+            botId
           );
           return { output: updated, dataClass: updated.dataClass };
         },
@@ -885,6 +916,7 @@ export class MemoryStore {
   private mapMemory(row: RawMemoryRow): MemoryRecord {
     return {
       id: row.id,
+      botId: row.bot_id,
       subject: row.subject,
       tier: row.tier,
       originSource: row.origin_source,
@@ -907,6 +939,7 @@ export class MemoryStore {
   private mapOpenLoop(row: RawOpenLoopRow): OpenLoopRecord {
     return {
       id: row.id,
+      botId: row.bot_id,
       title: row.title,
       details: row.details,
       sourceRef: row.source_ref,

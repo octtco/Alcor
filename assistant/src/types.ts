@@ -1,3 +1,16 @@
+export const DEFAULT_BOT_ID = "primary";
+
+export interface BotRecord {
+  id: string;
+  name: string;
+  bio: string;
+  colorKey: string;
+  status: "active" | "archived";
+  isDefault: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type DataClass = "public" | "personal" | "restricted" | "secret";
 export type StoredDataClass = "public" | "personal" | "restricted";
 export type EgressTarget = "local" | "openai_model" | "search_mcp" | "telegram";
@@ -28,6 +41,7 @@ export type MemorySubject = "user" | "agent";
 
 export interface IdentityRevisionRecord {
   id: string;
+  botId: string;
   docKey: "SOUL.md" | "STYLE.md" | "USER.md" | "AGENTS.md";
   version: number;
   snapshotFilename: string;
@@ -68,6 +82,7 @@ export interface SandboxDeliveryRecord {
 
 export interface SpaceRecord {
   id: string;
+  botId: string;
   title: string;
   subtitle: string;
   icon: string;
@@ -157,6 +172,7 @@ export interface SideChatRecord {
 
 export interface MomentRecord {
   id: string;
+  botId: string;
   category: "thought" | "whim" | "discovery" | "follow_up" | "lesson";
   title: string;
   content: string;
@@ -198,6 +214,7 @@ export interface EvolutionLedgerRecord {
 
 export interface SessionRecord {
   id: string;
+  botId: string;
   kind: SessionKind;
   title: string;
   status: SessionStatus;
@@ -609,11 +626,12 @@ export type RuntimeEvent =
   | { type: "tool.started"; sessionId: string; messageId: string; callId: string; toolName: string; summary: string }
   | { type: "tool.completed"; sessionId: string; messageId: string; callId: string; toolName: string; status: string; detail?: string; approval?: ApprovalRequestRecord }
   | { type: "fastpath.routed"; event: TriggerEventRecord }
-  | { type: "identity.updated"; docKey: IdentityRevisionRecord["docKey"]; revision: IdentityRevisionRecord }
+  | { type: "bot.updated"; bot: BotRecord }
+  | { type: "identity.updated"; botId?: string; docKey: IdentityRevisionRecord["docKey"]; revision: IdentityRevisionRecord }
   | { type: "space.updated"; space: SpaceRecord }
   | { type: "side_chat.updated"; sideChat: SideChatRecord }
   | { type: "moment.updated"; moment: MomentRecord }
-  | { type: "wake.completed"; trace: WakeTraceRecord }
+  | { type: "wake.completed"; botId?: string; trace: WakeTraceRecord }
   | {
       type: "message.created";
       sessionId: string;
@@ -649,6 +667,7 @@ export type RuntimeEvent =
     }
   | {
       type: "inbox.updated";
+      botId?: string;
       approvalId: string;
     }
   | {

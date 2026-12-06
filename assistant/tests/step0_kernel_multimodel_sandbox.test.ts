@@ -48,14 +48,16 @@ describe("Step 0: v0.2 kernel, providers and Seatbelt", () => {
     const dataDir = path.join(dir, "data");
     const oldDb = new KernelDatabase({ dataDir, migrationsDir: oldMigrations });
     expect(oldDb.getAppliedMigrations().at(-1)?.version).toBe(5);
-    const oldSession = oldDb.createSession({ kind: "bot" });
+    const oldSession = { id: "sess_before_006" };
+    oldDb.raw.query(`INSERT INTO sessions (id,kind,title,status,created_at,updated_at)
+      VALUES (?, 'bot','Legacy','active',datetime('now'),datetime('now'))`).run(oldSession.id);
     oldDb.raw.query("INSERT INTO memories (id, kind, content, created_at, updated_at) VALUES ('m1', 'fact', 'old', ?, ?)")
       .run(new Date().toISOString(), new Date().toISOString());
     oldDb.raw.query("INSERT INTO budget_ledger (id, provider, model, status, reserved_usd, created_at) VALUES ('b1', 'mock', 'old', 'released', 0, ?)")
       .run(new Date().toISOString());
     oldDb.close();
     const db = new KernelDatabase({ dataDir, migrationsDir });
-    expect(db.getAppliedMigrations().map((migration) => migration.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    expect(db.getAppliedMigrations().map((migration) => migration.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
     expect(db.raw.query<{ subject: string }, []>("SELECT subject FROM memories WHERE id = 'm1'").get()?.subject).toBe("user");
     expect(db.raw.query<{ pool: string; role_slot: string }, []>("SELECT pool, role_slot FROM budget_ledger WHERE id = 'b1'").get())
       .toMatchObject({ pool: "foreground", role_slot: "companion" });

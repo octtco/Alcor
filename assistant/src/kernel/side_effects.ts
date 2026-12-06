@@ -102,6 +102,8 @@ export class SideEffectLedger {
     sideEffect: boolean;
     dataClass: StoredDataClass;
   }): ToolExecutionRecord {
+    const message = params.messageId ? this.db.getMessage(params.messageId) : null;
+    if (message && message.sessionId !== params.sessionId) throw new Error("Message not found for execution session.");
     const now = nowIso();
     const id = `tex_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
     this.db.raw
@@ -184,10 +186,12 @@ export class SideEffectLedger {
     return rows.map((r) => this.mapExecution(r));
   }
 
-  public listUnknownExecutions(): ToolExecutionRecord[] {
-    const rows = this.db.raw
-      .query<RawToolExecRow, []>("SELECT * FROM tool_executions WHERE status = 'unknown' ORDER BY created_at DESC")
-      .all();
+  public listUnknownExecutions(botId?: string): ToolExecutionRecord[] {
+    const rows = this.db.raw.query<RawToolExecRow, string[]>(
+      `SELECT e.* FROM tool_executions e
+       ${botId === undefined ? "" : "JOIN sessions s ON s.id = e.session_id"}
+       WHERE e.status = 'unknown' ${botId === undefined ? "" : "AND s.bot_id = ?"} ORDER BY e.created_at DESC`
+    ).all(...(botId === undefined ? [] : [botId]));
     return rows.map((r) => this.mapExecution(r));
   }
 
@@ -202,6 +206,8 @@ export class SideEffectLedger {
     details: Record<string, unknown>;
     bindingHash: string;
   }): ApprovalRequestRecord {
+    if (params.toolExecutionId && this.getExecution(params.toolExecutionId)?.sessionId !== params.sessionId)
+      throw new Error("Execution not found for approval session.");
     const now = nowIso();
     const id = `apr_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
     this.db.raw
@@ -241,16 +247,16 @@ export class SideEffectLedger {
     return row ? this.mapApproval(row) : null;
   }
 
-  public listApprovals(status?: "pending" | "approved" | "rejected" | "resolved" | "expired"): ApprovalRequestRecord[] {
-    const rows = status
-      ? this.db.raw
-          .query<RawApprovalRow, [string]>(
-            "SELECT * FROM approval_requests WHERE status = ? ORDER BY created_at DESC"
-          )
-          .all(status)
-      : this.db.raw
-          .query<RawApprovalRow, []>("SELECT * FROM approval_requests ORDER BY created_at DESC LIMIT 100")
-          .all();
+  public listApprovals(status?: ApprovalRequestRecord["status"], botId?: string): ApprovalRequestRecord[] {
+    const args: string[] = [];
+    if (status) args.push(status);
+    if (botId !== undefined) args.push(botId);
+    const rows = this.db.raw.query<RawApprovalRow, string[]>(
+      `SELECT a.* FROM approval_requests a
+       ${botId === undefined ? "" : "JOIN sessions s ON s.id = a.session_id"}
+       WHERE 1=1 ${status ? "AND a.status = ?" : ""} ${botId === undefined ? "" : "AND s.bot_id = ?"}
+       ORDER BY a.created_at DESC ${status ? "" : "LIMIT 100"}`
+    ).all(...args);
     return rows.map((r) => this.mapApproval(r));
   }
 

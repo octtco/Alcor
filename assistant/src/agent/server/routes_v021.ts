@@ -3,6 +3,7 @@ import { basename } from "node:path";
 import { readWorkspaceImage, saveUploadedImage } from "../image_attachments.ts";
 import { assertSafeHostReadFile, MAX_HOST_TEXT_BYTES, readSafeUtf8File } from "../tools/knowledge_tools.ts";
 import type { ApiRouterDeps } from "./routes_core.ts";
+import { resolveBotId } from "./bot_scope.ts";
 import { errorResponse, jsonResponse, readJsonBody } from "./http_helpers.ts";
 
 function importAttachment(workspace: NonNullable<ApiRouterDeps["workspace"]>, filename: string, content: string) {
@@ -111,18 +112,21 @@ export async function handleV021Routes(req: Request, url: URL, deps: ApiRouterDe
       sandboxMeterEnabled: settings?.sandboxMeterEnabled ?? true });
   }
   const workspace = deps.sandboxWorkspace;
+  const botId = () => resolveBotId(req, url, deps);
   if (path === "/api/sandbox/deliveries" && method === "GET") {
+    const scope = botId();
     const status = url.searchParams.get("status") ?? undefined;
     if (status !== undefined && !["pending", "applied", "discarded", "failed"].includes(status))
       return errorResponse("Invalid delivery status.");
-    return jsonResponse({ deliveries: workspace?.listDeliveries({ status, spaceId: url.searchParams.get("spaceId") ?? undefined }) ?? [] });
+    return jsonResponse({ deliveries: workspace?.listDeliveries({ botId: scope, status, spaceId: url.searchParams.get("spaceId") ?? undefined }) ?? [] });
   }
   const deliveryRoute = /^\/api\/sandbox\/deliveries\/([^/]+)\/(apply|discard)$/.exec(path);
   if (deliveryRoute && method === "POST") {
     if (!workspace) return errorResponse("Sandbox workspace unavailable.", 503);
     const id = decodeURIComponent(deliveryRoute[1]!);
     const current = workspace.getDelivery(id);
-    if (!current) return errorResponse("Sandbox delivery not found.", 404);
+    const scope = botId();
+    if (!current || !deps.spaces.getSpace(current.spaceId, scope)) return errorResponse("Sandbox delivery not found.", 404);
     if (current.status !== "pending") return errorResponse("Sandbox delivery is not pending.", 409);
     if (deliveryRoute[2] === "apply") {
       const delivery = workspace.applyDelivery(id);
@@ -139,10 +143,12 @@ export async function handleV021Routes(req: Request, url: URL, deps: ApiRouterDe
   if (spaceSandbox) {
     if (!workspace) return errorResponse("Sandbox workspace unavailable.", 503);
     const id = decodeURIComponent(spaceSandbox[1]!);
+    const scope = botId();
+    if (!deps.spaces.getSpace(id, scope)) return errorResponse("Space not found.", 404);
     const action = spaceSandbox[2];
     if (method === "GET" && action === undefined) {
       const info = workspace.resolveContext(id);
-      return jsonResponse({ info, diff: workspace.computeDiff(id), deliveries: workspace.listDeliveries({ spaceId: id }) });
+      return jsonResponse({ info, diff: workspace.computeDiff(id), deliveries: workspace.listDeliveries({ botId: scope, spaceId: id }) });
     }
     if (method === "POST" && action === "propose") {
       const body = req.body ? await readJsonBody<{ summary?: string }>(req) : {};
@@ -151,16 +157,22 @@ export async function handleV021Routes(req: Request, url: URL, deps: ApiRouterDe
     }
     if (method === "POST" && action === "reset") return jsonResponse({ info: workspace.resetSandbox(id) });
   }
-  if (path === "/api/skills" && method === "GET") return jsonResponse({ skills: deps.skills?.list() ?? [] });
+  if (path === "/api/skills" && method === "GET") {
+    const scope = botId();
+    return jsonResponse({ skills: deps.skills?.list(scope) ?? [] });
+  }
   if (path === "/api/skills" && method === "POST")
-    return jsonResponse({ skill: deps.skills!.upsert(await readJsonBody(req)) }, 201);
+    return jsonResponse({ skill: deps.skills!.upsert({ ...await readJsonBody<Parameters<NonNullable<ApiRouterDeps["skills"]>["upsert"]>[0]>(req), botId: botId() }) }, 201);
   const skill = /^\/api\/skills\/([^/]+)$/.exec(path);
-  if (skill && method === "GET") return jsonResponse(deps.skills!.read(decodeURIComponent(skill[1]!)));
-  if (skill && method === "PATCH") return jsonResponse({ skill: deps.skills!.update(decodeURIComponent(skill[1]!), await readJsonBody(req)) });
-  if (path === "/api/wake-events" && method === "GET") return jsonResponse({ wakeEvents: deps.wakeQueue?.list() ?? [] });
+  if (skill && method === "GET") return jsonResponse(deps.skills!.read(decodeURIComponent(skill[1]!), botId()));
+  if (skill && method === "PATCH") return jsonResponse({ skill: deps.skills!.update(decodeURIComponent(skill[1]!), await readJsonBody(req), botId()) });
+  if (path === "/api/wake-events" && method === "GET") {
+    const scope = botId();
+    return jsonResponse({ wakeEvents: deps.wakeQueue?.list(100, scope) ?? [] });
+  }
   if (path === "/api/wake-events" && method === "POST")
-    return jsonResponse({ wakeEvent: deps.wakeQueue!.enqueueWakeEvent(await readJsonBody(req)) }, 201);
+    return jsonResponse({ wakeEvent: deps.wakeQueue!.enqueueWakeEvent({ ...await readJsonBody<Parameters<NonNullable<ApiRouterDeps["wakeQueue"]>["enqueueWakeEvent"]>[0]>(req), botId: botId() }) }, 201);
   const wake = /^\/api\/wake-events\/([^/]+)$/.exec(path);
-  if (wake && method === "DELETE") return jsonResponse({ cancelled: deps.wakeQueue!.cancel(decodeURIComponent(wake[1]!)) });
+  if (wake && method === "DELETE") return jsonResponse({ cancelled: deps.wakeQueue!.cancel(decodeURIComponent(wake[1]!), botId()) });
   return null;
 }
