@@ -671,22 +671,19 @@ private struct SideBubbleCopyButton: View {
                         }
                     }
                 } label: {
-                    HStack(spacing: 3.5) {
-                        Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 9.5, weight: didCopy ? .semibold : .regular))
-                        Text(didCopy ? (isZh ? "已复制" : "Copied") : (isZh ? "复制" : "Copy"))
-                            .font(.system(size: 10.5, weight: .medium))
-                    }
-                    .foregroundStyle(didCopy ? accent.color : ChromaticPalette.fgMuted)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(
-                        Capsule().fill(
-                            didCopy ? accent.soft : ChromaticPalette.bgWell.opacity(isHovered ? 1 : 0)
+                    Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 10.5, weight: didCopy ? .semibold : .regular))
+                        .foregroundStyle(didCopy ? accent.color : ChromaticPalette.fgMuted)
+                        .frame(width: 22, height: 20)
+                        .background(
+                            Circle().fill(
+                                didCopy ? accent.soft : ChromaticPalette.bgWell.opacity(isHovered ? 0.85 : 0)
+                            )
                         )
-                    )
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .help(didCopy ? (isZh ? "已复制" : "Copied") : (isZh ? "复制" : "Copy"))
                 .onHover { isHovered = $0 }
                 if alignment == .leading { Spacer() }
             }

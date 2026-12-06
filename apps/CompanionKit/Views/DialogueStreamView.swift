@@ -990,7 +990,7 @@ private struct MessageRowView: View {
                 }
             }
 
-            // Quiet hover action bar: Copy + Branch (hidden for pure system errors, system continuations & streaming placeholders)
+            // Quiet icon-only hover action bar: Copy + Branch (zero text labels on main page)
             if !isPureSystemError && !message.isSystemContinuation && message.status != "streaming" {
                 let showActions: Bool = {
                     #if os(iOS)
@@ -999,31 +999,26 @@ private struct MessageRowView: View {
                     return isHovered || didCopy
                     #endif
                 }()
-                HStack(spacing: 4) {
+                HStack(spacing: 2) {
                     if message.isUser { Spacer() }
 
                     if !copyableText.isEmpty {
                         Button {
                             triggerCopy(source: "bubble_bar")
                         } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
-                                    .font(.system(size: 10, weight: didCopy ? .semibold : .regular))
-                                Text(didCopy ? (isZh ? "已复制" : "Copied") : (isZh ? "复制" : "Copy"))
-                                    .font(.system(size: 11, weight: .medium))
-                            }
-                            .foregroundStyle(didCopy ? accent.color : ChromaticPalette.fgMuted)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(
-                                Capsule().fill(
-                                    didCopy
-                                        ? accent.soft
-                                        : ChromaticPalette.bgWell.opacity(isHovered ? 1 : 0)
+                            Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 11, weight: didCopy ? .semibold : .regular))
+                                .foregroundStyle(didCopy ? accent.color : ChromaticPalette.fgMuted)
+                                .frame(width: 24, height: 22)
+                                .background(
+                                    Circle().fill(
+                                        didCopy ? accent.soft : ChromaticPalette.bgWell.opacity(isHovered ? 0.85 : 0)
+                                    )
                                 )
-                            )
+                                .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
+                        .help(didCopy ? (isZh ? "已复制" : "Copied") : (isZh ? "复制" : "Copy"))
                         .opacity(showActions ? 1 : 0)
                     }
 
@@ -1032,24 +1027,21 @@ private struct MessageRowView: View {
                         ChromaticHaptics.light()
                         onBranch("hover_msg")
                     } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.triangle.branch")
-                                .font(.system(size: 10))
-                            Text(isZh ? "拉起旁聊" : "Side chat")
-                                .font(.system(size: 11, weight: .medium))
-                        }
-                        .foregroundStyle(ChromaticPalette.fgMuted)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Capsule().fill(ChromaticPalette.bgWell.opacity(isHovered ? 1 : 0)))
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 11, weight: .regular))
+                            .foregroundStyle(ChromaticPalette.fgMuted)
+                            .frame(width: 24, height: 22)
+                            .background(Circle().fill(ChromaticPalette.bgWell.opacity(isHovered ? 0.85 : 0)))
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
+                    .help(isZh ? "拉起旁聊" : "Side chat")
                     .opacity(isHovered ? 1 : 0)
                     #endif
 
                     if !message.isUser { Spacer() }
                 }
-                .frame(height: 20)
+                .frame(height: 22)
             }
         }
         .contentShape(Rectangle())

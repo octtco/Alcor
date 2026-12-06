@@ -298,20 +298,27 @@ public struct CompanionRootView<CaptureSection: View>: View {
                 store.openSideChat()
             }
         } label: {
-            HStack(spacing: 6) {
+            ZStack(alignment: .topTrailing) {
                 Image(systemName: "arrow.triangle.branch")
-                    .font(.system(size: 12, weight: .medium))
-                Text(store.activeSideChatCount > 0
-                     ? (isZh ? "旁聊 · \(store.activeSideChatCount)" : "Side · \(store.activeSideChatCount)")
-                     : (isZh ? "发起旁聊" : "Side chat"))
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(ChromaticPalette.fgSecondary)
+                    .frame(width: 34, height: 34)
+                    .porcelainSurface(.tactile, radius: 999, accent: store.accent)
+
+                if store.activeSideChatCount > 0 {
+                    Text("\(store.activeSideChatCount)")
+                        .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(ChromaticPalette.fgOnAccent)
+                        .padding(.horizontal, 4.5)
+                        .frame(minWidth: 16, minHeight: 16)
+                        .background(Capsule().fill(store.accent.color))
+                        .overlay(Capsule().stroke(Color.white, lineWidth: 1.5))
+                        .offset(x: 4, y: -4)
+                }
             }
-            .foregroundStyle(ChromaticPalette.fgSecondary)
-            .padding(.horizontal, 12)
-            .frame(height: 30)
-            .porcelainSurface(.tactile, radius: 999, accent: store.accent)
         }
         .buttonStyle(.plain)
+        .help(isZh ? "旁聊" : "Side Chats")
     }
 
     private var toastOverlay: some View {
