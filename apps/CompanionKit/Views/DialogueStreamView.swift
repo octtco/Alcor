@@ -658,9 +658,51 @@ private struct MessageRowView: View {
 
     @State private var isHovered = false
     @State private var isContinuationExpanded = false
+    @State private var didCopy = false
+    @State private var copyResetTask: Task<Void, Never>? = nil
 
     private var isPureSystemError: Bool {
         message.isSystemError && message.partialAssistantContent.isEmpty
+    }
+
+    private var copyableText: String {
+        if message.isUser {
+            let prompt = message.parsedUserAttachments.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            return prompt.isEmpty ? message.content.trimmingCharacters(in: .whitespacesAndNewlines) : prompt
+        }
+        if message.isSystemError {
+            return message.partialAssistantContent.isEmpty ? message.systemErrorDetail : message.partialAssistantContent
+        }
+        return message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func triggerCopy(source: String) {
+        let text = copyableText
+        guard !text.isEmpty else { return }
+        ChromaticHaptics.light()
+        NativeClipboard.copy(text)
+        telemetry.track(
+            "message.copy_click",
+            category: "ui_click",
+            surface: "dialogue",
+            target: source,
+            sessionId: message.sessionId,
+            traceId: message.traceId,
+            properties: ["role": .string(message.role)]
+        )
+        copyResetTask?.cancel()
+        withAnimation(.easeOut(duration: 0.16)) {
+            didCopy = true
+        }
+        copyResetTask = Task {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    didCopy = false
+                }
+            }
+        }
     }
 
     var body: some View {
@@ -948,10 +990,44 @@ private struct MessageRowView: View {
                 }
             }
 
-            // Quiet hover branch action (hidden for pure system errors and system continuations)
-            if !isPureSystemError && !message.isSystemContinuation {
-                HStack {
+            // Quiet hover action bar: Copy + Branch (hidden for pure system errors, system continuations & streaming placeholders)
+            if !isPureSystemError && !message.isSystemContinuation && message.status != "streaming" {
+                let showActions: Bool = {
+                    #if os(iOS)
+                    return !copyableText.isEmpty
+                    #else
+                    return isHovered || didCopy
+                    #endif
+                }()
+                HStack(spacing: 4) {
                     if message.isUser { Spacer() }
+
+                    if !copyableText.isEmpty {
+                        Button {
+                            triggerCopy(source: "bubble_bar")
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
+                                    .font(.system(size: 10, weight: didCopy ? .semibold : .regular))
+                                Text(didCopy ? (isZh ? "已复制" : "Copied") : (isZh ? "复制" : "Copy"))
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .foregroundStyle(didCopy ? accent.color : ChromaticPalette.fgMuted)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(
+                                Capsule().fill(
+                                    didCopy
+                                        ? accent.soft
+                                        : ChromaticPalette.bgWell.opacity(isHovered ? 1 : 0)
+                                )
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .opacity(showActions ? 1 : 0)
+                    }
+
+                    #if os(macOS)
                     Button {
                         ChromaticHaptics.light()
                         onBranch("hover_msg")
@@ -969,9 +1045,11 @@ private struct MessageRowView: View {
                     }
                     .buttonStyle(.plain)
                     .opacity(isHovered ? 1 : 0)
+                    #endif
+
                     if !message.isUser { Spacer() }
                 }
-                .frame(height: 18)
+                .frame(height: 20)
             }
         }
         .contentShape(Rectangle())
@@ -993,6 +1071,13 @@ private struct MessageRowView: View {
                     Label(isZh ? "打开设置" : "Open Settings", systemImage: "gearshape")
                 }
             } else {
+                if !copyableText.isEmpty {
+                    Button {
+                        triggerCopy(source: "context_menu")
+                    } label: {
+                        Label(isZh ? "复制内容" : "Copy", systemImage: "doc.on.doc")
+                    }
+                }
                 Button {
                     onBranch("context_menu")
                 } label: {

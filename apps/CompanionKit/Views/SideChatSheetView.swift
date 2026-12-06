@@ -299,8 +299,22 @@ public struct SideChatSheetView: View {
                                                 )
                                                 .fill(store.accent.color)
                                             )
+
+                                            SideBubbleCopyButton(
+                                                text: parsed.prompt.isEmpty ? msg.content : parsed.prompt,
+                                                alignment: .trailing,
+                                                accent: store.accent,
+                                                isZh: isZh
+                                            )
                                         }
                                         .frame(maxWidth: .infinity, alignment: .trailing)
+                                        .contextMenu {
+                                            Button {
+                                                NativeClipboard.copy(parsed.prompt.isEmpty ? msg.content : parsed.prompt)
+                                            } label: {
+                                                Label(isZh ? "复制内容" : "Copy", systemImage: "doc.on.doc")
+                                            }
+                                        }
                                     } else if msg.isSystemError {
                                         VStack(alignment: .leading, spacing: 8) {
                                             if !msg.partialAssistantContent.isEmpty {
@@ -388,6 +402,23 @@ public struct SideChatSheetView: View {
                                                     } : nil,
                                                     onReject: { Task { await store.resolveApproval(app, approve: false, continueInChat: false, surface: "side_chat") } }
                                                 )
+                                            }
+                                            if msg.status != "streaming" && !msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                                SideBubbleCopyButton(
+                                                    text: msg.content,
+                                                    alignment: .leading,
+                                                    accent: store.accent,
+                                                    isZh: isZh
+                                                )
+                                            }
+                                        }
+                                        .contextMenu {
+                                            if !msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                                Button {
+                                                    NativeClipboard.copy(msg.content)
+                                                } label: {
+                                                    Label(isZh ? "复制内容" : "Copy", systemImage: "doc.on.doc")
+                                                }
                                             }
                                         }
                                     }
@@ -609,5 +640,56 @@ public struct SideChatSheetView: View {
         draftText = ""
         ChromaticHaptics.light()
         Task { await store.sendSideMessage(content) }
+    }
+}
+
+private struct SideBubbleCopyButton: View {
+    let text: String
+    let alignment: HorizontalAlignment
+    let accent: ChromaticAccent
+    let isZh: Bool
+
+    @State private var didCopy = false
+    @State private var isHovered = false
+    @State private var resetTask: Task<Void, Never>? = nil
+
+    var body: some View {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            HStack {
+                if alignment == .trailing { Spacer() }
+                Button {
+                    ChromaticHaptics.light()
+                    NativeClipboard.copy(trimmed)
+                    resetTask?.cancel()
+                    withAnimation(.easeOut(duration: 0.16)) { didCopy = true }
+                    resetTask = Task {
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        guard !Task.isCancelled else { return }
+                        await MainActor.run {
+                            withAnimation(.easeOut(duration: 0.2)) { didCopy = false }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 9.5, weight: didCopy ? .semibold : .regular))
+                        Text(didCopy ? (isZh ? "已复制" : "Copied") : (isZh ? "复制" : "Copy"))
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                    .foregroundStyle(didCopy ? accent.color : ChromaticPalette.fgMuted)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(
+                        Capsule().fill(
+                            didCopy ? accent.soft : ChromaticPalette.bgWell.opacity(isHovered ? 1 : 0)
+                        )
+                    )
+                }
+                .buttonStyle(.plain)
+                .onHover { isHovered = $0 }
+                if alignment == .leading { Spacer() }
+            }
+        }
     }
 }
