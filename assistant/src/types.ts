@@ -9,6 +9,16 @@ export type MessageStatus = "streaming" | "committed" | "interrupted" | "error";
 export type AuditActor = "kernel" | "agent" | "user" | "system";
 export type BudgetStatus = "reserved" | "settled" | "released" | "stale_recovered";
 export type ModelRoleSlot = "companion" | "worker" | "utility";
+export type TelemetryTaskKind =
+  | "main_chat"
+  | "side_chat"
+  | "work_session"
+  | "work_fast_path"
+  | "moment_wake"
+  | "web_distill"
+  | "eval_lab"
+  | "routine"
+  | "other";
 export type ChannelDataScope = "full_trust" | "work_only" | "public_only";
 export type BudgetPool = "foreground" | "background_research";
 export type TurnOutcomeSignal = "normal" | "retried" | "aborted" | "user_corrected" | "tool_failed" | "error";
@@ -33,6 +43,29 @@ export interface IdentityRevisionRecord {
   resolvedAt: string | null;
 }
 
+export type SpaceSandboxMode = "isolated_copy" | "direct_write" | "read_only";
+export type WorkerHarnessMode = "balanced_sandbox" | "pure_freehand" | "legacy_tools";
+export type SandboxBackendKind = "seatbelt" | "container";
+
+export interface SandboxDeliveryRecord {
+  id: string;
+  spaceId: string;
+  sessionId: string | null;
+  sandboxDir: string;
+  targetRepoPath: string;
+  strategy: "git_worktree" | "directory_copy";
+  baseRef: string | null;
+  summary: string;
+  diffText: string;
+  changedFiles: string[];
+  status: "pending" | "applied" | "discarded" | "failed";
+  approvalId: string | null;
+  appliedBackupPath: string | null;
+  errorText: string | null;
+  createdAt: string;
+  resolvedAt: string | null;
+}
+
 export interface SpaceRecord {
   id: string;
   title: string;
@@ -41,6 +74,7 @@ export interface SpaceRecord {
   status: "active" | "dormant" | "paused" | "archived" | "completed";
   owner: "user" | "agent";
   accessMode: "read_write" | "read_only";
+  sandboxMode: SpaceSandboxMode;
   allowTestNetwork: boolean;
   boundRepoPath: string | null;
   briefMarkdown: string;
@@ -50,6 +84,62 @@ export interface SpaceRecord {
   dataClass: StoredDataClass;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface FastPathRuleRecord {
+  id: string;
+  name: string;
+  source: string;
+  threadPattern: string;
+  matchRegex: string | null;
+  action: "drop_noise" | "route_worker" | "route_space";
+  targetWorkSessionId: string | null;
+  targetSpaceId: string | null;
+  cooldownSeconds: number;
+  enabled: boolean;
+  priority: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ThreadSubscriptionRecord {
+  id: string;
+  source: string;
+  threadKey: string;
+  workSessionId: string;
+  spaceId: string | null;
+  title: string;
+  status: "active" | "paused" | "closed";
+  eventCount: number;
+  lastEventAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TriggerEventRecord {
+  id: string;
+  source: string;
+  threadKey: string;
+  dedupeKey: string | null;
+  title: string;
+  content: string;
+  metadata: Record<string, unknown>;
+  route: "filtered_noise" | "fast_path_worker" | "slow_path_router" | "deduped";
+  matchedRuleId: string | null;
+  subscriptionId: string | null;
+  targetWorkSessionId: string | null;
+  wakeEventId: string | null;
+  reason: string;
+  createdAt: string;
+}
+
+export interface FastPathStats {
+  totalEvents: number;
+  filteredNoise: number;
+  fastPathWorker: number;
+  slowPathRouter: number;
+  enabledRules: number;
+  activeSubscriptions: number;
 }
 
 export interface SideChatRecord {
@@ -124,6 +214,20 @@ export interface SessionRecord {
   updatedAt: string;
 }
 
+export interface PersistedToolTraceEntry {
+  callId: string;
+  toolName: string;
+  argsPreview: string;
+  argumentsJson?: string;
+  status: string;
+  outputPreview?: string;
+  errorText?: string;
+  approvalId?: string;
+  dataClass?: StoredDataClass;
+  vendorExtra?: Record<string, unknown>;
+  admission?: "parallel" | "exclusive";
+}
+
 export interface MessageRecord {
   id: string;
   sessionId: string;
@@ -131,7 +235,13 @@ export interface MessageRecord {
   content: string;
   status: MessageStatus;
   dataClass: StoredDataClass;
-  metadata: Record<string, unknown>;
+  metadata: Record<string, unknown> & {
+    inlineApprovals?: ApprovalRequestRecord[];
+    toolTrace?: PersistedToolTraceEntry[];
+    images?: MessageImageAttachment[];
+    reasoningSummary?: string;
+    steered?: boolean;
+  };
   createdAt: string;
   updatedAt: string;
 }
@@ -264,10 +374,27 @@ export interface RecoveryReport {
   restorePausedReason: string | null;
 }
 
+export type SupportedImageMime = "image/png" | "image/jpeg" | "image/gif" | "image/webp";
+export type ReasoningEffort = "off" | "low" | "medium" | "high";
+
+export interface MessageImageAttachment {
+  workspacePath: string;
+  basename: string;
+  mimeType: SupportedImageMime;
+  sizeBytes: number;
+}
+
+export interface WireImagePart {
+  mimeType: SupportedImageMime;
+  dataBase64: string;
+  basename?: string;
+}
+
 export interface ModelInputMessage {
   role: "user" | "assistant";
   content: string;
   dataClass: DataClass;
+  images?: WireImagePart[];
 }
 
 export interface ToolSchemaProperty {
@@ -279,6 +406,9 @@ export interface ToolSchemaProperty {
   minimum?: number;
   maximum?: number;
   items?: ToolSchemaProperty;
+  properties?: ToolJsonSchema["properties"];
+  required?: ToolJsonSchema["required"];
+  additionalProperties?: boolean;
 }
 
 export interface ToolJsonSchema {
@@ -318,6 +448,14 @@ export interface ModelToolCall {
   callId: string;
   name: string;
   argumentsJson: string;
+  vendorExtra?: Record<string, unknown>;
+  // Turn-local vendor state needed to send the matching tool result.
+  providerContext?: {
+    openAIReasoning?: Record<string, unknown>[];
+    anthropicThinking?: Array<{ type: "thinking"; thinking: string; signature: string } |
+      { type: "redacted_thinking"; data: string }>;
+    deepseekReasoning?: string;
+  };
 }
 
 export interface ModelToolOutput {
@@ -326,8 +464,8 @@ export interface ModelToolOutput {
 }
 
 export type ModelConversationItem =
-  | { type: "message"; role: "user" | "assistant"; content: string; dataClass: DataClass }
-  | { type: "function_call"; callId: string; name: string; argumentsJson: string; dataClass: DataClass }
+  | ({ type: "message" } & ModelInputMessage)
+  | ({ type: "function_call"; dataClass: DataClass } & ModelToolCall)
   | { type: "function_call_output"; callId: string; output: string; dataClass: DataClass };
 
 export interface ModelUsage {
@@ -339,9 +477,16 @@ export interface ModelUsage {
 
 export interface ModelStreamRequest {
   sessionId: string;
+  parallelToolCalls?: boolean;
+  reasoningEffort?: ReasoningEffort;
+  reasoningSummary?: boolean;
+  omitReasoningParameters?: boolean;
   messageId?: string;
   roleSlot?: ModelRoleSlot;
   pool?: BudgetPool;
+  taskKind?: TelemetryTaskKind;
+  traceId?: string;
+  stepIndex?: number;
   identityHashes?: Record<string, string>;
   recalledMemoryIds?: string[];
   contextDataClasses?: DataClass[];
@@ -349,6 +494,7 @@ export interface ModelStreamRequest {
   instructions: string;
   messages: ModelInputMessage[];
   items?: ModelConversationItem[];
+  currentTurnItemStart?: number;
   tools?: ToolDescriptor[];
   maxOutputTokens: number;
   allowRestrictedModelEgress?: boolean;
@@ -359,15 +505,23 @@ export interface ModelStreamRequest {
 
 export type ModelStreamChunk =
   | { type: "delta"; text: string }
+  | { type: "reasoning_delta"; text: string }
   | { type: "tool_call"; call: ModelToolCall }
   | { type: "completed"; text: string; toolCalls?: ModelToolCall[]; usage: ModelUsage; responseId?: string };
 
 export interface ModelProviderRequest {
+  sessionId?: string;
+  parallelToolCalls?: boolean;
+  currentTurnItemStart?: number;
+  reasoningEffort?: ReasoningEffort;
+  reasoningSummary?: boolean;
+  omitReasoningParameters?: boolean;
+  onRetry?: () => void;
   instructions: string;
-  messages: Array<{ role: "user" | "assistant"; content: string }>;
+  messages: Array<Omit<ModelInputMessage, "dataClass">>;
   items?: Array<
-    | { type: "message"; role: "user" | "assistant"; content: string }
-    | { type: "function_call"; callId: string; name: string; argumentsJson: string }
+    | ({ type: "message" } & Omit<ModelInputMessage, "dataClass">)
+    | ({ type: "function_call" } & ModelToolCall)
     | { type: "function_call_output"; callId: string; output: string }
   >;
   tools?: ToolDescriptor[];
@@ -432,7 +586,29 @@ export interface StructuredFactCard {
   artifacts?: Array<{ id: string; title: string; kind: string }>;
 }
 
+export interface ActiveLiveToolState {
+  callId: string;
+  toolName: string;
+  summary: string;
+  status: string;
+  detail?: string;
+  approval?: ApprovalRequestRecord;
+}
+
+export interface ActiveTurnSnapshot {
+  messageId: string;
+  tools: ActiveLiveToolState[];
+  reasoningSummary: string;
+  pendingSteerCount: number;
+}
+
 export type RuntimeEvent =
+  | { type: "message.reasoning_delta"; sessionId: string; messageId: string; delta: string }
+  | { type: "turn.steered"; sessionId: string; message: MessageRecord }
+  | { type: "turn.steer_applied"; sessionId: string; messageId: string; steerMessageIds: string[] }
+  | { type: "tool.started"; sessionId: string; messageId: string; callId: string; toolName: string; summary: string }
+  | { type: "tool.completed"; sessionId: string; messageId: string; callId: string; toolName: string; status: string; detail?: string; approval?: ApprovalRequestRecord }
+  | { type: "fastpath.routed"; event: TriggerEventRecord }
   | { type: "identity.updated"; docKey: IdentityRevisionRecord["docKey"]; revision: IdentityRevisionRecord }
   | { type: "space.updated"; space: SpaceRecord }
   | { type: "side_chat.updated"; sideChat: SideChatRecord }

@@ -38,6 +38,7 @@ function temp() { const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-v021-"))
 function database() { const db = new KernelDatabase({ dataDir: temp(), migrationsDir: migrations }); databases.push(db); return db; }
 afterEach(() => { for (const db of databases.splice(0)) db.close(); for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true }); });
 const fakeSandbox: SandboxRunner = {
+  backendKind: "seatbelt", getProbeResult: () => null,
   probe: async () => ({ passed: true, nestedSandboxBlocked: false, checks: {} as never }),
   run: async () => ({ exitCode: 0, stdout: "ok", stderr: "", timedOut: false }),
 };
@@ -45,7 +46,7 @@ const fakeSandbox: SandboxRunner = {
 describe("v0.2.1 autonomy, skills, study and trial", () => {
   test("007 upgrades existing rows and widens Space/trial states without broken foreign keys", () => {
     const db = database();
-    expect(db.getAppliedMigrations().at(-1)?.version).toBe(7);
+    expect(db.getAppliedMigrations().map((migration) => migration.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     expect(db.raw.query("PRAGMA foreign_key_check").all()).toEqual([]);
     const space = new SpaceStore(db).createSpace({ title: "书房", owner: "agent", status: "dormant" });
     expect(space).toMatchObject({ owner: "agent", status: "dormant", accessMode: "read_write", allowTestNetwork: false });

@@ -49,6 +49,11 @@ export class SessionConcurrencyController {
     };
   }
 
+  public async waitForSessionIdle(sessionId: string): Promise<void> {
+    let tail: Promise<unknown> | undefined;
+    while ((tail = this.sessionQueues.get(sessionId))) await tail.catch(() => undefined);
+  }
+
   public runInSession<T>(
     sessionId: string,
     priority: ConcurrencyPriority,

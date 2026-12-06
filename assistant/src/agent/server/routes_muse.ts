@@ -44,7 +44,8 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
   if (secret && method === "DELETE") return jsonResponse({ secret: deps.modelSettings.deleteSecret(secret[1]! as ManagedSecretName) });
   if (path === "/api/chat/main" && method === "GET") {
     const session = deps.db.getOrCreatePrimaryBotSession();
-    return jsonResponse({ session, messages: deps.db.listMessages(session.id) });
+    return jsonResponse({ session, messages: deps.db.listMessages(session.id),
+      active: deps.runtime.isSessionActive(session.id), activeTurn: deps.runtime.getActiveTurnSnapshot(session.id) });
   }
   if (path === "/api/side-chats" && method === "GET")
     return jsonResponse({ sideChats: deps.sideChats.listSideChats(url.searchParams.get("parentSessionId") ?? undefined) });
@@ -59,7 +60,8 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
     return jsonResponse({ spaces: deps.spaces.listSpaces(owner as "all" | "user" | "agent") });
   }
   if (path === "/api/spaces" && method === "POST") {
-    const space = deps.spaces.createSpace(await readJsonBody(req) as Parameters<typeof deps.spaces.createSpace>[0]);
+    const input = await readJsonBody<Parameters<typeof deps.spaces.createSpace>[0]>(req);
+    const space = deps.spaces.createSpace(input);
     deps.runtime.emit({ type: "space.updated", space });
     return jsonResponse({ space }, 201);
   }
@@ -73,7 +75,8 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
   const space = /^\/api\/spaces\/([^/]+)$/.exec(path);
   if (space && method === "GET") return jsonResponse({ detail: deps.spaces.getSpaceDetail(space[1]!) });
   if (space && method === "PATCH") {
-    const updated = deps.spaces.updateSpace(space[1]!, await readJsonBody(req) as Parameters<typeof deps.spaces.updateSpace>[1]);
+    const patch = await readJsonBody<Parameters<typeof deps.spaces.updateSpace>[1]>(req);
+    const updated = deps.spaces.updateSpace(space[1]!, patch);
     deps.runtime.emit({ type: "space.updated", space: updated });
     return jsonResponse({ space: updated });
   }

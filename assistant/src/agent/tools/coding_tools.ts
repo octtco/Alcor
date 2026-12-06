@@ -92,7 +92,8 @@ export class CodingTools {
           oldText: { type: "string" }, newText: { type: "string" } }, required: ["path"], additionalProperties: false } },
         execute: async (args, ctx) => {
           if (this.db.getSession(ctx.sessionId)?.kind !== "work") throw new Error("Coding writes require a coding Work Session.");
-          if (this.space(ctx.sessionId)?.accessMode === "read_only") throw new Error("Space is read-only.");
+          const space = this.space(ctx.sessionId);
+          if (space?.accessMode === "read_only" || space?.sandboxMode === "read_only") throw new Error("Space is read-only.");
           const file = this.resolve(ctx.sessionId, String(args.path));
           let content = args.content;
           if (typeof content !== "string") {
@@ -117,7 +118,8 @@ export class CodingTools {
           cwd: { type: "string" } }, required: ["command"], additionalProperties: false } },
         execute: async (args, ctx) => {
           if (this.db.getSession(ctx.sessionId)?.kind !== "work") throw new Error("Coding tests require a coding Work Session.");
-          if (this.space(ctx.sessionId)?.accessMode === "read_only") throw new Error("Space is read-only.");
+          const space = this.space(ctx.sessionId);
+          if (space?.accessMode === "read_only" || space?.sandboxMode === "read_only") throw new Error("Space is read-only.");
           const root = this.root(ctx.sessionId), cwd = this.resolve(ctx.sessionId, String(args.cwd ?? "."));
           const probe = await this.sandbox.probe();
           if (!probe.passed) throw new Error(`Sandbox unavailable: ${probe.reason ?? "probe failed"}`);
@@ -131,7 +133,7 @@ export class CodingTools {
               args: Array.isArray(args.args) ? args.args.map(String) : [],
               cwd: tempDir ? path.join(tempDir, path.relative(root, cwd)) : cwd,
               allowedWorkDirs: [tempDir ?? root], timeoutMs: 30_000,
-              allowNetwork: Boolean(this.space(ctx.sessionId)?.allowTestNetwork) }) };
+              allowNetwork: Boolean(space?.allowTestNetwork) }) };
           } finally { if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true }); }
         } },
     ];

@@ -148,13 +148,11 @@ describe("KernelGateway: Egress policy, atomic budget reservation & OpenAI Respo
     db.close();
   });
 
-  test("OpenAIResponsesProvider sends store:false, parallel_tool_calls:false and parses SSE deltas + cached usage", async () => {
-    let capturedBody: Record<string, unknown> | null = null;
-    let capturedAuth: string | null = null;
+  test("OpenAIResponsesProvider routes the prompt cache, supports parallel tools and parses cached usage", async () => {
+    const requests: Array<{ body: Record<string, unknown>; headers: Headers }> = [];
 
     const fakeFetch: typeof fetch = (async (_url, init) => {
-      capturedAuth = (init?.headers as Record<string, string>)?.Authorization ?? null;
-      capturedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      requests.push({ headers: new Headers(init?.headers), body: JSON.parse(String(init?.body ?? "{}")) });
 
       const ssePayload = [
         `event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", delta: "你好，" })}\n\n`,
@@ -189,18 +187,17 @@ describe("KernelGateway: Egress policy, atomic budget reservation & OpenAI Respo
       fetchImpl: fakeFetch,
     });
 
-    const chunks = await drain(
-      provider.stream({
-        instructions: "System instructions",
-        messages: [{ role: "user", content: "Hi" }],
-        maxOutputTokens: 256,
-      })
-    );
+    const request = { sessionId: "sess_cache_test", instructions: "System instructions",
+      messages: [{ role: "user" as const, content: "Hi" }], maxOutputTokens: 256 };
+    const chunks = await drain(provider.stream(request));
+    await drain(provider.stream({ ...request, parallelToolCalls: false }));
 
-    expect(capturedAuth).toBe("Bearer test-key-not-logged");
-    expect(capturedBody?.store).toBe(false);
-    expect(capturedBody?.parallel_tool_calls).toBe(false);
-    expect(capturedBody?.stream).toBe(true);
+    expect(requests[0]?.headers.get("Authorization")).toBe("Bearer test-key-not-logged");
+    expect(requests[0]?.headers.get("session_id")).toBe(request.sessionId);
+    expect(requests[0]?.body).toMatchObject({
+      store: false, stream: true, parallel_tool_calls: true, prompt_cache_key: request.sessionId,
+    });
+    expect(requests[1]?.body.parallel_tool_calls).toBe(false);
 
     const deltas = chunks.filter((c) => c.type === "delta").map((c) => c.text).join("");
     expect(deltas).toBe("你好，世界！");

@@ -81,6 +81,11 @@ function validateProperty(key: string, value: unknown, schema: ToolSchemaPropert
       errors.push(`'${key}' must be an object.`);
       return;
     }
+    if (schema.properties) {
+      const nested = validateToolArgs({ type: "object", properties: schema.properties,
+        required: schema.required, additionalProperties: schema.additionalProperties }, value);
+      errors.push(...nested.errors.map((error) => `'${key}': ${error}`));
+    }
   }
 
   if (schema.enum && !schema.enum.includes(value as string | number | boolean)) {

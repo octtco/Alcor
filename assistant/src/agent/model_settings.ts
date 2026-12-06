@@ -1,21 +1,23 @@
 import type { KernelDatabase } from "../kernel/db.ts";
-import type { KernelGateway } from "../kernel/gateway.ts";
+import type { KernelGateway, SlotConfig } from "../kernel/gateway.ts";
 import type { BudgetLedger } from "../kernel/budget.ts";
 import { CredentialBroker, type ManagedSecretName, type ProviderSecretName } from "../kernel/cred_broker.ts";
 import { AnthropicMessagesProvider } from "./providers/anthropic.ts";
 import { OpenAIChatCompletionsProvider } from "./providers/chat_completions.ts";
 import { OpenAIResponsesProvider } from "./providers/openai.ts";
 import { MockModelProvider } from "./providers/mock.ts";
-import type { ChannelDataScope, ModelRoleSlot, ModelProvider } from "../types.ts";
+import type { ChannelDataScope, ModelRoleSlot, ModelProvider, ReasoningEffort } from "../types.ts";
 
 export interface ModelSlotSetting { protocol: "mock" | "openai_responses" | "chat_completions" | "anthropic";
   model: string; baseUrl?: string; secretName?: ProviderSecretName;
   vendor?: "openai" | "gemini" | "deepseek" | "openrouter" | "custom_relay";
-  allowCrossProviderRestricted?: boolean; channelDataScope?: ChannelDataScope }
+  allowCrossProviderRestricted?: boolean; channelDataScope?: ChannelDataScope;
+  reasoningEffort?: ReasoningEffort; reasoningSummary?: boolean }
 export interface ModelSettings { companion?: ModelSlotSetting | null; worker?: ModelSlotSetting | null;
   utility?: ModelSlotSetting | null; researchDailyBudgetUsd?: number; proactiveOutreachEnabled?: boolean;
   proactiveDailyCap?: number; webUtilityDistillationEnabled?: boolean;
-  slotScopes?: Partial<Record<ModelRoleSlot, ChannelDataScope>> }
+  slotScopes?: Partial<Record<ModelRoleSlot, ChannelDataScope>>;
+  slotReasoning?: Partial<Record<ModelRoleSlot, { reasoningEffort?: ReasoningEffort; reasoningSummary?: boolean }>> }
 const slots: ModelRoleSlot[] = ["companion", "worker", "utility"];
 export const defaultChannelScope = (slot: ModelRoleSlot): ChannelDataScope =>
   slot === "companion" ? "full_trust" : slot === "worker" ? "work_only" : "public_only";
@@ -60,25 +62,48 @@ export class ModelSettingsManager {
     if (patch.companion === null) throw new Error("Companion slot cannot be removed.");
     const saved = JSON.parse(this.db.getState("model_slots_v02") || "{}") as ModelSettings;
     const next: ModelSettings = { ...saved };
-    const providers = new Map<ModelRoleSlot, { provider: ModelProvider; allowCrossProviderRestricted: boolean;
-      channelDataScope: ChannelDataScope } | null>();
+    const providers = new Map<ModelRoleSlot, SlotConfig | null>();
     const scopes = { ...saved.slotScopes, ...patch.slotScopes };
     for (const scope of Object.values(scopes))
       if (scope && !["full_trust", "work_only", "public_only"].includes(scope)) throw new Error("Invalid channel data scope.");
+    const reasoningMap = { ...saved.slotReasoning, ...patch.slotReasoning };
+    for (const entry of Object.values(reasoningMap)) {
+      if (entry?.reasoningEffort !== undefined && !["off", "low", "medium", "high"].includes(entry.reasoningEffort))
+        throw new Error("Invalid reasoning effort.");
+      if (entry?.reasoningSummary !== undefined && typeof entry.reasoningSummary !== "boolean")
+        throw new Error("Invalid reasoning summary flag.");
+    }
     for (const slot of slots) if (patch[slot] !== undefined) {
       const setting = patch[slot];
       if (setting?.channelDataScope && !["full_trust", "work_only", "public_only"].includes(setting.channelDataScope))
         throw new Error("Invalid channel data scope.");
       if (setting?.channelDataScope) scopes[slot] = setting.channelDataScope;
+      if (setting?.reasoningEffort !== undefined && !["off", "low", "medium", "high"].includes(setting.reasoningEffort))
+        throw new Error("Invalid reasoning effort.");
+      if (setting?.reasoningSummary !== undefined && typeof setting.reasoningSummary !== "boolean")
+        throw new Error("Invalid reasoning summary flag.");
+      if (setting && (setting.reasoningEffort !== undefined || setting.reasoningSummary !== undefined)) {
+        reasoningMap[slot] = { reasoningEffort: setting.reasoningEffort, reasoningSummary: setting.reasoningSummary };
+      }
       next[slot] = setting ? { protocol: setting.protocol, model: setting.model, baseUrl: setting.baseUrl,
         vendor: setting.vendor, secretName: setting.secretName,
+        reasoningEffort: setting.reasoningEffort ?? reasoningMap[slot]?.reasoningEffort,
+        reasoningSummary: setting.reasoningSummary ?? reasoningMap[slot]?.reasoningSummary,
         allowCrossProviderRestricted: setting.allowCrossProviderRestricted === true,
         channelDataScope: scopes[slot] ?? defaultChannelScope(slot) } : null;
       providers.set(slot, setting ? { provider: this.createProvider(setting),
+        reasoningEffort: setting.reasoningEffort ?? reasoningMap[slot]?.reasoningEffort,
+        reasoningSummary: setting.reasoningSummary ?? reasoningMap[slot]?.reasoningSummary,
         allowCrossProviderRestricted: setting.allowCrossProviderRestricted === true,
         channelDataScope: scopes[slot] ?? defaultChannelScope(slot) } : null);
     }
+    for (const slot of slots) {
+      if (patch.slotReasoning?.[slot] && next[slot]) {
+        next[slot] = { ...next[slot]!, ...patch.slotReasoning[slot] };
+      }
+    }
     next.slotScopes = scopes;
+    next.slotReasoning = reasoningMap;
     if (patch.proactiveDailyCap !== undefined && (!Number.isInteger(patch.proactiveDailyCap) || patch.proactiveDailyCap < 0 || patch.proactiveDailyCap > 20))
       throw new Error("Invalid outreach daily cap.");
     if (patch.researchDailyBudgetUsd !== undefined) this.budget.setResearchDailyLimit(patch.researchDailyBudgetUsd);
@@ -101,6 +126,8 @@ export class ModelSettingsManager {
     })();
     for (const [slot, provider] of providers) this.gateway.setSlotConfig(slot, provider);
     for (const slot of slots) if (scopes[slot]) this.gateway.setSlotScope(slot, scopes[slot]);
+    for (const slot of slots) if (reasoningMap[slot])
+      this.gateway.setSlotReasoning(slot, reasoningMap[slot]!.reasoningEffort, reasoningMap[slot]!.reasoningSummary);
     return this.getSettings();
   }
   reload(): void {
@@ -108,12 +135,18 @@ export class ModelSettingsManager {
     if (saved.researchDailyBudgetUsd !== undefined) this.budget.setResearchDailyLimit(saved.researchDailyBudgetUsd);
     for (const slot of slots) if (saved.slotScopes?.[slot] || saved[slot]?.channelDataScope)
       this.gateway.setSlotScope(slot, saved.slotScopes?.[slot] ?? saved[slot]!.channelDataScope!);
+    for (const slot of slots) if (saved.slotReasoning?.[slot])
+      this.gateway.setSlotReasoning(slot, saved.slotReasoning[slot]!.reasoningEffort, saved.slotReasoning[slot]!.reasoningSummary);
     for (const slot of slots) if (saved[slot] !== undefined) {
       try { const setting = saved[slot]; this.gateway.setSlotConfig(slot, setting ? {
         provider: this.createProvider(setting), allowCrossProviderRestricted: setting.allowCrossProviderRestricted === true,
+        reasoningEffort: setting.reasoningEffort ?? saved.slotReasoning?.[slot]?.reasoningEffort,
+        reasoningSummary: setting.reasoningSummary ?? saved.slotReasoning?.[slot]?.reasoningSummary,
         channelDataScope: saved.slotScopes?.[slot] ?? setting.channelDataScope ?? defaultChannelScope(slot) } : null);
       } catch (err) {
         if (slot === "companion") this.gateway.setSlotConfig(slot, { provider: new MockModelProvider(),
+          reasoningEffort: saved.slotReasoning?.companion?.reasoningEffort,
+          reasoningSummary: saved.slotReasoning?.companion?.reasoningSummary,
           channelDataScope: this.gateway.getChannelDataScope(slot) });
         else this.gateway.setSlotConfig(slot, null);
         this.db.appendAuditEvent({ eventType: "settings.slot_unavailable", actor: "kernel",

@@ -1,4 +1,5 @@
-import type { ModelProvider, ModelStreamChunk, ModelToolCall, ToolDescriptor } from "../../types.ts";
+import type { ModelProvider, ModelProviderRequest, ModelStreamChunk, ModelToolCall, ToolDescriptor } from "../../types.ts";
+import { currentTurnToolOutputs, stripTurnContext } from "../conversation_items.ts";
 
 export interface MockModelOptions {
   model?: string;
@@ -19,7 +20,7 @@ function parseExplicitToolCommand(
   tools?: ToolDescriptor[]
 ): ModelToolCall | null {
   if (!tools || tools.length === 0) return null;
-  const match = /^\/tool\s+([a-zA-Z0-9_:-]+)\s*(\{[\s\S]*\})?$/.exec(lastUser.trim());
+  const match = /^\/tool\s+([a-zA-Z0-9_:-]+)\s*(\{[\s\S]*\})?$/.exec(stripTurnContext(lastUser).trim());
   if (!match) return null;
   const name = match[1]!;
   if (!tools.some((t) => t.name === name)) return null;
@@ -40,7 +41,7 @@ function defaultMockReply(
     return `[${personaName} · Mock 模式] 已完成本步工具执行，真实结构化状态已展示在上方卡片中。需要继续处理什么可以随时说。`;
   }
 
-  const lastUser = [...messages].reverse().find((m) => m.role === "user")?.content.trim() ?? "";
+  const lastUser = stripTurnContext(messages.findLast((m) => m.role === "user")?.content ?? "").trim();
 
   if (!lastUser) {
     return `[Mock 模式 · ${personaName}] 我已就绪。当前未配置真实 OpenAI API Key，因此以本地 Mock 适配器响应。`;
@@ -97,22 +98,13 @@ export class MockModelProvider implements ModelProvider {
     this.responseBuilder = options.responseBuilder;
   }
 
-  public async *stream(request: {
-    instructions: string;
-    messages: Array<{ role: "user" | "assistant"; content: string }>;
-    items?: Array<
-      | { type: "message"; role: "user" | "assistant"; content: string }
-      | { type: "function_call"; callId: string; name: string; argumentsJson: string }
-      | { type: "function_call_output"; callId: string; output: string }
-    >;
-    tools?: ToolDescriptor[];
-    maxOutputTokens: number;
-    signal?: AbortSignal;
-  }): AsyncGenerator<ModelStreamChunk, void, unknown> {
-    const hasToolOutputAlready = Boolean(request.items?.some((it) => it.type === "function_call_output"));
-    const lastUser = [...request.messages].reverse().find((m) => m.role === "user")?.content ?? "";
+  public async *stream(request: ModelProviderRequest): AsyncGenerator<ModelStreamChunk, void, unknown> {
+    const toolOutputs = currentTurnToolOutputs(request.items, request.currentTurnItemStart);
+    const latestItem = request.items?.findLast((item) => item.type === "message" && item.role === "user");
+    const latestUser = latestItem?.type === "message" ? latestItem : request.messages.findLast((m) => m.role === "user");
+    const lastUser = latestUser?.content ?? "";
 
-    if (!hasToolOutputAlready) {
+    if (!toolOutputs.length) {
       const mockToolCall = parseExplicitToolCommand(lastUser, request.tools);
       if (mockToolCall) {
         yield { type: "tool_call", call: mockToolCall };
@@ -127,13 +119,13 @@ export class MockModelProvider implements ModelProvider {
       }
     }
 
-    const lastToolOut = [...(request.items ?? [])]
-      .reverse()
-      .find((it) => it.type === "function_call_output")?.output;
+    const lastToolOut = toolOutputs.at(-1)?.output;
 
-    const fullText = this.responseBuilder
+    const reply = this.responseBuilder
       ? this.responseBuilder({ instructions: request.instructions, messages: request.messages })
       : defaultMockReply(request.instructions, request.messages, lastToolOut);
+    const imageCount = latestUser?.images?.length;
+    const fullText = imageCount ? `${reply}\n已收到 ${imageCount} 张图片。` : reply;
 
     const chunks = splitIntoChunks(fullText, 8);
     let emitted = "";

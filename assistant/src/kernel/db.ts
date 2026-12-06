@@ -24,6 +24,16 @@ export interface KernelDatabaseOptions {
   maxBackups?: number;
 }
 
+export interface SessionCompaction {
+  sessionId: string;
+  summaryText: string;
+  cutoffMessageId: string;
+  dataClass: StoredDataClass;
+  tokensBefore: number;
+  tokensAfter: number;
+  updatedAt: string;
+}
+
 interface RawSessionRow {
   id: string;
   kind: SessionKind;
@@ -467,7 +477,7 @@ export class KernelDatabase {
 
   public updateMessage(
     messageId: string,
-    patch: { content?: string; status?: MessageStatus; metadata?: Record<string, unknown> }
+    patch: { content?: string; status?: MessageStatus; dataClass?: StoredDataClass; metadata?: Record<string, unknown> }
   ): MessageRecord {
     const existing = this.getMessage(messageId);
     if (!existing) {
@@ -475,18 +485,20 @@ export class KernelDatabase {
     }
     const nextContent = patch.content ?? existing.content;
     const nextStatus = patch.status ?? existing.status;
+    const nextDataClass = patch.dataClass ?? existing.dataClass;
     const nextMetadata = patch.metadata ? { ...existing.metadata, ...patch.metadata } : existing.metadata;
     const now = nowIso();
 
     this._db
-      .query("UPDATE messages SET content = ?, status = ?, metadata_json = ?, updated_at = ? WHERE id = ?")
-      .run(nextContent, nextStatus, JSON.stringify(nextMetadata), now, messageId);
+      .query("UPDATE messages SET content = ?, status = ?, data_class = ?, metadata_json = ?, updated_at = ? WHERE id = ?")
+      .run(nextContent, nextStatus, nextDataClass, JSON.stringify(nextMetadata), now, messageId);
     this.touchSession(existing.sessionId);
 
     return {
       ...existing,
       content: nextContent,
       status: nextStatus,
+      dataClass: nextDataClass,
       metadata: nextMetadata,
       updatedAt: now,
     };
@@ -506,6 +518,30 @@ export class KernelDatabase {
       )
       .all(sessionId);
     return rows.map((r) => this.mapMessage(r));
+  }
+
+  public getSessionCompaction(sessionId: string): SessionCompaction | null {
+    return this._db.query<SessionCompaction, [string]>(
+      `SELECT session_id AS sessionId, summary_text AS summaryText, cutoff_message_id AS cutoffMessageId,
+        data_class AS dataClass, tokens_before AS tokensBefore, tokens_after AS tokensAfter, updated_at AS updatedAt
+       FROM session_compactions WHERE session_id = ?`
+    ).get(sessionId);
+  }
+
+  public upsertSessionCompaction(checkpoint: Omit<SessionCompaction, "updatedAt">): void {
+    this._db.query(
+      `INSERT INTO session_compactions
+        (session_id, summary_text, cutoff_message_id, data_class, tokens_before, tokens_after, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(session_id) DO UPDATE SET summary_text = excluded.summary_text,
+        cutoff_message_id = excluded.cutoff_message_id, data_class = excluded.data_class,
+        tokens_before = excluded.tokens_before, tokens_after = excluded.tokens_after, updated_at = excluded.updated_at`
+    ).run(checkpoint.sessionId, checkpoint.summaryText, checkpoint.cutoffMessageId, checkpoint.dataClass,
+      checkpoint.tokensBefore, checkpoint.tokensAfter, nowIso());
+  }
+
+  public deleteSessionCompaction(sessionId: string): void {
+    this._db.query("DELETE FROM session_compactions WHERE session_id = ?").run(sessionId);
   }
 
   private mapMessage(row: RawMessageRow): MessageRecord {
@@ -580,6 +616,14 @@ export class KernelDatabase {
       trace.dataClass, trace.inputTokens, trace.cachedTokens, trace.outputTokens, trace.costUsd,
       trace.latencyMs, trace.outcomeSignal, JSON.stringify(trace.metadata), trace.createdAt);
     return trace;
+  }
+
+  public mergeTurnTraceStepMetadata(messageId: string, stepIndex: number, metadata: Record<string, unknown>): void {
+    this._db.query(
+      `UPDATE turn_traces SET metadata_json = json_patch(metadata_json, ?)
+       WHERE id = (SELECT id FROM turn_traces WHERE message_id = ?
+         AND json_extract(metadata_json, '$.stepIndex') = ? ORDER BY rowid DESC LIMIT 1)`
+    ).run(JSON.stringify(metadata), messageId, stepIndex);
   }
 
   public updateTurnTraceSignal(id: string, outcomeSignal: TurnOutcomeSignal): void {

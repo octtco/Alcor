@@ -1,4 +1,5 @@
 import type { PermissionMode, StoredDataClass } from "../../types.ts";
+import { EgressBlockedError } from "../../kernel/gateway.ts";
 import type { MemoryKind } from "../memory.ts";
 import type { McpTrustLevel } from "../tools/mcp_client.ts";
 import { errorResponse, jsonResponse, readJsonBody } from "./http_helpers.ts";
@@ -36,7 +37,7 @@ export async function handleCapabilityRoutes(
   const approveMatch = /^\/api\/inbox\/([^/]+)\/approve$/.exec(pathname);
   if (method === "POST" && approveMatch) {
     const id = decodeURIComponent(approveMatch[1]!);
-    const body = await readJsonBody<{ note?: string }>(req).catch(() => ({ note: undefined }));
+    const body = await readJsonBody<{ note?: string; continueInChat?: boolean } | null>(req).catch(() => null) ?? {};
     const pending = deps.toolGateway.ledger.getApproval(id);
     if (pending?.details?.docKey || (pending as typeof pending & { toolName?: string } | null)?.toolName === "identity_proposal")
       return errorResponse("Identity proposals must be approved via /api/identity/proposals/:id/approve", 400);
@@ -47,6 +48,22 @@ export async function handleCapabilityRoutes(
     }
     const outcome = await deps.toolGateway.approveAndExecute(id, body.note);
     deps.runtime.emit({ type: "inbox.updated", approvalId: id });
+    if (body.continueInChat === true && outcome.execution.status === "completed") {
+      const targetSession = deps.db.getSession(outcome.execution.sessionId);
+      if (targetSession?.kind === "bot") {
+        const { toolName, dataClass } = outcome.execution;
+        const continuationPrompt = `[系统通知：用户已在对话提权卡片中批准并执行了 ${toolName}]\n执行结果：\n${outcome.outputText.slice(0, 24_000)}\n\n请基于上述已批准获取的内容，直接继续完成用户刚才的请求。`;
+        try {
+          const handle = deps.runtime.sendMessage({ sessionId: targetSession.id, content: continuationPrompt, dataClass,
+            allowRestrictedModelEgress: deps.gateway.getChannelDataScope("companion") === "full_trust" });
+          void handle.completion.catch(() => undefined);
+          return jsonResponse({ outcome, continuedSessionId: targetSession.id, continuedMessageId: handle.userMessage.id });
+        } catch (error) {
+          if (!(error instanceof EgressBlockedError)) throw error;
+          return jsonResponse({ outcome, continuationError: error.message });
+        }
+      }
+    }
     return jsonResponse({ outcome });
   }
 

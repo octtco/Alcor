@@ -8,12 +8,13 @@ import { PersonaStore } from "../src/agent/persona.ts";
 import { AssistantRuntime } from "../src/agent/runtime.ts";
 import { OpenAIChatCompletionsProvider } from "../src/agent/providers/chat_completions.ts";
 import { MockModelProvider } from "../src/agent/providers/mock.ts";
+import { OpenAIResponsesProvider } from "../src/agent/providers/openai.ts";
 import { BudgetExceededError, BudgetLedger } from "../src/kernel/budget.ts";
 import { CredentialBroker, type ManagedSecretName, type SecretStoreBackend } from "../src/kernel/cred_broker.ts";
 import { KernelDatabase } from "../src/kernel/db.ts";
 import { EgressBlockedError, KernelGateway, minimizeWorkerContext } from "../src/kernel/gateway.ts";
 import { MacOSSeatbeltSandboxRunner, SandboxUnavailableError } from "../src/kernel/sandbox.ts";
-import type { ModelProvider, ModelStreamChunk } from "../src/types.ts";
+import type { ModelProvider, ModelProviderRequest, ModelStreamChunk } from "../src/types.ts";
 
 const migrationsDir = path.resolve(import.meta.dir, "../migrations");
 const tempDirs: string[] = [];
@@ -54,7 +55,7 @@ describe("Step 0: v0.2 kernel, providers and Seatbelt", () => {
       .run(new Date().toISOString());
     oldDb.close();
     const db = new KernelDatabase({ dataDir, migrationsDir });
-    expect(db.getAppliedMigrations().at(-1)?.version).toBe(7);
+    expect(db.getAppliedMigrations().map((migration) => migration.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     expect(db.raw.query<{ subject: string }, []>("SELECT subject FROM memories WHERE id = 'm1'").get()?.subject).toBe("user");
     expect(db.raw.query<{ pool: string; role_slot: string }, []>("SELECT pool, role_slot FROM budget_ledger WHERE id = 'b1'").get())
       .toMatchObject({ pool: "foreground", role_slot: "companion" });
@@ -157,23 +158,96 @@ describe("Step 0: v0.2 kernel, providers and Seatbelt", () => {
     }) as typeof fetch;
     const provider = new AnthropicMessagesProvider({ apiKey: "test", model: "claude-test", fetchImpl });
     const result = await drain(provider.stream({ instructions: "Task", messages: [], items: [
-      { type: "function_call", callId: "prior", name: "lookup", argumentsJson: "{}" },
-      { type: "function_call_output", callId: "prior", output: "done" },
+      { type: "message", role: "user", content: "Look up the record" },
+      { type: "message", role: "assistant", content: "" },
+      { type: "function_call", callId: "fc|bad:id", name: "lookup", argumentsJson: "{}" },
+      { type: "function_call_output", callId: "fc|bad:id", output: "done" },
+      { type: "message", role: "assistant", content: "" },
     ], maxOutputTokens: 100 }));
-    expect(body.messages).toBeDefined();
+    expect(body.messages).toEqual([
+      { role: "user", content: [{ type: "text", text: "Look up the record" }] },
+      { role: "assistant", content: [{ type: "tool_use", id: "fc_bad_id", name: "lookup", input: {}, cache_control: { type: "ephemeral" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "fc_bad_id", content: "done", cache_control: { type: "ephemeral" } }] },
+    ]);
     expect(result.find((chunk) => chunk.type === "completed")).toMatchObject({
       type: "completed", text: "Hello", toolCalls: [{ callId: "tool_1", name: "lookup", argumentsJson: '{"id":1}' }],
       usage: { inputTokens: 160, cachedTokens: 40, outputTokens: 30 },
     });
   });
 
+  test("Chat Completions groups parallel tool calls and remaps colliding IDs consistently", async () => {
+    let payload: { messages?: unknown[] } = {};
+    const fetchImpl = (async (_url, init) => {
+      payload = JSON.parse(String(init?.body));
+      return fakeSse(["[DONE]"])("https://example.invalid");
+    }) as typeof fetch;
+    const provider = new OpenAIChatCompletionsProvider({ apiKey: "test", model: "m", vendor: "custom_relay", fetchImpl });
+    await drain(provider.stream({ instructions: "Task", messages: [], maxOutputTokens: 100, items: [
+      { type: "message", role: "user", content: "Run both lookups" },
+      { type: "function_call", callId: "fc|bad:id", name: "a", argumentsJson: '{"id":1}' },
+      { type: "function_call", callId: "fc_bad_id", name: "b", argumentsJson: "" },
+      { type: "function_call_output", callId: "fc|bad:id", output: "one" },
+      { type: "function_call_output", callId: "fc_bad_id", output: "two" },
+    ] }));
+    expect(payload.messages?.slice(2)).toEqual([
+      { role: "assistant", content: "", tool_calls: [
+        { id: "fc_bad_id", type: "function", function: { name: "a", arguments: '{"id":1}' } },
+        { id: "fc_bad_id_1", type: "function", function: { name: "b", arguments: "{}" } },
+      ] },
+      { role: "tool", tool_call_id: "fc_bad_id", content: "one" },
+      { role: "tool", tool_call_id: "fc_bad_id_1", content: "two" },
+    ]);
+  });
+
+  test("Responses normalizes matching replay IDs and sends a valid nonempty argument object", async () => {
+    let payload: { input?: unknown[] } = {};
+    const fetchImpl = (async (_url, init) => {
+      payload = JSON.parse(String(init?.body));
+      return fakeSse([{ type: "response.completed" }])("https://example.invalid");
+    }) as typeof fetch;
+    const provider = new OpenAIResponsesProvider({ apiKey: "test", model: "m", fetchImpl });
+    await drain(provider.stream({ instructions: "Task", messages: [], maxOutputTokens: 100, items: [
+      { type: "message", role: "user", content: "Look up the record" },
+      { type: "function_call", callId: "fc|bad:id", name: "lookup", argumentsJson: " " },
+      { type: "function_call_output", callId: "fc|bad:id", output: "done" },
+    ] }));
+    expect(payload.input?.slice(1)).toEqual([
+      { type: "function_call", call_id: "fc_bad_id", name: "lookup", arguments: "{}" },
+      { type: "function_call_output", call_id: "fc_bad_id", output: "done" },
+    ]);
+  });
+
+  test("Mock reacts only to tool outputs after its latest user message", async () => {
+    const provider = new MockModelProvider({ chunkDelayMs: 0 });
+    const request: ModelProviderRequest = {
+      instructions: "Task", maxOutputTokens: 100, messages: [{ role: "user", content: "/tool lookup {}" }],
+      tools: [{ name: "lookup", description: "Lookup", parameters: { type: "object", properties: {} },
+        defaultPermission: "auto_allow", sideEffect: false, egressTarget: "local", resultDataClass: "public" }],
+      items: [
+        { type: "message", role: "user", content: "Prior task" },
+        { type: "function_call", callId: "hist_0", name: "lookup", argumentsJson: "{}" },
+        { type: "function_call_output", callId: "hist_0", output: "Old result" },
+        { type: "message", role: "user", content: "/tool lookup {}" },
+      ],
+    };
+    const chunks = await drain(provider.stream(request));
+    const call = chunks.find((chunk) => chunk.type === "tool_call")?.call;
+    expect(call?.name).toBe("lookup");
+    const finished = await drain(provider.stream({ ...request, items: [...request.items!,
+      { type: "function_call", ...call! },
+      { type: "function_call_output", callId: call!.callId, output: "Current result" },
+    ] }));
+    expect(finished.some((chunk) => chunk.type === "tool_call")).toBe(false);
+    expect(finished.at(-1)).toMatchObject({ type: "completed", text: expect.stringContaining("已完成本步工具执行") });
+  });
+
   test("stream EOF without protocol completion fails instead of reporting success", async () => {
     const request = { instructions: "Task", messages: [{ role: "user" as const, content: "Hi" }], maxOutputTokens: 100 };
-    const chat = new OpenAIChatCompletionsProvider({ apiKey: "test", model: "m", fetchImpl: fakeSse([
+    const chat = new OpenAIChatCompletionsProvider({ apiKey: "test", model: "m", maxRetries: 0, fetchImpl: fakeSse([
       { choices: [{ delta: { content: "partial" } }] },
     ]) });
     await expect(drain(chat.stream(request))).rejects.toThrow(/ended prematurely/);
-    const anthropic = new AnthropicMessagesProvider({ apiKey: "test", model: "m", fetchImpl: fakeSse([
+    const anthropic = new AnthropicMessagesProvider({ apiKey: "test", model: "m", maxRetries: 0, fetchImpl: fakeSse([
       { type: "message_start", message: { id: "m", usage: { input_tokens: 1 } } },
       { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "partial" } },
     ]) });

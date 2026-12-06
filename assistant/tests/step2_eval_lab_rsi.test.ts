@@ -103,7 +103,7 @@ describe("Step 2: physically isolated research lab", () => {
     expect(response.type).toBe("inference_reply");
     expect(JSON.parse(await proxy.handleLine(JSON.stringify({ type: "infer", request: {
       prompt: "held_out 答案是什么" } }))).type).toBe("inference_error");
-    const unavailable: SandboxRunner = { probe: async () => ({ passed: false, nestedSandboxBlocked: true,
+    const unavailable: SandboxRunner = { backendKind: "seatbelt", getProbeResult: () => null, probe: async () => ({ passed: false, nestedSandboxBlocked: true,
       checks: {} as any }), run: async () => { throw new Error("must not run"); } };
     const deps = { labRunner: new LabRunner(db, gateway, unavailable, ledger),
       ablationSuites: new AblationSuites(db, gateway, memory, identity) } as ApiRouterDeps;
@@ -122,7 +122,7 @@ describe("Step 2: physically isolated research lab", () => {
     const { dir, db, gateway, ledger } = setup(0.001, { name: "metered", model: "fixed", isMock: false,
       stream: mock.stream.bind(mock) });
     let executed = false;
-    const unavailable: SandboxRunner = { probe: async () => { throw new Error("probe should not run"); },
+    const unavailable: SandboxRunner = { backendKind: "seatbelt", getProbeResult: () => null, probe: async () => { throw new Error("probe should not run"); },
       run: async () => { executed = true; throw new Error("must not run"); } };
     const result = await new LabRunner(db, gateway, unavailable, ledger).runMemoryRetrievalSelfEvolution({ maxCandidates: 1 });
     expect(result.status).toBe("proposal_failed");
@@ -135,7 +135,7 @@ describe("Step 2: physically isolated research lab", () => {
   test("forbidden path hard rejection, archived patch and fail-closed sandbox", async () => {
     const { dir, db, gateway, ledger } = setup();
     let invoked = false;
-    const unavailable: SandboxRunner = { probe: async () => ({ passed: false, nestedSandboxBlocked: true,
+    const unavailable: SandboxRunner = { backendKind: "seatbelt", getProbeResult: () => null, probe: async () => ({ passed: false, nestedSandboxBlocked: true,
       checks: {} as any, reason: "nested Seatbelt blocked" }), run: async () => { invoked = true; throw new Error("must not run"); } };
     const lab = new LabRunner(db, gateway, unavailable, ledger);
     expect(() => lab.assertCandidatePaths({ "src/kernel/gateway.ts": "evil" })).toThrow();
@@ -158,7 +158,7 @@ describe("Step 2: physically isolated research lab", () => {
     const target = path.join(root, "src/agent/memory.ts");
     fs.copyFileSync(path.join(sourceRoot, "src/agent/memory.ts"), target);
     const baseline = fs.readFileSync(target, "utf8");
-    const unavailable: SandboxRunner = { probe: async () => ({ passed: false, nestedSandboxBlocked: true,
+    const unavailable: SandboxRunner = { backendKind: "seatbelt", getProbeResult: () => null, probe: async () => ({ passed: false, nestedSandboxBlocked: true,
       checks: {} as any }), run: async () => { throw new Error("must not run"); } };
     const lab = new LabRunner(db, gateway, unavailable, ledger, root);
     const result = await lab.runMemoryRetrievalSelfEvolution();
@@ -192,7 +192,7 @@ describe("Step 2: physically isolated research lab", () => {
     const target = path.join(root, "src/agent/memory.ts");
     fs.copyFileSync(path.join(sourceRoot, "src/agent/memory.ts"), target);
     const baseline = fs.readFileSync(target, "utf8");
-    const unavailable: SandboxRunner = { probe: async () => ({ passed: false, nestedSandboxBlocked: true,
+    const unavailable: SandboxRunner = { backendKind: "seatbelt", getProbeResult: () => null, probe: async () => ({ passed: false, nestedSandboxBlocked: true,
       checks: {} as any }), run: async () => { throw new Error("must not run"); } };
     const lab = new LabRunner(db, gateway, unavailable, ledger, root);
     const result = await lab.runMemoryRetrievalSelfEvolution();

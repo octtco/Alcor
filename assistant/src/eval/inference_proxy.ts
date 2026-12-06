@@ -32,7 +32,7 @@ export class InferenceProxy {
     if (texts.some((value) => value.length > 16_000)) throw new Error("Inference payload too large");
     let reply: InferenceReply = { text: "", toolCalls: [], inputTokens: 0, outputTokens: 0 };
     for await (const chunk of this.gateway.streamModel({ sessionId: this.sessionId, roleSlot: "worker",
-      pool: "background_research", instructions: request.instructions ?? "实验任务：简洁、如实回答。",
+      pool: "background_research", taskKind: "eval_lab", instructions: request.instructions ?? "实验任务：简洁、如实回答。",
       messages: [{ role: "user", content: request.context ? `${request.context}\n${request.prompt}` : request.prompt,
         dataClass: request.dataClass ?? "public" }], tools,
       maxOutputTokens: Math.min(2048, Math.max(16, request.maxOutputTokens ?? 320)),

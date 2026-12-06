@@ -1,10 +1,12 @@
+import { createHash } from "node:crypto";
 import type {
   BudgetPool, BudgetSummary, ChannelDataScope, DataClass, ModelInputMessage, ModelProvider, ModelRoleSlot,
-  ModelStreamChunk, ModelStreamRequest, ModelUsage, StoredDataClass, TurnOutcomeSignal,
+  ModelStreamChunk, ModelStreamRequest, ModelUsage, ReasoningEffort, StoredDataClass, TurnOutcomeSignal,
 } from "../types.ts";
 import { BudgetExceededError, BudgetLedger } from "./budget.ts";
 import type { KernelDatabase } from "./db.ts";
 import { detectInlineSecretPattern, evaluateCrossProviderEgress, evaluateEgressPolicy, resolveEffectiveDataClass } from "./egress.ts";
+import type { TelemetryStore } from "./telemetry.ts";
 
 export class EgressBlockedError extends Error {
   public readonly code = "EGRESS_BLOCKED";
@@ -18,6 +20,8 @@ export interface SlotConfig {
   provider: ModelProvider;
   allowCrossProviderRestricted?: boolean;
   channelDataScope?: ChannelDataScope;
+  reasoningEffort?: ReasoningEffort;
+  reasoningSummary?: boolean;
 }
 
 export interface KernelGatewayOptions {
@@ -26,6 +30,7 @@ export interface KernelGatewayOptions {
   provider: ModelProvider;
   maxOutputTokensCap: number;
   defaultReserveUsd?: number;
+  telemetry?: TelemetryStore;
 }
 
 function toStoredDataClass(dc: DataClass): StoredDataClass {
@@ -38,11 +43,41 @@ export function minimizeWorkerContext(messages: readonly ModelInputMessage[]): M
   return users.slice(-1).map((message) => ({ ...message }));
 }
 
+interface PrefixFingerprint {
+  provider: string;
+  model: string;
+  instructionsHash: string;
+  toolsHash: string;
+  parallelToolCalls: boolean;
+  reasoningEffort?: ReasoningEffort;
+  promptCacheKey: string;
+}
+
+type CachePrefixDrift = "provider_changed" | "model_changed" | "instructions_changed" |
+  "tools_changed" | "parallel_tool_calls_changed" | "reasoning_changed";
+
+function prefixDrift(previous: PrefixFingerprint | undefined, current: PrefixFingerprint): CachePrefixDrift | null {
+  if (!previous) return null;
+  if (previous.provider !== current.provider) return "provider_changed";
+  if (previous.model !== current.model) return "model_changed";
+  if (previous.instructionsHash !== current.instructionsHash) return "instructions_changed";
+  if (previous.toolsHash !== current.toolsHash) return "tools_changed";
+  if (previous.parallelToolCalls !== current.parallelToolCalls) return "parallel_tool_calls_changed";
+  if (previous.reasoningEffort !== current.reasoningEffort) return "reasoning_changed";
+  return null;
+}
+
+function hashPrefix(input: string): string {
+  return createHash("sha256").update(input).digest("hex");
+}
+
 /** All model calls pass through this controlled egress, budget, and provenance boundary. */
 export class KernelGateway {
   private readonly slots = new Map<ModelRoleSlot, SlotConfig>();
   private readonly slotScopes = new Map<ModelRoleSlot, ChannelDataScope>();
+  private readonly slotReasoning = new Map<ModelRoleSlot, { reasoningEffort?: ReasoningEffort; reasoningSummary?: boolean }>();
   private readonly lockedProviders = new Map<string, SlotConfig>();
+  private readonly prefixes = new Map<string, PrefixFingerprint>();
   private readonly maxOutputTokensCap: number;
   private readonly defaultReserveUsd: number;
 
@@ -59,6 +94,9 @@ export class KernelGateway {
       for (const [sessionId, locked] of this.lockedProviders)
         if (locked.provider === previous.provider) this.lockedProviders.delete(sessionId);
     if (config?.channelDataScope) this.slotScopes.set(slot, config.channelDataScope);
+    if (config && (config.reasoningEffort !== undefined || config.reasoningSummary !== undefined)) {
+      this.slotReasoning.set(slot, { reasoningEffort: config.reasoningEffort, reasoningSummary: config.reasoningSummary });
+    }
     if (config) this.slots.set(slot, config);
     else this.slots.delete(slot);
   }
@@ -69,14 +107,34 @@ export class KernelGateway {
     if (config) this.slots.set(slot, { ...config, channelDataScope: scope });
   }
 
+  public setSlotReasoning(slot: ModelRoleSlot, reasoningEffort?: ReasoningEffort, reasoningSummary?: boolean): void {
+    this.slotReasoning.set(slot, { reasoningEffort, reasoningSummary });
+    const config = this.slots.get(slot);
+    if (config) this.slots.set(slot, { ...config, reasoningEffort, reasoningSummary });
+  }
+
+  public getSlotReasoning(slot: ModelRoleSlot): { reasoningEffort?: ReasoningEffort; reasoningSummary?: boolean } {
+    const configured = this.slots.get(slot);
+    const override = this.slotReasoning.get(slot);
+    const fallback = this.slots.get("companion");
+    const fallbackOverride = this.slotReasoning.get("companion");
+    return {
+      reasoningEffort: configured?.reasoningEffort ?? override?.reasoningEffort ?? fallback?.reasoningEffort ?? fallbackOverride?.reasoningEffort,
+      reasoningSummary: configured?.reasoningSummary ?? override?.reasoningSummary ?? fallback?.reasoningSummary ?? fallbackOverride?.reasoningSummary,
+    };
+  }
+
   public getSlotInfo(slot: ModelRoleSlot): { name: string; model: string; isMock: boolean; inherited: boolean;
-    allowCrossProviderRestricted: boolean; channelDataScope: ChannelDataScope } {
+    allowCrossProviderRestricted: boolean; channelDataScope: ChannelDataScope;
+    reasoningEffort?: ReasoningEffort; reasoningSummary?: boolean } {
     const configured = this.slots.get(slot);
     const selected = configured ?? this.slots.get("companion")!;
+    const reasoning = this.getSlotReasoning(slot);
     return {
       name: selected.provider.name, model: selected.provider.model, isMock: selected.provider.isMock,
       inherited: !configured, allowCrossProviderRestricted: selected.allowCrossProviderRestricted === true,
       channelDataScope: this.getChannelDataScope(slot),
+      reasoningEffort: reasoning.reasoningEffort, reasoningSummary: reasoning.reasoningSummary,
     };
   }
 
@@ -86,7 +144,13 @@ export class KernelGateway {
   }
 
   public setProvider(provider: ModelProvider): void {
-    this.setSlotConfig("companion", { provider, channelDataScope: this.getChannelDataScope("companion") });
+    const reasoning = this.slotReasoning.get("companion");
+    this.setSlotConfig("companion", {
+      provider,
+      channelDataScope: this.getChannelDataScope("companion"),
+      reasoningEffort: reasoning?.reasoningEffort,
+      reasoningSummary: reasoning?.reasoningSummary,
+    });
   }
 
   public pinWorkerSession(sessionId: string): { name: string; model: string } {
@@ -101,25 +165,65 @@ export class KernelGateway {
     return { name, model, isMock };
   }
 
+  public getSessionProviderInfo(sessionId: string, slot: ModelRoleSlot) {
+    const { provider, reasoningEffort } = this.selectProvider(sessionId, slot);
+    return { name: provider.name, model: provider.model, isMock: provider.isMock,
+      reasoningEffort: reasoningEffort ?? this.getSlotReasoning(slot).reasoningEffort };
+  }
+
+  public retainsModelHistory(sessionId: string, slot: ModelRoleSlot): boolean {
+    return this.getChannelDataScope(slot) !== "work_only" &&
+      (slot === "companion" || this.selectProvider(sessionId, slot).provider.name === this.slots.get("companion")!.provider.name);
+  }
+
+  private selectProvider(sessionId: string, slot: ModelRoleSlot,
+    locked = Boolean(this.options.db.getSession(sessionId)?.lockedProvider)): SlotConfig {
+    return (locked ? this.lockedProviders.get(sessionId) : undefined) ?? this.slots.get(slot) ?? this.slots.get("companion")!;
+  }
+
+  private recordPrefix(request: ModelStreamRequest, provider: ModelProvider, reasoningEffort?: ReasoningEffort): CachePrefixDrift | null {
+    const fingerprint: PrefixFingerprint = {
+      provider: provider.name, model: provider.model, instructionsHash: hashPrefix(request.instructions),
+      toolsHash: hashPrefix(JSON.stringify(request.tools?.map(({ name, description, parameters }) =>
+        ({ name, description, parameters })) ?? [])),
+      parallelToolCalls: request.parallelToolCalls ?? true, promptCacheKey: request.sessionId, reasoningEffort,
+    };
+    const key = request.sessionId + (request.metadata?.contextCompaction === true ? ":compaction" : ":turn");
+    const drift = prefixDrift(this.prefixes.get(key), fingerprint);
+    this.prefixes.delete(key);
+    this.prefixes.set(key, fingerprint);
+    if (this.prefixes.size > 1024) this.prefixes.delete(this.prefixes.keys().next().value!);
+    return drift;
+  }
+
   public getBudgetSummary(): BudgetSummary {
     return this.options.budget.getSummary();
   }
 
   public async *streamModel(request: ModelStreamRequest): AsyncGenerator<ModelStreamChunk, void, unknown> {
     const startedAt = performance.now();
+    const startedIso = new Date().toISOString();
     const slot = request.roleSlot ?? "companion";
+    const taskKind = request.taskKind ?? (slot === "worker" ? "work_session" : slot === "utility" ? "web_distill" : "main_chat");
+    const traceId = request.traceId ?? this.options.telemetry?.newTraceId("gw") ?? null;
+    let ttftMs: number | null = null;
     const sessionAtStart = this.options.db.getSession(request.sessionId);
-    const configured = this.slots.get(slot) ?? this.slots.get("companion")!;
-    const selected = sessionAtStart?.lockedProvider
-      ? this.lockedProviders.get(sessionAtStart.id) ?? configured : configured;
+    const selected = this.selectProvider(request.sessionId, slot, Boolean(sessionAtStart?.lockedProvider));
     const lockedMismatch = Boolean(sessionAtStart?.lockedProvider &&
       (selected.provider.name !== sessionAtStart.lockedProvider || selected.provider.model !== sessionAtStart.lockedModel));
     const provider = selected.provider;
+    const slotReasoning = this.getSlotReasoning(slot);
+    const reasoningEffort = request.reasoningEffort ?? selected.reasoningEffort ?? slotReasoning.reasoningEffort;
+    const reasoningSummary = request.reasoningSummary ?? selected.reasoningSummary ?? slotReasoning.reasoningSummary ?? (reasoningEffort !== "off");
     const scope = this.getChannelDataScope(slot);
     const scopedMessages = scope === "public_only" ? request.messages.filter((m) => m.dataClass === "public")
       : scope === "work_only" ? minimizeWorkerContext(request.messages) : request.messages;
+    const currentTurnStart = request.currentTurnItemStart === undefined ? undefined : request.items?.[request.currentTurnItemStart];
+    const lastScopedUser = currentTurnStart?.type === "message" && currentTurnStart.role === "user"
+      ? request.currentTurnItemStart!
+      : request.items?.findLastIndex((item) => item.type === "message" && item.role === "user") ?? -1;
     const scopedItems = scope === "public_only" ? request.items?.filter((item) => item.dataClass === "public")
-      : scope === "work_only" ? request.items?.slice(request.items.findLastIndex((item) => item.type === "message" && item.role === "user"))
+      : scope === "work_only" ? lastScopedUser >= 0 ? request.items?.slice(lastScopedUser) : undefined
       : request.items;
     const inputClasses: DataClass[] = [
       ...scopedMessages.map((message) => message.dataClass),
@@ -127,8 +231,10 @@ export class KernelGateway {
       ...(request.contextDataClasses ?? []),
     ];
     const texts = [request.instructions, ...scopedMessages.map((message) => message.content),
-      ...(scopedItems ?? []).map((item) => item.type === "message" ? item.content
-        : item.type === "function_call" ? item.argumentsJson : item.output)];
+      ...(scopedItems ?? []).flatMap((item) => item.type === "message" ? [item.content]
+        : item.type === "function_call"
+          ? [item.argumentsJson, JSON.stringify(item.vendorExtra ?? {}), JSON.stringify(item.providerContext ?? {})]
+          : [item.output])];
     if (detectInlineSecretPattern(texts)) inputClasses.push("secret");
     const dataClass = resolveEffectiveDataClass(inputClasses);
     const storedClass = toStoredDataClass(dataClass);
@@ -140,6 +246,9 @@ export class KernelGateway {
     let completed = false;
     let partialChars = 0;
     let responseId: string | undefined;
+    let cachePrefixDrift: CachePrefixDrift | null = null;
+    let retryCount = 0;
+    const compaction = request.metadata?.compaction;
 
     try {
       if (lockedMismatch) throw new Error("Worker model snapshot locked but unavailable; refusing silent provider switch.");
@@ -183,36 +292,56 @@ export class KernelGateway {
         });
         throw err;
       }
+      cachePrefixDrift = this.recordPrefix(request, provider, reasoningEffort);
       this.options.db.appendAuditEvent({
         eventType: "gateway.model_started", sessionId: request.sessionId, actor: "kernel", dataClass: storedClass,
         payload: { reservationId, provider: provider.name, model: provider.model, isMock: provider.isMock,
-          messageCount: scopedMessages.length, maxOutputTokens, reserveUsd, roleSlot: slot, pool },
+          messageCount: scopedMessages.length, maxOutputTokens, reserveUsd, roleSlot: slot, pool, cachePrefixDrift, compaction },
       });
 
       const messages = crossProvider && slot !== "companion" ? minimizeWorkerContext(scopedMessages) : scopedMessages;
-      const lastUserItem = scopedItems?.findLastIndex((item) => item.type === "message" && item.role === "user") ?? -1;
+      const currentTurnIndex = currentTurnStart && scopedItems ? scopedItems.indexOf(currentTurnStart) : -1;
+      const lastUserItem = currentTurnIndex >= 0 ? currentTurnIndex
+        : scopedItems?.findLastIndex((item) => item.type === "message" && item.role === "user") ?? -1;
       const selectedItems = crossProvider && slot !== "companion"
         ? lastUserItem >= 0 ? scopedItems?.slice(lastUserItem) : undefined
         : scopedItems;
+      const selectedTurnIndex = currentTurnStart && selectedItems ? selectedItems.indexOf(currentTurnStart) : -1;
       const items = selectedItems?.map((item) => {
-        if (item.type === "message") return { type: "message" as const, role: item.role, content: item.content };
+        if (item.type === "message") return { type: "message" as const, role: item.role, content: item.content,
+          ...(item.images?.length ? { images: item.images } : {}) };
         if (item.type === "function_call") return { type: "function_call" as const,
-          callId: item.callId, name: item.name, argumentsJson: item.argumentsJson };
+          callId: item.callId, name: item.name, argumentsJson: item.argumentsJson,
+          ...(item.vendorExtra ? { vendorExtra: item.vendorExtra } : {}),
+          ...(item.providerContext ? { providerContext: item.providerContext } : {}) };
         return { type: "function_call_output" as const, callId: item.callId, output: item.output };
       });
       for await (const chunk of provider.stream({
-        instructions: request.instructions, messages: messages.map((message) => ({ role: message.role, content: message.content })),
+        instructions: request.instructions, messages: messages.map(({ role, content, images }) =>
+          ({ role, content, ...(images?.length ? { images } : {}) })),
         items, tools: request.tools, maxOutputTokens, signal: request.signal,
+        currentTurnItemStart: selectedTurnIndex >= 0 ? selectedTurnIndex : undefined,
+        reasoningEffort, reasoningSummary, omitReasoningParameters: request.omitReasoningParameters,
+        sessionId: request.sessionId, parallelToolCalls: request.parallelToolCalls, onRetry: () => { retryCount += 1; },
       })) {
-        if (chunk.type === "delta") partialChars += chunk.text.length;
+        if (chunk.type === "reasoning_delta" && !reasoningSummary) continue;
+        if (chunk.type === "delta") {
+          if (ttftMs === null && chunk.text.length > 0) {
+            ttftMs = Math.max(0, Math.round(performance.now() - startedAt));
+          }
+          partialChars += chunk.text.length;
+        }
         if (chunk.type === "completed") {
+          if (ttftMs === null) {
+            ttftMs = Math.max(0, Math.round(performance.now() - startedAt));
+          }
           usage = chunk.usage;
           responseId = chunk.responseId;
           this.options.budget.settle(reservationId, usage);
           completed = true;
           this.options.db.appendAuditEvent({
             eventType: "gateway.model_completed", sessionId: request.sessionId, actor: "kernel", dataClass: storedClass,
-            payload: { reservationId, provider: provider.name, model: provider.model, responseId: responseId ?? null, usage },
+            payload: { reservationId, provider: provider.name, model: provider.model, responseId: responseId ?? null, usage, retryCount, cachePrefixDrift },
           });
         }
         yield chunk;
@@ -222,7 +351,7 @@ export class KernelGateway {
       this.options.db.appendAuditEvent({
         eventType: outcome === "aborted" ? "gateway.model_aborted" : "gateway.model_error",
         sessionId: request.sessionId, actor: "kernel", dataClass: "public",
-        payload: { reservationId, provider: provider.name, model: provider.model, partialChars,
+        payload: { reservationId, provider: provider.name, model: provider.model, partialChars, retryCount, cachePrefixDrift,
           error: err instanceof Error ? err.name : "UnknownError" },
       });
       throw err;
@@ -239,15 +368,57 @@ export class KernelGateway {
       const previewText = (request.queryPreview ?? request.messages.at(-1)?.content ?? "").slice(0, 160);
       const preview = dataClass === "restricted" || dataClass === "secret" || detectInlineSecretPattern([previewText])
         ? null : previewText;
+      const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
+      const validSessionId = this.options.db.getSession(request.sessionId) ? request.sessionId : null;
       this.options.db.insertTurnTrace({
-        sessionId: this.options.db.getSession(request.sessionId) ? request.sessionId : null,
+        sessionId: validSessionId,
         messageId: request.messageId ?? null, roleSlot: slot, provider: provider.name, model: provider.model,
         identityHashes: request.identityHashes ?? {}, recalledMemoryIds: request.recalledMemoryIds ?? [],
         queryPreview: preview, dataClass: storedClass, inputTokens: usage.inputTokens,
         cachedTokens: usage.cachedTokens, outputTokens: usage.outputTokens, costUsd: usage.estimatedCostUsd,
-        latencyMs: Math.max(0, Math.round(performance.now() - startedAt)), outcomeSignal: outcome,
-        metadata: { pool, crossProvider, reservationId, responseId: responseId ?? null },
+        latencyMs: durationMs, outcomeSignal: outcome,
+        metadata: {
+          pool, crossProvider, reservationId, responseId: responseId ?? null,
+          taskKind, traceId, stepIndex: request.stepIndex ?? null, ttftMs, cachePrefixDrift, retryCount,
+          compaction,
+        },
       });
+      if (this.options.telemetry && traceId) {
+        try {
+          const spanStatus = outcome === "aborted" ? "aborted" : outcome === "error" ? "failed" : "completed";
+          this.options.telemetry.recordSpan({
+            traceId,
+            taskKind,
+            spanKind: "model_call",
+            name: request.stepIndex ? `model.step_${request.stepIndex}` : `model.${slot}`,
+            sessionId: validSessionId,
+            messageId: request.messageId ?? null,
+            roleSlot: slot,
+            provider: provider.name,
+            model: provider.model,
+            status: spanStatus,
+            inputTokens: usage.inputTokens,
+            cachedTokens: usage.cachedTokens,
+            outputTokens: usage.outputTokens,
+            costUsd: usage.estimatedCostUsd,
+            ttftMs,
+            durationMs,
+            startedAt: startedIso,
+            endedAt: new Date().toISOString(),
+            attributes: {
+              pool,
+              crossProvider,
+              stepIndex: request.stepIndex ?? 1,
+              toolCount: request.tools?.length ?? 0,
+              cachePrefixDrift, retryCount,
+              contextCompaction: request.metadata?.contextCompaction === true,
+              cacheHitPct: usage.inputTokens > 0 ? Math.round((usage.cachedTokens / usage.inputTokens) * 100) : 0,
+            },
+          });
+        } catch {
+          // Telemetry must never break model completion
+        }
+      }
     }
   }
 }

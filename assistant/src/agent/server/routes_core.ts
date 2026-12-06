@@ -3,24 +3,30 @@ import { classifyLocalSensitivity } from "../../kernel/classifier.ts";
 import type { CredentialBroker } from "../../kernel/cred_broker.ts";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import type { KernelGateway } from "../../kernel/gateway.ts";
+import type { SandboxRunner } from "../../kernel/sandbox.ts";
 import type { KernelToolGateway } from "../../kernel/tool_gateway.ts";
+import type { TelemetryStore } from "../../kernel/telemetry.ts";
 import type { PersonaInput, RecoveryReport, SessionKind, StoredDataClass } from "../../types.ts";
 import { TelegramAdapter } from "../channels/telegram.ts";
 import type { MemoryStore } from "../memory.ts";
 import type { PersonaStore } from "../persona.ts";
 import type { RoutineScheduler } from "../routines.ts";
 import type { AssistantRuntime } from "../runtime.ts";
+import { readWorkspaceImage } from "../image_attachments.ts";
 import type { McpManager } from "../tools/mcp_client.ts";
 import type { WorkSessionManager } from "../work_sessions.ts";
 import type { IdentityStore } from "../identity.ts";
 import type { ModelSettingsManager } from "../model_settings.ts";
 import type { SideChatManager } from "../side_chats.ts";
 import type { SpaceStore } from "../spaces.ts";
+import type { SandboxWorkspaceManager } from "../sandbox_workspace.ts";
+import type { ReversibleWorkspace } from "../tools/workspace.ts";
 import type { MomentsManager } from "../moments.ts";
 import type { LaunchdManager } from "../../kernel/launchd.ts";
 import type { AutonomyManager } from "../autonomy.ts";
 import type { SkillStore } from "../skills.ts";
 import type { WakeQueue } from "../wake_scheduler.ts";
+import type { FastPathRouter } from "../fast_path.ts";
 import type { FeedbackAnalyzer } from "../feedback.ts";
 import type { LabRunner } from "../../eval/lab_runner.ts";
 import { errorResponse, jsonResponse, readJsonBody } from "./http_helpers.ts";
@@ -71,9 +77,14 @@ export interface ApiRouterDeps {
   moments: MomentsManager;
   launchd: LaunchdManager;
   autonomy?: AutonomyManager;
+  sandbox?: SandboxRunner;
+  sandboxWorkspace?: SandboxWorkspaceManager;
+  workspace?: ReversibleWorkspace;
   skills?: SkillStore;
   wakeQueue?: WakeQueue;
+  fastPath?: FastPathRouter;
   feedback?: FeedbackAnalyzer;
+  telemetry?: TelemetryStore;
   labRunner?: LabRunner;
   ablationSuites?: { run(names?: Array<"personalization" | "capability_transfer" | "metacognition" | "persona_regression">): Promise<unknown> };
   getConnectionSettings: () => ConnectionSettingsSnapshot;
@@ -132,6 +143,13 @@ export async function handleCoreRoutes(
       restorePausedReason,
       pauseAllBackground,
       pendingInboxCount,
+      fastPathStats: deps.fastPath?.getStats() ?? null,
+      pendingDeliveriesCount: deps.sandboxWorkspace?.listDeliveries({ status: "pending" }).length ?? 0,
+      sandbox: {
+        backend: deps.sandbox?.backendKind ?? "seatbelt",
+        probePassed: deps.sandbox?.getProbeResult()?.passed ?? null,
+        workerHarnessMode: deps.autonomy?.getSettings().workerHarnessMode ?? "balanced_sandbox",
+      },
       lastBackupAt: deps.db.getState("last_backup_at"),
       activePersona: { version: persona.version, name: persona.name },
       migrations: deps.db.getAppliedMigrations(),
@@ -208,32 +226,51 @@ export async function handleCoreRoutes(
     return jsonResponse({ session }, 201);
   }
 
-  const sessionMessagesMatch = /^\/api\/sessions\/([^/]+)\/messages$/.exec(pathname);
+  const sessionMessagesMatch = /^\/api\/sessions\/([^/]+)\/(messages|steer)$/.exec(pathname);
   if (sessionMessagesMatch) {
     const sessionId = decodeURIComponent(sessionMessagesMatch[1]!);
-    if (method === "GET") {
+    const isSteerRoute = sessionMessagesMatch[2] === "steer";
+    if (method === "GET" && !isSteerRoute) {
       const session = deps.db.getSession(sessionId);
       if (!session) return errorResponse("Session not found", 404);
       return jsonResponse({
         session,
         messages: deps.db.listMessages(sessionId),
         active: deps.runtime.isSessionActive(sessionId),
+        activeTurn: deps.runtime.getActiveTurnSnapshot(sessionId),
       });
     }
 
     if (method === "POST") {
       const body = await readJsonBody<{
-        content?: string;
+        content?: unknown;
+        images?: unknown;
         dataClass?: string;
         allowRestrictedModelEgress?: boolean;
         autoClassify?: boolean;
-      }>(req);
-      if (typeof body.content !== "string" || !body.content.trim()) {
-        return errorResponse("`content` must be a non-empty string.", 400);
+        steerIfActive?: boolean;
+      } | null>(req);
+      if (!body || (body.content !== undefined && typeof body.content !== "string"))
+        return errorResponse("`content` must be a string.", 400);
+      const content = typeof body.content === "string" ? body.content : "";
+      const images = [];
+      if (body.images !== undefined) {
+        if (!Array.isArray(body.images)) return errorResponse("`images` must be an array.", 400);
+        if (body.images.length && !deps.workspace) return errorResponse("Workspace unavailable.", 503);
+        for (const image of body.images) {
+          if (typeof image?.workspacePath !== "string") return errorResponse("Invalid image attachment.", 400);
+          try {
+            images.push(readWorkspaceImage(deps.workspace!.workspaceDir, image.workspacePath, false).attachment);
+          } catch {
+            return errorResponse("Invalid workspace image path or file.", 400);
+          }
+        }
       }
+      if (!content.trim() && !images.length) return errorResponse("Message content cannot be empty.", 400);
+      if (!deps.db.getSession(sessionId)) return errorResponse("Session not found", 404);
 
       // Zero-overhead local sensitivity check before storing or dispatching to cloud models
-      const localScan = classifyLocalSensitivity(body.content);
+      const localScan = classifyLocalSensitivity([content, ...images.map(({ basename }) => basename)].join("\n"));
       if (localScan.level === "secret") {
         deps.db.appendAuditEvent({
           eventType: "gateway.secret_blocked_pre_send",
@@ -260,12 +297,19 @@ export async function handleCoreRoutes(
       const effectiveClass: StoredDataClass | undefined =
         localScan.level === "restricted" ? "restricted" : explicitClass;
 
-      const handle = deps.runtime.sendMessage({
+      const input = {
         sessionId,
-        content: body.content,
+        content,
+        images,
         dataClass: effectiveClass,
         allowRestrictedModelEgress: body.allowRestrictedModelEgress === true,
-      });
+      };
+      if (isSteerRoute || (body.steerIfActive === true && deps.runtime.isSessionActive(sessionId))) {
+        const { mode, session, userMessage, completion } = deps.runtime.steerSession(input);
+        completion?.catch(() => undefined);
+        return jsonResponse({ mode, session, userMessage, accepted: true }, 202);
+      }
+      const handle = deps.runtime.sendMessage(input);
 
       if (url.searchParams.get("sync") === "true") {
         const result = await handle.completion;

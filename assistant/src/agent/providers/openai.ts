@@ -1,6 +1,19 @@
-import type { ModelProvider, ModelStreamChunk, ModelToolCall, ModelUsage, ToolDescriptor } from "../../types.ts";
+import type { ModelProvider, ModelProviderRequest, ModelStreamChunk, ModelToolCall, ModelUsage } from "../../types.ts";
+import { createToolCallIdMap, parseToolArguments } from "../conversation_items.ts";
 
-export interface OpenAIResponsesOptions {
+import {
+  providerStreamError, readProviderHttpError, retryOptions, StreamIdleTimeoutError, StreamInterruptedError, streamWithRetry, type ProviderRetryOptions,
+} from "./http_retry.ts";
+
+function messageContent({ content, images }: ModelProviderRequest["messages"][number]) {
+  if (!images?.length) return content;
+  return [
+    ...(content ? [{ type: "input_text", text: content }] : []),
+    ...images.map(({ mimeType, dataBase64 }) => ({ type: "input_image", image_url: `data:${mimeType};base64,${dataBase64}` })),
+  ];
+}
+
+export interface OpenAIResponsesOptions extends ProviderRetryOptions {
   apiKey: string;
   model: string;
   baseUrl?: string;
@@ -42,12 +55,29 @@ export function estimateOpenAICostUsd(
   return Number(cost.toFixed(6));
 }
 
+function readSseChunk(reader: ReadableStreamDefaultReader<Uint8Array>, signal: AbortSignal | undefined, idleMs: number) {
+  signal?.throwIfAborted();
+  return new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
+    const onAbort = () => fail(signal?.reason);
+    const timer = idleMs > 0 ? setTimeout(() => fail(new StreamIdleTimeoutError(idleMs)), idleMs) : undefined;
+    const cleanup = () => {
+      if (timer !== undefined) clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const fail = (error: unknown) => { cleanup(); reject(error); };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    reader.read().then((result) => { cleanup(); resolve(result); },
+      (error) => fail(new StreamInterruptedError("Provider stream read failed.", { cause: error })));
+  });
+}
+
 /**
  * Pure SSE frame parser for OpenAI Responses API streaming responses.
  */
 export async function* parseSseStream(
   body: ReadableStream<Uint8Array>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  idleTimeoutMs = 120_000,
 ): AsyncGenerator<{ event: string; data: string }, void, unknown> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -55,11 +85,7 @@ export async function* parseSseStream(
 
   try {
     while (true) {
-      if (signal?.aborted) {
-        await reader.cancel();
-        throw new DOMException("Stream aborted", "AbortError");
-      }
-      const { done, value } = await reader.read();
+      const { done, value } = await readSseChunk(reader, signal, idleTimeoutMs);
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
 
@@ -85,13 +111,14 @@ export async function* parseSseStream(
       }
     }
   } finally {
+    void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }
 
 /**
  * OpenAI Responses API adapter:
- * - Client-owned state (`store: false`, `parallel_tool_calls: false`).
+ * - Client-owned state (`store: false`).
  * - Real SSE streaming with AbortSignal support.
  * - Never logs API key.
  */
@@ -103,48 +130,44 @@ export class OpenAIResponsesProvider implements ModelProvider {
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
 
-  constructor(options: OpenAIResponsesOptions) {
+  constructor(private readonly options: OpenAIResponsesOptions) {
     this.apiKey = options.apiKey;
     this.model = options.model;
     this.baseUrl = (options.baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
-  public async *stream(request: {
-    instructions: string;
-    messages: Array<{ role: "user" | "assistant"; content: string }>;
-    items?: Array<
-      | { type: "message"; role: "user" | "assistant"; content: string }
-      | { type: "function_call"; callId: string; name: string; argumentsJson: string }
-      | { type: "function_call_output"; callId: string; output: string }
-    >;
-    tools?: ToolDescriptor[];
-    maxOutputTokens: number;
-    signal?: AbortSignal;
-  }): AsyncGenerator<ModelStreamChunk, void, unknown> {
+  public stream(request: ModelProviderRequest): AsyncGenerator<ModelStreamChunk, void, unknown> {
+    return streamWithRetry(() => this.streamAttempt(request), retryOptions(this.options, request));
+  }
+
+  private async *streamAttempt(request: ModelProviderRequest): AsyncGenerator<ModelStreamChunk, void, unknown> {
+    const callId = createToolCallIdMap();
     const inputItems =
       request.items && request.items.length > 0
-        ? request.items.map((item) => {
+        ? request.items.flatMap((item): Array<Record<string, unknown>> => {
             if (item.type === "message") {
-              return { role: item.role, content: item.content };
+              return [{ role: item.role, content: messageContent(item) }];
             }
             if (item.type === "function_call") {
-              return {
+              const reasoning = request.reasoningEffort === "off" || request.omitReasoningParameters
+                ? [] : item.providerContext?.openAIReasoning ?? [];
+              return [...reasoning, {
                 type: "function_call",
-                call_id: item.callId,
+                call_id: callId(item.callId),
                 name: item.name,
-                arguments: item.argumentsJson,
-              };
+                arguments: parseToolArguments(item.argumentsJson) ? item.argumentsJson : "{}",
+              }];
             }
-            return {
+            return [{
               type: "function_call_output",
-              call_id: item.callId,
+              call_id: callId(item.callId),
               output: item.output,
-            };
+            }];
           })
         : request.messages.map((m) => ({
             role: m.role,
-            content: m.content,
+            content: messageContent(m),
           }));
 
     const payload: Record<string, unknown> = {
@@ -153,9 +176,15 @@ export class OpenAIResponsesProvider implements ModelProvider {
       input: inputItems,
       max_output_tokens: request.maxOutputTokens,
       store: false,
-      parallel_tool_calls: false,
+      parallel_tool_calls: request.parallelToolCalls ?? true,
+      ...(request.sessionId ? { prompt_cache_key: request.sessionId } : {}),
       stream: true,
     };
+
+    if (request.reasoningEffort && request.reasoningEffort !== "off" && !request.omitReasoningParameters) {
+      payload.reasoning = { effort: request.reasoningEffort, ...(request.reasoningSummary !== false ? { summary: "auto" } : {}) };
+      if (request.tools?.length) payload.include = ["reasoning.encrypted_content"];
+    }
 
     if (request.tools && request.tools.length > 0) {
       payload.tools = request.tools.map((t) => ({
@@ -172,19 +201,14 @@ export class OpenAIResponsesProvider implements ModelProvider {
       headers: {
         Authorization: `Bearer ${this.apiKey}`,
         "Content-Type": "application/json",
+        ...(request.sessionId ? { session_id: request.sessionId } : {}),
       },
       body: JSON.stringify(payload),
       signal: request.signal,
     });
 
-    if (!response.ok) {
-      const errBody = await response.text().catch(() => "");
-      throw new Error(`OpenAI Responses API HTTP ${response.status}: ${errBody.slice(0, 300)}`);
-    }
-
-    if (!response.body) {
-      throw new Error("OpenAI Responses API returned empty response body.");
-    }
+    if (!response.ok) throw await readProviderHttpError(this.name, response);
+    if (!response.body) throw new StreamInterruptedError("OpenAI Responses returned an empty stream.");
 
     let fullText = "";
     let responseId: string | undefined;
@@ -197,7 +221,9 @@ export class OpenAIResponsesProvider implements ModelProvider {
       estimatedCostUsd: 0,
     };
 
-    for await (const frame of parseSseStream(response.body, request.signal)) {
+    let sawCompletion = false;
+    const reasoningParts = new Map<string, boolean>();
+    for await (const frame of parseSseStream(response.body, request.signal, this.options.streamIdleTimeoutMs)) {
       if (frame.data === "[DONE]") break;
 
       let parsed: Record<string, unknown>;
@@ -212,6 +238,14 @@ export class OpenAIResponsesProvider implements ModelProvider {
       if (eventType === "response.output_text.delta" && typeof parsed.delta === "string") {
         fullText += parsed.delta;
         yield { type: "delta", text: parsed.delta };
+      } else if (eventType === "response.reasoning_summary_text.delta" && typeof parsed.delta === "string") {
+        if (request.reasoningSummary === false || !parsed.delta) continue;
+        reasoningParts.set(`${parsed.item_id}:${parsed.summary_index}`, !parsed.delta.endsWith("\n"));
+        yield { type: "reasoning_delta", text: parsed.delta };
+      } else if (eventType === "response.reasoning_summary_part.done") {
+        const part = `${parsed.item_id}:${parsed.summary_index}`;
+        if (reasoningParts.get(part)) yield { type: "reasoning_delta", text: "\n" };
+        reasoningParts.delete(part);
       } else if (eventType === "response.output_item.added") {
         const item = parsed.item as Record<string, unknown> | undefined;
         if (item?.type === "function_call" && typeof item.id === "string") {
@@ -238,21 +272,26 @@ export class OpenAIResponsesProvider implements ModelProvider {
           yield { type: "tool_call", call: target };
         }
       } else if (eventType === "response.completed") {
+        sawCompletion = true;
         const resp = parsed.response as Record<string, unknown> | undefined;
         if (resp && typeof resp.id === "string") {
           responseId = resp.id;
         }
-        // Fallback extract function_call items if server only emitted them in completed payload
-        if (finalizedToolCalls.length === 0 && Array.isArray(resp?.output)) {
+        if (Array.isArray(resp?.output)) {
+          const extractCalls = finalizedToolCalls.length === 0;
+          const reasoning: Record<string, unknown>[] = [];
           for (const outItem of resp.output as Array<Record<string, unknown>>) {
-            if (outItem.type === "function_call" && typeof outItem.name === "string") {
-              const tc: ModelToolCall = {
-                callId: typeof outItem.call_id === "string" ? outItem.call_id : `call_${crypto.randomUUID().slice(0, 8)}`,
-                name: outItem.name,
-                argumentsJson: typeof outItem.arguments === "string" ? outItem.arguments : "{}",
-              };
-              finalizedToolCalls.push(tc);
-              yield { type: "tool_call", call: tc };
+            if (outItem.type === "reasoning" && typeof outItem.encrypted_content === "string") reasoning.push(outItem);
+            if (outItem.type !== "function_call" || typeof outItem.name !== "string") continue;
+            const call: ModelToolCall | undefined = extractCalls ? {
+              callId: typeof outItem.call_id === "string" ? outItem.call_id : `call_${crypto.randomUUID().slice(0, 8)}`,
+              name: outItem.name,
+              argumentsJson: typeof outItem.arguments === "string" ? outItem.arguments : "{}",
+            } : finalizedToolCalls.find((call) => call.callId === outItem.call_id);
+            if (call && reasoning.length) call.providerContext = { openAIReasoning: reasoning.splice(0) };
+            if (call && extractCalls) {
+              finalizedToolCalls.push(call);
+              yield { type: "tool_call", call };
             }
           }
         }
@@ -270,14 +309,12 @@ export class OpenAIResponsesProvider implements ModelProvider {
           };
         }
       } else if (eventType === "response.failed" || eventType === "error") {
-        const errObj = (parsed.error ?? (parsed.response as Record<string, unknown> | undefined)?.error) as
-          | Record<string, unknown>
-          | undefined;
-        const message = typeof errObj?.message === "string" ? errObj.message : "Unknown OpenAI stream error";
-        throw new Error(`OpenAI Responses API error: ${message}`);
+        throw providerStreamError(this.name, parsed.error ?? (parsed.response as Record<string, unknown> | undefined)?.error ?? parsed);
       }
+      if (sawCompletion) break;
     }
 
+    if (!sawCompletion) throw new StreamInterruptedError("OpenAI Responses stream ended prematurely before response.completed.");
     yield {
       type: "completed",
       text: fullText,

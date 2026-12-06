@@ -2,7 +2,7 @@ import type { KernelDatabase } from "../kernel/db.ts";
 import type { SideEffectLedger } from "../kernel/side_effects.ts";
 import type { ToolHandler } from "../kernel/tool_gateway.ts";
 import type { SessionRecord, StoredDataClass, StructuredFactCard } from "../types.ts";
-import type { AssistantRuntime } from "./runtime.ts";
+import type { AssistantRuntime, TurnResult } from "./runtime.ts";
 import type { KernelGateway } from "../kernel/gateway.ts";
 
 export interface ArtifactRecord {
@@ -20,9 +20,15 @@ export interface ArtifactRecord {
 export interface WorkTaskSpec {
   goal: string;
   parentSessionId: string | null;
-  pendingUpdates: Array<{ text: string; createdAt: string }>;
+  pendingUpdates: Array<{ text: string; createdAt: string; fastPath?: true }>;
   profile?: "general" | "coding";
   clarificationCount?: number;
+}
+
+interface SpawnThreadSubscription {
+  source: string;
+  threadKey: string;
+  title?: string;
 }
 
 interface RawArtifactRow {
@@ -58,11 +64,14 @@ function parseTaskSpec(raw: string | null): WorkTaskSpec {
  * (`update / pause / cancel / resume`) with honest disclosure of already-executed side effects (v5.4 Section 5 & 9.1).
  */
 export class WorkSessionManager {
+  private readonly inFlightPasses = new Map<string, boolean>();
+
   constructor(
     private readonly db: KernelDatabase,
     private readonly sideEffects: SideEffectLedger,
     private readonly runtime: AssistantRuntime,
-    private readonly gateway?: KernelGateway
+    private readonly gateway?: KernelGateway,
+    private readonly onSpawnSubscribe?: (input: SpawnThreadSubscription & { workSessionId: string; spaceId?: string | null }) => void,
   ) {}
 
   public saveArtifact(params: {
@@ -123,6 +132,7 @@ export class WorkSessionManager {
     dataClass?: StoredDataClass;
     profile?: "general" | "coding";
     spaceId?: string | null;
+    subscribeThread?: SpawnThreadSubscription;
   }): { workSession: SessionRecord; completion: Promise<void> } {
     if (this.db.getState("restore_paused") === "true") {
       throw new Error("数据库恢复暂停期间禁止新建后台事务，请先核实并解除暂停。");
@@ -144,14 +154,20 @@ export class WorkSessionManager {
       clarificationCount: 0,
     };
 
-    const workSession = this.db.createSession({
-      kind: "work",
-      title: safeTitle,
-      channel: "work",
-      dataClass,
-      taskSpecJson: JSON.stringify(spec),
-    });
-    if (params.spaceId) this.db.raw.query("UPDATE sessions SET space_id=? WHERE id=?").run(params.spaceId, workSession.id);
+    const workSession = this.db.raw.transaction(() => {
+      const session = this.db.createSession({
+        kind: "work",
+        title: safeTitle,
+        channel: "work",
+        dataClass,
+        taskSpecJson: JSON.stringify(spec),
+      });
+      if (params.spaceId) this.db.raw.query("UPDATE sessions SET space_id=? WHERE id=?").run(params.spaceId, session.id);
+      if (params.subscribeThread) this.onSpawnSubscribe?.({
+        ...params.subscribeThread, workSessionId: session.id, spaceId: params.spaceId,
+      });
+      return session;
+    })();
     this.gateway?.pinWorkerSession(workSession.id);
 
     // Post an inline live progress card in parent Bot conversation
@@ -185,6 +201,37 @@ export class WorkSessionManager {
     return { workSession: this.db.getSession(workSession.id)!, completion };
   }
 
+  public deliverFastPathEvent(workSessionId: string, prompt: string): {
+    accepted: boolean; queued: boolean; reason: string; completion?: Promise<void>;
+  } {
+    const session = this.db.getSession(workSessionId);
+    if (session?.kind !== "work") return { accepted: false, queued: false, reason: "Worker session not found." };
+    if (this.db.getState("restore_paused") === "true" || this.db.getState("pause_all_background") === "true")
+      return { accepted: false, queued: false, reason: "Global background pause or restore pause active." };
+    if (session.status === "cancelled")
+      return { accepted: false, queued: false, reason: "Worker session is cancelled." };
+
+    if (session.status === "paused" || this.inFlightPasses.has(workSessionId) || this.runtime.isSessionActive(workSessionId)) {
+      const spec = parseTaskSpec(session.taskSpecJson);
+      const now = new Date().toISOString();
+      spec.pendingUpdates.push({ text: prompt, createdAt: now, fastPath: true });
+      this.db.raw.query("UPDATE sessions SET task_spec_json = ? WHERE id = ?").run(JSON.stringify(spec), workSessionId);
+      if (session.status === "active" && !this.inFlightPasses.has(workSessionId))
+        void this.drainUpdatesAfterManualTurn(workSessionId).catch(() => undefined);
+      return { accepted: true, queued: true, reason: session.status === "paused"
+        ? "Worker is paused; trigger queued for next resume." : "Worker busy; trigger queued for next safe boundary." };
+    }
+
+    this.db.updateSessionStatus(workSessionId, "active");
+    this.runtime.emit({ type: "work.updated", sessionId: workSessionId, status: "active" });
+    const completion = this.runWorkPass(workSessionId, prompt, { silentParent: true });
+    return { accepted: true, queued: false, reason: "Delivered directly to subscribed Worker via Fast Path.", completion };
+  }
+
+  public isFastPathPassActive(workSessionId: string): boolean {
+    return this.inFlightPasses.get(workSessionId) === true;
+  }
+
   public requestClarification(workSessionId: string, input: { question: string; objective: boolean;
     reversible: boolean; introducesNewIntent?: boolean; answerFromContext?: string }): { status: "answered" | "paused"; answer?: string } {
     const session = this.db.getSession(workSessionId);
@@ -205,7 +252,7 @@ export class WorkSessionManager {
     if (safe) return { status: "answered", answer: input.answerFromContext!.trim() };
     this.runtime.abortSession(workSessionId);
     this.db.updateSessionStatus(workSessionId, "paused");
-    if (spec.parentSessionId) {
+    if (spec.parentSessionId && !this.isFastPathPassActive(workSessionId)) {
       const message = this.db.insertMessage({ sessionId: spec.parentSessionId, role: "assistant", status: "committed",
         content: `后台事务需要你确认：${input.question}`, dataClass: session.dataClass,
         metadata: { workClarification: { workSessionId, requiresUser: true } } });
@@ -301,11 +348,12 @@ export class WorkSessionManager {
     this.runtime.emit({ type: "work.updated", sessionId: workSessionId, status: "active" });
 
     const spec = parseTaskSpec(updated.taskSpecJson);
-    const resumePrompt =
-      spec.pendingUpdates.length > 0
-        ? `恢复执行事务，合并最新补充要求：${spec.pendingUpdates.map((u) => u.text).join("；")}`
+    const batch = this.takePendingUpdates(workSessionId, spec);
+    const hasTrigger = batch.some((update) => update.fastPath);
+    const resumePrompt = hasTrigger ? batch.map((update) => update.text).join("\n\n")
+      : batch.length ? `恢复执行事务，合并最新补充要求：${batch.map((update) => update.text).join("；")}`
         : `继续完成事务目标：${spec.goal}`;
-    this.runWorkPass(workSessionId, resumePrompt).catch(() => undefined);
+    this.runWorkPass(workSessionId, resumePrompt, { silentParent: hasTrigger }).catch(() => undefined);
 
     return {
       session: updated,
@@ -338,18 +386,39 @@ export class WorkSessionManager {
     };
   }
 
-  private async runWorkPass(workSessionId: string, prompt: string): Promise<void> {
+  private takePendingUpdates(workSessionId: string, spec: WorkTaskSpec): WorkTaskSpec["pendingUpdates"] {
+    const batch = spec.pendingUpdates.splice(0);
+    if (batch.length) this.db.raw.query("UPDATE sessions SET task_spec_json = ?, updated_at = ? WHERE id = ?")
+      .run(JSON.stringify(spec), new Date().toISOString(), workSessionId);
+    return batch;
+  }
+
+  private async drainUpdatesAfterManualTurn(workSessionId: string): Promise<void> {
+    await this.runtime.waitForSessionIdle(workSessionId);
+    const session = this.db.getSession(workSessionId);
+    if (session?.status !== "active" || this.inFlightPasses.has(workSessionId) ||
+      this.db.getState("restore_paused") === "true" || this.db.getState("pause_all_background") === "true") return;
+    const batch = this.takePendingUpdates(workSessionId, parseTaskSpec(session.taskSpecJson));
+    if (batch.length) await this.runWorkPass(workSessionId, batch.map((update) => update.text).join("\n\n"), { silentParent: true });
+  }
+
+  private async runWorkPass(workSessionId: string, prompt: string, opts?: { silentParent?: boolean }): Promise<void> {
     const current = this.db.getSession(workSessionId);
     if (!current || current.status !== "active") return;
 
-    const handle = this.runtime.sendMessage({
-      sessionId: workSessionId,
-      content: prompt,
-      dataClass: current.dataClass,
-      allowRestrictedModelEgress: current.dataClass === "restricted",
-    });
-
-    const result = await handle.completion;
+    this.inFlightPasses.set(workSessionId, opts?.silentParent === true);
+    let result: TurnResult;
+    try {
+      result = await this.runtime.sendMessage({
+        sessionId: workSessionId,
+        content: prompt,
+        dataClass: current.dataClass,
+        allowRestrictedModelEgress: current.dataClass === "restricted",
+      }).completion;
+    } finally {
+      this.inFlightPasses.delete(workSessionId);
+      if (opts?.silentParent) this.markWorkDeltaSeen(workSessionId);
+    }
     const latest = this.db.getSession(workSessionId);
     if (!latest) return;
 
@@ -360,14 +429,15 @@ export class WorkSessionManager {
 
     // Apply any pending update that arrived while this pass was running (safe boundary!)
     const spec = parseTaskSpec(latest.taskSpecJson);
-    if (spec.pendingUpdates.length > 0 && !result.aborted && !result.error) {
-      const batch = spec.pendingUpdates.splice(0, spec.pendingUpdates.length);
-      this.db.raw
-        .query("UPDATE sessions SET task_spec_json = ?, updated_at = ? WHERE id = ?")
-        .run(JSON.stringify(spec), new Date().toISOString(), workSessionId);
+    const backgroundPaused = this.db.getState("restore_paused") === "true" || this.db.getState("pause_all_background") === "true";
+    if (spec.pendingUpdates.length > 0 && !result.aborted && !result.error && !backgroundPaused) {
+      const batch = this.takePendingUpdates(workSessionId, spec);
+      const hasTrigger = batch.some((update) => update.fastPath);
       await this.runWorkPass(
         workSessionId,
-        `请在安全边界上按用户补充要求修订结果：${batch.map((b) => b.text).join("；")}`
+        hasTrigger ? batch.map((update) => update.text).join("\n\n")
+          : `请在安全边界上按用户补充要求修订结果：${batch.map((update) => update.text).join("；")}`,
+        { silentParent: opts?.silentParent || hasTrigger },
       );
       return;
     }
@@ -384,8 +454,9 @@ export class WorkSessionManager {
       });
     }
 
-    const finalStatus = result.aborted ? "paused" : result.error ? "paused" : "completed";
+    const finalStatus = result.aborted || result.error || (backgroundPaused && spec.pendingUpdates.length > 0) ? "paused" : "completed";
     this.db.updateSessionStatus(workSessionId, finalStatus);
+    if (opts?.silentParent) this.markWorkDeltaSeen(workSessionId);
 
     const updatedSession = this.db.getSession(workSessionId)!;
     const allExecutions = this.sideEffects.listExecutions(workSessionId, 100);
@@ -393,7 +464,7 @@ export class WorkSessionManager {
     const factCard = this.buildWorkFactCard(updatedSession, allExecutions, allArtifacts);
 
     // Post deterministic fact card + summary back to parent Bot chat
-    if (spec.parentSessionId && this.db.getSession(spec.parentSessionId)) {
+    if (!opts?.silentParent && spec.parentSessionId && this.db.getSession(spec.parentSessionId)) {
       const summaryMsg = this.db.insertMessage({
         sessionId: spec.parentSessionId,
         role: "assistant",
@@ -423,6 +494,11 @@ export class WorkSessionManager {
       status: finalStatus,
       factCard,
     });
+  }
+
+  private markWorkDeltaSeen(workSessionId: string): void {
+    const session = this.db.getSession(workSessionId);
+    if (session) this.db.setState(`state_delta_seen:${workSessionId}`, session.updatedAt);
   }
 
   private buildWorkFactCard(
@@ -471,7 +547,7 @@ export class WorkSessionManager {
       {
         descriptor: {
           name: "work_session_spawn",
-          description: "在主对话自动委派通用或 Coding 任务至后台 Work Session；编码任务选 profile=coding，无需用户切换模式。",
+          description: "委派任务至后台 Work Session。编码任务选 profile=coding，可用 subscribeThread 订阅后续外部事件。",
           parameters: {
             type: "object",
             properties: {
@@ -479,6 +555,11 @@ export class WorkSessionManager {
               goal: { type: "string", minLength: 4, maxLength: 2000, description: "清晰的任务目标与产出要求" },
               profile: { type: "string", enum: ["general", "coding"] },
               spaceId: { type: "string" },
+              subscribeThread: { type: "object", properties: {
+                source: { type: "string", minLength: 1, maxLength: 60 },
+                threadKey: { type: "string", minLength: 1, maxLength: 160 },
+                title: { type: "string", maxLength: 200 },
+              }, required: ["source", "threadKey"], additionalProperties: false },
             },
             required: ["title", "goal"],
             additionalProperties: false,
@@ -497,6 +578,7 @@ export class WorkSessionManager {
             profile: args.profile === "coding" ? "coding" : "general",
             spaceId: typeof args.spaceId === "string" ? args.spaceId : null,
             dataClass: parent?.dataClass ?? "personal",
+            subscribeThread: args.subscribeThread as SpawnThreadSubscription | undefined,
           });
           completion.catch(() => undefined);
           return {

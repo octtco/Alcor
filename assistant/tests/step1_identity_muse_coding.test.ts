@@ -185,7 +185,7 @@ describe("Step 1 identity, Muse and coding", () => {
     const manager = new WorkSessionManager(db, ledger, runtime, gateway);
     const space = spaces.createSpace({ title: "代码" });
     const { workSession, completion } = manager.spawnWorkSession({ title: "编码", goal: "检查目录", profile: "coding", spaceId: space.id });
-    const sandbox: SandboxRunner = { probe: async () => ({ passed: false, nestedSandboxBlocked: false,
+    const sandbox: SandboxRunner = { backendKind: "seatbelt", getProbeResult: () => null, probe: async () => ({ passed: false, nestedSandboxBlocked: false,
       checks: {} as Awaited<ReturnType<SandboxRunner["probe"]>>["checks"], reason: "not probed" }),
       run: async () => { throw new Error("Must never run unsandboxed"); } };
     const tools = new CodingTools(db, spaces, sandbox).createTools();

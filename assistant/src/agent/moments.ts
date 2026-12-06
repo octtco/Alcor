@@ -29,7 +29,8 @@ export class MomentsManager {
     private readonly memory: MemoryStore, private readonly sides: SideChatManager,
     private readonly spaces: SpaceStore, private readonly identity: IdentityStore,
     private readonly runtime: AssistantRuntime, private readonly wakes?: WakeQueue,
-    private readonly tools?: KernelToolGateway, private readonly trialGuard?: TrialGuard) {}
+    private readonly tools?: KernelToolGateway, private readonly trialGuard?: TrialGuard,
+    private readonly isSilentWorker?: (sessionId: string) => boolean) {}
   private map(r: RawMoment): MomentRecord {
     return { id: r.id, category: r.category, title: r.title, content: r.content,
       originRefs: JSON.parse(r.origin_refs_json), semanticTokens: r.semantic_tokens, reaction: r.reaction,
@@ -133,7 +134,8 @@ export class MomentsManager {
       ...this.db.raw.query<{ id: string; updated_at: string; title: string }, []>(
         "SELECT id,updated_at,title FROM spaces WHERE status='active' ORDER BY updated_at DESC").all(),
       ...this.db.raw.query<{ id: string; updated_at: string; title: string }, []>(
-        "SELECT id,updated_at,title FROM sessions WHERE kind='work' ORDER BY updated_at DESC").all(),
+        "SELECT id,updated_at,title FROM sessions WHERE kind='work' ORDER BY updated_at DESC").all()
+        .filter((worker) => !this.isSilentWorker?.(worker.id)),
     ];
     const previous = this.db.getState("event_wake_cursor");
     for (const row of rows) if (this.wakes && this.db.getState(`state_delta_seen:${row.id}`) !== row.updated_at) {
@@ -208,7 +210,8 @@ export class MomentsManager {
           if (scope === "work_only" || scope === "public_only")
             instructions = instructions.replace(/\n\[USER\.md\][\s\S]*?(?=\n\[(?:SOUL|STYLE|AGENTS)\.md\]|$)/, "");
           for await (const chunk of this.gateway.streamModel({ sessionId: primary.id, roleSlot: "companion",
-            pool: "background_research", identityHashes: this.identity.getHashes(), instructions,
+            pool: "background_research", taskKind: "moment_wake", stepIndex: rounds,
+            identityHashes: this.identity.getHashes(), instructions,
             messages: [{ role: "user", content: prompt, dataClass: promptClass }], items,
             tools: callsRemaining > 0 && descriptors?.length ? descriptors : undefined, maxOutputTokens: 400,
             metadata: { trustedConversation: true }, queryPreview: "free wake" })) {
