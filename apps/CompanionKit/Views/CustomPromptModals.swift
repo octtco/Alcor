@@ -179,7 +179,7 @@ public struct CustomPromptModalView: View {
         switch modal {
         case .newSideChat: return isZh ? "在不打断主对话节奏的前提下，围绕具体分支展开讨论，聊完可一键沉淀回主线。" : "Explore a tangent cleanly and distill back whenever ready."
         case .newSpace: return isZh ? "为当前 Bot 创建一个独立管理的长期项目空间与行动清单。" : "Create a project space and checklist."
-        case .newBot: return isZh ? "登记新的独立 Bot 架构位（Beta 第二阶段接入后端多 Bot 物理隔离）。" : "Register a dedicated isolated bot slot."
+        case .newBot: return isZh ? "创建一个物理隔离的独立 Bot：拥有专属对话流、记忆库、认知档案 (.md)、项目空间与自造技能。" : "Create a physically isolated bot with its own chat, memory, identity files, spaces, and skills."
         }
     }
 
@@ -203,7 +203,7 @@ public struct CustomPromptModalView: View {
         switch modal {
         case .newSideChat: return isZh ? "开启旁聊" : "Start"
         case .newSpace: return isZh ? "创建空间" : "Create"
-        case .newBot: return isZh ? "创建登记" : "Register"
+        case .newBot: return isZh ? "创建独立 Bot" : "Create Bot"
         }
     }
 
@@ -219,7 +219,13 @@ public struct CustomPromptModalView: View {
         case .newSpace:
             Task { await store.createSpace(title: v1, brief: v2) }
         case .newBot:
-            store.addLocalBotSlot(name: v1, bio: v2.isEmpty ? (isZh ? "独立人格与记忆空间" : "Isolated persona & memory") : v2, colorKey: selectedColorKey)
+            Task {
+                await store.createBot(
+                    name: v1,
+                    bio: v2.isEmpty ? (isZh ? "独立人格与记忆空间" : "Isolated persona & memory") : v2,
+                    colorKey: selectedColorKey
+                )
+            }
         }
     }
 }

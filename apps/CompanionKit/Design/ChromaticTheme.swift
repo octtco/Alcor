@@ -193,7 +193,15 @@ public struct OrbitalSealAvatar: View {
                 Canvas { ctx, canvasSize in
                     let s = min(canvasSize.width, canvasSize.height)
                     let scale = s / 32.0
-                    let strokeColor = accent.color
+                    let strokeColor: Color = {
+                        switch colorKey {
+                        case "cobalt", "misty-indigo": return Color(hex: 0x3B5482)
+                        case "plum", "smoked-iris": return Color(hex: 0x594B7A)
+                        case "ink", "graphite": return Color(hex: 0x333B48)
+                        case "espresso": return Color(hex: 0x473C35)
+                        default: return accent.color
+                        }
+                    }()
 
                     if colorKey == "cobalt" {
                         let e1 = Path(ellipseIn: CGRect(x: 6.5 * scale, y: 11.5 * scale, width: 19 * scale, height: 9 * scale))

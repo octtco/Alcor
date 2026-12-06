@@ -67,22 +67,77 @@ public enum JSONValue: Codable, Equatable, Sendable {
     }
 }
 
-// MARK: - Multi-Bot Architecture Slot (Phase 1 Live Primary Bot + Phase 2 Isolation Ready)
+// MARK: - Multi-Bot Physical Isolation DTO
 
-public struct BotSlot: Identifiable, Equatable, Sendable {
+public struct BotSlot: Codable, Identifiable, Equatable, Sendable {
     public let id: String
     public var name: String
     public var bio: String
     public var colorKey: String
-    public var isLiveBackend: Bool
+    public var status: String
+    public var isDefault: Bool
+    public var primarySessionId: String?
+    public var pendingApprovalsCount: Int?
+    public var memoriesCount: Int?
+    public var spacesCount: Int?
 
-    public init(id: String, name: String, bio: String, colorKey: String, isLiveBackend: Bool) {
+    public var isLiveBackend: Bool { status != "archived" }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, bio, colorKey, status, isDefault
+        case primarySessionId, pendingApprovalsCount, memoriesCount, spacesCount
+    }
+
+    public init(
+        id: String,
+        name: String,
+        bio: String,
+        colorKey: String,
+        status: String = "active",
+        isDefault: Bool = false,
+        primarySessionId: String? = nil,
+        pendingApprovalsCount: Int? = nil,
+        memoriesCount: Int? = nil,
+        spacesCount: Int? = nil
+    ) {
         self.id = id
         self.name = name
         self.bio = bio
         self.colorKey = colorKey
-        self.isLiveBackend = isLiveBackend
+        self.status = status
+        self.isDefault = isDefault
+        self.primarySessionId = primarySessionId
+        self.pendingApprovalsCount = pendingApprovalsCount
+        self.memoriesCount = memoriesCount
+        self.spacesCount = spacesCount
     }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        bio = (try? c.decode(String.self, forKey: .bio)) ?? ""
+        colorKey = (try? c.decode(String.self, forKey: .colorKey)) ?? "terracotta"
+        status = (try? c.decode(String.self, forKey: .status)) ?? "active"
+        isDefault = (try? c.decode(Bool.self, forKey: .isDefault)) ?? (id == "primary")
+        primarySessionId = try? c.decode(String.self, forKey: .primarySessionId)
+        pendingApprovalsCount = try? c.decode(Int.self, forKey: .pendingApprovalsCount)
+        memoriesCount = try? c.decode(Int.self, forKey: .memoriesCount)
+        spacesCount = try? c.decode(Int.self, forKey: .spacesCount)
+    }
+}
+
+public struct BotsResponseDTO: Codable, Sendable {
+    public let bots: [BotSlot]
+}
+
+public struct BotEnvelopeDTO: Codable, Sendable {
+    public let bot: BotSlot
+}
+
+public struct CreateBotResponseDTO: Codable, Sendable {
+    public let bot: BotSlot
+    public let primarySession: SessionDTO?
 }
 
 // MARK: - System Status
@@ -113,6 +168,7 @@ public struct StatusResponseDTO: Codable, Equatable, Sendable {
 
 public struct SessionDTO: Codable, Identifiable, Equatable, Sendable {
     public let id: String
+    public let botId: String?
     public let kind: String
     public let title: String
     public let status: String
@@ -662,6 +718,7 @@ public struct ChecklistItemDTO: Codable, Identifiable, Equatable, Sendable {
 
 public struct SpaceDTO: Codable, Identifiable, Equatable, Sendable {
     public let id: String
+    public let botId: String?
     public let title: String
     public let subtitle: String?
     public let icon: String?
@@ -676,11 +733,12 @@ public struct SpaceDTO: Codable, Identifiable, Equatable, Sendable {
     public let updatedAt: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, title, subtitle, icon, status, owner, accessMode, sandboxMode, boundRepoPath, briefMarkdown, checklist, createdAt, updatedAt
+        case id, botId, title, subtitle, icon, status, owner, accessMode, sandboxMode, boundRepoPath, briefMarkdown, checklist, createdAt, updatedAt
     }
 
     public init(
         id: String,
+        botId: String? = nil,
         title: String,
         subtitle: String? = nil,
         icon: String? = nil,
@@ -695,6 +753,7 @@ public struct SpaceDTO: Codable, Identifiable, Equatable, Sendable {
         updatedAt: String? = nil
     ) {
         self.id = id
+        self.botId = botId
         self.title = title
         self.subtitle = subtitle
         self.icon = icon
@@ -712,6 +771,7 @@ public struct SpaceDTO: Codable, Identifiable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
+        botId = try? c.decode(String.self, forKey: .botId)
         title = try c.decode(String.self, forKey: .title)
         subtitle = try? c.decode(String.self, forKey: .subtitle)
         icon = try? c.decode(String.self, forKey: .icon)
@@ -748,6 +808,7 @@ public struct SpaceEnvelopeDTO: Codable, Sendable {
 
 public struct MomentDTO: Codable, Identifiable, Equatable, Sendable {
     public let id: String
+    public let botId: String?
     public let category: String
     public let title: String
     public let content: String
@@ -1160,11 +1221,12 @@ public enum RuntimeStreamEvent: Sendable {
     case messageError(sessionId: String, message: MessageDTO, error: String)
     case turnSteered(sessionId: String, message: MessageDTO)
     case turnSteerApplied(sessionId: String, messageId: String, steerMessageIds: [String])
+    case botUpdated(BotSlot)
     case sideChatUpdated(SideChatDTO)
     case spaceUpdated(SpaceDTO)
     case momentUpdated(MomentDTO)
-    case identityUpdated(docKey: String)
-    case inboxUpdated(approvalId: String)
+    case identityUpdated(docKey: String, botId: String?)
+    case inboxUpdated(approvalId: String, botId: String?)
     case workUpdated(sessionId: String, status: String)
     case systemStatus
 }

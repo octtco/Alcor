@@ -71,11 +71,14 @@ public final class CompanionStore: ObservableObject {
     @Published public var telemetryTraces: [TelemetryTraceDTO] = []
     private var diffViewedApprovalIds: Set<String> = []
 
-    // MARK: - Multi-Bot Architecture Slot (Phase 1 Live Primary Bot + Phase 2 Isolation Ready)
+    // MARK: - Multi-Bot Physical Isolation
     @Published public var bots: [BotSlot] = [
-        BotSlot(id: "primary", name: "汐", bio: "诚实、克制、长期陪伴的个人助理", colorKey: "terracotta", isLiveBackend: true)
+        BotSlot(id: "primary", name: "汐", bio: "诚实、克制、长期陪伴的个人助理", colorKey: "terracotta", status: "active", isDefault: true)
     ]
-    @Published public var activeBotId: String = "primary"
+    @Published public var activeBotId: String = "primary" {
+        didSet { UserDefaults.standard.set(activeBotId, forKey: "pa.beta.activeBotId") }
+    }
+    @Published public var isSwitchingBot: Bool = false
 
     // MARK: - Live Backend Data
     @Published public var mainSession: SessionDTO?
@@ -136,6 +139,8 @@ public final class CompanionStore: ObservableObject {
         self.accent = savedAccent ?? .terracotta
         let savedLang = UserDefaults.standard.string(forKey: "pa.beta.lang").flatMap(AppLanguage.init(rawValue:))
         self.language = savedLang ?? .zh
+        let savedBotId = UserDefaults.standard.string(forKey: "pa.beta.activeBotId")
+        self.activeBotId = (savedBotId?.isEmpty == false) ? savedBotId! : "primary"
 
         self.telemetry.configure { [weak self] in
             self?.serverURL ?? "http://127.0.0.1:3789"
@@ -211,52 +216,33 @@ public final class CompanionStore: ObservableObject {
         connectionState = .connecting
         ws.disconnect()
         do {
-            async let statusReq = api.getStatus(baseURL: serverURL)
-            async let mainReq = api.getMainChat(baseURL: serverURL)
-            async let sideReq = api.listSideChats(baseURL: serverURL)
-            async let spacesReq = api.listSpaces(baseURL: serverURL)
-            async let momentsReq = api.listMoments(baseURL: serverURL)
-            async let inboxReq = api.listInbox(baseURL: serverURL)
-            async let identityReq = api.listIdentity(baseURL: serverURL)
-            async let memoriesReq = api.listMemories(baseURL: serverURL)
-            async let skillsReq = api.listSkills(baseURL: serverURL)
+            if let remoteBots = try? await api.listBots(baseURL: serverURL), !remoteBots.isEmpty {
+                self.bots = remoteBots
+                if !remoteBots.contains(where: { $0.id == self.activeBotId }) {
+                    self.activeBotId = remoteBots.first(where: { $0.isDefault })?.id ?? remoteBots[0].id
+                }
+            }
+            let currentBotId = self.activeBotId
+
             async let autonomyReq = api.getAutonomy(baseURL: serverURL)
             async let modelsReq = api.getModelSettings(baseURL: serverURL)
             async let labReq = api.getLabOverview(baseURL: serverURL)
-            async let deliveriesReq = api.listSandboxDeliveries(baseURL: serverURL, status: "pending")
             async let fastPathReq = api.getFastPathStatus(baseURL: serverURL)
 
-            let st = try await statusReq
-            let main = try await mainReq
-            self.status = st
-            self.mainSession = main.session
-            self.mainMessages = main.messages
-            self.applyActiveTurnSnapshot(sessionId: main.session.id, active: main.active, snapshot: main.activeTurn)
-            self.backgroundPaused = st.pauseAllBackground ?? false
-            self.sideChats = (try? await sideReq) ?? []
-            if self.activeSideChatId == nil {
-                self.activeSideChatId = self.sideChats.first?.sessionId
-            }
-            self.spaces = (try? await spacesReq) ?? []
-            self.moments = (try? await momentsReq) ?? []
-            self.approvals = (try? await inboxReq) ?? []
-            self.identityDocs = (try? await identityReq) ?? []
-            self.memories = (try? await memoriesReq) ?? []
-            self.skills = (try? await skillsReq) ?? []
+            try await loadBotScopeData(botId: currentBotId)
+
             if let auto = try? await autonomyReq {
                 self.autonomySettings = auto
                 self.autonomyPreset = auto.preset
             }
             if let models = try? await modelsReq {
-                self.applyModelSettings(models, fallbackStatus: st)
-            } else {
+                self.applyModelSettings(models, fallbackStatus: self.status)
+            } else if let st = self.status {
                 self.primaryModelName = st.provider?.model ?? st.provider?.name ?? "mock"
             }
             self.labOverview = (try? await labReq) ?? nil
-            self.sandboxDeliveries = (try? await deliveriesReq) ?? []
             self.fastPathStats = (try? await fastPathReq) ?? nil
 
-            hydratePrimaryBotProfile(status: st, docs: self.identityDocs)
             connectionState = .connected
             startWebSocket()
 
@@ -268,6 +254,8 @@ public final class CompanionStore: ObservableObject {
                 durationMs: connectMs,
                 properties: [
                     "ok": .bool(true),
+                    "botId": .string(currentBotId),
+                    "botsCount": .number(Double(self.bots.count)),
                     "mainMessages": .number(Double(self.mainMessages.count)),
                     "sideChats": .number(Double(self.sideChats.count)),
                     "spaces": .number(Double(self.spaces.count)),
@@ -275,10 +263,6 @@ public final class CompanionStore: ObservableObject {
             )
             await telemetry.flush()
             await refreshTelemetry()
-
-            if let activeSideId = self.activeSideChat?.sessionId {
-                await loadSideChatMessages(sessionId: activeSideId)
-            }
         } catch {
             connectionState = .offline(error.localizedDescription)
             telemetry.track(
@@ -291,12 +275,95 @@ public final class CompanionStore: ObservableObject {
         }
     }
 
+    private func loadBotScopeData(botId: String) async throws {
+        async let statusReq = api.getStatus(baseURL: serverURL, botId: botId)
+        async let mainReq = api.getMainChat(baseURL: serverURL, botId: botId)
+        async let sideReq = api.listSideChats(baseURL: serverURL, botId: botId)
+        async let spacesReq = api.listSpaces(baseURL: serverURL, botId: botId)
+        async let momentsReq = api.listMoments(baseURL: serverURL, botId: botId)
+        async let inboxReq = api.listInbox(baseURL: serverURL, botId: botId)
+        async let identityReq = api.listIdentity(baseURL: serverURL, botId: botId)
+        async let memoriesReq = api.listMemories(baseURL: serverURL, botId: botId)
+        async let skillsReq = api.listSkills(baseURL: serverURL, botId: botId)
+        async let deliveriesReq = api.listSandboxDeliveries(baseURL: serverURL, status: "pending", botId: botId)
+
+        let st = try await statusReq
+        let main = try await mainReq
+        self.status = st
+        self.mainSession = main.session
+        self.mainMessages = main.messages
+        self.applyActiveTurnSnapshot(sessionId: main.session.id, active: main.active, snapshot: main.activeTurn)
+        self.backgroundPaused = st.pauseAllBackground ?? false
+        self.sideChats = (try? await sideReq) ?? []
+        if let activeId = self.activeSideChatId, !self.sideChats.contains(where: { $0.sessionId == activeId }) {
+            self.activeSideChatId = nil
+        }
+        if self.activeSideChatId == nil {
+            self.activeSideChatId = self.sideChats.first?.sessionId
+        }
+        self.spaces = (try? await spacesReq) ?? []
+        self.moments = (try? await momentsReq) ?? []
+        self.approvals = (try? await inboxReq) ?? []
+        self.identityDocs = (try? await identityReq) ?? []
+        self.memories = (try? await memoriesReq) ?? []
+        self.skills = (try? await skillsReq) ?? []
+        self.sandboxDeliveries = (try? await deliveriesReq) ?? []
+
+        if botId == "primary" {
+            hydratePrimaryBotProfile(status: st, docs: self.identityDocs)
+        }
+        if let activeSideId = self.activeSideChat?.sessionId {
+            await loadSideChatMessages(sessionId: activeSideId)
+        }
+    }
+
+    public func refreshBotsList() async {
+        if let remoteBots = try? await api.listBots(baseURL: serverURL), !remoteBots.isEmpty {
+            self.bots = remoteBots
+        }
+    }
+
+    public func switchBot(to botId: String) async {
+        guard botId != activeBotId, bots.contains(where: { $0.id == botId }) else { return }
+        isSwitchingBot = true
+        defer { isSwitchingBot = false }
+
+        activeBotId = botId
+        pendingMainAttachments = []
+        pendingSideAttachments = []
+        pendingMainImages = []
+        pendingSideImages = []
+        activeSideChatId = nil
+        sideMessagesBySession = [:]
+        isSideChatOpen = false
+        isDistillOpen = false
+        liveActivitiesByMessage = [:]
+        liveReasoningByMessage = [:]
+        liveApprovalsByMessage = [:]
+        isSendingMain = false
+        isSendingSide = false
+
+        telemetry.track(
+            "hub.bot_switch",
+            category: "navigation",
+            surface: "hub",
+            target: botId
+        )
+        do {
+            try await loadBotScopeData(botId: botId)
+            await refreshBotsList()
+            showToast(language == .zh ? "已切换至「\(activeBot.name)」隔离空间" : "Switched to “\(activeBot.name)”")
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
     public func refreshTelemetry(hours: Int = 168) async {
         await telemetry.flush()
         async let summaryReq = api.getTelemetrySummary(baseURL: serverURL, hours: hours)
         async let tracesReq = api.getTelemetryTraces(baseURL: serverURL, limit: 15)
         async let fastPathReq = api.getFastPathStatus(baseURL: serverURL)
-        async let deliveriesReq = api.listSandboxDeliveries(baseURL: serverURL, status: "pending")
+        async let deliveriesReq = api.listSandboxDeliveries(baseURL: serverURL, status: "pending", botId: activeBotId)
         self.telemetrySummary = (try? await summaryReq) ?? self.telemetrySummary
         if let traces = try? await tracesReq {
             self.telemetryTraces = traces
@@ -454,39 +521,64 @@ public final class CompanionStore: ObservableObject {
             if !viewingSession {
                 showToast(language == .zh ? "系统报错：请求未能完成" : "System error: request failed")
             }
+        case .botUpdated(let bot):
+            if bot.status == "archived" {
+                bots.removeAll { $0.id == bot.id }
+                if activeBotId == bot.id {
+                    Task { await switchBot(to: "primary") }
+                }
+            } else if let idx = bots.firstIndex(where: { $0.id == bot.id }) {
+                bots[idx] = bot
+            } else {
+                bots.append(bot)
+            }
         case .sideChatUpdated(let sc):
+            guard sc.parentSessionId == mainSession?.id || sideChats.contains(where: { $0.sessionId == sc.sessionId }) else { return }
             if let idx = sideChats.firstIndex(where: { $0.sessionId == sc.sessionId }) {
                 sideChats[idx] = sc
             } else {
                 sideChats.insert(sc, at: 0)
             }
         case .spaceUpdated(let sp):
+            guard (sp.botId ?? activeBotId) == activeBotId else {
+                Task { await refreshBotsList() }
+                return
+            }
             if let idx = spaces.firstIndex(where: { $0.id == sp.id }) {
                 spaces[idx] = sp
             } else {
                 spaces.insert(sp, at: 0)
             }
         case .momentUpdated(let m):
+            guard (m.botId ?? activeBotId) == activeBotId else { return }
             if let idx = moments.firstIndex(where: { $0.id == m.id }) {
                 moments[idx] = m
             } else {
                 moments.insert(m, at: 0)
             }
-        case .identityUpdated:
+        case .identityUpdated(_, let eventBotId):
+            guard (eventBotId ?? activeBotId) == activeBotId else { return }
+            let targetBotId = activeBotId
             Task {
-                if let docs = try? await api.listIdentity(baseURL: serverURL) {
+                if let docs = try? await api.listIdentity(baseURL: serverURL, botId: targetBotId), self.activeBotId == targetBotId {
                     self.identityDocs = docs
                 }
             }
-        case .inboxUpdated:
+        case .inboxUpdated(_, let eventBotId):
+            let targetBotId = activeBotId
             Task {
-                if let list = try? await api.listInbox(baseURL: serverURL) {
+                if (eventBotId ?? targetBotId) == targetBotId,
+                   let list = try? await api.listInbox(baseURL: serverURL, botId: targetBotId),
+                   self.activeBotId == targetBotId {
                     self.approvals = list
                 }
+                await refreshBotsList()
             }
         case .workUpdated:
+            let targetBotId = activeBotId
             Task {
-                if let deliveries = try? await api.listSandboxDeliveries(baseURL: serverURL, status: "pending") {
+                if let deliveries = try? await api.listSandboxDeliveries(baseURL: serverURL, status: "pending", botId: targetBotId),
+                   self.activeBotId == targetBotId {
                     self.sandboxDeliveries = deliveries
                 }
             }
@@ -685,6 +777,10 @@ public final class CompanionStore: ObservableObject {
         return approvals.filter { $0.status == "pending" && !anchoredIds.contains($0.id) }
     }
 
+    private func isTrackedSideSession(_ sessionId: String) -> Bool {
+        sessionId == activeSideChatId || sideChats.contains(where: { $0.sessionId == sessionId })
+    }
+
     private func upsertMessage(sessionId: String, message: MessageDTO) {
         if sessionId == mainSession?.id {
             if let idx = mainMessages.firstIndex(where: { $0.id == message.id }) {
@@ -692,7 +788,7 @@ public final class CompanionStore: ObservableObject {
             } else {
                 mainMessages.append(message)
             }
-        } else {
+        } else if isTrackedSideSession(sessionId) {
             var arr = sideMessagesBySession[sessionId] ?? []
             if let idx = arr.firstIndex(where: { $0.id == message.id }) {
                 arr[idx] = message
@@ -720,7 +816,7 @@ public final class CompanionStore: ObservableObject {
                     updatedAt: nil
                 ))
             }
-        } else {
+        } else if isTrackedSideSession(sessionId) {
             var arr = sideMessagesBySession[sessionId] ?? []
             if let idx = arr.firstIndex(where: { $0.id == messageId }) {
                 arr[idx].content += delta
@@ -970,7 +1066,7 @@ public final class CompanionStore: ObservableObject {
         )
         isSendingMain = true
         do {
-            let res = try await api.sendMessage(baseURL: serverURL, sessionId: sessionId, content: text, images: images)
+            let res = try await api.sendMessage(baseURL: serverURL, sessionId: sessionId, content: text, images: images, botId: activeBotId)
             if let userMsg = res.userMessage {
                 upsertMessage(sessionId: sessionId, message: userMsg)
             }
@@ -1002,7 +1098,7 @@ public final class CompanionStore: ObservableObject {
             ]
         )
         do {
-            let res = try await api.steerSession(baseURL: serverURL, sessionId: sessionId, content: text, images: images)
+            let res = try await api.steerSession(baseURL: serverURL, sessionId: sessionId, content: text, images: images, botId: activeBotId)
             if let userMsg = res.userMessage {
                 upsertMessage(sessionId: sessionId, message: userMsg)
             }
@@ -1040,7 +1136,7 @@ public final class CompanionStore: ObservableObject {
     public func abortMainStream() async {
         guard let sid = mainSession?.id else { return }
         telemetry.track("dialogue.abort_click", category: "funnel", surface: "dialogue", target: "composer_abort", sessionId: sid)
-        try? await api.abortSession(baseURL: serverURL, sessionId: sid)
+        try? await api.abortSession(baseURL: serverURL, sessionId: sid, botId: activeBotId)
         isSendingMain = false
         pendingSteerCountBySession[sid] = 0
     }
@@ -1048,7 +1144,7 @@ public final class CompanionStore: ObservableObject {
     public func abortSideStream() async {
         guard let sid = activeSideChat?.sessionId else { return }
         telemetry.track("side_chat.abort_click", category: "funnel", surface: "side_chat", target: "side_composer_abort", sessionId: sid)
-        try? await api.abortSession(baseURL: serverURL, sessionId: sid)
+        try? await api.abortSession(baseURL: serverURL, sessionId: sid, botId: activeBotId)
         isSendingSide = false
         pendingSteerCountBySession[sid] = 0
     }
@@ -1078,7 +1174,7 @@ public final class CompanionStore: ObservableObject {
 
     public func loadSideChatMessages(sessionId: String) async {
         do {
-            let res = try await api.getSessionMessages(baseURL: serverURL, sessionId: sessionId)
+            let res = try await api.getSessionMessages(baseURL: serverURL, sessionId: sessionId, botId: activeBotId)
             sideMessagesBySession[sessionId] = res.messages
             applyActiveTurnSnapshot(sessionId: sessionId, active: res.active, snapshot: res.activeTurn)
         } catch {
@@ -1094,7 +1190,8 @@ public final class CompanionStore: ObservableObject {
                 baseURL: serverURL,
                 parentSessionId: mainSession?.id,
                 topic: topic,
-                anchorMessageId: anchorMessageId
+                anchorMessageId: anchorMessageId,
+                botId: activeBotId
             )
             if !sideChats.contains(where: { $0.sessionId == sc.sessionId }) {
                 sideChats.insert(sc, at: 0)
@@ -1142,7 +1239,7 @@ public final class CompanionStore: ObservableObject {
         )
         isSendingSide = true
         do {
-            let res = try await api.sendMessage(baseURL: serverURL, sessionId: sid, content: text, images: images)
+            let res = try await api.sendMessage(baseURL: serverURL, sessionId: sid, content: text, images: images, botId: activeBotId)
             if let userMsg = res.userMessage {
                 upsertMessage(sessionId: sid, message: userMsg)
             }
@@ -1162,7 +1259,7 @@ public final class CompanionStore: ObservableObject {
         pendingSideAttachments = []
         pendingSideImages = []
         do {
-            let res = try await api.steerSession(baseURL: serverURL, sessionId: sid, content: text, images: images)
+            let res = try await api.steerSession(baseURL: serverURL, sessionId: sid, content: text, images: images, botId: activeBotId)
             if let userMsg = res.userMessage {
                 upsertMessage(sessionId: sid, message: userMsg)
             }
@@ -1182,7 +1279,7 @@ public final class CompanionStore: ObservableObject {
         let summary = rawSummary.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !summary.isEmpty, let sid = activeSideChat?.sessionId else { return }
         do {
-            let updated = try await api.distillSideChat(baseURL: serverURL, sessionId: sid, summary: summary, toMemory: toMemory)
+            let updated = try await api.distillSideChat(baseURL: serverURL, sessionId: sid, summary: summary, toMemory: toMemory, botId: activeBotId)
             if let idx = sideChats.firstIndex(where: { $0.sessionId == updated.sessionId }) {
                 sideChats[idx] = updated
             }
@@ -1195,7 +1292,7 @@ public final class CompanionStore: ObservableObject {
                 sessionId: sid,
                 properties: ["toMemory": .bool(toMemory)]
             )
-            if toMemory, let mems = try? await api.listMemories(baseURL: serverURL) {
+            if toMemory, let mems = try? await api.listMemories(baseURL: serverURL, botId: activeBotId) {
                 memories = mems
             }
             showToast(language == .zh ? "已将旁聊结论沉淀回主对话" : "Distilled back into main dialogue")
@@ -1236,7 +1333,7 @@ public final class CompanionStore: ObservableObject {
         let brief = rawBrief.trimmingCharacters(in: .whitespacesAndNewlines)
         let fallback = language == .zh ? "由当前 Bot 隔离维护的项目简报与行动清单。" : "Project brief and checklist."
         do {
-            let space = try await api.createSpace(baseURL: serverURL, title: title, briefMarkdown: brief.isEmpty ? fallback : brief)
+            let space = try await api.createSpace(baseURL: serverURL, title: title, briefMarkdown: brief.isEmpty ? fallback : brief, botId: activeBotId)
             if !spaces.contains(where: { $0.id == space.id }) {
                 spaces.insert(space, at: 0)
             }
@@ -1268,7 +1365,7 @@ public final class CompanionStore: ObservableObject {
         )
         let updatedList = spaces[spIdx].checklist
         do {
-            let updated = try await api.updateSpaceChecklist(baseURL: serverURL, spaceId: spaceId, checklist: updatedList)
+            let updated = try await api.updateSpaceChecklist(baseURL: serverURL, spaceId: spaceId, checklist: updatedList, botId: activeBotId)
             spaces[spIdx] = updated
         } catch {
             spaces[spIdx].checklist[itemIdx].done.toggle()
@@ -1279,8 +1376,8 @@ public final class CompanionStore: ObservableObject {
     public func triggerQuietWake() async {
         telemetry.track("moment.wake_click", category: "ui_click", surface: "hub_moments", target: "trigger_wake")
         do {
-            try await api.triggerWake(baseURL: serverURL)
-            if let list = try? await api.listMoments(baseURL: serverURL) {
+            try await api.triggerWake(baseURL: serverURL, botId: activeBotId)
+            if let list = try? await api.listMoments(baseURL: serverURL, botId: activeBotId) {
                 moments = list
             }
             showToast(language == .zh ? "已完成一次自主巡检，无新发现时保持静默" : "Quiet check complete")
@@ -1298,7 +1395,7 @@ public final class CompanionStore: ObservableObject {
             properties: ["category": .string(moment.category)]
         )
         do {
-            let updated = try await api.reactMoment(baseURL: serverURL, id: moment.id, reaction: reaction)
+            let updated = try await api.reactMoment(baseURL: serverURL, id: moment.id, reaction: reaction, botId: activeBotId)
             if let idx = moments.firstIndex(where: { $0.id == updated.id }) {
                 moments[idx] = updated
             }
@@ -1311,7 +1408,7 @@ public final class CompanionStore: ObservableObject {
         guard let parentId = mainSession?.id else { return }
         telemetry.track("moment.to_side_chat", category: "funnel", surface: "hub_moments", target: "moment_side_chat")
         do {
-            let sc = try await api.momentToSideChat(baseURL: serverURL, id: moment.id, parentSessionId: parentId)
+            let sc = try await api.momentToSideChat(baseURL: serverURL, id: moment.id, parentSessionId: parentId, botId: activeBotId)
             if !sideChats.contains(where: { $0.sessionId == sc.sessionId }) {
                 sideChats.insert(sc, at: 0)
             }
@@ -1327,8 +1424,8 @@ public final class CompanionStore: ObservableObject {
     public func promoteMomentToSpace(_ moment: MomentDTO) async {
         telemetry.track("moment.to_space", category: "funnel", surface: "hub_moments", target: "moment_to_space")
         do {
-            try await api.momentToSpace(baseURL: serverURL, id: moment.id)
-            if let list = try? await api.listSpaces(baseURL: serverURL) {
+            try await api.momentToSpace(baseURL: serverURL, id: moment.id, botId: activeBotId)
+            if let list = try? await api.listSpaces(baseURL: serverURL, botId: activeBotId) {
                 spaces = list
             }
             spacesSubTab = .spaces
@@ -1367,7 +1464,8 @@ public final class CompanionStore: ObservableObject {
                 baseURL: serverURL,
                 approval: approval,
                 approve: approve,
-                continueInChat: continueInChat
+                continueInChat: continueInChat,
+                botId: activeBotId
             )
             let nextStatus = approve ? "approved" : "rejected"
             resolvedApprovalStatusById[approval.id] = nextStatus
@@ -1478,7 +1576,7 @@ public final class CompanionStore: ObservableObject {
 
     public func applySandboxDelivery(_ delivery: SandboxDeliveryDTO) async {
         do {
-            let updated = try await api.applySandboxDelivery(baseURL: serverURL, id: delivery.id)
+            let updated = try await api.applySandboxDelivery(baseURL: serverURL, id: delivery.id, botId: activeBotId)
             if let idx = sandboxDeliveries.firstIndex(where: { $0.id == updated.id }) {
                 sandboxDeliveries[idx] = updated
             }
@@ -1490,7 +1588,7 @@ public final class CompanionStore: ObservableObject {
 
     public func discardSandboxDelivery(_ delivery: SandboxDeliveryDTO) async {
         do {
-            let updated = try await api.discardSandboxDelivery(baseURL: serverURL, id: delivery.id)
+            let updated = try await api.discardSandboxDelivery(baseURL: serverURL, id: delivery.id, botId: activeBotId)
             if let idx = sandboxDeliveries.firstIndex(where: { $0.id == updated.id }) {
                 sandboxDeliveries[idx] = updated
             }
@@ -1509,11 +1607,11 @@ public final class CompanionStore: ObservableObject {
             properties: ["docKey": .string(docKey), "charCount": .number(Double(content.count))]
         )
         do {
-            try await api.updateIdentityDoc(baseURL: serverURL, docKey: docKey, content: content)
+            try await api.updateIdentityDoc(baseURL: serverURL, docKey: docKey, content: content, botId: activeBotId)
             if let idx = identityDocs.firstIndex(where: { $0.docKey == docKey }) {
                 identityDocs[idx].content = content
             }
-            if docKey == "SOUL.md", let st = status {
+            if docKey == "SOUL.md", activeBotId == "primary", let st = status {
                 hydratePrimaryBotProfile(status: st, docs: identityDocs)
             }
             showToast(language == .zh ? "已保存 \(docKey)" : "Saved \(docKey)")
@@ -1532,7 +1630,7 @@ public final class CompanionStore: ObservableObject {
             properties: ["enabled": .bool(nextEnabled)]
         )
         do {
-            try await api.setSkillStatus(baseURL: serverURL, slug: skill.slug, enabled: nextEnabled)
+            try await api.setSkillStatus(baseURL: serverURL, slug: skill.slug, enabled: nextEnabled, botId: activeBotId)
             if let idx = skills.firstIndex(where: { $0.slug == skill.slug }) {
                 skills[idx].status = nextEnabled ? "active" : "dormant"
             }
@@ -1582,17 +1680,10 @@ public final class CompanionStore: ObservableObject {
         }
     }
 
-    public func addLocalBotSlot(name: String, bio: String, colorKey: String) {
+    public func createBot(name: String, bio: String, colorKey: String) async {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else { return }
-        let slot = BotSlot(
-            id: "bot-\(Int(Date().timeIntervalSince1970))",
-            name: trimmedName,
-            bio: bio.trimmingCharacters(in: .whitespacesAndNewlines),
-            colorKey: colorKey,
-            isLiveBackend: false
-        )
-        bots.append(slot)
+        let trimmedBio = bio.trimmingCharacters(in: .whitespacesAndNewlines)
         telemetry.track(
             "hub.new_bot_submit",
             category: "funnel",
@@ -1600,7 +1691,33 @@ public final class CompanionStore: ObservableObject {
             target: "new_bot_confirm",
             properties: ["colorKey": .string(colorKey)]
         )
-        showToast(language == .zh ? "已登记「\(trimmedName)」架构位（第二阶段接入后端多 Bot 隔离）" : "Registered bot slot “\(trimmedName)”")
+        do {
+            let res = try await api.createBot(baseURL: serverURL, name: trimmedName, bio: trimmedBio, colorKey: colorKey)
+            if !bots.contains(where: { $0.id == res.bot.id }) {
+                bots.append(res.bot)
+            }
+            await switchBot(to: res.bot.id)
+            showToast(language == .zh ? "已创建独立隔离 Bot「\(res.bot.name)」" : "Created isolated bot “\(res.bot.name)”")
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    public func archiveBot(_ bot: BotSlot) async {
+        guard !bot.isDefault && bot.id != "primary" else {
+            showToast(language == .zh ? "默认主 Bot 不可归档" : "Default primary bot cannot be archived")
+            return
+        }
+        do {
+            _ = try await api.archiveBot(baseURL: serverURL, botId: bot.id)
+            bots.removeAll { $0.id == bot.id }
+            if activeBotId == bot.id {
+                await switchBot(to: "primary")
+            }
+            showToast(language == .zh ? "已归档 Bot「\(bot.name)」" : "Archived “\(bot.name)”")
+        } catch {
+            showToast(error.localizedDescription)
+        }
     }
 
     public func setApprovalLayer(_ layer: ApprovalLayer, for id: String, surface: String = "dialogue") {

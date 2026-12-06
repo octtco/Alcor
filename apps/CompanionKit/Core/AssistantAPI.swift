@@ -43,7 +43,8 @@ public final class AssistantAPIClient: @unchecked Sendable {
         baseURL: String,
         path: String,
         method: String = "GET",
-        body: [String: Any]? = nil
+        body: [String: Any]? = nil,
+        botId: String? = nil
     ) async throws -> T {
         let root = try normalizedBase(baseURL)
         guard let url = URL(string: path, relativeTo: root) else {
@@ -52,6 +53,9 @@ public final class AssistantAPIClient: @unchecked Sendable {
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let botId, !botId.isEmpty {
+            req.setValue(botId, forHTTPHeaderField: "X-Bot-Id")
+        }
         if let body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [])
@@ -73,19 +77,51 @@ public final class AssistantAPIClient: @unchecked Sendable {
         }
     }
 
+    // MARK: - Multi-Bot Registry
+
+    public func listBots(baseURL: String) async throws -> [BotSlot] {
+        let res: BotsResponseDTO = try await request(baseURL: baseURL, path: "/api/bots")
+        return res.bots
+    }
+
+    public func createBot(baseURL: String, name: String, bio: String, colorKey: String) async throws -> CreateBotResponseDTO {
+        try await request(
+            baseURL: baseURL,
+            path: "/api/bots",
+            method: "POST",
+            body: ["name": name, "bio": bio, "colorKey": colorKey]
+        )
+    }
+
+    public func updateBot(baseURL: String, botId: String, name: String? = nil, bio: String? = nil, colorKey: String? = nil) async throws -> BotSlot {
+        let encoded = botId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? botId
+        var body: [String: Any] = [:]
+        if let name { body["name"] = name }
+        if let bio { body["bio"] = bio }
+        if let colorKey { body["colorKey"] = colorKey }
+        let res: BotEnvelopeDTO = try await request(baseURL: baseURL, path: "/api/bots/\(encoded)", method: "PATCH", body: body)
+        return res.bot
+    }
+
+    public func archiveBot(baseURL: String, botId: String) async throws -> BotSlot {
+        let encoded = botId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? botId
+        let res: BotEnvelopeDTO = try await request(baseURL: baseURL, path: "/api/bots/\(encoded)", method: "DELETE")
+        return res.bot
+    }
+
     // MARK: - Core Status & Dialogue
 
-    public func getStatus(baseURL: String) async throws -> StatusResponseDTO {
-        try await request(baseURL: baseURL, path: "/api/status")
+    public func getStatus(baseURL: String, botId: String = "primary") async throws -> StatusResponseDTO {
+        try await request(baseURL: baseURL, path: "/api/status", botId: botId)
     }
 
-    public func getMainChat(baseURL: String) async throws -> MainChatResponseDTO {
-        try await request(baseURL: baseURL, path: "/api/chat/main")
+    public func getMainChat(baseURL: String, botId: String = "primary") async throws -> MainChatResponseDTO {
+        try await request(baseURL: baseURL, path: "/api/chat/main", botId: botId)
     }
 
-    public func getSessionMessages(baseURL: String, sessionId: String) async throws -> SessionMessagesResponseDTO {
+    public func getSessionMessages(baseURL: String, sessionId: String, botId: String = "primary") async throws -> SessionMessagesResponseDTO {
         let encoded = sessionId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionId
-        return try await request(baseURL: baseURL, path: "/api/sessions/\(encoded)/messages")
+        return try await request(baseURL: baseURL, path: "/api/sessions/\(encoded)/messages", botId: botId)
     }
 
     public func sendMessage(
@@ -93,7 +129,8 @@ public final class AssistantAPIClient: @unchecked Sendable {
         sessionId: String,
         content: String,
         images: [MessageImageAttachmentDTO] = [],
-        steerIfActive: Bool = false
+        steerIfActive: Bool = false,
+        botId: String = "primary"
     ) async throws -> SendMessageResponseDTO {
         let encoded = sessionId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionId
         var body: [String: Any] = ["content": content]
@@ -114,7 +151,8 @@ public final class AssistantAPIClient: @unchecked Sendable {
             baseURL: baseURL,
             path: "/api/sessions/\(encoded)/messages",
             method: "POST",
-            body: body
+            body: body,
+            botId: botId
         )
     }
 
@@ -122,7 +160,8 @@ public final class AssistantAPIClient: @unchecked Sendable {
         baseURL: String,
         sessionId: String,
         content: String,
-        images: [MessageImageAttachmentDTO] = []
+        images: [MessageImageAttachmentDTO] = [],
+        botId: String = "primary"
     ) async throws -> SteerMessageResponseDTO {
         let encoded = sessionId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionId
         var body: [String: Any] = ["content": content]
@@ -140,23 +179,24 @@ public final class AssistantAPIClient: @unchecked Sendable {
             baseURL: baseURL,
             path: "/api/sessions/\(encoded)/steer",
             method: "POST",
-            body: body
+            body: body,
+            botId: botId
         )
     }
 
-    public func abortSession(baseURL: String, sessionId: String) async throws {
+    public func abortSession(baseURL: String, sessionId: String, botId: String = "primary") async throws {
         let encoded = sessionId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionId
-        let _: JSONValue = try await request(baseURL: baseURL, path: "/api/sessions/\(encoded)/abort", method: "POST")
+        let _: JSONValue = try await request(baseURL: baseURL, path: "/api/sessions/\(encoded)/abort", method: "POST", botId: botId)
     }
 
     // MARK: - Side Chats
 
-    public func listSideChats(baseURL: String, parentSessionId: String? = nil) async throws -> [SideChatDTO] {
+    public func listSideChats(baseURL: String, parentSessionId: String? = nil, botId: String = "primary") async throws -> [SideChatDTO] {
         var path = "/api/side-chats"
         if let parentSessionId, let q = parentSessionId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
             path += "?parentSessionId=\(q)"
         }
-        let res: SideChatsResponseDTO = try await request(baseURL: baseURL, path: path)
+        let res: SideChatsResponseDTO = try await request(baseURL: baseURL, path: path, botId: botId)
         return res.sideChats
     }
 
@@ -165,35 +205,37 @@ public final class AssistantAPIClient: @unchecked Sendable {
         parentSessionId: String?,
         topic: String,
         anchorMessageId: String? = nil,
-        spaceId: String? = nil
+        spaceId: String? = nil,
+        botId: String = "primary"
     ) async throws -> SideChatDTO {
         var body: [String: Any] = ["topic": topic]
         if let parentSessionId { body["parentSessionId"] = parentSessionId }
         if let anchorMessageId { body["anchorMessageId"] = anchorMessageId }
         if let spaceId { body["spaceId"] = spaceId }
-        let res: SideChatEnvelopeDTO = try await request(baseURL: baseURL, path: "/api/side-chats", method: "POST", body: body)
+        let res: SideChatEnvelopeDTO = try await request(baseURL: baseURL, path: "/api/side-chats", method: "POST", body: body, botId: botId)
         return res.sideChat
     }
 
-    public func distillSideChat(baseURL: String, sessionId: String, summary: String, toMemory: Bool) async throws -> SideChatDTO {
+    public func distillSideChat(baseURL: String, sessionId: String, summary: String, toMemory: Bool, botId: String = "primary") async throws -> SideChatDTO {
         let encoded = sessionId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionId
         let res: SideChatEnvelopeDTO = try await request(
             baseURL: baseURL,
             path: "/api/side-chats/\(encoded)/distill",
             method: "POST",
-            body: ["summary": summary, "toMemory": toMemory]
+            body: ["summary": summary, "toMemory": toMemory],
+            botId: botId
         )
         return res.sideChat
     }
 
     // MARK: - Spaces & Moments
 
-    public func listSpaces(baseURL: String) async throws -> [SpaceDTO] {
-        let res: SpacesResponseDTO = try await request(baseURL: baseURL, path: "/api/spaces")
+    public func listSpaces(baseURL: String, botId: String = "primary") async throws -> [SpaceDTO] {
+        let res: SpacesResponseDTO = try await request(baseURL: baseURL, path: "/api/spaces", botId: botId)
         return res.spaces
     }
 
-    public func createSpace(baseURL: String, title: String, briefMarkdown: String) async throws -> SpaceDTO {
+    public func createSpace(baseURL: String, title: String, briefMarkdown: String, botId: String = "primary") async throws -> SpaceDTO {
         let res: SpaceEnvelopeDTO = try await request(
             baseURL: baseURL,
             path: "/api/spaces",
@@ -204,68 +246,73 @@ public final class AssistantAPIClient: @unchecked Sendable {
                 "checklist": [
                     ["id": "c-\(Int(Date().timeIntervalSince1970))", "label": "梳理第一阶段目标", "done": false]
                 ],
-            ]
+            ],
+            botId: botId
         )
         return res.space
     }
 
-    public func updateSpaceChecklist(baseURL: String, spaceId: String, checklist: [ChecklistItemDTO]) async throws -> SpaceDTO {
+    public func updateSpaceChecklist(baseURL: String, spaceId: String, checklist: [ChecklistItemDTO], botId: String = "primary") async throws -> SpaceDTO {
         let encoded = spaceId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? spaceId
         let rawItems = checklist.map { ["id": $0.id, "label": $0.label, "done": $0.done] as [String: Any] }
         let res: SpaceEnvelopeDTO = try await request(
             baseURL: baseURL,
             path: "/api/spaces/\(encoded)/checklist",
             method: "POST",
-            body: ["checklist": rawItems]
+            body: ["checklist": rawItems],
+            botId: botId
         )
         return res.space
     }
 
-    public func listMoments(baseURL: String) async throws -> [MomentDTO] {
-        let res: MomentsResponseDTO = try await request(baseURL: baseURL, path: "/api/moments")
+    public func listMoments(baseURL: String, botId: String = "primary") async throws -> [MomentDTO] {
+        let res: MomentsResponseDTO = try await request(baseURL: baseURL, path: "/api/moments", botId: botId)
         return res.moments
     }
 
-    public func triggerWake(baseURL: String) async throws {
-        let _: JSONValue = try await request(baseURL: baseURL, path: "/api/moments/wake", method: "POST", body: ["kind": "free"])
+    public func triggerWake(baseURL: String, botId: String = "primary") async throws {
+        let _: JSONValue = try await request(baseURL: baseURL, path: "/api/moments/wake", method: "POST", body: ["kind": "free"], botId: botId)
     }
 
-    public func reactMoment(baseURL: String, id: String, reaction: String) async throws -> MomentDTO {
+    public func reactMoment(baseURL: String, id: String, reaction: String, botId: String = "primary") async throws -> MomentDTO {
         let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
         let res: MomentEnvelopeDTO = try await request(
             baseURL: baseURL,
             path: "/api/moments/\(encoded)/react",
             method: "POST",
-            body: ["reaction": reaction]
+            body: ["reaction": reaction],
+            botId: botId
         )
         return res.moment
     }
 
-    public func momentToSideChat(baseURL: String, id: String, parentSessionId: String) async throws -> SideChatDTO {
+    public func momentToSideChat(baseURL: String, id: String, parentSessionId: String, botId: String = "primary") async throws -> SideChatDTO {
         let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
         let res: SideChatEnvelopeDTO = try await request(
             baseURL: baseURL,
             path: "/api/moments/\(encoded)/side-chat",
             method: "POST",
-            body: ["parentSessionId": parentSessionId]
+            body: ["parentSessionId": parentSessionId],
+            botId: botId
         )
         return res.sideChat
     }
 
-    public func momentToSpace(baseURL: String, id: String) async throws {
+    public func momentToSpace(baseURL: String, id: String, botId: String = "primary") async throws {
         let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
         let _: JSONValue = try await request(
             baseURL: baseURL,
             path: "/api/moments/\(encoded)/to-space",
             method: "POST",
-            body: [:]
+            body: [:],
+            botId: botId
         )
     }
 
     // MARK: - Approvals, Identity, Memories, Skills, Settings
 
-    public func listInbox(baseURL: String) async throws -> [ApprovalDTO] {
-        let res: InboxResponseDTO = try await request(baseURL: baseURL, path: "/api/inbox?status=pending")
+    public func listInbox(baseURL: String, botId: String = "primary") async throws -> [ApprovalDTO] {
+        let res: InboxResponseDTO = try await request(baseURL: baseURL, path: "/api/inbox?status=pending", botId: botId)
         return res.approvals
     }
 
@@ -273,7 +320,8 @@ public final class AssistantAPIClient: @unchecked Sendable {
         baseURL: String,
         approval: ApprovalDTO,
         approve: Bool,
-        continueInChat: Bool = false
+        continueInChat: Bool = false,
+        botId: String = "primary"
     ) async throws -> ApproveInboxResponseDTO? {
         let action = approve ? "approve" : "reject"
         if approval.isIdentityProposal, let propId = approval.proposalId {
@@ -282,7 +330,8 @@ public final class AssistantAPIClient: @unchecked Sendable {
                 baseURL: baseURL,
                 path: "/api/identity/proposals/\(encoded)/\(action)",
                 method: "POST",
-                body: [:]
+                body: [:],
+                botId: botId
             )
             return nil
         }
@@ -296,14 +345,16 @@ public final class AssistantAPIClient: @unchecked Sendable {
                 baseURL: baseURL,
                 path: "/api/inbox/\(encoded)/approve",
                 method: "POST",
-                body: body
+                body: body,
+                botId: botId
             )
         } else {
             let _: JSONValue = try await request(
                 baseURL: baseURL,
                 path: "/api/inbox/\(encoded)/reject",
                 method: "POST",
-                body: body
+                body: body,
+                botId: botId
             )
             return nil
         }
@@ -363,33 +414,35 @@ public final class AssistantAPIClient: @unchecked Sendable {
 
     // MARK: - Sandbox Diff Deliveries & Fast Path
 
-    public func listSandboxDeliveries(baseURL: String, status: String? = "pending") async throws -> [SandboxDeliveryDTO] {
+    public func listSandboxDeliveries(baseURL: String, status: String? = "pending", botId: String = "primary") async throws -> [SandboxDeliveryDTO] {
         var path = "/api/sandbox/deliveries"
         if let status, !status.isEmpty {
             path += "?status=\(status)"
         }
-        let res: SandboxDeliveriesResponseDTO? = try? await request(baseURL: baseURL, path: path)
+        let res: SandboxDeliveriesResponseDTO? = try? await request(baseURL: baseURL, path: path, botId: botId)
         return res?.deliveries ?? []
     }
 
-    public func applySandboxDelivery(baseURL: String, id: String) async throws -> SandboxDeliveryDTO {
+    public func applySandboxDelivery(baseURL: String, id: String, botId: String = "primary") async throws -> SandboxDeliveryDTO {
         let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
         let res: SandboxDeliveryEnvelopeDTO = try await request(
             baseURL: baseURL,
             path: "/api/sandbox/deliveries/\(encoded)/apply",
             method: "POST",
-            body: [:]
+            body: [:],
+            botId: botId
         )
         return res.delivery
     }
 
-    public func discardSandboxDelivery(baseURL: String, id: String, resetSandbox: Bool = false) async throws -> SandboxDeliveryDTO {
+    public func discardSandboxDelivery(baseURL: String, id: String, resetSandbox: Bool = false, botId: String = "primary") async throws -> SandboxDeliveryDTO {
         let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
         let res: SandboxDeliveryEnvelopeDTO = try await request(
             baseURL: baseURL,
             path: "/api/sandbox/deliveries/\(encoded)/discard",
             method: "POST",
-            body: ["resetSandbox": resetSandbox]
+            body: ["resetSandbox": resetSandbox],
+            botId: botId
         )
         return res.delivery
     }
@@ -399,38 +452,40 @@ public final class AssistantAPIClient: @unchecked Sendable {
         return res?.stats
     }
 
-    public func listIdentity(baseURL: String) async throws -> [IdentityDocDTO] {
-        let res: IdentityListResponseDTO = try await request(baseURL: baseURL, path: "/api/identity")
+    public func listIdentity(baseURL: String, botId: String = "primary") async throws -> [IdentityDocDTO] {
+        let res: IdentityListResponseDTO = try await request(baseURL: baseURL, path: "/api/identity", botId: botId)
         return res.documents
     }
 
-    public func updateIdentityDoc(baseURL: String, docKey: String, content: String) async throws {
+    public func updateIdentityDoc(baseURL: String, docKey: String, content: String, botId: String = "primary") async throws {
         let encoded = docKey.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? docKey
         let _: JSONValue = try await request(
             baseURL: baseURL,
             path: "/api/identity/\(encoded)",
             method: "PUT",
-            body: ["content": content, "rationale": "Updated from native companion app"]
+            body: ["content": content, "rationale": "Updated from native companion app"],
+            botId: botId
         )
     }
 
-    public func listMemories(baseURL: String) async throws -> [MemoryDTO] {
-        let res: MemoriesResponseDTO = try await request(baseURL: baseURL, path: "/api/memories")
+    public func listMemories(baseURL: String, botId: String = "primary") async throws -> [MemoryDTO] {
+        let res: MemoriesResponseDTO = try await request(baseURL: baseURL, path: "/api/memories", botId: botId)
         return res.memories
     }
 
-    public func listSkills(baseURL: String) async throws -> [SkillDTO] {
-        let res: SkillsResponseDTO = try await request(baseURL: baseURL, path: "/api/skills")
+    public func listSkills(baseURL: String, botId: String = "primary") async throws -> [SkillDTO] {
+        let res: SkillsResponseDTO = try await request(baseURL: baseURL, path: "/api/skills", botId: botId)
         return res.skills
     }
 
-    public func setSkillStatus(baseURL: String, slug: String, enabled: Bool) async throws {
+    public func setSkillStatus(baseURL: String, slug: String, enabled: Bool, botId: String = "primary") async throws {
         let encoded = slug.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? slug
         let _: JSONValue = try await request(
             baseURL: baseURL,
             path: "/api/skills/\(encoded)",
             method: "PATCH",
-            body: ["status": enabled ? "active" : "dormant"]
+            body: ["status": enabled ? "active" : "dormant"],
+            botId: botId
         )
     }
 
@@ -627,6 +682,9 @@ public final class AssistantWebSocketClient: @unchecked Sendable {
         case "message.error":
             guard let sid = root["sessionId"] as? String, let msg = decodeNested("message", as: MessageDTO.self) else { return nil }
             return .messageError(sessionId: sid, message: msg, error: (root["error"] as? String) ?? "模型响应异常")
+        case "bot.updated":
+            guard let bot = decodeNested("bot", as: BotSlot.self) else { return nil }
+            return .botUpdated(bot)
         case "side_chat.updated":
             guard let sc = decodeNested("sideChat", as: SideChatDTO.self) else { return nil }
             return .sideChatUpdated(sc)
@@ -637,9 +695,9 @@ public final class AssistantWebSocketClient: @unchecked Sendable {
             guard let m = decodeNested("moment", as: MomentDTO.self) else { return nil }
             return .momentUpdated(m)
         case "identity.updated":
-            return .identityUpdated(docKey: (root["docKey"] as? String) ?? "SOUL.md")
+            return .identityUpdated(docKey: (root["docKey"] as? String) ?? "SOUL.md", botId: root["botId"] as? String)
         case "inbox.updated":
-            return .inboxUpdated(approvalId: (root["approvalId"] as? String) ?? "")
+            return .inboxUpdated(approvalId: (root["approvalId"] as? String) ?? "", botId: root["botId"] as? String)
         case "work.updated":
             return .workUpdated(sessionId: (root["sessionId"] as? String) ?? "", status: (root["status"] as? String) ?? "")
         case "system.status":

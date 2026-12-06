@@ -32,20 +32,18 @@ public struct CompanionHubView<CaptureSection: View>: View {
                     HStack(spacing: 6) {
                         ForEach(store.bots) { bot in
                             let active = bot.id == store.activeBotId
+                            let badgeCount = active ? store.pendingApprovalsCount : (bot.pendingApprovalsCount ?? 0)
                             Button {
                                 ChromaticHaptics.soft()
-                                store.activeBotId = bot.id
-                                if !bot.isLiveBackend {
-                                    store.showToast(isZh ? "「\(bot.name)」为多 Bot 预留位，第二阶段接后端物理隔离" : "Multi-bot isolation slot ready for Phase 2")
-                                }
+                                Task { await store.switchBot(to: bot.id) }
                             } label: {
                                 HStack(spacing: 7) {
                                     OrbitalSealAvatar(size: 24, accent: store.accent, colorKey: bot.colorKey, elevated: false)
                                     Text(bot.name)
                                         .font(.system(size: 12.5, weight: active ? .semibold : .medium))
                                         .foregroundStyle(active ? ChromaticPalette.fgPrimary : ChromaticPalette.fgSecondary)
-                                    if bot.isLiveBackend && store.pendingApprovalsCount > 0 {
-                                        Text("\(store.pendingApprovalsCount)")
+                                    if badgeCount > 0 {
+                                        Text("\(badgeCount)")
                                             .font(.system(size: 10, weight: .semibold, design: .rounded))
                                             .foregroundStyle(store.accent.color)
                                             .padding(.horizontal, 5)
@@ -63,6 +61,15 @@ public struct CompanionHubView<CaptureSection: View>: View {
                                 )
                             }
                             .buttonStyle(.plain)
+                            .contextMenu {
+                                if !bot.isDefault && bot.id != "primary" {
+                                    Button(role: .destructive) {
+                                        Task { await store.archiveBot(bot) }
+                                    } label: {
+                                        Label(isZh ? "归档此独立 Bot" : "Archive Bot", systemImage: "archivebox")
+                                    }
+                                }
+                            }
                         }
 
                         Button {
