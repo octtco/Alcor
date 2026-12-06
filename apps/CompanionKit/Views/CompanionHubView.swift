@@ -11,6 +11,8 @@ public struct CompanionHubView<CaptureSection: View>: View {
     @State private var knowledgeDirDraft: String = ""
     @State private var isFolderPickerPresented: Bool = false
     @State private var deliveryLayers: [String: ApprovalLayer] = [:]
+    @State private var isAdvancedExpanded: Bool = false
+    @State private var expandedMemoryIds: Set<String> = []
 
     public init(
         store: CompanionStore,
@@ -152,16 +154,21 @@ public struct CompanionHubView<CaptureSection: View>: View {
                     switch store.hubSection {
                     case .spaces:
                         spacesAndMomentsTab
+                            .frame(maxWidth: 880, alignment: .leading)
                     case .evolution:
                         evolutionAndApprovalsTab
+                            .frame(maxWidth: 820, alignment: .leading)
                     case .profile:
                         profileAndSkillsTab
+                            .frame(maxWidth: 880, alignment: .leading)
                     case .settings:
                         settingsTab
+                            .frame(maxWidth: 680, alignment: .leading)
                     }
                 }
-                .padding(.horizontal, 22)
-                .padding(.vertical, 20)
+                .padding(.horizontal, 24)
+                .padding(.vertical, 22)
+                .frame(maxWidth: .infinity, alignment: .center)
             }
             .background(ChromaticPalette.bgCanvas)
         }
@@ -274,7 +281,7 @@ public struct CompanionHubView<CaptureSection: View>: View {
                         desc: isZh ? "点击右上角「新建空间」，或把某条动态转入空间长期跟进。" : "Tap New Space above or promote a moment."
                     )
                 } else {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 320), spacing: 14)], spacing: 14) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 320), spacing: 14, alignment: .top)], alignment: .leading, spacing: 14) {
                         ForEach(store.spaces) { sp in
                             spaceCard(sp)
                         }
@@ -879,275 +886,293 @@ public struct CompanionHubView<CaptureSection: View>: View {
         return "\(n)"
     }
 
-    // MARK: - Tab 3: Profile & Skills
+    // MARK: - Tab 3: Profile & Skills (Balanced Top-Aligned Gallery Editorial)
+
+    private var savedIdentityContent: String {
+        store.identityDocs.first(where: { $0.docKey == store.selectedIdentityDocKey })?.content ?? ""
+    }
+
+    private var isIdentityDirty: Bool {
+        editorContent != savedIdentityContent
+    }
 
     private var profileAndSkillsTab: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 340), spacing: 16)], alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text(isZh ? "认知档案 (.md)" : "Identity Archive")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(ChromaticPalette.fgMuted)
-                    Spacer()
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 4) {
-                            ForEach(["SOUL.md", "STYLE.md", "USER.md", "AGENTS.md"], id: \.self) { key in
-                                let active = store.selectedIdentityDocKey == key
-                                Button {
-                                    store.selectedIdentityDocKey = key
-                                    store.telemetry.track("identity.doc_switch", category: "ui_click", surface: "hub_profile", target: key)
-                                } label: {
-                                    Text(key)
-                                        .font(.system(size: 10.5, weight: active ? .semibold : .medium, design: .monospaced))
-                                        .foregroundStyle(active ? store.accent.color : ChromaticPalette.fgSecondary)
-                                        .padding(.horizontal, 8)
-                                        .frame(height: 22)
-                                        .background(Capsule().fill(active ? store.accent.soft : ChromaticPalette.bgCanvas))
-                                }
-                                .buttonStyle(.plain)
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .top, spacing: 18) {
+                identityEditorCard
+                    .frame(minWidth: 440, maxWidth: .infinity, alignment: .topLeading)
+
+                VStack(alignment: .leading, spacing: 16) {
+                    memoriesCard
+                    skillsCard
+                }
+                .frame(width: 316, alignment: .topLeading)
+            }
+
+            VStack(alignment: .leading, spacing: 16) {
+                identityEditorCard
+                memoriesCard
+                skillsCard
+            }
+        }
+    }
+
+    private var identityEditorCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Text(isZh ? "认知档案" : "Identity")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(ChromaticPalette.fgPrimary)
+
+                Spacer(minLength: 8)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 2) {
+                        ForEach(["SOUL.md", "STYLE.md", "USER.md", "AGENTS.md"], id: \.self) { key in
+                            let active = store.selectedIdentityDocKey == key
+                            Button {
+                                ChromaticHaptics.soft()
+                                store.selectedIdentityDocKey = key
+                                store.telemetry.track("identity.doc_switch", category: "ui_click", surface: "hub_profile", target: key)
+                            } label: {
+                                Text(key.replacingOccurrences(of: ".md", with: ""))
+                                    .font(.system(size: 11, weight: active ? .semibold : .medium, design: .monospaced))
+                                    .foregroundStyle(active ? ChromaticPalette.fgPrimary : ChromaticPalette.fgSecondary)
+                                    .padding(.horizontal, 9)
+                                    .frame(height: 24)
+                                    .background(
+                                        Capsule()
+                                            .fill(active ? Color.white : Color.clear)
+                                            .shadow(color: active ? Color(hex: 0x141822).opacity(0.07) : .clear, radius: 2, x: 0, y: 1)
+                                    )
                             }
+                            .buttonStyle(.plain)
                         }
                     }
+                    .padding(2.5)
+                    .background(Capsule().fill(ChromaticPalette.bgWell))
                 }
+            }
 
-                TextEditor(text: $editorContent)
-                    .font(.system(size: 12, design: .monospaced))
-                    .foregroundStyle(ChromaticPalette.fgPrimary)
-                    .scrollContentBackground(.hidden)
-                    .padding(10)
-                    .frame(minHeight: 140)
-                    .background(
-                        RoundedRectangle(cornerRadius: ChromaticPalette.radiusInner, style: .continuous)
-                            .fill(ChromaticPalette.bgCanvas)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: ChromaticPalette.radiusInner, style: .continuous)
-                                    .strokeBorder(ChromaticPalette.hairline, lineWidth: 1)
-                            )
-                    )
+            TextEditor(text: $editorContent)
+                .font(.system(size: 12.5, design: .monospaced))
+                .lineSpacing(4)
+                .foregroundStyle(ChromaticPalette.fgPrimary)
+                .scrollContentBackground(.hidden)
+                .padding(12)
+                .frame(minHeight: 280)
+                .background(
+                    RoundedRectangle(cornerRadius: ChromaticPalette.radiusInner, style: .continuous)
+                        .fill(ChromaticPalette.bgCanvas)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: ChromaticPalette.radiusInner, style: .continuous)
+                                .strokeBorder(ChromaticPalette.hairline, lineWidth: 1)
+                        )
+                )
 
-                HStack {
-                    Spacer()
-                    Button {
-                        Task { await store.saveIdentityDoc(docKey: store.selectedIdentityDocKey, content: editorContent) }
-                    } label: {
-                        Text(isZh ? "保存至档案" : "Save Document")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(ChromaticPalette.fgOnAccent)
-                            .padding(.horizontal, 13)
-                            .frame(height: 28)
-                            .background(Capsule().fill(store.accent.color))
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                Text("\(isZh ? "已沉淀的隔离记忆事实" : "Isolated Memories") (\(store.memories.count))")
-                    .font(.system(size: 11.5, weight: .semibold))
+            HStack(spacing: 10) {
+                Text(isZh ? "\(store.selectedIdentityDocKey) · 归属「\(store.activeBot.name)」独立档案" : "\(store.selectedIdentityDocKey) · Scoped to \(store.activeBot.name)")
+                    .font(.system(size: 11))
                     .foregroundStyle(ChromaticPalette.fgMuted)
-                    .padding(.top, 4)
+                    .lineLimit(1)
+                Spacer()
+                Button {
+                    ChromaticHaptics.light()
+                    Task { await store.saveIdentityDoc(docKey: store.selectedIdentityDocKey, content: editorContent) }
+                } label: {
+                    Text(isZh ? "保存改动" : "Save")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(isIdentityDirty ? ChromaticPalette.fgOnAccent : ChromaticPalette.fgSecondary)
+                        .padding(.horizontal, 14)
+                        .frame(height: 28)
+                        .background(Capsule().fill(isIdentityDirty ? store.accent.color : ChromaticPalette.bgWell))
+                }
+                .buttonStyle(.plain)
+                .disabled(!isIdentityDirty)
+            }
+        }
+        .padding(18)
+        .porcelainSurface(.card, radius: ChromaticPalette.radiusCard, accent: store.accent)
+    }
 
-                if store.memories.isEmpty {
-                    Text(isZh ? "尚未沉淀记忆事实。" : "No isolated memories yet.")
-                        .font(.system(size: 12))
-                        .foregroundStyle(ChromaticPalette.fgMuted)
-                } else {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(store.memories.prefix(8)) { mem in
-                            Text(mem.content)
-                                .font(.system(size: 12))
-                                .foregroundStyle(ChromaticPalette.fgPrimary)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 8)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                        .fill(ChromaticPalette.bgCanvas)
-                                )
+    private var memoriesCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(isZh ? "隔离记忆" : "Isolated Memories")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(ChromaticPalette.fgPrimary)
+                Spacer()
+                Text("\(store.memories.count)")
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(ChromaticPalette.fgMuted)
+                    .padding(.horizontal, 7)
+                    .frame(height: 20)
+                    .background(Capsule().fill(ChromaticPalette.bgWell))
+            }
+
+            if store.memories.isEmpty {
+                Text(isZh ? "尚未沉淀记忆事实。" : "No isolated memories yet.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(ChromaticPalette.fgMuted)
+                    .padding(.vertical, 6)
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    let visible = Array(store.memories.prefix(8))
+                    ForEach(Array(visible.enumerated()), id: \.element.id) { idx, mem in
+                        let isExpanded = expandedMemoryIds.contains(mem.id)
+                        Button {
+                            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                if isExpanded {
+                                    expandedMemoryIds.remove(mem.id)
+                                } else {
+                                    expandedMemoryIds.insert(mem.id)
+                                }
+                            }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(mem.content)
+                                    .font(.system(size: 12))
+                                    .lineSpacing(3)
+                                    .foregroundStyle(ChromaticPalette.fgSecondary)
+                                    .lineLimit(isExpanded ? nil : 3)
+                                    .multilineTextAlignment(.leading)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .padding(.vertical, 10)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if idx < visible.count - 1 {
+                            Rectangle().fill(ChromaticPalette.hairline).frame(height: 1)
                         }
                     }
                 }
             }
-            .padding(18)
-            .porcelainSurface(.card, radius: ChromaticPalette.radiusCard, accent: store.accent)
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .porcelainSurface(.card, radius: ChromaticPalette.radiusCard, accent: store.accent)
+    }
 
-            VStack(alignment: .leading, spacing: 12) {
+    private var skillsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
                 Text(isZh ? "自造技能" : "Custom Skills")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(ChromaticPalette.fgMuted)
-
-                if store.skills.isEmpty {
-                    Text(isZh ? "暂未启用自造技能，可在日常对话中逐步沉淀。" : "No custom skills enabled yet.")
-                        .font(.system(size: 12.5))
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(ChromaticPalette.fgPrimary)
+                Spacer()
+                if !store.skills.isEmpty {
+                    Text("\(store.skills.count)")
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundStyle(ChromaticPalette.fgMuted)
-                        .padding(.vertical, 10)
-                } else {
-                    ForEach(store.skills) { sk in
+                        .padding(.horizontal, 7)
+                        .frame(height: 20)
+                        .background(Capsule().fill(ChromaticPalette.bgWell))
+                }
+            }
+
+            if store.skills.isEmpty {
+                Text(isZh ? "暂未启用自造技能，可在日常对话中逐步沉淀。" : "No custom skills enabled yet.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(ChromaticPalette.fgMuted)
+                    .padding(.vertical, 4)
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(store.skills.enumerated()), id: \.element.id) { idx, sk in
                         HStack(spacing: 10) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(sk.title)
-                                    .font(.system(size: 13, weight: .semibold))
+                                    .font(.system(size: 12.5, weight: .semibold))
                                     .foregroundStyle(ChromaticPalette.fgPrimary)
                                 Text(sk.description)
                                     .font(.system(size: 11.5))
                                     .foregroundStyle(ChromaticPalette.fgMuted)
                                     .lineLimit(2)
                             }
-                            Spacer()
-                            Button {
+                            Spacer(minLength: 8)
+                            monochromeSwitch(isOn: sk.isEnabled) {
                                 Task { await store.toggleSkill(sk) }
-                            } label: {
-                                Text(sk.isEnabled ? (isZh ? "运行中" : "Active") : (isZh ? "已暂停" : "Paused"))
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(sk.isEnabled ? ChromaticPalette.fgOnAccent : ChromaticPalette.fgSecondary)
-                                    .padding(.horizontal, 11)
-                                    .frame(height: 27)
-                                    .background(Capsule().fill(sk.isEnabled ? store.accent.color : ChromaticPalette.bgWell))
                             }
-                            .buttonStyle(.plain)
                         }
-                        .padding(12)
-                        .background(
-                            RoundedRectangle(cornerRadius: ChromaticPalette.radiusInner, style: .continuous)
-                                .fill(ChromaticPalette.bgCanvas)
-                        )
+                        .padding(.vertical, 10)
+
+                        if idx < store.skills.count - 1 {
+                            Rectangle().fill(ChromaticPalette.hairline).frame(height: 1)
+                        }
                     }
                 }
             }
-            .padding(18)
-            .porcelainSurface(.card, radius: ChromaticPalette.radiusCard, accent: store.accent)
         }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .porcelainSurface(.card, radius: ChromaticPalette.radiusCard, accent: store.accent)
     }
 
-    // MARK: - Tab 4: Settings (Autonomy, Model, Server Connection, Appearance, iOS Capture)
+    // MARK: - Tab 4: Settings (Calm Single-Column Apple Inset Grouped Sheet)
 
     private var settingsTab: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 340), spacing: 16)], alignment: .leading, spacing: 16) {
-            // Left Box: Autonomy, Model & Backend Server
-            VStack(alignment: .leading, spacing: 12) {
-                Text(isZh ? "协作节奏与自治边界" : "Collaboration Pace & Autonomy")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(ChromaticPalette.fgMuted)
-
-                autonomyFamilyPill
-
-                Text(isZh ? "对话模型槽位" : "Primary Model Slot")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(ChromaticPalette.fgMuted)
-                    .padding(.top, 4)
-
-                HStack {
-                    Text(store.primaryModelName)
-                        .font(.system(size: 12.5, design: .monospaced))
-                        .foregroundStyle(ChromaticPalette.fgPrimary)
-                    Spacer()
-                    Text(store.connectionState.isConnected ? (isZh ? "已连接" : "Online") : (isZh ? "离线" : "Offline"))
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(store.connectionState.isConnected ? store.accent.color : ChromaticPalette.fgMuted)
-                        .padding(.horizontal, 9)
-                        .frame(height: 24)
-                        .background(Capsule().fill(store.connectionState.isConnected ? store.accent.soft : ChromaticPalette.bgWell))
-                }
-                .padding(12)
-                .background(RoundedRectangle(cornerRadius: ChromaticPalette.radiusInner, style: .continuous).fill(ChromaticPalette.bgCanvas))
-
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(isZh ? "主对话思考深度" : "Companion Reasoning")
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(ChromaticPalette.fgPrimary)
-                            Text(isZh ? "开启后流式展示可折叠思考过程（不支持时自动降级）" : "Streams collapsible reasoning summary when supported")
-                                .font(.system(size: 11))
-                                .foregroundStyle(ChromaticPalette.fgMuted)
-                        }
-                    }
-                    HStack(spacing: 6) {
-                        reasoningEffortChip("off", label: isZh ? "关闭" : "Off", slot: "companion", current: store.companionReasoningEffort)
-                        reasoningEffortChip("low", label: isZh ? "低" : "Low", slot: "companion", current: store.companionReasoningEffort)
-                        reasoningEffortChip("medium", label: isZh ? "中" : "Med", slot: "companion", current: store.companionReasoningEffort)
-                        reasoningEffortChip("high", label: isZh ? "高" : "High", slot: "companion", current: store.companionReasoningEffort)
+        VStack(alignment: .leading, spacing: 20) {
+            // Section 1: General, Model & Appearance
+            settingsSection(title: isZh ? "常规与外观" : "General & Appearance") {
+                settingsRow(
+                    title: isZh ? "协作节奏" : "Autonomy",
+                    subtitle: autonomySubtitle(for: store.autonomyPreset)
+                ) {
+                    inlineSegmentedControl(
+                        selection: store.autonomyPreset,
+                        options: [
+                            ("guarded", isZh ? "审慎" : "Guarded"),
+                            ("balanced", isZh ? "均衡" : "Balanced"),
+                            ("research", isZh ? "探索" : "Explore"),
+                        ]
+                    ) { next in
+                        Task { await setAutonomyPresetDirect(next) }
                     }
                 }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: ChromaticPalette.radiusInner, style: .continuous).fill(ChromaticPalette.bgCanvas))
 
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(isZh ? "后台定时唤醒与探索" : "Background Wake")
-                            .font(.system(size: 13, weight: .semibold))
+                settingsHairline
+
+                settingsRow(
+                    title: isZh ? "当前模型" : "Primary Model",
+                    subtitle: nil
+                ) {
+                    HStack(spacing: 7) {
+                        Circle()
+                            .fill(store.connectionState.isConnected ? store.accent.color : ChromaticPalette.fgMuted.opacity(0.45))
+                            .frame(width: 6, height: 6)
+                        Text(store.primaryModelName)
+                            .font(.system(size: 12, design: .monospaced))
                             .foregroundStyle(ChromaticPalette.fgPrimary)
-                        Text(isZh ? "暂停后将停止例行探索与延时提醒" : "Pause scheduled exploration")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(ChromaticPalette.fgMuted)
                     }
-                    Spacer()
-                    Button {
-                        Task { await store.toggleBackgroundPause() }
-                    } label: {
-                        Text(store.backgroundPaused ? (isZh ? "已暂停" : "Paused") : (isZh ? "运行中" : "Active"))
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(store.backgroundPaused ? ChromaticPalette.fgSecondary : ChromaticPalette.fgOnAccent)
-                            .padding(.horizontal, 11)
-                            .frame(height: 27)
-                            .background(Capsule().fill(store.backgroundPaused ? ChromaticPalette.bgWell : store.accent.color))
-                    }
-                    .buttonStyle(.plain)
                 }
-                .padding(12)
-                .background(RoundedRectangle(cornerRadius: ChromaticPalette.radiusInner, style: .continuous).fill(ChromaticPalette.bgCanvas))
 
-                Text(isZh ? "本地服务地址（Mac / Tailscale）" : "Backend Server URL")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(ChromaticPalette.fgMuted)
-                    .padding(.top, 4)
+                settingsHairline
 
-                HStack(spacing: 8) {
-                    TextField("http://127.0.0.1:3789", text: $serverDraft)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(ChromaticPalette.fgPrimary)
-                        .padding(.horizontal, 10)
-                        .frame(height: 32)
-                        .background(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(ChromaticPalette.bgCanvas)
-                                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(ChromaticPalette.hairline, lineWidth: 1))
-                        )
-                        #if os(iOS)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-                        #endif
-
-                    Button {
-                        store.serverURL = serverDraft
-                        Task { await store.bootstrapAndConnect() }
-                    } label: {
-                        Text(isZh ? "连接" : "Connect")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(ChromaticPalette.fgOnAccent)
-                            .padding(.horizontal, 12)
-                            .frame(height: 32)
-                            .background(Capsule().fill(store.accent.color))
+                settingsRow(
+                    title: isZh ? "思考深度" : "Reasoning Effort",
+                    subtitle: isZh ? "流式展示可折叠思考过程，不支持时自动降级" : "Streams collapsible thinking when supported"
+                ) {
+                    inlineSegmentedControl(
+                        selection: store.companionReasoningEffort,
+                        options: [
+                            ("off", isZh ? "关闭" : "Off"),
+                            ("low", isZh ? "低" : "Low"),
+                            ("medium", isZh ? "中" : "Med"),
+                            ("high", isZh ? "高" : "High"),
+                        ]
+                    ) { effort in
+                        Task { await store.setReasoningEffort(effort, forSlot: "companion") }
                     }
-                    .buttonStyle(.plain)
                 }
-            }
-            .padding(18)
-            .porcelainSurface(.card, radius: ChromaticPalette.radiusCard, accent: store.accent)
 
-            // Right Box: Appearance, Language & iOS Capture Extension
-            VStack(alignment: .leading, spacing: 12) {
-                Text(isZh ? "外观与语言" : "Appearance & Language")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(ChromaticPalette.fgMuted)
+                settingsHairline
 
-                HStack {
-                    Text(isZh ? "细线点缀色" : "Signature Accent")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(ChromaticPalette.fgPrimary)
-                    Spacer()
-                    HStack(spacing: 8) {
+                settingsRow(
+                    title: isZh ? "细线点缀色" : "Signature Accent",
+                    subtitle: nil
+                ) {
+                    HStack(spacing: 7) {
                         ForEach(ChromaticAccent.allCases) { item in
                             let active = store.accent == item
                             Button {
@@ -1164,10 +1189,10 @@ public struct CompanionHubView<CaptureSection: View>: View {
                             } label: {
                                 Circle()
                                     .fill(item.color)
-                                    .frame(width: 21, height: 21)
+                                    .frame(width: 19, height: 19)
                                     .padding(2)
                                     .overlay(
-                                        Circle().strokeBorder(active ? ChromaticPalette.fgPrimary : .clear, lineWidth: 1.7)
+                                        Circle().strokeBorder(active ? ChromaticPalette.fgPrimary : .clear, lineWidth: 1.5)
                                     )
                             }
                             .buttonStyle(.plain)
@@ -1175,169 +1200,177 @@ public struct CompanionHubView<CaptureSection: View>: View {
                         }
                     }
                 }
-                .padding(12)
-                .background(RoundedRectangle(cornerRadius: ChromaticPalette.radiusInner, style: .continuous).fill(ChromaticPalette.bgCanvas))
 
-                HStack {
-                    Text(isZh ? "界面语言" : "Language")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(ChromaticPalette.fgPrimary)
-                    Spacer()
-                    HStack(spacing: 6) {
-                        langButton(.zh, label: "中文")
-                        langButton(.en, label: "English")
+                settingsHairline
+
+                settingsRow(
+                    title: isZh ? "界面语言" : "Language",
+                    subtitle: nil
+                ) {
+                    inlineSegmentedControl(
+                        selection: store.language.rawValue,
+                        options: [
+                            ("zh", "中文"),
+                            ("en", "EN"),
+                        ]
+                    ) { raw in
+                        if let lang = AppLanguage(rawValue: raw) {
+                            store.language = lang
+                            store.telemetry.track("settings.language_change", category: "ui_click", surface: "hub_settings", target: raw)
+                        }
                     }
                 }
-                .padding(12)
-                .background(RoundedRectangle(cornerRadius: ChromaticPalette.radiusInner, style: .continuous).fill(ChromaticPalette.bgCanvas))
-
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(isZh ? "本地交互与能耗埋点" : "Local Telemetry")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(ChromaticPalette.fgPrimary)
-                        Text(isZh ? "仅存本机 SQLite，用于分析任务 Token 与交互升级" : "Local-only SQLite analytics")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(ChromaticPalette.fgMuted)
-                    }
-                    Spacer()
-                    Button {
-                        store.toggleTelemetryEnabled()
-                    } label: {
-                        Text(store.telemetry.isEnabled ? (isZh ? "记录中" : "On") : (isZh ? "已关闭" : "Off"))
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(store.telemetry.isEnabled ? ChromaticPalette.fgOnAccent : ChromaticPalette.fgSecondary)
-                            .padding(.horizontal, 11)
-                            .frame(height: 27)
-                            .background(Capsule().fill(store.telemetry.isEnabled ? store.accent.color : ChromaticPalette.bgWell))
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(12)
-                .background(RoundedRectangle(cornerRadius: ChromaticPalette.radiusInner, style: .continuous).fill(ChromaticPalette.bgCanvas))
-
-                captureSection()
             }
-            .padding(18)
-            .porcelainSurface(.card, radius: ChromaticPalette.radiusCard, accent: store.accent)
 
-            // Full-Width Box 3: Explicitly Authorized Read-Only Knowledge Directories
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(isZh ? "显式授权的只读知识库目录" : "Authorized Read-Only Knowledge Directories")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(ChromaticPalette.fgPrimary)
-                        Text(isZh ? "仅允许读取你手动加入的目录（如 Obsidian 剪藏库），其余宿主机路径仍需单次提权卡片批准。" : "Agent may only read directories you explicitly add here.")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(ChromaticPalette.fgMuted)
-                    }
-                    Spacer()
-                    #if os(macOS)
-                    Button {
-                        isFolderPickerPresented = true
-                    } label: {
-                        Text(isZh ? "选择文件夹" : "Choose Folder")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(ChromaticPalette.fgSecondary)
-                            .padding(.horizontal, 11)
-                            .frame(height: 27)
-                            .background(Capsule().fill(ChromaticPalette.bgWell))
-                    }
-                    .buttonStyle(.plain)
-                    #endif
-                }
-
-                HStack(spacing: 8) {
-                    TextField(isZh ? "/Users/.../PersonalKnowledge" : "/Users/.../Knowledge", text: $knowledgeDirDraft)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12, design: .monospaced))
+            // Section 2: Local Service & Authorized Knowledge Directories
+            settingsSection(title: isZh ? "连接与只读知识库" : "Server & Knowledge") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(isZh ? "本地服务地址" : "Server Address")
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(ChromaticPalette.fgPrimary)
-                        .padding(.horizontal, 10)
-                        .frame(height: 32)
-                        .background(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(ChromaticPalette.bgCanvas)
-                                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(ChromaticPalette.hairline, lineWidth: 1))
-                        )
-                        #if os(iOS)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        #endif
 
-                    Button {
-                        let path = knowledgeDirDraft
-                        Task {
-                            if await store.addKnowledgeDir(path) {
-                                knowledgeDirDraft = ""
-                            }
-                        }
-                    } label: {
-                        Text(isZh ? "添加" : "Add")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(ChromaticPalette.fgOnAccent)
-                            .padding(.horizontal, 12)
-                            .frame(height: 32)
-                            .background(Capsule().fill(store.accent.color))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(knowledgeDirDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-
-                if store.readOnlyKnowledgeDirs.isEmpty {
-                    Text(isZh ? "暂未授权常驻只读目录；对话中粘贴本地文件路径时仍可一键「读取并附带」或单次提权。" : "No persistent read-only folders authorized yet.")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(ChromaticPalette.fgMuted)
-                } else {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(store.readOnlyKnowledgeDirs, id: \.self) { dir in
-                            HStack(spacing: 8) {
-                                Image(systemName: "folder")
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(store.accent.color)
-                                Text(dir)
-                                    .font(.system(size: 11.5, design: .monospaced))
-                                    .foregroundStyle(ChromaticPalette.fgPrimary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Spacer()
-                                Button {
-                                    Task { await store.removeKnowledgeDir(dir) }
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(ChromaticPalette.fgMuted)
-                                        .frame(width: 22, height: 22)
-                                        .background(Circle().fill(ChromaticPalette.bgWell))
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(ChromaticPalette.bgCanvas))
-                        }
-                    }
-                }
-
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(isZh ? "允许只读项目空间绑定仓库" : "Read Bound Space Repos")
-                            .font(.system(size: 12.5, weight: .semibold))
+                    HStack(spacing: 8) {
+                        TextField("http://127.0.0.1:3789", text: $serverDraft)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12, design: .monospaced))
                             .foregroundStyle(ChromaticPalette.fgPrimary)
-                        Text(isZh ? "主对话可通过 knowledge_read 查阅已绑定空间的源码与文档" : "Allow read-only lookup inside bound Space repos")
-                            .font(.system(size: 11))
-                            .foregroundStyle(ChromaticPalette.fgMuted)
+                            .padding(.horizontal, 10)
+                            .frame(height: 32)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(ChromaticPalette.bgCanvas)
+                                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(ChromaticPalette.hairline, lineWidth: 1))
+                            )
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                            #endif
+
+                        Button {
+                            ChromaticHaptics.light()
+                            store.serverURL = serverDraft
+                            Task { await store.bootstrapAndConnect() }
+                        } label: {
+                            Text(isZh ? "连接" : "Connect")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(ChromaticPalette.fgPrimary)
+                                .padding(.horizontal, 13)
+                                .frame(height: 32)
+                                .background(Capsule().fill(ChromaticPalette.bgWell))
+                        }
+                        .buttonStyle(.plain)
                     }
-                    Spacer()
-                    settingsTogglePill(isOn: store.allowReadBoundSpaces) {
+                }
+                .padding(.vertical, 12)
+
+                settingsHairline
+
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(isZh ? "授权只读目录" : "Authorized Read-Only Folders")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(ChromaticPalette.fgPrimary)
+                            Text(isZh ? "仅读取你显式添加的目录，其余路径仍需单次提权" : "Only folders listed here can be read directly")
+                                .font(.system(size: 11))
+                                .foregroundStyle(ChromaticPalette.fgMuted)
+                        }
+                        Spacer()
+                        #if os(macOS)
+                        Button {
+                            isFolderPickerPresented = true
+                        } label: {
+                            Text(isZh ? "+ 选择目录" : "+ Folder")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(ChromaticPalette.fgSecondary)
+                                .padding(.horizontal, 10)
+                                .frame(height: 26)
+                                .background(Capsule().fill(ChromaticPalette.bgWell))
+                        }
+                        .buttonStyle(.plain)
+                        #endif
+                    }
+
+                    HStack(spacing: 8) {
+                        TextField(isZh ? "/Users/.../PersonalKnowledge" : "/Users/.../Knowledge", text: $knowledgeDirDraft)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(ChromaticPalette.fgPrimary)
+                            .padding(.horizontal, 10)
+                            .frame(height: 30)
+                            .background(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .fill(ChromaticPalette.bgCanvas)
+                                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(ChromaticPalette.hairline, lineWidth: 1))
+                            )
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            #endif
+
+                        Button {
+                            let path = knowledgeDirDraft
+                            Task {
+                                if await store.addKnowledgeDir(path) {
+                                    knowledgeDirDraft = ""
+                                }
+                            }
+                        } label: {
+                            Text(isZh ? "添加" : "Add")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(ChromaticPalette.fgPrimary)
+                                .padding(.horizontal, 11)
+                                .frame(height: 30)
+                                .background(Capsule().fill(ChromaticPalette.bgWell))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(knowledgeDirDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+
+                    if !store.readOnlyKnowledgeDirs.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(store.readOnlyKnowledgeDirs, id: \.self) { dir in
+                                HStack(spacing: 8) {
+                                    Image(systemName: "folder")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(ChromaticPalette.fgMuted)
+                                    Text(dir)
+                                        .font(.system(size: 11.5, design: .monospaced))
+                                        .foregroundStyle(ChromaticPalette.fgSecondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer()
+                                    Button {
+                                        Task { await store.removeKnowledgeDir(dir) }
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 9.5, weight: .semibold))
+                                            .foregroundStyle(ChromaticPalette.fgMuted)
+                                            .frame(width: 20, height: 20)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(ChromaticPalette.bgCanvas))
+                            }
+                        }
+                    }
+                }
+                .padding(.vertical, 12)
+
+                settingsHairline
+
+                settingsRow(
+                    title: isZh ? "允许查阅项目空间绑定仓库" : "Read Bound Space Repos",
+                    subtitle: isZh ? "主对话可只读检索空间内的文档与源码" : "Read-only lookup inside bound spaces"
+                ) {
+                    monochromeSwitch(isOn: store.allowReadBoundSpaces) {
                         Task { await store.toggleAllowReadBoundSpaces() }
                     }
                 }
-                .padding(11)
-                .background(RoundedRectangle(cornerRadius: ChromaticPalette.radiusInner, style: .continuous).fill(ChromaticPalette.bgCanvas))
             }
-            .padding(18)
-            .porcelainSurface(.card, radius: ChromaticPalette.radiusCard, accent: store.accent)
             .fileImporter(
                 isPresented: $isFolderPickerPresented,
                 allowedContentTypes: [.folder],
@@ -1348,221 +1381,242 @@ public struct CompanionHubView<CaptureSection: View>: View {
                 }
             }
 
-            // Box 4: Execution Engine & Companion Slimming Controls
-            VStack(alignment: .leading, spacing: 12) {
-                Text(isZh ? "沙箱执行与主对话轻量化" : "Sandbox & Companion Engine")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(ChromaticPalette.fgMuted)
+            // iOS Capture / Watch Extension Section (EmptyView on macOS)
+            captureSection()
 
-                VStack(alignment: .leading, spacing: 7) {
-                    Text(isZh ? "Worker 执行模式" : "Worker Harness Mode")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(ChromaticPalette.fgPrimary)
-                    HStack(spacing: 6) {
-                        harnessModeChip("balanced_sandbox", label: isZh ? "均衡沙箱" : "Balanced")
-                        harnessModeChip("pure_freehand", label: isZh ? "纯 FreeHand" : "FreeHand")
-                        harnessModeChip("legacy_tools", label: isZh ? "传统工具" : "Legacy")
+            // Section 3: Collapsible Advanced Engine & Sandbox Controls (Collapsed by Default!)
+            VStack(alignment: .leading, spacing: 0) {
+                Button {
+                    ChromaticHaptics.soft()
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        isAdvancedExpanded.toggle()
                     }
-                }
-                .padding(11)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: ChromaticPalette.radiusInner, style: .continuous).fill(ChromaticPalette.bgCanvas))
-
-                VStack(alignment: .leading, spacing: 7) {
-                    Text(isZh ? "后台 Worker 思考深度" : "Worker Reasoning Effort")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(ChromaticPalette.fgPrimary)
-                    HStack(spacing: 6) {
-                        reasoningEffortChip("off", label: isZh ? "关闭" : "Off", slot: "worker", current: store.workerReasoningEffort)
-                        reasoningEffortChip("low", label: isZh ? "低" : "Low", slot: "worker", current: store.workerReasoningEffort)
-                        reasoningEffortChip("medium", label: isZh ? "中" : "Med", slot: "worker", current: store.workerReasoningEffort)
-                        reasoningEffortChip("high", label: isZh ? "高" : "High", slot: "worker", current: store.workerReasoningEffort)
-                    }
-                }
-                .padding(11)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: ChromaticPalette.radiusInner, style: .continuous).fill(ChromaticPalette.bgCanvas))
-
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(isZh ? "主对话工具按需加载 (tool_search)" : "Companion Tool Slimming")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(ChromaticPalette.fgPrimary)
-                        Text(isZh ? "保持主对话轻盈，重型工具按需检索解锁" : "Keep companion light with deferred tool search")
-                            .font(.system(size: 11))
+                } label: {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(isZh ? "高级引擎与沙箱选项" : "Advanced Engine & Sandbox")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(ChromaticPalette.fgPrimary)
+                            Text(isZh ? "后台唤醒、Worker 模式与深度、工具瘦身、本地埋点" : "Background wake, worker harness, tool slimming & telemetry")
+                                .font(.system(size: 11))
+                                .foregroundStyle(ChromaticPalette.fgMuted)
+                        }
+                        Spacer()
+                        Image(systemName: isAdvancedExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(ChromaticPalette.fgMuted)
                     }
-                    Spacer()
-                    settingsTogglePill(isOn: store.companionToolSlimming) {
-                        Task { await store.toggleCompanionToolSlimming() }
-                    }
+                    .padding(.vertical, 13)
+                    .contentShape(Rectangle())
                 }
-                .padding(11)
-                .background(RoundedRectangle(cornerRadius: ChromaticPalette.radiusInner, style: .continuous).fill(ChromaticPalette.bgCanvas))
+                .buttonStyle(.plain)
 
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(isZh ? "实时任务地图 (LIVE WORK MAP)" : "Live Work Map")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(ChromaticPalette.fgPrimary)
-                        Text(isZh ? "向主对话同步最多 5 行活跃后台 Worker 进度" : "Inject compact 5-line worker overview")
-                            .font(.system(size: 11))
-                            .foregroundStyle(ChromaticPalette.fgMuted)
-                    }
-                    Spacer()
-                    settingsTogglePill(isOn: store.liveWorkMapEnabled) {
-                        Task { await store.toggleLiveWorkMap() }
-                    }
-                }
-                .padding(11)
-                .background(RoundedRectangle(cornerRadius: ChromaticPalette.radiusInner, style: .continuous).fill(ChromaticPalette.bgCanvas))
+                if isAdvancedExpanded {
+                    settingsHairline
 
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(isZh ? "沙箱进度计量条 ([meter])" : "Sandbox Turn Meter")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(ChromaticPalette.fgPrimary)
-                        Text(isZh ? "让后台 Worker 感知步数与命令耗时预算" : "Provide per-turn budget meter to workers")
-                            .font(.system(size: 11))
-                            .foregroundStyle(ChromaticPalette.fgMuted)
+                    settingsRow(
+                        title: isZh ? "后台定时唤醒与探索" : "Background Exploration",
+                        subtitle: isZh ? "关闭后暂停例行巡检与静默探索" : "Pause scheduled background wake"
+                    ) {
+                        monochromeSwitch(isOn: !store.backgroundPaused) {
+                            Task { await store.toggleBackgroundPause() }
+                        }
                     }
-                    Spacer()
-                    settingsTogglePill(isOn: store.sandboxMeterEnabled) {
-                        Task { await store.toggleSandboxMeter() }
+
+                    settingsHairline
+
+                    settingsRow(
+                        title: isZh ? "Worker 执行模式" : "Worker Harness",
+                        subtitle: nil
+                    ) {
+                        inlineSegmentedControl(
+                            selection: store.workerHarnessMode,
+                            options: [
+                                ("balanced_sandbox", isZh ? "均衡沙箱" : "Balanced"),
+                                ("pure_freehand", "FreeHand"),
+                                ("legacy_tools", isZh ? "传统" : "Legacy"),
+                            ]
+                        ) { mode in
+                            Task { await store.setWorkerHarnessMode(mode) }
+                        }
+                    }
+
+                    settingsHairline
+
+                    settingsRow(
+                        title: isZh ? "Worker 思考深度" : "Worker Reasoning",
+                        subtitle: nil
+                    ) {
+                        inlineSegmentedControl(
+                            selection: store.workerReasoningEffort,
+                            options: [
+                                ("off", isZh ? "关闭" : "Off"),
+                                ("low", isZh ? "低" : "Low"),
+                                ("medium", isZh ? "中" : "Med"),
+                                ("high", isZh ? "高" : "High"),
+                            ]
+                        ) { effort in
+                            Task { await store.setReasoningEffort(effort, forSlot: "worker") }
+                        }
+                    }
+
+                    settingsHairline
+
+                    settingsRow(
+                        title: isZh ? "主对话工具按需加载" : "Deferred Tool Search",
+                        subtitle: isZh ? "保持主对话轻盈，重型工具按需检索解锁" : "Keep companion light via tool_search"
+                    ) {
+                        monochromeSwitch(isOn: store.companionToolSlimming) {
+                            Task { await store.toggleCompanionToolSlimming() }
+                        }
+                    }
+
+                    settingsHairline
+
+                    settingsRow(
+                        title: isZh ? "实时任务地图" : "Live Work Map",
+                        subtitle: isZh ? "向主对话同步活跃后台 Worker 进度" : "Inject compact active worker overview"
+                    ) {
+                        monochromeSwitch(isOn: store.liveWorkMapEnabled) {
+                            Task { await store.toggleLiveWorkMap() }
+                        }
+                    }
+
+                    settingsHairline
+
+                    settingsRow(
+                        title: isZh ? "沙箱进度计量条" : "Sandbox Turn Meter",
+                        subtitle: isZh ? "让后台 Worker 感知步数与耗时预算" : "Provide per-turn budget meter"
+                    ) {
+                        monochromeSwitch(isOn: store.sandboxMeterEnabled) {
+                            Task { await store.toggleSandboxMeter() }
+                        }
+                    }
+
+                    settingsHairline
+
+                    settingsRow(
+                        title: isZh ? "本地能耗与交互埋点" : "Local Telemetry",
+                        subtitle: isZh ? "仅存本机 SQLite，零云端上报" : "Local SQLite analytics only"
+                    ) {
+                        monochromeSwitch(isOn: store.telemetry.isEnabled) {
+                            store.toggleTelemetryEnabled()
+                        }
                     }
                 }
-                .padding(11)
-                .background(RoundedRectangle(cornerRadius: ChromaticPalette.radiusInner, style: .continuous).fill(ChromaticPalette.bgCanvas))
             }
-            .padding(18)
+            .padding(.horizontal, 18)
             .porcelainSurface(.card, radius: ChromaticPalette.radiusCard, accent: store.accent)
         }
     }
 
-    private func settingsTogglePill(isOn: Bool, action: @escaping () -> Void) -> some View {
-        Button {
-            ChromaticHaptics.soft()
-            action()
-        } label: {
-            Text(isOn ? (isZh ? "已开启" : "On") : (isZh ? "已关闭" : "Off"))
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(isOn ? ChromaticPalette.fgOnAccent : ChromaticPalette.fgSecondary)
-                .padding(.horizontal, 11)
-                .frame(height: 27)
-                .background(Capsule().fill(isOn ? store.accent.color : ChromaticPalette.bgWell))
+    // MARK: - Calm Gallery Settings Primitives
+
+    private func settingsSection<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(ChromaticPalette.fgMuted)
+                .padding(.leading, 6)
+
+            VStack(alignment: .leading, spacing: 0) {
+                content()
+            }
+            .padding(.horizontal, 18)
+            .porcelainSurface(.card, radius: ChromaticPalette.radiusCard, accent: store.accent)
         }
-        .buttonStyle(.plain)
     }
 
-    private func harnessModeChip(_ mode: String, label: String) -> some View {
-        let active = store.workerHarnessMode == mode
-        return Button {
-            ChromaticHaptics.soft()
-            Task { await store.setWorkerHarnessMode(mode) }
-        } label: {
-            Text(label)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(active ? ChromaticPalette.fgOnAccent : ChromaticPalette.fgSecondary)
-                .padding(.horizontal, 10)
-                .frame(height: 26)
-                .background(Capsule().fill(active ? store.accent.color : ChromaticPalette.bgWell))
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func reasoningEffortChip(_ effort: String, label: String, slot: String, current: String) -> some View {
-        let active = current == effort
-        return Button {
-            ChromaticHaptics.soft()
-            Task { await store.setReasoningEffort(effort, forSlot: slot) }
-        } label: {
-            Text(label)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(active ? ChromaticPalette.fgOnAccent : ChromaticPalette.fgSecondary)
-                .padding(.horizontal, 10)
-                .frame(height: 26)
-                .background(Capsule().fill(active ? store.accent.color : ChromaticPalette.bgWell))
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var autonomyFamilyPill: some View {
-        let tiers: [(id: String, title: String, desc: String, icon: String)] = [
-            ("guarded", isZh ? "审慎" : "Cautious", isZh ? "敏感修改与外部动作均先暂停询问" : "Pause before external actions", "shield"),
-            ("balanced", isZh ? "均衡" : "Balanced", isZh ? "低风险后台查证自动做，变更仍需拍板" : "Quiet checks auto; edits ask first", "clock"),
-            ("research", isZh ? "探索" : "Explore", isZh ? "允许自主安排实验与沙箱验证，出境前确认" : "Autonomous sandboxed trials", "sparkles"),
-        ]
-        let cur = tiers.first(where: { $0.id == store.autonomyPreset }) ?? tiers[1]
-
-        return Button {
-            ChromaticHaptics.light()
-            Task { await store.cycleAutonomyPreset() }
-        } label: {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(cur.title)
-                        .id("auto-title-\(cur.id)")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(ChromaticPalette.fgPrimary)
-                    Text(cur.desc)
-                        .id("auto-desc-\(cur.id)")
+    private func settingsRow<Control: View>(
+        title: String,
+        subtitle: String?,
+        @ViewBuilder control: () -> Control
+    ) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(ChromaticPalette.fgPrimary)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
                         .font(.system(size: 11))
                         .foregroundStyle(ChromaticPalette.fgMuted)
                         .lineLimit(1)
                 }
-                Spacer(minLength: 8)
-                HStack(spacing: 4) {
-                    ForEach(tiers, id: \.id) { tier in
-                        let active = tier.id == store.autonomyPreset
-                        ZStack {
-                            Circle()
-                                .fill(active ? Color.white : Color.clear)
-                                .overlay(
-                                    Circle().strokeBorder(active ? store.accent.color : ChromaticPalette.fgMuted.opacity(0.45), lineWidth: 1.4)
-                                )
-                                .shadow(color: active ? Color(hex: 0x141822).opacity(0.08) : .clear, radius: 2, x: 0, y: 1)
-                            if active {
-                                Image(systemName: tier.icon)
-                                    .font(.system(size: 9.5, weight: .semibold))
-                                    .foregroundStyle(store.accent.color)
-                            }
-                        }
-                        .frame(width: active ? 22 : 6.5, height: active ? 22 : 6.5)
-                        .animation(.spring(response: 0.28, dampingFraction: 0.72), value: store.autonomyPreset)
-                    }
-                }
-                .padding(.horizontal, 5)
-                .padding(.vertical, 3.5)
-                .background(Capsule().fill(ChromaticPalette.bgWell))
             }
-            .padding(.horizontal, 13)
-            .padding(.vertical, 10)
-            .background(
-                RoundedRectangle(cornerRadius: ChromaticPalette.radiusInner, style: .continuous)
-                    .fill(ChromaticPalette.bgCanvas)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: ChromaticPalette.radiusInner, style: .continuous)
-                            .strokeBorder(ChromaticPalette.hairline, lineWidth: 1)
-                    )
-            )
+            Spacer(minLength: 10)
+            control()
+        }
+        .padding(.vertical, 12)
+    }
+
+    private var settingsHairline: some View {
+        Rectangle()
+            .fill(ChromaticPalette.hairline)
+            .frame(height: 1)
+    }
+
+    private func inlineSegmentedControl(
+        selection: String,
+        options: [(id: String, label: String)],
+        onSelect: @escaping (String) -> Void
+    ) -> some View {
+        HStack(spacing: 2) {
+            ForEach(options, id: \.id) { opt in
+                let active = selection == opt.id
+                Button {
+                    guard !active else { return }
+                    ChromaticHaptics.soft()
+                    onSelect(opt.id)
+                } label: {
+                    Text(opt.label)
+                        .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                        .foregroundStyle(active ? ChromaticPalette.fgPrimary : ChromaticPalette.fgSecondary)
+                        .padding(.horizontal, 9)
+                        .frame(height: 24)
+                        .background(
+                            Capsule()
+                                .fill(active ? Color.white : Color.clear)
+                                .shadow(color: active ? Color(hex: 0x141822).opacity(0.08) : .clear, radius: 2, x: 0, y: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(2.5)
+        .background(Capsule().fill(ChromaticPalette.bgWell))
+    }
+
+    private func monochromeSwitch(isOn: Bool, action: @escaping () -> Void) -> some View {
+        Button {
+            ChromaticHaptics.soft()
+            action()
+        } label: {
+            ZStack(alignment: isOn ? .trailing : .leading) {
+                Capsule()
+                    .fill(isOn ? store.accent.color : Color(hex: 0xD6DAE2))
+                    .frame(width: 36, height: 21)
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: 17, height: 17)
+                    .shadow(color: Color(hex: 0x141822).opacity(0.14), radius: 2, x: 0, y: 1)
+                    .padding(2)
+            }
+            .animation(.spring(response: 0.22, dampingFraction: 0.78), value: isOn)
         }
         .buttonStyle(.plain)
     }
 
-    private func langButton(_ lang: AppLanguage, label: String) -> some View {
-        let active = store.language == lang
-        return Button {
-            store.language = lang
-            store.telemetry.track("settings.language_change", category: "ui_click", surface: "hub_settings", target: lang.rawValue)
-        } label: {
-            Text(label)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(active ? ChromaticPalette.fgOnAccent : ChromaticPalette.fgSecondary)
-                .padding(.horizontal, 11)
-                .frame(height: 27)
-                .background(Capsule().fill(active ? store.accent.color : ChromaticPalette.bgWell))
+    private func autonomySubtitle(for preset: String) -> String {
+        switch preset {
+        case "guarded": return isZh ? "敏感修改与外部动作均先暂停询问" : "Pause before external actions"
+        case "research": return isZh ? "允许自主沙箱验证，合并出境前确认" : "Autonomous sandboxed trials"
+        default: return isZh ? "低风险查证自动做，重要变更仍需拍板" : "Quiet checks auto; edits ask first"
         }
-        .buttonStyle(.plain)
+    }
+
+    private func setAutonomyPresetDirect(_ preset: String) async {
+        await store.setAutonomyPreset(preset)
     }
 
     private func calmEmpty(title: String, desc: String) -> some View {

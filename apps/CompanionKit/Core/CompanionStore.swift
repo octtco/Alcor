@@ -385,7 +385,11 @@ public final class CompanionStore: ObservableObject {
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty && !$0.hasPrefix("#") }
             if let first = cleanLines.first {
-                bio = String(first.prefix(34))
+                let firstSentence = first
+                    .components(separatedBy: CharacterSet(charactersIn: "。；.!"))
+                    .first?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? first
+                bio = firstSentence.count <= 36 ? firstSentence : String(firstSentence.prefix(34)) + "…"
             }
         }
         if let idx = bots.firstIndex(where: { $0.id == "primary" }) {
@@ -1635,6 +1639,28 @@ public final class CompanionStore: ObservableObject {
                 skills[idx].status = nextEnabled ? "active" : "dormant"
             }
         } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    public func setAutonomyPreset(_ preset: String) async {
+        guard preset != autonomyPreset else { return }
+        let previous = autonomyPreset
+        autonomyPreset = preset
+        telemetry.track(
+            "autonomy.preset_select",
+            category: "ui_click",
+            surface: "hub_settings",
+            target: preset,
+            properties: ["from": .string(previous), "to": .string(preset)]
+        )
+        do {
+            if let updated = try await api.updateAutonomyPreset(baseURL: serverURL, preset: preset) {
+                autonomySettings = updated
+                autonomyPreset = updated.preset
+            }
+        } catch {
+            autonomyPreset = previous
             showToast(error.localizedDescription)
         }
     }
