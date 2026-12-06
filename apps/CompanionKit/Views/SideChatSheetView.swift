@@ -13,6 +13,7 @@ public struct SideChatSheetView: View {
     @State private var distillToMemory: Bool = true
     @State private var isFileImporterPresented: Bool = false
     #if os(iOS)
+    @State private var isPhotoPickerPresented: Bool = false
     @State private var selectedPhotoItem: PhotosPickerItem? = nil
     #endif
     @FocusState private var composerFocused: Bool
@@ -473,39 +474,41 @@ public struct SideChatSheetView: View {
             }
 
             // Bottom Composer
-            HStack(spacing: 5) {
-                Button {
-                    ChromaticHaptics.light()
-                    isFileImporterPresented = true
-                } label: {
-                    Image(systemName: "paperclip")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(store.pendingSideAttachments.isEmpty ? ChromaticPalette.fgMuted : store.accent.color)
-                        .frame(width: 24, height: 30)
-                }
-                .buttonStyle(.plain)
+            HStack(spacing: 6) {
+                Menu {
+                    Button {
+                        ChromaticHaptics.light()
+                        isFileImporterPresented = true
+                    } label: {
+                        Label(isZh ? "附带图片或文件" : "Attach Image or File", systemImage: "paperclip")
+                    }
 
-                #if os(iOS)
-                PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
-                    Image(systemName: "photo")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(store.pendingSideImages.isEmpty ? ChromaticPalette.fgMuted : store.accent.color)
-                        .frame(width: 24, height: 30)
-                }
-                .buttonStyle(.plain)
-                #else
-                Button {
-                    ChromaticHaptics.light()
-                    Task { _ = await store.pasteClipboardImage(forSideChat: true) }
+                    #if os(iOS)
+                    Button {
+                        ChromaticHaptics.light()
+                        isPhotoPickerPresented = true
+                    } label: {
+                        Label(isZh ? "从相册选取图片" : "Photo Library", systemImage: "photo")
+                    }
+                    #else
+                    Button {
+                        ChromaticHaptics.light()
+                        Task { _ = await store.pasteClipboardImage(forSideChat: true) }
+                    } label: {
+                        Label(isZh ? "粘贴剪贴板图片" : "Paste Clipboard Image", systemImage: "photo")
+                    }
+                    #endif
                 } label: {
-                    Image(systemName: "photo")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(store.pendingSideImages.isEmpty ? ChromaticPalette.fgMuted : store.accent.color)
-                        .frame(width: 24, height: 30)
+                    let hasPending = !store.pendingSideAttachments.isEmpty || !store.pendingSideImages.isEmpty
+                    Image(systemName: "plus")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(hasPending ? store.accent.color : ChromaticPalette.fgMuted)
+                        .frame(width: 26, height: 30)
+                        .contentShape(Circle())
                 }
+                .menuStyle(.button)
                 .buttonStyle(.plain)
-                .help(isZh ? "粘贴剪贴板图片" : "Paste clipboard image")
-                #endif
+                .menuIndicator(.hidden)
 
                 TextField(
                     store.isSendingSide
@@ -583,6 +586,11 @@ public struct SideChatSheetView: View {
             }
         }
         #if os(iOS)
+        .photosPicker(
+            isPresented: $isPhotoPickerPresented,
+            selection: $selectedPhotoItem,
+            matching: .images
+        )
         .onChange(of: selectedPhotoItem) { _, item in
             guard let item else { return }
             selectedPhotoItem = nil

@@ -15,6 +15,7 @@ public struct DialogueStreamView: View {
     @State private var dismissedDetectedPath: String? = nil
     @State private var isDropTargeted: Bool = false
     #if os(iOS)
+    @State private var isPhotoPickerPresented: Bool = false
     @State private var selectedPhotoItem: PhotosPickerItem? = nil
     #endif
     @FocusState private var composerFocused: Bool
@@ -193,6 +194,11 @@ public struct DialogueStreamView: View {
             }
         }
         #if os(iOS)
+        .photosPicker(
+            isPresented: $isPhotoPickerPresented,
+            selection: $selectedPhotoItem,
+            matching: .images
+        )
         .onChange(of: selectedPhotoItem) { _, item in
             guard let item else { return }
             selectedPhotoItem = nil
@@ -442,52 +448,51 @@ public struct DialogueStreamView: View {
                 .transition(.opacity)
             }
 
-            HStack(spacing: 6) {
-                Button {
-                    ChromaticHaptics.light()
-                    store.presentNewSideChat(anchorMessageId: nil, anchorQuote: nil)
-                } label: {
-                    Image(systemName: "arrow.triangle.branch")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(ChromaticPalette.fgMuted)
-                        .frame(width: 28, height: 32)
-                }
-                .buttonStyle(.plain)
-                .help(isZh ? "开启新旁聊 (⌘B)" : "New Side Chat (⌘B)")
+            HStack(spacing: 8) {
+                Menu {
+                    Button {
+                        ChromaticHaptics.light()
+                        isFileImporterPresented = true
+                    } label: {
+                        Label(isZh ? "附带图片或文件" : "Attach Image or File", systemImage: "paperclip")
+                    }
 
-                Button {
-                    ChromaticHaptics.light()
-                    isFileImporterPresented = true
-                } label: {
-                    Image(systemName: "paperclip")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(store.pendingMainAttachments.isEmpty ? ChromaticPalette.fgMuted : store.accent.color)
-                        .frame(width: 28, height: 32)
-                }
-                .buttonStyle(.plain)
-                .help(isZh ? "附带本地图片、文本或 Markdown 文件" : "Attach image, text, or Markdown file")
+                    #if os(iOS)
+                    Button {
+                        ChromaticHaptics.light()
+                        isPhotoPickerPresented = true
+                    } label: {
+                        Label(isZh ? "从相册选取图片" : "Photo Library", systemImage: "photo")
+                    }
+                    #else
+                    Button {
+                        ChromaticHaptics.light()
+                        Task { _ = await store.pasteClipboardImage(forSideChat: false) }
+                    } label: {
+                        Label(isZh ? "粘贴剪贴板图片" : "Paste Clipboard Image", systemImage: "photo")
+                    }
+                    #endif
 
-                #if os(iOS)
-                PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
-                    Image(systemName: "photo")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(store.pendingMainImages.isEmpty ? ChromaticPalette.fgMuted : store.accent.color)
-                        .frame(width: 28, height: 32)
-                }
-                .buttonStyle(.plain)
-                #else
-                Button {
-                    ChromaticHaptics.light()
-                    Task { _ = await store.pasteClipboardImage(forSideChat: false) }
+                    Divider()
+
+                    Button {
+                        ChromaticHaptics.light()
+                        store.presentNewSideChat(anchorMessageId: nil, anchorQuote: nil)
+                    } label: {
+                        Label(isZh ? "开启新旁聊 (⌘B)" : "New Side Chat (⌘B)", systemImage: "arrow.triangle.branch")
+                    }
                 } label: {
-                    Image(systemName: "photo")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(store.pendingMainImages.isEmpty ? ChromaticPalette.fgMuted : store.accent.color)
-                        .frame(width: 28, height: 32)
+                    let hasPending = !store.pendingMainAttachments.isEmpty || !store.pendingMainImages.isEmpty
+                    Image(systemName: "plus")
+                        .font(.system(size: 14.5, weight: .medium))
+                        .foregroundStyle(hasPending ? store.accent.color : ChromaticPalette.fgMuted)
+                        .frame(width: 30, height: 32)
+                        .contentShape(Circle())
                 }
+                .menuStyle(.button)
                 .buttonStyle(.plain)
-                .help(isZh ? "粘贴剪贴板截图 / 图片" : "Paste image from clipboard")
-                #endif
+                .menuIndicator(.hidden)
+                .help(isZh ? "附带图片、文件或开启旁聊" : "Attach or start side chat")
 
                 TextField(
                     store.isSendingMain
