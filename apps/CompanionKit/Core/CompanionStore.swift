@@ -1562,6 +1562,91 @@ public final class CompanionStore: ObservableObject {
         }
     }
 
+    public func saveModelSlotConfig(
+        slot: String,
+        protocolName: String,
+        vendor: String?,
+        model: String,
+        baseUrl: String,
+        secretName: String,
+        apiKey: String,
+        inheritCompanion: Bool
+    ) async -> Bool {
+        do {
+            let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !inheritCompanion && protocolName != "mock" && !trimmedKey.isEmpty {
+                try await api.saveModelSecret(baseURL: serverURL, key: secretName, value: trimmedKey)
+            }
+
+            let patch: [String: Any]
+            if inheritCompanion && slot != "companion" {
+                patch = [slot: NSNull()]
+            } else {
+                let existing = modelSlots[slot]
+                var cfg: [String: Any] = [
+                    "protocol": protocolName,
+                    "model": model.trimmingCharacters(in: .whitespacesAndNewlines),
+                    "secretName": secretName,
+                ]
+                let cleanURL = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanURL.isEmpty {
+                    cfg["baseUrl"] = cleanURL
+                }
+                if let vendor, !vendor.isEmpty, protocolName != "anthropic", protocolName != "mock" {
+                    cfg["vendor"] = vendor
+                }
+                if let effort = existing?.reasoningEffort {
+                    cfg["reasoningEffort"] = effort
+                }
+                if let summary = existing?.reasoningSummary {
+                    cfg["reasoningSummary"] = summary
+                }
+                if let scope = existing?.channelDataScope {
+                    cfg["channelDataScope"] = scope
+                }
+                if let allowCross = existing?.allowCrossProviderRestricted {
+                    cfg["allowCrossProviderRestricted"] = allowCross
+                }
+                patch = [slot: cfg]
+            }
+
+            if let updated = try await api.updateModelSettings(baseURL: serverURL, patch: patch) {
+                applyModelSettings(updated, fallbackStatus: status)
+            }
+            if let st = try? await api.getStatus(baseURL: serverURL, botId: activeBotId) {
+                self.status = st
+            }
+            telemetry.track(
+                "settings.model_slot_save",
+                category: "funnel",
+                surface: "hub_settings",
+                target: slot,
+                properties: [
+                    "protocol": .string(protocolName),
+                    "updatedSecret": .bool(!trimmedKey.isEmpty),
+                    "inherited": .bool(inheritCompanion && slot != "companion"),
+                ]
+            )
+            showToast(language == .zh ? "模型与凭证配置已生效" : "Model & credentials saved")
+            return true
+        } catch {
+            showToast(error.localizedDescription)
+            return false
+        }
+    }
+
+    public func clearModelSecret(key: String) async {
+        do {
+            try await api.deleteModelSecret(baseURL: serverURL, key: key)
+            if let updated = try? await api.getModelSettings(baseURL: serverURL) {
+                applyModelSettings(updated, fallbackStatus: status)
+            }
+            showToast(language == .zh ? "已清除钥匙串凭证 \(key)" : "Cleared secret \(key)")
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
     private func patchAutonomy(_ patch: [String: Any], successToast: String?) async -> Bool {
         do {
             if let updated = try await api.updateAutonomySettings(baseURL: serverURL, patch: patch) {

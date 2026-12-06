@@ -1038,6 +1038,8 @@ public struct ModelSlotInfoDTO: Codable, Equatable, Sendable {
     public let model: String?
     public let name: String?
     public let isMock: Bool?
+    public let inherited: Bool?
+    public let secretPresent: Bool?
     public let baseUrl: String?
     public let vendor: String?
     public let secretName: String?
@@ -1048,7 +1050,7 @@ public struct ModelSlotInfoDTO: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case protocolName = "protocol"
-        case model, name, isMock, baseUrl, vendor, secretName
+        case model, name, isMock, inherited, secretPresent, baseUrl, vendor, secretName
         case allowCrossProviderRestricted, channelDataScope
         case reasoningEffort, reasoningSummary
     }

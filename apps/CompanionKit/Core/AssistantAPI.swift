@@ -523,6 +523,24 @@ public final class AssistantAPIClient: @unchecked Sendable {
         return res.settings
     }
 
+    public func saveModelSecret(baseURL: String, key: String, value: String) async throws {
+        let _: JSONValue = try await request(
+            baseURL: baseURL,
+            path: "/api/settings/secrets",
+            method: "POST",
+            body: ["key": key, "value": value]
+        )
+    }
+
+    public func deleteModelSecret(baseURL: String, key: String) async throws {
+        let encoded = key.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? key
+        let _: JSONValue = try await request(
+            baseURL: baseURL,
+            path: "/api/settings/secrets/\(encoded)",
+            method: "DELETE"
+        )
+    }
+
     public func setBackgroundPause(baseURL: String, paused: Bool) async throws {
         let _: JSONValue = try await request(
             baseURL: baseURL,
