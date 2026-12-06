@@ -427,12 +427,81 @@ public struct MessageDTO: Codable, Identifiable, Equatable, Sendable {
     }
 
     public var displayTime: String {
-        guard let iso = createdAt else { return "" }
-        if let tIdx = iso.firstIndex(of: "T") {
-            let afterT = iso[iso.index(after: tIdx)...]
-            return String(afterT.prefix(5))
+        LocalTimestampFormatter.timeOnly(from: createdAt)
+    }
+
+    public func displayDateHeader(isZh: Bool) -> String {
+        LocalTimestampFormatter.dialogueHeader(from: createdAt, isZh: isZh)
+    }
+}
+
+public enum LocalTimestampFormatter {
+    private static let isoWithFractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    private static let isoStandard: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    private static let sqliteUtc: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(secondsFromGMT: 0)
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return f
+    }()
+
+    public static func parse(_ raw: String?) -> Date? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        if let d = isoWithFractional.date(from: raw) { return d }
+        if let d = isoStandard.date(from: raw) { return d }
+        return sqliteUtc.date(from: raw)
+    }
+
+    public static func timeOnly(from raw: String?) -> String {
+        guard let date = parse(raw) else { return "" }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone.current
+        f.dateFormat = "HH:mm"
+        return f.string(from: date)
+    }
+
+    public static func momentDateTime(from raw: String?) -> String {
+        guard let date = parse(raw) else { return "" }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone.current
+        f.dateFormat = "MM-dd HH:mm"
+        return f.string(from: date)
+    }
+
+    public static func dialogueHeader(from raw: String?, isZh: Bool) -> String {
+        guard let date = parse(raw) else { return "" }
+        let cal = Calendar.current
+        let hhmm = timeOnly(from: raw)
+        if cal.isDateInToday(date) {
+            return "\(isZh ? "今天" : "Today") \(hhmm)"
         }
-        return ""
+        if cal.isDateInYesterday(date) {
+            return "\(isZh ? "昨天" : "Yesterday") \(hhmm)"
+        }
+        let f = DateFormatter()
+        f.timeZone = TimeZone.current
+        let sameYear = cal.component(.year, from: date) == cal.component(.year, from: Date())
+        if isZh {
+            f.locale = Locale(identifier: "zh_CN")
+            f.dateFormat = sameYear ? "M月d日 HH:mm" : "yyyy年M月d日 HH:mm"
+        } else {
+            f.locale = Locale(identifier: "en_US")
+            f.dateFormat = sameYear ? "MMM d, HH:mm" : "yyyy-MM-dd HH:mm"
+        }
+        return f.string(from: date)
     }
 }
 
@@ -829,13 +898,7 @@ public struct MomentDTO: Codable, Identifiable, Equatable, Sendable {
     }
 
     public var displayTime: String {
-        guard let iso = createdAt else { return "" }
-        if let tIdx = iso.firstIndex(of: "T") {
-            let datePart = String(iso[..<tIdx].suffix(5))
-            let timePart = String(iso[iso.index(after: tIdx)...].prefix(5))
-            return "\(datePart) \(timePart)"
-        }
-        return ""
+        LocalTimestampFormatter.momentDateTime(from: createdAt)
     }
 }
 

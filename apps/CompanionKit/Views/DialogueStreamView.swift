@@ -44,7 +44,7 @@ public struct DialogueStreamView: View {
                                 ForEach(Array(store.mainMessages.enumerated()), id: \.element.id) { idx, msg in
                                     VStack(alignment: .leading, spacing: 12) {
                                         if shouldShowTimestamp(at: idx) {
-                                            Text("\(isZh ? "今天" : "Today") \(msg.displayTime)")
+                                            Text(msg.displayDateHeader(isZh: isZh))
                                                 .font(.system(size: 11))
                                                 .foregroundStyle(ChromaticPalette.fgMuted)
                                                 .frame(maxWidth: .infinity, alignment: .center)
@@ -239,6 +239,11 @@ public struct DialogueStreamView: View {
         guard !msg.displayTime.isEmpty else { return false }
         if index == 0 { return true }
         let prev = store.mainMessages[index - 1]
+        if let curDate = LocalTimestampFormatter.parse(msg.createdAt),
+           let prevDate = LocalTimestampFormatter.parse(prev.createdAt) {
+            if !Calendar.current.isDate(curDate, inSameDayAs: prevDate) { return true }
+            if curDate.timeIntervalSince(prevDate) >= 600 { return true }
+        }
         return prev.displayTime != msg.displayTime && msg.isUser
     }
 
