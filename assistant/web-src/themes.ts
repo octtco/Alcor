@@ -3,10 +3,23 @@ import { neutralTheme } from '@astryxdesign/theme-neutral/built';
 import { matchaTheme } from '@astryxdesign/theme-matcha/built';
 import { stoneTheme } from '@astryxdesign/theme-stone/built';
 
-export type AstryxThemeSlug = 'neutral' | 'matcha' | 'stone';
+export type AstryxThemeSlug = 'haze' | 'neutral' | 'matcha' | 'stone';
 export type ColorMode = 'light' | 'dark' | 'system';
 
-export const ASTRYX_THEMES: Record<AstryxThemeSlug, { label: string; subtitle: string; theme: DefinedTheme }> = {
+/**
+ * `skin` 是叠加在 Astryx 主题之上的一层 token 覆盖（见 skin-haze.css），
+ * 通过 <html data-pa-skin="..."> 生效。
+ */
+export const ASTRYX_THEMES: Record<
+  AstryxThemeSlug,
+  { label: string; subtitle: string; theme: DefinedTheme; skin?: string }
+> = {
+  haze: {
+    label: 'Haze',
+    subtitle: '晴雾 · 天蓝与莓果',
+    theme: neutralTheme,
+    skin: 'haze',
+  },
   neutral: {
     label: 'Neutral',
     subtitle: '克制中性灰',
@@ -25,9 +38,9 @@ export const ASTRYX_THEMES: Record<AstryxThemeSlug, { label: string; subtitle: s
 };
 
 export function loadSavedThemeSlug(): AstryxThemeSlug {
-  const raw = localStorage.getItem('pa_astryx_theme');
-  if (raw === 'neutral' || raw === 'matcha' || raw === 'stone') return raw;
-  return 'neutral';
+  const raw = localStorage.getItem('pa_astryx_theme_v2');
+  if (raw === 'haze' || raw === 'neutral' || raw === 'matcha' || raw === 'stone') return raw;
+  return 'haze';
 }
 
 export function loadSavedColorMode(): ColorMode {

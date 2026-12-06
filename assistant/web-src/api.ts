@@ -174,10 +174,11 @@ export const api = {
 
   // Out-of-Band Approvals (Inbox)
   listInbox: () => requestJson<any>('/api/inbox?status=pending'),
-  approveInbox: (id: string, note?: string) =>
+  listAllApprovals: () => requestJson<any>('/api/inbox').catch(() => ({ approvals: [] })),
+  approveInbox: (id: string, note?: string, continueInChat = false) =>
     requestJson<any>(`/api/inbox/${encodeURIComponent(id)}/approve`, {
       method: 'POST',
-      body: JSON.stringify({ note }),
+      body: JSON.stringify({ note, continueInChat }),
     }),
   rejectInbox: (id: string, note?: string) =>
     requestJson<any>(`/api/inbox/${encodeURIComponent(id)}/reject`, {
@@ -272,5 +273,91 @@ export const api = {
     requestJson<any>(`/api/lab/experiments/${encodeURIComponent(id)}/rollback`, {
       method: 'POST',
       body: JSON.stringify({}),
+    }),
+
+  // Sandbox Workspace & Egress Diff Delivery Gate
+  getSandboxStatus: () => requestJson<any>('/api/sandbox/status').catch(() => null),
+  getSpaceSandbox: (spaceId: string) =>
+    requestJson<any>(`/api/spaces/${encodeURIComponent(spaceId)}/sandbox`).catch(() => null),
+  proposeSpaceSandboxDiff: (spaceId: string, summary?: string) =>
+    requestJson<any>(`/api/spaces/${encodeURIComponent(spaceId)}/sandbox/propose`, {
+      method: 'POST',
+      body: JSON.stringify(summary ? { summary } : {}),
+    }),
+  resetSpaceSandbox: (spaceId: string) =>
+    requestJson<any>(`/api/spaces/${encodeURIComponent(spaceId)}/sandbox/reset`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  listSandboxDeliveries: (params?: { status?: string; spaceId?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.status) qs.set('status', params.status);
+    if (params?.spaceId) qs.set('spaceId', params.spaceId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestJson<any>(`/api/sandbox/deliveries${suffix}`).catch(() => ({ deliveries: [] }));
+  },
+  applySandboxDelivery: (id: string) =>
+    requestJson<any>(`/api/sandbox/deliveries/${encodeURIComponent(id)}/apply`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  discardSandboxDelivery: (id: string, resetSandbox = false) =>
+    requestJson<any>(`/api/sandbox/deliveries/${encodeURIComponent(id)}/discard`, {
+      method: 'POST',
+      body: JSON.stringify({ resetSandbox }),
+    }),
+
+  // Fast Path Event Routing & Thread Subscriptions
+  ingestTriggerEvent: (payload: Record<string, unknown>) =>
+    requestJson<any>('/api/events/trigger', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getFastPathStatus: () => requestJson<any>('/api/fast-path/status').catch(() => null),
+  listFastPathRules: () => requestJson<any>('/api/fast-path/rules').catch(() => ({ rules: [] })),
+  createFastPathRule: (payload: Record<string, unknown>) =>
+    requestJson<any>('/api/fast-path/rules', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  toggleFastPathRule: (id: string, enabled: boolean) =>
+    requestJson<any>(`/api/fast-path/rules/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    }),
+  deleteFastPathRule: (id: string) =>
+    requestJson<any>(`/api/fast-path/rules/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listFastPathThreads: (status?: string) =>
+    requestJson<any>(
+      status ? `/api/fast-path/threads?status=${encodeURIComponent(status)}` : '/api/fast-path/threads'
+    ).catch(() => ({ subscriptions: [] })),
+  subscribeFastPathThread: (payload: Record<string, unknown>) =>
+    requestJson<any>('/api/fast-path/threads', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateFastPathThreadStatus: (id: string, status: 'active' | 'paused' | 'closed') =>
+    requestJson<any>(`/api/fast-path/threads/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    }),
+  deleteFastPathThread: (id: string) =>
+    requestJson<any>(`/api/fast-path/threads/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listFastPathEvents: (limit = 20, route?: string) => {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (route) qs.set('route', route);
+    return requestJson<any>(`/api/fast-path/events?${qs.toString()}`).catch(() => ({ events: [] }));
+  },
+
+  // User-Initiated Workspace File Ingestion
+  importUploadFile: (filename: string, content: string) =>
+    requestJson<any>('/api/workspace/import-upload', {
+      method: 'POST',
+      body: JSON.stringify({ filename, content }),
+    }),
+  importLocalPath: (hostPath: string) =>
+    requestJson<any>('/api/workspace/import-local-path', {
+      method: 'POST',
+      body: JSON.stringify({ hostPath }),
     }),
 };

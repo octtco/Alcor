@@ -6,6 +6,7 @@
 @import '@astryxdesign/theme-matcha/fonts.css';
 @import '@astryxdesign/theme-stone/theme.css';
 @import '@astryxdesign/theme-stone/fonts.css';
+@import './skin-haze.css';
 
 @layer astryx-overrides {
   html,

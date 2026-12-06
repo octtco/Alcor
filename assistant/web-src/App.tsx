@@ -102,6 +102,7 @@ function InnerApp({
   const [spaces, setSpaces] = useState<any[]>([]);
   const [selectedSpaceId, setSelectedSpaceId] = useState<string | null>(null);
   const [selectedSpaceDetail, setSelectedSpaceDetail] = useState<any | null>(null);
+  const [selectedSpaceSandbox, setSelectedSpaceSandbox] = useState<any | null>(null);
   const [workSessions, setWorkSessions] = useState<any[]>([]);
   const [selectedWorkId, setSelectedWorkId] = useState<string | null>(null);
   const [selectedWorkDetail, setSelectedWorkDetail] = useState<any | null>(null);
@@ -115,6 +116,8 @@ function InnerApp({
 
   // Inbox
   const [approvals, setApprovals] = useState<any[]>([]);
+  const [sandboxDeliveries, setSandboxDeliveries] = useState<any[]>([]);
+  const [approvalStatusById, setApprovalStatusById] = useState<Record<string, string>>({});
   const [pendingIdentityByApprovalId, setPendingIdentityByApprovalId] = useState<Record<string, any>>({});
 
   // Refs for race protection & WS handlers
@@ -222,10 +225,15 @@ function InnerApp({
       const targetSpace = spaceIdOverride !== undefined ? spaceIdOverride : selectedSpaceId || spList[0]?.id || null;
       setSelectedSpaceId(targetSpace);
       if (targetSpace) {
-        const detail = await api.getSpaceDetail(targetSpace).catch(() => null);
-        setSelectedSpaceDetail(detail);
+        const [detail, sb] = await Promise.all([
+          api.getSpaceDetail(targetSpace).catch(() => null),
+          api.getSpaceSandbox(targetSpace).catch(() => null),
+        ]);
+        setSelectedSpaceDetail(detail?.detail ?? detail ?? null);
+        setSelectedSpaceSandbox(sb);
       } else {
         setSelectedSpaceDetail(null);
+        setSelectedSpaceSandbox(null);
       }
     },
     [spaceOwnerTab, selectedSpaceId, selectedWorkId]
@@ -247,12 +255,26 @@ function InnerApp({
   }, []);
 
   const refreshInbox = useCallback(async () => {
-    const [inb, soulDoc, agentsDoc] = await Promise.all([
+    const [inb, allInb, delivs, soulDoc, agentsDoc] = await Promise.all([
       api.listInbox(),
+      api.listAllApprovals(),
+      api.listSandboxDeliveries({ status: 'pending' }),
       api.getIdentityDoc('SOUL.md').catch(() => ({ versions: [] })),
       api.getIdentityDoc('AGENTS.md').catch(() => ({ versions: [] })),
     ]);
-    setApprovals(inb.approvals || []);
+    const pendingList = inb.approvals || [];
+    setApprovals(pendingList);
+    setApprovalStatusById((prev) => {
+      const next = { ...prev };
+      for (const a of allInb.approvals || []) {
+        if (a?.id) next[a.id] = a.status || 'pending';
+      }
+      for (const a of pendingList) {
+        if (a?.id) next[a.id] = a.status || 'pending';
+      }
+      return next;
+    });
+    setSandboxDeliveries(delivs?.deliveries || []);
     const map: Record<string, any> = {};
     for (const rev of [...(soulDoc.versions || []), ...(agentsDoc.versions || [])]) {
       if (rev.status === 'pending_approval' && rev.approvalId) {
@@ -267,7 +289,7 @@ function InnerApp({
     let cancelled = false;
     (async () => {
       try {
-        const [, mainId] = await Promise.all([refreshStatus(), refreshChatRail()]);
+        const [, mainId] = await Promise.all([refreshStatus(), refreshChatRail(), refreshInbox()]);
         if (cancelled) return;
 
         const params = new URLSearchParams(location.search);
@@ -367,7 +389,7 @@ function InnerApp({
         }
         if (ev.type === 'inbox.updated') {
           void refreshStatus();
-          if (activeViewRef.current === 'inbox') void refreshInbox();
+          void refreshInbox();
           return;
         }
         if (ev.type === 'work.updated' || ev.type === 'space.updated') {
@@ -397,11 +419,53 @@ function InnerApp({
             setter((prev) =>
               prev.map((m) => (m.id === ev.messageId ? { ...m, content: `${m.content || ''}${ev.delta}` } : m))
             );
+          } else if (ev.type === 'tool.started') {
+            setter((prev) =>
+              prev.map((m) => {
+                if (m.id !== ev.messageId) return m;
+                const existing = Array.isArray(m.liveTools) ? m.liveTools : [];
+                const nextTools = [
+                  ...existing.filter((t: any) => t.callId !== ev.callId),
+                  { callId: ev.callId, toolName: ev.toolName, summary: ev.summary, status: 'running' },
+                ];
+                return { ...m, liveTools: nextTools };
+              })
+            );
+          } else if (ev.type === 'tool.completed') {
+            if (ev.approval?.id) {
+              setApprovalStatusById((prev) => ({ ...prev, [ev.approval.id]: ev.approval.status || 'pending' }));
+            }
+            setter((prev) =>
+              prev.map((m) => {
+                if (m.id !== ev.messageId) return m;
+                const existing = Array.isArray(m.liveTools) ? m.liveTools : [];
+                const updated = existing.some((t: any) => t.callId === ev.callId)
+                  ? existing.map((t: any) =>
+                      t.callId === ev.callId ? { ...t, status: ev.status, detail: ev.detail } : t
+                    )
+                  : [...existing, { callId: ev.callId, toolName: ev.toolName, summary: ev.toolName, status: ev.status, detail: ev.detail }];
+                const existingApprovals = Array.isArray(m.liveApprovals) ? m.liveApprovals : [];
+                const nextApprovals =
+                  ev.approval && !existingApprovals.some((a: any) => a.id === ev.approval.id)
+                    ? [...existingApprovals, ev.approval]
+                    : existingApprovals;
+                return { ...m, liveTools: updated, liveApprovals: nextApprovals };
+              })
+            );
           } else if (
             ev.type === 'message.completed' ||
             ev.type === 'message.interrupted' ||
             ev.type === 'message.error'
           ) {
+            if (Array.isArray(ev.message?.metadata?.inlineApprovals)) {
+              setApprovalStatusById((prev) => {
+                const next = { ...prev };
+                for (const apr of ev.message.metadata.inlineApprovals) {
+                  if (apr?.id && !next[apr.id]) next[apr.id] = apr.status || 'pending';
+                }
+                return next;
+              });
+            }
             setter((prev) => {
               const exists = prev.some((m) => m.id === ev.message.id);
               return exists ? prev.map((m) => (m.id === ev.message.id ? ev.message : m)) : [...prev, ev.message];
@@ -435,7 +499,7 @@ function InnerApp({
   const isMock = compSlot ? Boolean(compSlot.isMock) : Boolean(status?.provider?.isMock);
   const presetKey = autonomySettings?.preset || 'research';
   const autonomyLabel = PRESET_LABELS[presetKey] || presetKey;
-  const pendingInboxCount = Number(status?.pendingInboxCount || 0);
+  const pendingInboxCount = Number(status?.pendingInboxCount || 0) + Number(status?.pendingDeliveriesCount || 0);
 
   const sideIds = new Set(sideChats.map((sc) => sc.sessionId));
   const mainThreads = [...sessions]
@@ -532,16 +596,18 @@ function InnerApp({
           heading={assistantName}
           subheading={wsOnline ? (isMock ? '离线 Mock' : `在线 · ${displayModel}`) : '断线重连中…'}
           icon={
-            <Avatar
-              name={assistantName}
-              size="sm"
-              status={
-                <AvatarStatusDot
-                  variant={!wsOnline ? 'error' : streaming ? 'success' : 'success'}
-                  label={!wsOnline ? '离线' : streaming ? '思考中' : '在线'}
-                />
-              }
-            />
+            <span className="pa-halo" data-alive={streaming || sideStreaming ? 'true' : 'false'}>
+              <Avatar
+                name={assistantName}
+                size="sm"
+                status={
+                  <AvatarStatusDot
+                    variant={!wsOnline ? 'error' : 'success'}
+                    label={!wsOnline ? '离线' : streaming ? '思考中' : '在线'}
+                  />
+                }
+              />
+            </span>
           }
           headerEndContent={
             <DropdownMenu
@@ -555,6 +621,10 @@ function InnerApp({
               hasChevron={false}
               menuWidth={210}
               items={[
+                {
+                  label: `Haze · 晴雾${themeSlug === 'haze' ? ' ✓' : ''}`,
+                  onClick: () => onThemeSlugChange('haze'),
+                },
                 {
                   label: `Neutral · 中性灰${themeSlug === 'neutral' ? ' ✓' : ''}`,
                   onClick: () => onThemeSlugChange('neutral'),
@@ -728,6 +798,7 @@ function InnerApp({
             autonomyLabel={autonomyLabel}
             messages={messages}
             streaming={streaming}
+            approvalStatusById={approvalStatusById}
             onSend={async (content) => {
               if (!activeSessionId) return;
               const compScope = compSlot?.channelDataScope || 'full_trust';
@@ -758,6 +829,48 @@ function InnerApp({
               void refreshSpacesAndWork(undefined, spaceId ?? null, workId);
             }}
             onOpenModelsDrawer={() => openStudio('models')}
+            onApproveInline={async (approvalId, continueInChat) => {
+              try {
+                await api.approveInbox(approvalId, '对话提权卡片批准', continueInChat);
+                setApprovalStatusById((prev) => ({ ...prev, [approvalId]: 'approved' }));
+                notify(continueInChat ? '已批准提权，正在基于结果继续回答…' : '已批准并执行');
+                await Promise.all([refreshInbox(), refreshStatus()]);
+              } catch (err: any) {
+                notify(`批准失败：${err.message}`, true);
+                throw err;
+              }
+            }}
+            onRejectInline={async (approvalId) => {
+              try {
+                await api.rejectInbox(approvalId, '用户在对话提权卡片中拒绝');
+                setApprovalStatusById((prev) => ({ ...prev, [approvalId]: 'rejected' }));
+                notify('已拒绝该提权请求');
+                await Promise.all([refreshInbox(), refreshStatus()]);
+              } catch (err: any) {
+                notify(`拒绝失败：${err.message}`, true);
+                throw err;
+              }
+            }}
+            onImportUpload={async (filename, content) => {
+              try {
+                const res = await api.importUploadFile(filename, content);
+                notify(`已附带文件：${res.basename}`);
+                return res;
+              } catch (err: any) {
+                notify(`附带文件失败：${err.message}`, true);
+                throw err;
+              }
+            }}
+            onImportLocalPath={async (hostPath) => {
+              try {
+                const res = await api.importLocalPath(hostPath);
+                notify(`已读取并附带：${res.basename}`);
+                return res;
+              } catch (err: any) {
+                notify(`读取本地路径失败：${err.message}`, true);
+                throw err;
+              }
+            }}
             activeSideChat={activeSideChat}
             sideMessages={sideMessages}
             sideStreaming={sideStreaming}
@@ -838,6 +951,7 @@ function InnerApp({
             spaces={spaces}
             selectedSpaceId={selectedSpaceId}
             selectedSpaceDetail={selectedSpaceDetail}
+            selectedSpaceSandbox={selectedSpaceSandbox}
             workSessions={workSessions}
             selectedWorkId={selectedWorkId}
             selectedWorkDetail={selectedWorkDetail}
@@ -866,6 +980,38 @@ function InnerApp({
             onUpdateChecklist={async (spaceId, checklist) => {
               await api.updateSpaceChecklist(spaceId, checklist);
               await refreshSpacesAndWork(spaceOwnerTab, spaceId, null);
+            }}
+            onUpdateSpaceSandboxMode={async (spaceId, nextMode) => {
+              await api.updateSpace(spaceId, {
+                sandboxMode: nextMode,
+                accessMode: nextMode === 'read_only' ? 'read_only' : 'read_write',
+              });
+              notify('已切换空间沙箱写入边界');
+              await refreshSpacesAndWork(spaceOwnerTab, spaceId, null);
+            }}
+            onRefreshSpaceSandbox={async (spaceId) => {
+              const sb = await api.getSpaceSandbox(spaceId);
+              setSelectedSpaceSandbox(sb);
+            }}
+            onProposeSpaceDiff={async (spaceId, summary) => {
+              await api.proposeSpaceSandboxDiff(spaceId, summary);
+              notify('已生成沙箱出境 Diff 交付单，可在下方或「待拍板」一键应用');
+              await Promise.all([refreshSpacesAndWork(spaceOwnerTab, spaceId, null), refreshInbox(), refreshStatus()]);
+            }}
+            onResetSpaceSandbox={async (spaceId) => {
+              await api.resetSpaceSandbox(spaceId);
+              notify('已重置隔离副本沙箱');
+              await refreshSpacesAndWork(spaceOwnerTab, spaceId, null);
+            }}
+            onApplySandboxDelivery={async (deliveryId) => {
+              await api.applySandboxDelivery(deliveryId);
+              notify('已将沙箱改动安全应用到宿主机仓库（已自动备份原文件）');
+              await Promise.all([refreshSpacesAndWork(spaceOwnerTab, selectedSpaceId, null), refreshInbox(), refreshStatus()]);
+            }}
+            onDiscardSandboxDelivery={async (deliveryId, resetSandbox = false) => {
+              await api.discardSandboxDelivery(deliveryId, resetSandbox);
+              notify(resetSandbox ? '已丢弃交付单并重置沙箱副本' : '已丢弃该交付单');
+              await Promise.all([refreshSpacesAndWork(spaceOwnerTab, selectedSpaceId, null), refreshInbox(), refreshStatus()]);
             }}
             onSpawnWork={async (payload) => {
               const res = await api.spawnWork({ ...payload, parentSessionId: activeSessionId });
@@ -952,6 +1098,7 @@ function InnerApp({
         {activeView === 'inbox' && (
           <InboxView
             approvals={approvals}
+            sandboxDeliveries={sandboxDeliveries}
             pendingIdentityByApprovalId={pendingIdentityByApprovalId}
             onApprove={async (id) => {
               await api.approveInbox(id, 'Web 控制台确认批准');
@@ -977,6 +1124,16 @@ function InnerApp({
               await api.promoteExperiment(expId, '待拍板中心确认晋升');
               notify('已晋升自进化代码补丁');
               await Promise.all([refreshInbox(), refreshStatus(), refreshLab()]);
+            }}
+            onApplyDelivery={async (id) => {
+              await api.applySandboxDelivery(id);
+              notify('已将沙箱改动安全应用到宿主机仓库（已自动备份原文件）');
+              await Promise.all([refreshInbox(), refreshStatus(), refreshSpacesAndWork(spaceOwnerTab, selectedSpaceId, null)]);
+            }}
+            onDiscardDelivery={async (id, resetSandbox = false) => {
+              await api.discardSandboxDelivery(id, resetSandbox);
+              notify(resetSandbox ? '已丢弃交付单并重置沙箱副本' : '已丢弃该交付单');
+              await Promise.all([refreshInbox(), refreshStatus(), refreshSpacesAndWork(spaceOwnerTab, selectedSpaceId, null)]);
             }}
             onRetryInbox={refreshInbox}
           />
@@ -1009,7 +1166,7 @@ export function App() {
 
   const handleThemeChange = (slug: AstryxThemeSlug) => {
     setThemeSlug(slug);
-    localStorage.setItem('pa_astryx_theme', slug);
+    localStorage.setItem('pa_astryx_theme_v2', slug);
   };
 
   const handleModeChange = (mode: ColorMode) => {
@@ -1017,8 +1174,21 @@ export function App() {
     localStorage.setItem('pa_color_mode', mode);
   };
 
+  const skin = ASTRYX_THEMES[themeSlug].skin;
+  useEffect(() => {
+    const root = document.documentElement;
+    if (skin) root.dataset.paSkin = skin;
+    else delete root.dataset.paSkin;
+  }, [skin]);
+
   return (
     <Theme theme={ASTRYX_THEMES[themeSlug].theme} mode={colorMode}>
+      <div className="pa-atmosphere" aria-hidden="true">
+        <i className="pa-orb-sky" />
+        <i className="pa-orb-rose" />
+        <i className="pa-orb-leaf" />
+        <i className="pa-orb-sun" />
+      </div>
       <InnerApp
         themeSlug={themeSlug}
         colorMode={colorMode}

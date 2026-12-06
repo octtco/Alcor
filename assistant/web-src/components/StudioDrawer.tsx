@@ -63,6 +63,11 @@ const SCOPE_OPTS = [
   { value: 'work_only', label: '仅工作资料（不带私人记忆）' },
   { value: 'public_only', label: '仅公开资料' },
 ];
+const WORKER_HARNESS_OPTS = [
+  { value: 'balanced_sandbox', label: '沙箱三件套（推荐 6.2 Sol / 4n：bash + read + edit + Diff 海关）' },
+  { value: 'pure_freehand', label: '旗舰纯 FreeHand（仅 sandbox_bash + Diff 海关）' },
+  { value: 'legacy_tools', label: '旧工具兼容模式（coding_* / workspace_*）' },
+];
 
 interface SlotDraft {
   protocol: string;
@@ -83,7 +88,15 @@ export function StudioDrawer(props: StudioDrawerProps) {
     autoTrialCodeEvolution: true,
     warmCachePiggybackEnabled: true,
     proactiveOutreachEnabled: false,
+    workerHarnessMode: 'balanced_sandbox',
+    sandboxMeterEnabled: true,
+    companionToolSlimming: true,
+    liveWorkMapEnabled: true,
+    readOnlyKnowledgeDirs: [] as string[],
+    allowReadBoundSpaces: true,
   });
+  const [newKnowledgeDir, setNewKnowledgeDir] = useState('');
+  const [sandboxStatus, setSandboxStatus] = useState<any>(null);
   const [connInfo, setConnInfo] = useState<any>(null);
   const [secretKey, setSecretKey] = useState('OPENAI_API_KEY');
   const [secretVal, setSecretVal] = useState('');
@@ -147,18 +160,39 @@ export function StudioDrawer(props: StudioDrawerProps) {
   const [mcpCmd, setMcpCmd] = useState('');
   const [mcpArgs, setMcpArgs] = useState('');
 
-  // Tab 6: System
+  // Tab 6: System & Fast Path
   const [launchd, setLaunchd] = useState<any>(null);
   const [routines, setRoutines] = useState<any[]>([]);
   const [backups, setBackups] = useState<any[]>([]);
+  const [fpStats, setFpStats] = useState<any>(null);
+  const [fpRules, setFpRules] = useState<any[]>([]);
+  const [fpSubs, setFpSubs] = useState<any[]>([]);
+  const [fpEvents, setFpEvents] = useState<any[]>([]);
+  const [fpWorkSessions, setFpWorkSessions] = useState<any[]>([]);
+  const [ruleName, setRuleName] = useState('');
+  const [ruleSource, setRuleSource] = useState('*');
+  const [ruleThreadPat, setRuleThreadPat] = useState('*');
+  const [ruleRegex, setRuleRegex] = useState('');
+  const [ruleAction, setRuleAction] = useState<'drop_noise' | 'route_worker' | 'route_space'>('drop_noise');
+  const [ruleCooldown, setRuleCooldown] = useState<number>(0);
+  const [subSource, setSubSource] = useState('github');
+  const [subThreadKey, setSubThreadKey] = useState('');
+  const [subWorkId, setSubWorkId] = useState('');
+  const [subTitle, setSubTitle] = useState('');
+  const [trigSource, setTrigSource] = useState('github');
+  const [trigThreadKey, setTrigThreadKey] = useState('');
+  const [trigTitle, setTrigTitle] = useState('');
+  const [trigContent, setTrigContent] = useState('');
 
   const loadModelsTab = async () => {
-    const [autoRes, modelRes, connRes] = await Promise.all([
+    const [autoRes, modelRes, connRes, sbRes] = await Promise.all([
       api.getAutonomySettings(),
       api.getModelSettings(),
       api.getConnections(),
+      api.getSandboxStatus(),
     ]);
     if (autoRes?.settings) setAutonomy(autoRes.settings);
+    setSandboxStatus(sbRes ?? null);
     setConnInfo(connRes?.connections ?? null);
     const s = modelRes?.settings;
     if (s?.slots) {
@@ -222,10 +256,26 @@ export function StudioDrawer(props: StudioDrawerProps) {
   };
 
   const loadSystemTab = async () => {
-    const [lRes, rRes, bRes] = await Promise.all([api.getLaunchd(), api.listRoutines(), api.listBackups()]);
+    const [lRes, rRes, bRes, fpS, fpR, fpT, fpE, wkRes] = await Promise.all([
+      api.getLaunchd(),
+      api.listRoutines(),
+      api.listBackups(),
+      api.getFastPathStatus(),
+      api.listFastPathRules(),
+      api.listFastPathThreads(),
+      api.listFastPathEvents(15),
+      api.listWork().catch(() => ({ sessions: [] })),
+    ]);
     setLaunchd(lRes?.launchd ?? lRes);
     setRoutines(rRes?.routines || []);
     setBackups(bRes?.backups || []);
+    setFpStats(fpS?.stats ?? null);
+    setFpRules(fpR?.rules || []);
+    setFpSubs(fpT?.subscriptions || []);
+    setFpEvents(fpE?.events || []);
+    const wks = wkRes?.sessions || [];
+    setFpWorkSessions(wks);
+    if (!subWorkId && wks[0]?.id) setSubWorkId(wks[0].id);
   };
 
   useEffect(() => {
@@ -294,7 +344,7 @@ export function StudioDrawer(props: StudioDrawerProps) {
                 <Tab value="identity" label="认知档案 (.md)" />
                 <Tab value="memory" label="双主体记忆" />
                 <Tab value="tools" label="工具与 MCP" />
-                <Tab value="system" label="常驻与备份" />
+                <Tab value="system" label="直通与常驻" />
               </TabList>
 
               {/* TAB 1: AUTONOMY & MODELS */}
@@ -359,9 +409,61 @@ export function StudioDrawer(props: StudioDrawerProps) {
                         value={Boolean(autonomy.proactiveOutreachEnabled)}
                         onChange={(v) => setAutonomy({ ...autonomy, proactiveOutreachEnabled: v })}
                       />
+                      <Divider />
+                      <VStack gap={2}>
+                        <HStack justify="between" align="center" wrap="wrap" gap={2}>
+                          <Text weight="semibold" size="sm">
+                            Worker 沙箱执行策略（沙箱内免批 · 出沙箱走海关）
+                          </Text>
+                          <HStack gap={1.5} align="center">
+                            <Badge variant="neutral" label={`底座：${sandboxStatus?.backend || 'seatbelt'}`} />
+                            <Badge
+                              variant={
+                                sandboxStatus?.probe?.passed === true
+                                  ? 'success'
+                                  : sandboxStatus?.probe?.passed === false
+                                    ? 'error'
+                                    : 'info'
+                              }
+                              label={
+                                sandboxStatus?.probe?.passed === true
+                                  ? 'Seatbelt 探针通过'
+                                  : sandboxStatus?.probe?.passed === false
+                                    ? 'Seatbelt 不可用'
+                                    : '按需探针校验'
+                              }
+                            />
+                          </HStack>
+                        </HStack>
+                        <Selector
+                          label="Worker 工具面档位（Companion 主对话始终保持轻量友好工具）"
+                          size="sm"
+                          value={autonomy.workerHarnessMode || 'balanced_sandbox'}
+                          onChange={(v) => setAutonomy({ ...autonomy, workerHarnessMode: v || 'balanced_sandbox' })}
+                          options={WORKER_HARNESS_OPTS}
+                        />
+                        <Switch
+                          label="启用每轮资源仪表盘 [meter]（步数 / 上下文 / 缓存命中 / 剩余预算）"
+                          size="sm"
+                          value={autonomy.sandboxMeterEnabled !== false}
+                          onChange={(v) => setAutonomy({ ...autonomy, sandboxMeterEnabled: v })}
+                        />
+                        <Switch
+                          label="Companion 主对话工具瘦身 + 按需发现（仅常驻核心工具 + tool_search，保护老对话模型）"
+                          size="sm"
+                          value={autonomy.companionToolSlimming !== false}
+                          onChange={(v) => setAutonomy({ ...autonomy, companionToolSlimming: v })}
+                        />
+                        <Switch
+                          label="主对话注入 5 行「活地图」（活跃 Space / Worker / 待审 Diff / Fast Path 线索）"
+                          size="sm"
+                          value={autonomy.liveWorkMapEnabled !== false}
+                          onChange={(v) => setAutonomy({ ...autonomy, liveWorkMapEnabled: v })}
+                        />
+                      </VStack>
                       <HStack justify="end">
                         <Button
-                          label="保存自由度设置"
+                          label="保存自由度与沙箱设置"
                           variant="secondary"
                           size="sm"
                           clickAction={async () => {
@@ -370,13 +472,89 @@ export function StudioDrawer(props: StudioDrawerProps) {
                               autoTrialCodeEvolution: autonomy.autoTrialCodeEvolution,
                               warmCachePiggybackEnabled: autonomy.warmCachePiggybackEnabled,
                               proactiveOutreachEnabled: autonomy.proactiveOutreachEnabled,
+                              workerHarnessMode: autonomy.workerHarnessMode || 'balanced_sandbox',
+                              sandboxMeterEnabled: autonomy.sandboxMeterEnabled !== false,
+                              companionToolSlimming: autonomy.companionToolSlimming !== false,
+                              liveWorkMapEnabled: autonomy.liveWorkMapEnabled !== false,
+                              allowReadBoundSpaces: autonomy.allowReadBoundSpaces !== false,
                             });
                             if (res?.settings) setAutonomy(res.settings);
-                            notify('自由度设置已保存');
+                            notify('自由度与沙箱策略已保存');
                             await props.onRefreshGlobal();
                           }}
                         />
                       </HStack>
+                    </VStack>
+                  </Card>
+
+                  <Card padding={4}>
+                    <VStack gap={3}>
+                      <HStack justify="between" align="center" wrap="wrap" gap={2}>
+                        <Heading level={4}>显式授权的只读知识库目录</Heading>
+                        <Badge variant="neutral" label={`${(autonomy.readOnlyKnowledgeDirs || []).length} 个目录`} />
+                      </HStack>
+                      <Text type="supporting" size="xsm" color="secondary">
+                        授权后主对话可直接通过 knowledge_read 只读搜索和查阅这些目录（例如 Obsidian / 剪藏库），不可写入，且硬拦截 ~/.ssh、钥匙串与生产库。
+                      </Text>
+                      <Switch
+                        label="同时允许主对话只读查阅已绑定 Space 的项目目录"
+                        size="sm"
+                        value={autonomy.allowReadBoundSpaces !== false}
+                        changeAction={async (checked) => {
+                          const res = await api.updateAutonomySettings({ allowReadBoundSpaces: checked });
+                          if (res?.settings) setAutonomy(res.settings);
+                          notify(checked ? '已允许主对话只读查阅已绑定 Space 目录' : '已关闭主对话只读查阅 Space 目录');
+                        }}
+                      />
+                      <HStack gap={2} align="end">
+                        <div style={{ flex: 1 }}>
+                          <TextInput
+                            label="添加只读目录绝对路径"
+                            isLabelHidden
+                            size="sm"
+                            value={newKnowledgeDir}
+                            onChange={setNewKnowledgeDir}
+                            placeholder="/Users/lelele/Documents/02_Knowledge/PersonalKnowledge"
+                          />
+                        </div>
+                        <Button
+                          label="添加目录"
+                          variant="secondary"
+                          size="sm"
+                          isDisabled={!newKnowledgeDir.trim()}
+                          clickAction={async () => {
+                            const nextDirs = [...(autonomy.readOnlyKnowledgeDirs || []), newKnowledgeDir.trim()];
+                            const res = await api.updateAutonomySettings({ readOnlyKnowledgeDirs: nextDirs });
+                            if (res?.settings) setAutonomy(res.settings);
+                            setNewKnowledgeDir('');
+                            notify('已添加只读知识库目录');
+                            await props.onRefreshGlobal();
+                          }}
+                        />
+                      </HStack>
+                      {(autonomy.readOnlyKnowledgeDirs || []).length > 0 && (
+                        <VStack gap={1.5}>
+                          {(autonomy.readOnlyKnowledgeDirs || []).map((dir: string) => (
+                            <HStack key={dir} justify="between" align="center" gap={2}>
+                              <Text type="code" size="xsm">
+                                {dir}
+                              </Text>
+                              <Button
+                                label="移除"
+                                variant="ghost"
+                                size="sm"
+                                clickAction={async () => {
+                                  const nextDirs = (autonomy.readOnlyKnowledgeDirs || []).filter((d: string) => d !== dir);
+                                  const res = await api.updateAutonomySettings({ readOnlyKnowledgeDirs: nextDirs });
+                                  if (res?.settings) setAutonomy(res.settings);
+                                  notify('已移除只读目录授权');
+                                  await props.onRefreshGlobal();
+                                }}
+                              />
+                            </HStack>
+                          ))}
+                        </VStack>
+                      )}
                     </VStack>
                   </Card>
 
@@ -438,6 +616,11 @@ export function StudioDrawer(props: StudioDrawerProps) {
                           }}
                         />
                       </HStack>
+                      {secretKey === 'CUSTOM_RELAY_API_KEY' && (
+                        <Text type="supporting" size="xsm" color="secondary">
+                          提示：此处仅安全保存密钥；自定义中转的 Base URL 请在下方「三槽位模型路由」中对应槽位的「自定义 Base URL」栏填写。
+                        </Text>
+                      )}
                     </VStack>
                   </Card>
 
@@ -485,11 +668,15 @@ export function StudioDrawer(props: StudioDrawerProps) {
                             />
                             <TextInput
                               type="url"
-                              label="自定义 Base URL"
+                              label={draft.vendor === 'custom_relay' ? '自定义 Base URL（中转必填）' : '自定义 Base URL'}
                               size="sm"
                               value={draft.baseUrl}
                               onChange={(v) => setter({ ...draft, baseUrl: v })}
-                              placeholder="可选"
+                              placeholder={
+                                draft.vendor === 'custom_relay'
+                                  ? 'https://your-relay.example.com/v1'
+                                  : '可选（留空使用官方默认地址）'
+                              }
                             />
                             <Selector
                               label="渠道数据范围"
@@ -1012,9 +1199,287 @@ export function StudioDrawer(props: StudioDrawerProps) {
                 </VStack>
               )}
 
-              {/* TAB 6: SYSTEM */}
+              {/* TAB 6: FAST PATH & SYSTEM */}
               {activeTab === 'system' && (
                 <VStack gap={4}>
+                  <Card padding={4}>
+                    <VStack gap={3}>
+                      <HStack justify="between" align="center" wrap="wrap" gap={2}>
+                        <Heading level={4}>Fast Path 事件直通与程序滤噪</Heading>
+                        <HStack gap={1.5} wrap="wrap">
+                          <Badge variant="success" label={`直通 Worker ${fpStats?.fastPathWorker ?? 0}`} />
+                          <Badge variant="neutral" label={`零成本滤噪 ${fpStats?.filteredNoise ?? 0}`} />
+                          <Badge variant="info" label={`冷启动 ${fpStats?.slowPathRouter ?? 0}`} />
+                          <Badge variant="purple" label={`活跃订阅 ${fpStats?.activeSubscriptions ?? 0}`} />
+                        </HStack>
+                      </HStack>
+                      <Text type="supporting" size="xsm" color="secondary">
+                        外部触发器先过第 1 层程序滤噪（零 Token）；已订阅 Thread 绕过 Companion 主对话直接投递给对应 Worker；仅全新有效线索进入 Slow Path 冷启动。
+                      </Text>
+
+                      <Collapsible
+                        defaultIsOpen={false}
+                        trigger={
+                          <Text weight="semibold" size="sm">
+                            + 绑定 Thread 订阅直通（让某线索直接投给指定 Worker）
+                          </Text>
+                        }
+                      >
+                        <VStack gap={2} paddingBlockStart={2}>
+                          <Grid columns={2} gap={2}>
+                            <TextInput label="来源 source" size="sm" value={subSource} onChange={setSubSource} placeholder="github / ci / watch" />
+                            <TextInput label="线索 threadKey" size="sm" value={subThreadKey} onChange={setSubThreadKey} placeholder="pr:42 / ci:main" />
+                          </Grid>
+                          <Grid columns={2} gap={2}>
+                            <Selector
+                              label="目标 Worker 会话"
+                              size="sm"
+                              value={subWorkId}
+                              onChange={(v) => setSubWorkId(v || '')}
+                              options={
+                                fpWorkSessions.length > 0
+                                  ? fpWorkSessions.map((w) => ({ value: w.id, label: `${w.title} (${w.status})` }))
+                                  : [{ value: '', label: '暂无 Work 会话，请先在空间中发起任务' }]
+                              }
+                            />
+                            <TextInput label="备注标题（可选）" size="sm" value={subTitle} onChange={setSubTitle} placeholder="PR #42 自动跟进" />
+                          </Grid>
+                          <HStack justify="end">
+                            <Button
+                              label="创建直通订阅"
+                              variant="primary"
+                              size="sm"
+                              isDisabled={!subSource.trim() || !subThreadKey.trim() || !subWorkId}
+                              clickAction={async () => {
+                                await api.subscribeFastPathThread({
+                                  source: subSource.trim(),
+                                  threadKey: subThreadKey.trim(),
+                                  workSessionId: subWorkId,
+                                  title: subTitle.trim() || undefined,
+                                });
+                                setSubThreadKey('');
+                                setSubTitle('');
+                                notify('已建立 Fast Path 线程直通订阅');
+                                await loadSystemTab();
+                              }}
+                            />
+                          </HStack>
+                        </VStack>
+                      </Collapsible>
+
+                      {fpSubs.length > 0 && (
+                        <VStack gap={1.5}>
+                          {fpSubs.map((sub) => (
+                            <Card key={sub.id} padding={2.5} variant="muted">
+                              <HStack justify="between" align="center" wrap="wrap" gap={2}>
+                                <VStack gap={0.5}>
+                                  <HStack gap={1.5} align="center">
+                                    <Badge
+                                      variant={sub.status === 'active' ? 'success' : sub.status === 'paused' ? 'warning' : 'neutral'}
+                                      label={sub.status}
+                                    />
+                                    <Text type="code" size="xsm" weight="semibold">
+                                      {sub.source}:{sub.threadKey}
+                                    </Text>
+                                    <Badge variant="neutral" label={`${sub.eventCount ?? 0} 次直通`} />
+                                  </HStack>
+                                  <Text type="supporting" size="xsm" color="secondary">
+                                    Worker: {sub.workSessionId}
+                                    {sub.title ? ` · ${sub.title}` : ''}
+                                  </Text>
+                                </VStack>
+                                <HStack gap={1}>
+                                  <Button
+                                    label={sub.status === 'active' ? '暂停' : '恢复'}
+                                    variant="ghost"
+                                    size="sm"
+                                    clickAction={async () => {
+                                      await api.updateFastPathThreadStatus(sub.id, sub.status === 'active' ? 'paused' : 'active');
+                                      await loadSystemTab();
+                                    }}
+                                  />
+                                  <Button
+                                    label="移除"
+                                    variant="destructive"
+                                    size="sm"
+                                    clickAction={async () => {
+                                      await api.deleteFastPathThread(sub.id);
+                                      await loadSystemTab();
+                                    }}
+                                  />
+                                </HStack>
+                              </HStack>
+                            </Card>
+                          ))}
+                        </VStack>
+                      )}
+
+                      <Divider />
+
+                      <Collapsible
+                        defaultIsOpen={false}
+                        trigger={
+                          <Text weight="semibold" size="sm">
+                            + 新建第 1 层程序滤噪 / 冷却规则（零 LLM 开销）
+                          </Text>
+                        }
+                      >
+                        <VStack gap={2} paddingBlockStart={2}>
+                          <Grid columns={2} gap={2}>
+                            <TextInput label="规则名称" size="sm" value={ruleName} onChange={setRuleName} placeholder="忽略机器人心跳" />
+                            <Selector
+                              label="动作"
+                              size="sm"
+                              value={ruleAction}
+                              onChange={(v) => setRuleAction((v as any) || 'drop_noise')}
+                              options={[
+                                { value: 'drop_noise', label: '直接滤噪丢弃 (drop_noise)' },
+                                { value: 'route_worker', label: '自动绑定 Worker (route_worker)' },
+                                { value: 'route_space', label: '归类到空间冷启动 (route_space)' },
+                              ]}
+                            />
+                            <TextInput label="来源 source" size="sm" value={ruleSource} onChange={setRuleSource} placeholder="* 或 github" />
+                            <TextInput label="线索匹配 pattern" size="sm" value={ruleThreadPat} onChange={setRuleThreadPat} placeholder="* 或 pr:*" />
+                            <TextInput label="内容正则（可选）" size="sm" value={ruleRegex} onChange={setRuleRegex} placeholder="dependabot|heartbeat" />
+                            <NumberInput
+                              label="冷却秒数 (cooldown)"
+                              size="sm"
+                              value={ruleCooldown}
+                              onChange={(v) => setRuleCooldown(typeof v === 'number' ? v : 0)}
+                              min={0}
+                              max={86400}
+                              isIntegerOnly
+                            />
+                          </Grid>
+                          <HStack justify="end">
+                            <Button
+                              label="添加规则"
+                              variant="secondary"
+                              size="sm"
+                              isDisabled={!ruleName.trim()}
+                              clickAction={async () => {
+                                await api.createFastPathRule({
+                                  name: ruleName.trim(),
+                                  source: ruleSource.trim() || '*',
+                                  threadPattern: ruleThreadPat.trim() || '*',
+                                  matchRegex: ruleRegex.trim() || null,
+                                  action: ruleAction,
+                                  targetWorkSessionId: ruleAction === 'route_worker' ? subWorkId || null : null,
+                                  cooldownSeconds: ruleCooldown,
+                                });
+                                setRuleName('');
+                                setRuleRegex('');
+                                notify('已添加 Fast Path 规则');
+                                await loadSystemTab();
+                              }}
+                            />
+                          </HStack>
+                        </VStack>
+                      </Collapsible>
+
+                      {fpRules.length > 0 && (
+                        <VStack gap={1.5}>
+                          {fpRules.map((r) => (
+                            <HStack key={r.id} justify="between" align="center" wrap="wrap" gap={2}>
+                              <Switch
+                                label={`${r.name} [${r.action} · ${r.source}/${r.threadPattern}${r.cooldownSeconds ? ` · ${r.cooldownSeconds}s` : ''}]`}
+                                size="sm"
+                                value={Boolean(r.enabled)}
+                                changeAction={async (checked) => {
+                                  await api.toggleFastPathRule(r.id, checked);
+                                  await loadSystemTab();
+                                }}
+                              />
+                              <Button
+                                label="删除"
+                                variant="ghost"
+                                size="sm"
+                                clickAction={async () => {
+                                  await api.deleteFastPathRule(r.id);
+                                  await loadSystemTab();
+                                }}
+                              />
+                            </HStack>
+                          ))}
+                        </VStack>
+                      )}
+
+                      <Divider />
+
+                      <Collapsible
+                        defaultIsOpen={false}
+                        trigger={
+                          <Text weight="semibold" size="sm">
+                            模拟发送 Trigger 调试路由（POST /api/events/trigger）
+                          </Text>
+                        }
+                      >
+                        <VStack gap={2} paddingBlockStart={2}>
+                          <Grid columns={2} gap={2}>
+                            <TextInput label="source" size="sm" value={trigSource} onChange={setTrigSource} placeholder="github" />
+                            <TextInput label="threadKey" size="sm" value={trigThreadKey} onChange={setTrigThreadKey} placeholder="pr:42" />
+                          </Grid>
+                          <TextInput label="标题" size="sm" value={trigTitle} onChange={setTrigTitle} placeholder="CI test failed on main" />
+                          <TextArea label="事件正文" rows={2} value={trigContent} onChange={setTrigContent} placeholder="粘贴日志摘要或外部消息内容…" />
+                          <HStack justify="end">
+                            <Button
+                              label="投递测试事件"
+                              variant="secondary"
+                              size="sm"
+                              isDisabled={!trigSource.trim() || !trigThreadKey.trim()}
+                              clickAction={async () => {
+                                const res = await api.ingestTriggerEvent({
+                                  source: trigSource.trim(),
+                                  threadKey: trigThreadKey.trim(),
+                                  title: trigTitle.trim(),
+                                  content: trigContent,
+                                });
+                                notify(`路由结果：${res.deduped ? 'deduped' : res.event?.route}（${res.event?.reason || 'ok'}）`);
+                                setTrigContent('');
+                                await loadSystemTab();
+                              }}
+                            />
+                          </HStack>
+                        </VStack>
+                      </Collapsible>
+
+                      {fpEvents.length > 0 && (
+                        <VStack gap={1.5}>
+                          <Text type="label" size="xsm" color="secondary">
+                            最近触发路由流水
+                          </Text>
+                          {fpEvents.slice(0, 8).map((ev) => (
+                            <Card key={ev.id} padding={2} variant="muted">
+                              <HStack justify="between" align="center" wrap="wrap" gap={1.5}>
+                                <HStack gap={1.5} align="center">
+                                  <Badge
+                                    variant={
+                                      ev.route === 'fast_path_worker'
+                                        ? 'success'
+                                        : ev.route === 'filtered_noise' || ev.route === 'deduped'
+                                          ? 'neutral'
+                                          : 'info'
+                                    }
+                                    label={ev.route}
+                                  />
+                                  <Text type="code" size="xsm">
+                                    {ev.source}:{ev.threadKey}
+                                  </Text>
+                                </HStack>
+                                <Text type="supporting" size="xsm" color="secondary">
+                                  {formatTime(ev.createdAt)}
+                                </Text>
+                              </HStack>
+                              <Text type="supporting" size="xsm" color="secondary">
+                                {ev.reason || ev.title || ev.content?.slice(0, 80)}
+                              </Text>
+                            </Card>
+                          ))}
+                        </VStack>
+                      )}
+                    </VStack>
+                  </Card>
+
                   <Card padding={4}>
                     <VStack gap={2}>
                       <HStack justify="between" align="center">

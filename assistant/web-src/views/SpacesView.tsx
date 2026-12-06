@@ -18,8 +18,20 @@ import { Heading, Text } from '@astryxdesign/core/Text';
 import { TextArea } from '@astryxdesign/core/TextArea';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
-import { FolderGit2, Plus, Play, Pause, XCircle, BookOpen } from 'lucide-react';
+import { FolderGit2, Plus, Play, Pause, XCircle, BookOpen, Shield, RefreshCw, GitPullRequestArrow, RotateCcw } from 'lucide-react';
 import { formatTime } from '../utils';
+
+const SANDBOX_MODE_OPTS = [
+  { value: 'isolated_copy', label: '沙箱边界：隔离副本（改完出 Diff 海关交付，推荐）' },
+  { value: 'direct_write', label: '沙箱边界：绑定目录直写（仅限此目录）' },
+  { value: 'read_only', label: '沙箱边界：仅只读参考' },
+];
+
+const SANDBOX_MODE_BADGE: Record<string, { label: string; variant: 'success' | 'warning' | 'info' }> = {
+  isolated_copy: { label: '隔离副本 + Diff 海关', variant: 'info' },
+  direct_write: { label: '绑定目录直写', variant: 'success' },
+  read_only: { label: '仅只读参考', variant: 'warning' },
+};
 
 export interface SpacesViewProps {
   ownerTab: 'user' | 'agent';
@@ -27,6 +39,7 @@ export interface SpacesViewProps {
   spaces: any[];
   selectedSpaceId: string | null;
   selectedSpaceDetail: any | null;
+  selectedSpaceSandbox: any | null;
   workSessions: any[];
   selectedWorkId: string | null;
   selectedWorkDetail: any | null;
@@ -35,6 +48,12 @@ export interface SpacesViewProps {
   onCreateSpace: (payload: Record<string, unknown>) => Promise<void>;
   onSaveBrief: (spaceId: string, briefMarkdown: string) => Promise<void>;
   onUpdateChecklist: (spaceId: string, checklist: any[]) => Promise<void>;
+  onUpdateSpaceSandboxMode: (spaceId: string, sandboxMode: string) => Promise<void>;
+  onRefreshSpaceSandbox: (spaceId: string) => Promise<void>;
+  onProposeSpaceDiff: (spaceId: string, summary?: string) => Promise<void>;
+  onResetSpaceSandbox: (spaceId: string) => Promise<void>;
+  onApplySandboxDelivery: (deliveryId: string) => Promise<void>;
+  onDiscardSandboxDelivery: (deliveryId: string, resetSandbox?: boolean) => Promise<void>;
   onSpawnWork: (payload: Record<string, unknown>) => Promise<void>;
   onControlWork: (id: string, action: string, note?: string) => Promise<void>;
 }
@@ -43,7 +62,7 @@ export function SpacesView(props: SpacesViewProps) {
   const [title, setTitle] = useState('');
   const [subtitle, setSubtitle] = useState('');
   const [repoPath, setRepoPath] = useState('');
-  const [accessMode, setAccessMode] = useState('read_write');
+  const [sandboxMode, setSandboxMode] = useState('isolated_copy');
   const [allowNet, setAllowNet] = useState(false);
 
   const [briefDraft, setBriefDraft] = useState('');
@@ -58,7 +77,7 @@ export function SpacesView(props: SpacesViewProps) {
     setBriefDraft(space?.briefMarkdown ?? '');
   }, [space?.id, space?.briefMarkdown]);
 
-  const checklist: Array<{ id?: string; text: string; done: boolean }> = Array.isArray(space?.checklist)
+  const checklist: Array<{ id?: string; label?: string; text?: string; done: boolean }> = Array.isArray(space?.checklist)
     ? space.checklist
     : [];
 
@@ -117,18 +136,15 @@ export function SpacesView(props: SpacesViewProps) {
                       placeholder="本地仓库绝对路径（可选）"
                     />
                     <Selector
-                      label="权限模式"
+                      label="沙箱边界"
                       isLabelHidden
                       size="sm"
-                      value={accessMode}
-                      onChange={(v) => setAccessMode(v || 'read_write')}
-                      options={[
-                        { value: 'read_write', label: '权限：读写与沙箱测试' },
-                        { value: 'read_only', label: '权限：仅只读参考' },
-                      ]}
+                      value={sandboxMode}
+                      onChange={(v) => setSandboxMode(v || 'isolated_copy')}
+                      options={SANDBOX_MODE_OPTS}
                     />
                     <CheckboxInput
-                      label="允许测试联网"
+                      label="允许沙箱内联网"
                       size="sm"
                       value={allowNet}
                       onChange={setAllowNet}
@@ -141,12 +157,14 @@ export function SpacesView(props: SpacesViewProps) {
                   size="sm"
                   isDisabled={!title.trim()}
                   clickAction={async () => {
+                    const effectiveAccess = sandboxMode === 'read_only' ? 'read_only' : 'read_write';
                     await props.onCreateSpace({
                       title: title.trim(),
                       subtitle: subtitle.trim(),
                       owner: props.ownerTab,
                       boundRepoPath: props.ownerTab === 'user' && repoPath.trim() ? repoPath.trim() : null,
-                      accessMode: props.ownerTab === 'user' ? accessMode : 'read_only',
+                      accessMode: props.ownerTab === 'user' ? effectiveAccess : 'read_only',
+                      sandboxMode: props.ownerTab === 'user' ? sandboxMode : 'read_only',
                       allowTestNetwork: props.ownerTab === 'user' ? allowNet : false,
                     });
                     setTitle('');
@@ -185,8 +203,17 @@ export function SpacesView(props: SpacesViewProps) {
                       </Text>
                       {sp.boundRepoPath && (
                         <Badge
-                          variant={sp.accessMode === 'read_only' ? 'warning' : 'success'}
-                          label={sp.accessMode === 'read_only' ? '只读' : '读写'}
+                          variant={
+                            SANDBOX_MODE_BADGE[sp.accessMode === 'read_only' ? 'read_only' : sp.sandboxMode || 'isolated_copy']
+                              ?.variant || 'info'
+                          }
+                          label={
+                            sp.accessMode === 'read_only' || sp.sandboxMode === 'read_only'
+                              ? '只读'
+                              : sp.sandboxMode === 'direct_write'
+                                ? '直写'
+                                : '隔离副本'
+                          }
                         />
                       )}
                     </HStack>
@@ -350,14 +377,13 @@ export function SpacesView(props: SpacesViewProps) {
           <VStack gap={5} maxWidth={900}>
             <HStack justify="between" align="start" wrap="wrap" gap={3}>
               <VStack gap={1}>
-                <HStack gap={2} align="center">
+                <HStack gap={2} align="center" wrap="wrap">
                   <Badge variant={space.owner === 'agent' ? 'purple' : 'info'} label={space.owner === 'agent' ? '她的书房' : '工程空间'} />
-                  {space.boundRepoPath && (
-                    <Badge
-                      variant={space.accessMode === 'read_only' ? 'warning' : 'success'}
-                      label={space.accessMode === 'read_only' ? '只读绑定' : '读写 + 沙箱测试'}
-                    />
-                  )}
+                  {space.boundRepoPath && (() => {
+                    const effectiveMode = space.accessMode === 'read_only' ? 'read_only' : space.sandboxMode || 'isolated_copy';
+                    const meta = SANDBOX_MODE_BADGE[effectiveMode] || SANDBOX_MODE_BADGE.isolated_copy;
+                    return <Badge variant={meta.variant} label={meta.label} />;
+                  })()}
                 </HStack>
                 <Heading level={2}>{space.title}</Heading>
                 {space.subtitle && <Text color="secondary">{space.subtitle}</Text>}
@@ -371,6 +397,166 @@ export function SpacesView(props: SpacesViewProps) {
                 )}
               </VStack>
             </HStack>
+
+            {props.selectedSpaceSandbox && (
+              <Card padding={4}>
+                <VStack gap={3}>
+                  <HStack justify="between" align="center" wrap="wrap" gap={2}>
+                    <HStack gap={2} align="center">
+                      <Shield size={16} />
+                      <Heading level={4}>沙箱工作区与出沙箱 Diff 海关</Heading>
+                      <Badge
+                        variant={props.selectedSpaceSandbox.diff?.hasChanges ? 'warning' : 'neutral'}
+                        label={
+                          props.selectedSpaceSandbox.diff?.hasChanges
+                            ? `${props.selectedSpaceSandbox.diff.changedFiles?.length || 0} 个文件待交付`
+                            : '沙箱无未提交变更'
+                        }
+                      />
+                    </HStack>
+                    <HStack gap={1.5} wrap="wrap">
+                      <Button
+                        label="刷新"
+                        variant="ghost"
+                        size="sm"
+                        icon={<RefreshCw size={13} />}
+                        clickAction={() => props.onRefreshSpaceSandbox(space.id)}
+                      />
+                      {props.selectedSpaceSandbox.diff?.canDeliver && props.selectedSpaceSandbox.diff?.hasChanges && (
+                        <Button
+                          label="生成待审 Diff"
+                          variant="primary"
+                          size="sm"
+                          icon={<GitPullRequestArrow size={13} />}
+                          clickAction={() => props.onProposeSpaceDiff(space.id, '从空间面板手动提交沙箱改动')}
+                        />
+                      )}
+                      {props.selectedSpaceSandbox.info?.mode === 'isolated_copy' && (
+                        <Button
+                          label="重置隔离副本"
+                          variant="secondary"
+                          size="sm"
+                          icon={<RotateCcw size={13} />}
+                          clickAction={async () => {
+                            if (!window.confirm('确认丢弃当前隔离副本中的未交付改动并从宿主机重新初始化沙箱吗？')) return;
+                            await props.onResetSpaceSandbox(space.id);
+                          }}
+                        />
+                      )}
+                    </HStack>
+                  </HStack>
+
+                  <Grid columns={{ minWidth: 240 }} gap={2}>
+                    <VStack gap={0.5}>
+                      <Text type="supporting" size="xsm" color="secondary">
+                        沙箱工作目录（策略：{props.selectedSpaceSandbox.info?.strategy || props.selectedSpaceSandbox.info?.mode || 'scratch'}）
+                      </Text>
+                      <Text type="code" size="xsm">
+                        {props.selectedSpaceSandbox.info?.workDir}
+                      </Text>
+                    </VStack>
+                    {space.boundRepoPath && space.owner === 'user' && (
+                      <Selector
+                        label="切换沙箱写入边界"
+                        size="sm"
+                        value={space.accessMode === 'read_only' ? 'read_only' : space.sandboxMode || 'isolated_copy'}
+                        onChange={(v) => {
+                          if (v) void props.onUpdateSpaceSandboxMode(space.id, v);
+                        }}
+                        options={SANDBOX_MODE_OPTS}
+                      />
+                    )}
+                  </Grid>
+
+                  {props.selectedSpaceSandbox.diff?.hasChanges && props.selectedSpaceSandbox.diff?.diffText && (
+                    <Collapsible
+                      defaultIsOpen
+                      trigger={
+                        <Text weight="semibold" size="sm">
+                          当前沙箱未交付 Diff（{(props.selectedSpaceSandbox.diff.changedFiles || []).join(', ')}）
+                        </Text>
+                      }
+                    >
+                      <div style={{ paddingTop: 8 }}>
+                        <CodeBlock
+                          code={String(props.selectedSpaceSandbox.diff.diffText)}
+                          language="diff"
+                          isDiff
+                          maxHeight={260}
+                        />
+                      </div>
+                    </Collapsible>
+                  )}
+
+                  {(props.selectedSpaceSandbox.deliveries || []).length > 0 && (
+                    <VStack gap={2}>
+                      <Divider />
+                      <Text type="label" size="xsm" color="secondary">
+                        出沙箱交付记录
+                      </Text>
+                      {props.selectedSpaceSandbox.deliveries.slice(0, 6).map((deliv: any) => (
+                        <Card key={deliv.id} padding={3} variant="muted">
+                          <VStack gap={2}>
+                            <HStack justify="between" align="center" wrap="wrap" gap={2}>
+                              <HStack gap={1.5} align="center">
+                                <Badge
+                                  variant={
+                                    deliv.status === 'applied'
+                                      ? 'success'
+                                      : deliv.status === 'pending'
+                                        ? 'warning'
+                                        : deliv.status === 'failed'
+                                          ? 'error'
+                                          : 'neutral'
+                                  }
+                                  label={deliv.status}
+                                />
+                                <Text weight="semibold" size="sm">
+                                  {deliv.summary || `变更 ${(deliv.changedFiles || []).length} 个文件`}
+                                </Text>
+                              </HStack>
+                              <Text type="supporting" size="xsm" color="secondary">
+                                {formatTime(deliv.createdAt)}
+                              </Text>
+                            </HStack>
+                            {(deliv.changedFiles || []).length > 0 && (
+                              <Text type="code" size="xsm" color="secondary">
+                                {deliv.changedFiles.join(' · ')}
+                              </Text>
+                            )}
+                            {deliv.diffText && (
+                              <CodeBlock code={String(deliv.diffText)} language="diff" isDiff maxHeight={200} isCollapsible />
+                            )}
+                            {deliv.status === 'pending' && (
+                              <HStack gap={2} wrap="wrap">
+                                <Button
+                                  label="应用到宿主机仓库（自动备份）"
+                                  variant="primary"
+                                  size="sm"
+                                  clickAction={() => props.onApplySandboxDelivery(deliv.id)}
+                                />
+                                <Button
+                                  label="丢弃"
+                                  variant="secondary"
+                                  size="sm"
+                                  clickAction={() => props.onDiscardSandboxDelivery(deliv.id, false)}
+                                />
+                                <Button
+                                  label="丢弃并重置沙箱"
+                                  variant="destructive"
+                                  size="sm"
+                                  clickAction={() => props.onDiscardSandboxDelivery(deliv.id, true)}
+                                />
+                              </HStack>
+                            )}
+                          </VStack>
+                        </Card>
+                      ))}
+                    </VStack>
+                  )}
+                </VStack>
+              </Card>
+            )}
 
             <Grid columns={{ minWidth: 320 }} gap={4}>
               <Card padding={4}>
@@ -413,7 +599,12 @@ export function SpacesView(props: SpacesViewProps) {
                       size="sm"
                       isDisabled={!newCheckItem.trim()}
                       clickAction={async () => {
-                        const next = [...checklist, { id: `chk_${Date.now()}`, text: newCheckItem.trim(), done: false }];
+                        const normalized = checklist.map((c, idx) => ({
+                          id: c.id || `chk_${idx}`,
+                          label: c.label ?? c.text ?? '',
+                          done: Boolean(c.done),
+                        }));
+                        const next = [...normalized, { id: `chk_${Date.now()}`, label: newCheckItem.trim(), done: false }];
                         await props.onUpdateChecklist(space.id, next);
                         setNewCheckItem('');
                       }}
@@ -428,11 +619,15 @@ export function SpacesView(props: SpacesViewProps) {
                       {checklist.map((item, idx) => (
                         <CheckboxInput
                           key={item.id || idx}
-                          label={item.text}
+                          label={item.label ?? item.text ?? ''}
                           size="sm"
                           value={Boolean(item.done)}
                           onChange={(checked) => {
-                            const next = checklist.map((c, i) => (i === idx ? { ...c, done: checked } : c));
+                            const next = checklist.map((c, i) => ({
+                              id: c.id || `chk_${i}`,
+                              label: c.label ?? c.text ?? '',
+                              done: i === idx ? checked : Boolean(c.done),
+                            }));
                             void props.onUpdateChecklist(space.id, next);
                           }}
                         />

@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { useState, type CSSProperties } from 'react';
+import { useRef, useState, type CSSProperties, type DragEvent } from 'react';
 import {
   ChatComposer,
   ChatLayout,
@@ -12,7 +12,9 @@ import {
 } from '@astryxdesign/core/Chat';
 import { Avatar, AvatarStatusDot } from '@astryxdesign/core/Avatar';
 import { Badge } from '@astryxdesign/core/Badge';
+import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
+import { Card } from '@astryxdesign/core/Card';
 import { ClickableCard } from '@astryxdesign/core/ClickableCard';
 import { Collapsible } from '@astryxdesign/core/Collapsible';
 import { CheckboxInput } from '@astryxdesign/core/CheckboxInput';
@@ -24,8 +26,18 @@ import { Selector } from '@astryxdesign/core/Selector';
 import { Text, Heading } from '@astryxdesign/core/Text';
 import { TextArea } from '@astryxdesign/core/TextArea';
 import { VStack } from '@astryxdesign/core/VStack';
-import { GitBranch, SlidersHorizontal, Sparkles, X, Code2, Briefcase } from 'lucide-react';
-import { formatShortTime, timeGreeting } from '../utils';
+import { GitBranch, SlidersHorizontal, X, Code2, Briefcase, Paperclip, ShieldAlert, FileText } from 'lucide-react';
+import { formatBytes, formatShortTime, timeGreeting } from '../utils';
+
+export interface PendingAttachment {
+  workspacePath: string;
+  basename: string;
+  hostPath?: string;
+  sizeBytes: number;
+  preview: string;
+  fullIncluded?: boolean;
+  content?: string;
+}
 
 export interface ChatViewProps {
   assistantName: string;
@@ -35,12 +47,17 @@ export interface ChatViewProps {
   autonomyLabel: string;
   messages: any[];
   streaming: boolean;
+  approvalStatusById: Record<string, string>;
   onSend: (content: string) => Promise<void>;
   onAbort: () => Promise<void>;
   onBranchFromMessage: (msg: any) => void;
   onPromptNewSideChat: () => void;
   onOpenWork: (workSessionId: string, spaceId?: string | null) => void;
   onOpenModelsDrawer: () => void;
+  onApproveInline: (approvalId: string, continueInChat: boolean) => Promise<void>;
+  onRejectInline: (approvalId: string) => Promise<void>;
+  onImportUpload: (filename: string, content: string) => Promise<PendingAttachment>;
+  onImportLocalPath: (hostPath: string) => Promise<PendingAttachment>;
 
   // Side chat split pane
   activeSideChat: any | null;
@@ -50,6 +67,64 @@ export interface ChatViewProps {
   onCloseSideChat: () => void;
   onSendSideMessage: (content: string) => Promise<void>;
   onDistillSideChat: (payload: { summary: string; toMemory: boolean; spaceId: string | null }) => Promise<void>;
+}
+
+function detectLocalPathInDraft(text: string): string | null {
+  const quoted = text.match(/['"](\/(?:Users|Volumes|tmp)\/[^'"\n\r]{3,500})['"]/);
+  if (quoted?.[1]) return quoted[1].trim();
+  const bare = text.match(/(?:^|\s)(\/(?:Users|Volumes|tmp)\/[^\s'"<>|]{3,500})/);
+  if (bare?.[1]) return bare[1].replace(/[，。,.;；)）]+$/, '').trim();
+  return null;
+}
+
+function extractBasename(p: string): string {
+  const parts = p.split('/').filter(Boolean);
+  return parts[parts.length - 1] || p;
+}
+
+function buildMessageWithAttachments(text: string, attachments: PendingAttachment[]): string {
+  if (attachments.length === 0) return text;
+  const blocks = attachments.map((att) => {
+    const header = `[已附带本地文件：${att.basename} | 工作区路径：${att.workspacePath}${att.hostPath ? ` | 原路径：${att.hostPath}` : ''} | ${formatBytes(att.sizeBytes)}]`;
+    if (att.fullIncluded && att.content) {
+      return `${header}\n\`\`\`\n${att.content}\n\`\`\``;
+    }
+    return `${header}\n（文件较长，已完整导入专属工作区，可用 workspace_read("${att.workspacePath}") 查看全文；前段预览如下）\n\`\`\`\n${att.preview}\n\`\`\``;
+  });
+  const body = text.trim() || '请帮我阅读并分析这份附带的文件。';
+  return `${blocks.join('\n\n')}\n\n${body}`;
+}
+
+function mapLiveToolsToCalls(liveTools: any[]): ChatToolCallItem[] {
+  return liveTools.map((t: any, idx: number) => ({
+    key: t.callId || `${t.toolName}-${idx}`,
+    name: String(t.toolName || '工具'),
+    status:
+      t.status === 'running'
+        ? 'running'
+        : t.status === 'failed' || t.status === 'error'
+          ? 'error'
+          : 'complete',
+    target: String(t.detail || t.summary || t.status || ''),
+  }));
+}
+
+function mapPersistedTraceToToolCalls(trace: any[]): ChatToolCallItem[] {
+  return trace.map((t: any, idx: number) => ({
+    key: t.callId || `${t.toolName}-${idx}`,
+    name: String(t.toolName || '工具'),
+    status:
+      t.status === 'failed' || t.status === 'error'
+        ? 'error'
+        : t.status === 'pending' || t.status === 'running' || t.status === 'awaiting_approval'
+          ? 'running'
+          : 'complete',
+    target: String(
+      t.errorText
+        ? `${t.argsPreview ? `${t.argsPreview} · ` : ''}${t.errorText}`
+        : t.argsPreview || t.status || ''
+    ),
+  }));
 }
 
 function mapFactCardToToolCalls(card: any): ChatToolCallItem[] {
@@ -80,8 +155,11 @@ function renderMessageListContent(
   messages: any[],
   assistantName: string,
   allowBranch: boolean,
+  approvalStatusById: Record<string, string>,
   onBranchFromMessage: (msg: any) => void,
-  onOpenWork: (workId: string, spaceId?: string | null) => void
+  onOpenWork: (workId: string, spaceId?: string | null) => void,
+  onApproveInline: (approvalId: string, continueInChat: boolean) => Promise<void>,
+  onRejectInline: (approvalId: string) => Promise<void>
 ) {
   return messages.map((msg) => {
     const isUser = msg.role === 'user';
@@ -90,7 +168,22 @@ function renderMessageListContent(
     );
     const isProactive = Boolean(msg.metadata?.proactive);
     const factCard = msg.role === 'assistant' ? msg.metadata?.factCard : null;
+    const persistedTrace: any[] =
+      msg.role === 'assistant' && Array.isArray(msg.metadata?.toolTrace) ? msg.metadata.toolTrace : [];
+    const liveTools: any[] = msg.role === 'assistant' && Array.isArray(msg.liveTools) ? msg.liveTools : [];
+    const runningTool = [...liveTools].reverse().find((t) => t.status === 'running');
     const wc = msg.role === 'assistant' ? msg.metadata?.workSessionCard : null;
+
+    const rawApprovals: any[] = [
+      ...(Array.isArray(msg.liveApprovals) ? msg.liveApprovals : []),
+      ...(Array.isArray(msg.metadata?.inlineApprovals) ? msg.metadata.inlineApprovals : []),
+    ];
+    const seenApprovalIds = new Set<string>();
+    const inlineApprovals = rawApprovals.filter((a) => {
+      if (!a?.id || seenApprovalIds.has(a.id)) return false;
+      seenApprovalIds.add(a.id);
+      return true;
+    });
 
     const statusBadges = (
       <HStack gap={1.5} align="center" wrap="wrap">
@@ -99,7 +192,12 @@ function renderMessageListContent(
         {msg.dataClass && msg.dataClass !== 'personal' && (
           <Badge variant={msg.dataClass === 'restricted' ? 'warning' : 'neutral'} label={msg.dataClass} />
         )}
-        {msg.status === 'streaming' && <Badge variant="blue" label="思考中…" />}
+        {msg.status === 'streaming' && (
+          <Badge
+            variant="blue"
+            label={runningTool ? `执行中：${runningTool.summary || runningTool.toolName}` : '思考中…'}
+          />
+        )}
         {msg.status === 'interrupted' && <Badge variant="warning" label="已中断" />}
         {msg.status === 'error' && <Badge variant="error" label="异常" />}
         {msg.role === 'assistant' && msg.metadata?.isMock && <Badge variant="neutral" label="Mock" />}
@@ -121,11 +219,17 @@ function renderMessageListContent(
         sender={isUser ? 'user' : 'assistant'}
         avatar={
           isUser ? null : (
-            <Avatar
-              name={assistantName}
-              size="sm"
-              status={msg.status === 'streaming' ? <AvatarStatusDot variant="success" label="生成中" /> : undefined}
-            />
+            <span className="pa-halo" data-alive={msg.status === 'streaming' ? 'true' : 'false'}>
+              <Avatar
+                name={assistantName}
+                size="sm"
+                status={
+                  msg.status === 'streaming' ? (
+                    <AvatarStatusDot variant="success" label={runningTool ? '执行工具中' : '生成中'} />
+                  ) : undefined
+                }
+              />
+            </span>
           )
         }
         name={isUser ? null : assistantName}
@@ -137,13 +241,112 @@ function renderMessageListContent(
           />
         }
       >
-        {factCard && (
+        {msg.status === 'streaming' && liveTools.length > 0 && (
           <ChatToolCalls
-            calls={mapFactCardToToolCalls(factCard)}
-            label={`${factCard.title || '执行事实记录'}（成功 ${Number(factCard.succeededCount ?? 0)} / 失败 ${Number(factCard.failedCount ?? 0)}）`}
+            calls={mapLiveToolsToCalls(liveTools)}
+            label={
+              runningTool
+                ? `正在执行（${liveTools.length} 步）：${runningTool.summary || runningTool.toolName}`
+                : `已完成 ${liveTools.length} 项工具步骤，正在组织回复…`
+            }
+            defaultIsExpanded={true}
+          />
+        )}
+
+        {msg.status !== 'streaming' && (persistedTrace.length > 0 || factCard) && (
+          <ChatToolCalls
+            calls={persistedTrace.length > 0 ? mapPersistedTraceToToolCalls(persistedTrace) : mapFactCardToToolCalls(factCard)}
+            label={
+              factCard
+                ? `${factCard.title || '执行事实记录'}（成功 ${Number(factCard.succeededCount ?? 0)} / 失败 ${Number(factCard.failedCount ?? 0)}）`
+                : `本轮工具链路（共 ${persistedTrace.length} 步）`
+            }
             defaultIsExpanded={false}
           />
         )}
+
+        {inlineApprovals.map((apr) => {
+          const effStatus = approvalStatusById[apr.id] || apr.status || 'pending';
+          const isPending = effStatus === 'pending';
+          const args = apr.details?.args || {};
+          const targetPath = typeof args.path === 'string' ? args.path : null;
+          const targetCmd = typeof args.command === 'string'
+            ? `${args.command}${Array.isArray(args.args) && args.args.length ? ` ${args.args.join(' ')}` : ''}`
+            : null;
+          const reason = typeof args.reason === 'string' ? args.reason : null;
+          const isIdentity = Boolean(apr.details?.docKey || apr.toolName === 'identity_proposal');
+
+          return (
+            <Card key={apr.id} padding={3} variant="muted">
+              <VStack gap={2}>
+                <HStack justify="between" align="center" wrap="wrap" gap={2}>
+                  <HStack gap={1.5} align="center">
+                    <ShieldAlert size={15} />
+                    <Text weight="semibold" size="sm">
+                      提权申请 · {apr.title || apr.toolName || '敏感操作'}
+                    </Text>
+                  </HStack>
+                  <Badge
+                    variant={effStatus === 'approved' ? 'success' : effStatus === 'rejected' ? 'neutral' : 'warning'}
+                    label={effStatus === 'approved' ? '已批准并执行' : effStatus === 'rejected' ? '已拒绝' : '待你拍板'}
+                  />
+                </HStack>
+                {targetPath && (
+                  <Text type="code" size="xsm">
+                    目标路径：{targetPath}
+                  </Text>
+                )}
+                {targetCmd && (
+                  <Text type="code" size="xsm">
+                    宿主机命令：$ {targetCmd}
+                  </Text>
+                )}
+                {reason && (
+                  <Text type="supporting" size="xsm" color="secondary">
+                    申请原因：{reason}
+                  </Text>
+                )}
+                {apr.details?.nonSandboxWarning && (
+                  <Text type="supporting" size="xsm" color="secondary">
+                    {String(apr.details.nonSandboxWarning)}
+                  </Text>
+                )}
+                {apr.bindingHash && (
+                  <Text type="code" size="xsm" color="secondary">
+                    绑定哈希 SHA-256: {String(apr.bindingHash).slice(0, 18)}…
+                  </Text>
+                )}
+                {isPending && !isIdentity && (
+                  <HStack gap={1.5} wrap="wrap">
+                    <Button
+                      label="批准并继续回答"
+                      variant="primary"
+                      size="sm"
+                      clickAction={() => onApproveInline(apr.id, true)}
+                    />
+                    <Button
+                      label="仅批准执行"
+                      variant="secondary"
+                      size="sm"
+                      clickAction={() => onApproveInline(apr.id, false)}
+                    />
+                    <Button
+                      label="拒绝"
+                      variant="destructive"
+                      size="sm"
+                      clickAction={() => onRejectInline(apr.id)}
+                    />
+                  </HStack>
+                )}
+                {isPending && isIdentity && (
+                  <Text type="supporting" size="xsm" color="secondary">
+                    核心认知档案提案请前往左侧「待拍板」查看 Diff 后批准。
+                  </Text>
+                )}
+              </VStack>
+            </Card>
+          );
+        })}
 
         {wc && (
           <ClickableCard
@@ -174,7 +377,14 @@ function renderMessageListContent(
           width={isUser ? undefined : '100%'}
         >
           <Markdown isStreaming={msg.status === 'streaming'}>
-            {msg.content || (msg.status === 'streaming' ? '正在思考…' : '')}
+            {msg.content ||
+              (msg.status === 'streaming'
+                ? runningTool
+                  ? `正在执行 ${runningTool.summary || runningTool.toolName}…`
+                  : liveTools.length > 0
+                    ? '工具步骤已返回，正在整理回复…'
+                    : '正在思考…'
+                : '')}
           </Markdown>
         </ChatMessageBubble>
       </ChatMessage>
@@ -184,6 +394,10 @@ function renderMessageListContent(
 
 export function ChatView(props: ChatViewProps) {
   const [draft, setDraft] = useState('');
+  const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  const [isDragging, setIsDragging] = useState(false);
+  const [importingPath, setImportingPath] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [sideDraft, setSideDraft] = useState('');
   const [distillSummary, setDistillSummary] = useState('');
   const [distillToMemory, setDistillToMemory] = useState(true);
@@ -196,14 +410,46 @@ export function ChatView(props: ChatViewProps) {
     edge: 'start',
   });
 
+  const detectedLocalPath = detectLocalPathInDraft(draft);
+  const alreadyAttachedDetected =
+    detectedLocalPath != null && attachments.some((a) => a.hostPath === detectedLocalPath);
+
+  const importFilesList = async (files: FileList | File[]) => {
+    for (const file of Array.from(files)) {
+      if (file.size > 512_000) continue;
+      const text = await file.text();
+      const att = await props.onImportUpload(file.name, text);
+      setAttachments((prev) => [...prev, att]);
+    }
+  };
+
   const handleMainSubmit = async (val: string) => {
     const trimmed = val.trim();
-    if (!trimmed || props.streaming) return;
+    if ((!trimmed && attachments.length === 0) || props.streaming) return;
+    const payload = buildMessageWithAttachments(trimmed, attachments);
+    const savedAtts = attachments;
     setDraft('');
+    setAttachments([]);
     try {
-      await props.onSend(trimmed);
+      await props.onSend(payload);
     } catch {
       setDraft(trimmed);
+      setAttachments(savedAtts);
+    }
+  };
+
+  const handleDragOver = (e: DragEvent) => {
+    e.preventDefault();
+    if (!isDragging) setIsDragging(true);
+  };
+  const handleDragLeave = (e: DragEvent) => {
+    if (e.currentTarget === e.target) setIsDragging(false);
+  };
+  const handleDrop = async (e: DragEvent) => {
+    e.preventDefault();
+    setIsDragging(false);
+    if (e.dataTransfer?.files?.length) {
+      await importFilesList(e.dataTransfer.files);
     }
   };
 
@@ -232,7 +478,25 @@ export function ChatView(props: ChatViewProps) {
 
   return (
     <div className="pa-chat-shell">
-      <div className="pa-chat-main">
+      <div
+        className="pa-chat-main"
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={(e) => void handleDrop(e)}
+      >
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          accept=".md,.txt,.json,.ts,.tsx,.js,.jsx,.py,.sh,.yaml,.yml,.toml,.csv,.html,.css,.sql,.log"
+          style={{ display: 'none' }}
+          onChange={(e) => {
+            if (e.target.files?.length) {
+              void importFilesList(e.target.files);
+              e.target.value = '';
+            }
+          }}
+        />
         <div className="pa-chat-header">
           <HStack gap={2} align="center">
             <Heading level={4}>{props.sessionTitle}</Heading>
@@ -254,39 +518,107 @@ export function ChatView(props: ChatViewProps) {
             density="balanced"
             emptyState={
               <EmptyState
-                icon={<Sparkles size={28} />}
+                icon={<span className="pa-greeting-mark" aria-hidden="true" />}
                 title={props.isPrimary ? timeGreeting() : props.sessionTitle}
-                description="聊想法、看项目代码，或者交代一个长期课题；随时可以从任意一句拉出独立支线深聊。"
+                description="聊想法、拖入本地笔记/代码文件，或者交代一个长期课题；随时可以从任意一句拉出独立支线深聊。"
               />
             }
             composer={
-              <ChatComposer
-                value={draft}
-                onChange={setDraft}
-                onSubmit={handleMainSubmit}
-                onStop={props.onAbort}
-                isStopShown={props.streaming}
-                isDisabled={props.streaming}
-                placeholder={`和${props.assistantName}说点什么…`}
-                footerActions={
-                  <HStack gap={1.5} align="center">
-                    <Button
-                      label="支线"
-                      variant="ghost"
-                      size="sm"
-                      icon={<GitBranch size={14} />}
-                      onClick={props.onPromptNewSideChat}
-                    />
-                    <Button
-                      label={`${props.displayModel} · ${props.autonomyLabel}`}
-                      variant="ghost"
-                      size="sm"
-                      icon={<SlidersHorizontal size={14} />}
-                      onClick={props.onOpenModelsDrawer}
-                    />
+              <VStack gap={2} width="100%">
+                {isDragging && (
+                  <Banner
+                    status="info"
+                    title="松开鼠标以附带本地文件"
+                    description="支持 Markdown / 文本 / 代码 / JSON（≤512KB），仅读取你主动拖入的文件。"
+                  />
+                )}
+                {detectedLocalPath && !alreadyAttachedDetected && (
+                  <Card padding={2.5} variant="muted">
+                    <HStack justify="between" align="center" wrap="wrap" gap={2}>
+                      <HStack gap={1.5} align="center">
+                        <FileText size={14} />
+                        <Text size="xsm">
+                          检测到本地路径：<strong>{extractBasename(detectedLocalPath)}</strong>
+                        </Text>
+                      </HStack>
+                      <Button
+                        label={importingPath ? '读取中…' : `读取并附带给${props.assistantName}`}
+                        variant="secondary"
+                        size="sm"
+                        isDisabled={importingPath}
+                        clickAction={async () => {
+                          setImportingPath(true);
+                          try {
+                            const att = await props.onImportLocalPath(detectedLocalPath);
+                            setAttachments((prev) => [...prev, att]);
+                          } finally {
+                            setImportingPath(false);
+                          }
+                        }}
+                      />
+                    </HStack>
+                  </Card>
+                )}
+                {attachments.length > 0 && (
+                  <HStack gap={1.5} wrap="wrap">
+                    {attachments.map((att, idx) => (
+                      <Card key={`${att.workspacePath}-${idx}`} padding={1.5} variant="muted">
+                        <HStack gap={1.5} align="center">
+                          <FileText size={13} />
+                          <Text size="xsm" weight="medium">
+                            {att.basename}
+                          </Text>
+                          <Text type="supporting" size="xsm" color="secondary">
+                            {formatBytes(att.sizeBytes)}
+                          </Text>
+                          <Button
+                            label="移除附件"
+                            isIconOnly
+                            variant="ghost"
+                            size="sm"
+                            icon={<X size={12} />}
+                            onClick={() => setAttachments((prev) => prev.filter((_, i) => i !== idx))}
+                          />
+                        </HStack>
+                      </Card>
+                    ))}
                   </HStack>
-                }
-              />
+                )}
+                <ChatComposer
+                  value={draft}
+                  onChange={setDraft}
+                  onSubmit={handleMainSubmit}
+                  onStop={props.onAbort}
+                  isStopShown={props.streaming}
+                  isDisabled={props.streaming}
+                  placeholder={`和${props.assistantName}说点什么…（可直接拖入文件或粘贴本地路径）`}
+                  footerActions={
+                    <HStack gap={1.5} align="center">
+                      <Button
+                        label="附带文件"
+                        variant="ghost"
+                        size="sm"
+                        icon={<Paperclip size={14} />}
+                        onClick={() => fileInputRef.current?.click()}
+                      />
+                      <Button
+                        label="支线"
+                        variant="ghost"
+                        size="sm"
+                        icon={<GitBranch size={14} />}
+                        onClick={props.onPromptNewSideChat}
+                      />
+                      <Button
+                        label={`${props.displayModel} · ${props.autonomyLabel}`}
+                        variant="ghost"
+                        size="sm"
+                        icon={<SlidersHorizontal size={14} />}
+                        onClick={props.onOpenModelsDrawer}
+                      />
+                    </HStack>
+                  }
+                />
+              </VStack>
             }
           >
             {props.messages.length > 0 ? (
@@ -295,8 +627,11 @@ export function ChatView(props: ChatViewProps) {
                   props.messages,
                   props.assistantName,
                   true,
+                  props.approvalStatusById,
                   props.onBranchFromMessage,
-                  props.onOpenWork
+                  props.onOpenWork,
+                  props.onApproveInline,
+                  props.onRejectInline
                 )}
               </ChatMessageList>
             ) : null}
@@ -352,8 +687,11 @@ export function ChatView(props: ChatViewProps) {
                       props.sideMessages,
                       props.assistantName,
                       false,
+                      props.approvalStatusById,
                       props.onBranchFromMessage,
-                      props.onOpenWork
+                      props.onOpenWork,
+                      props.onApproveInline,
+                      props.onRejectInline
                     )}
                   </ChatMessageList>
                 ) : null}
