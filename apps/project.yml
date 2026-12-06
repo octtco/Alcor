@@ -3,6 +3,7 @@ options:
   bundleIdPrefix: com.local.personalagent
   deploymentTarget:
     iOS: "17.0"
+    macOS: "14.0"
     watchOS: "10.0"
   xcodeVersion: "16.0"
 
@@ -14,11 +15,41 @@ settings:
     ENABLE_USER_SCRIPT_SANDBOXING: YES
 
 targets:
+  PersonalAgentMac:
+    type: application
+    platform: macOS
+    sources:
+      - path: MacApp
+      - path: CompanionKit
+    info:
+      path: MacApp/Info.plist
+      properties:
+        CFBundleDisplayName: Personal Agent
+        CFBundleShortVersionString: "0.2.0"
+        CFBundleVersion: "1"
+        LSMinimumSystemVersion: "14.0"
+        NSLocalNetworkUsageDescription: "Personal Agent 连接您本机或局域网中的 Personal Agent 服务。"
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+          NSAllowsArbitraryLoads: true
+    entitlements:
+      path: MacApp/PersonalAgentMac.entitlements
+      properties:
+        com.apple.security.app-sandbox: false
+        com.apple.security.network.client: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.local.personalagent.mac
+        PRODUCT_NAME: PersonalAgentMac
+        MACOSX_DEPLOYMENT_TARGET: "14.0"
+        COMBINE_HIDPI_IMAGES: YES
+
   PersonalAgentCompanion:
     type: application
     platform: iOS
     sources:
       - path: CompanionApp
+      - path: CompanionKit
       - path: Shared
     info:
       path: CompanionApp/Info.plist
@@ -32,7 +63,10 @@ targets:
           - com.local.personalagent.companion.refresh
           - com.local.personalagent.companion.sync
         NSHealthShareUsageDescription: "Personal Agent 读取您的心率、HRV、睡眠和活动数据，仅用于本地时间轴对齐与个人复盘。"
-        NSLocalNetworkUsageDescription: "Personal Agent 通过局域网或 Tailscale 将采集数据同步到您的本地 Mac。"
+        NSLocalNetworkUsageDescription: "Personal Agent 通过局域网或 Tailscale 连接您的本地 Mac 服务并同步采集数据。"
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+          NSAllowsArbitraryLoads: true
     entitlements:
       path: CompanionApp/PersonalAgentCompanion.entitlements
       properties:
@@ -45,7 +79,7 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         PRODUCT_BUNDLE_IDENTIFIER: com.local.personalagent.companion
         PRODUCT_NAME: PersonalAgent
-        TARGETED_DEVICE_FAMILY: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
 
   PersonalAgentWatch:
     type: application

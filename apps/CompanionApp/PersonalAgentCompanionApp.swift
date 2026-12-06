@@ -93,24 +93,82 @@ final class CompanionAppDelegate: NSObject, UIApplicationDelegate {
 struct PersonalAgentCompanionApp: App {
     @UIApplicationDelegateAdaptor(CompanionAppDelegate.self) private var appDelegate
     @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var store = CompanionStore()
 
     var body: some Scene {
         WindowGroup {
-            CompanionContentView()
-                .onChange(of: scenePhase) { _, newPhase in
-                    switch newPhase {
-                    case .active:
-                        SyncUploader.shared.flush()
-                        Task {
-                            await HealthKitManager.shared.exportAutomaticallyIfDue(minIntervalHours: 1.5)
-                        }
-                    case .background:
-                        SyncUploader.shared.flush()
-                        SyncUploader.shared.scheduleSystemBackgroundTasks()
-                    default:
-                        break
+            CompanionRootView(store: store) {
+                IOSCaptureBridgeCard(accent: store.accent)
+            }
+            .preferredColorScheme(.light)
+            .onChange(of: scenePhase) { _, newPhase in
+                switch newPhase {
+                case .active:
+                    SyncUploader.shared.flush()
+                    store.telemetry.track("app.foreground", category: "lifecycle", surface: "system")
+                    Task {
+                        await HealthKitManager.shared.exportAutomaticallyIfDue(minIntervalHours: 1.5)
+                        await store.bootstrapAndConnect()
                     }
+                case .background:
+                    SyncUploader.shared.flush()
+                    SyncUploader.shared.scheduleSystemBackgroundTasks()
+                    Task { await store.telemetry.flush() }
+                default:
+                    break
                 }
+            }
+        }
+    }
+}
+
+private struct IOSCaptureBridgeCard: View {
+    let accent: ChromaticAccent
+
+    @ObservedObject private var outbox = OutboxStore.shared
+    @ObservedObject private var uploader = SyncUploader.shared
+    @ObservedObject private var connectivity = PhoneConnectivityManager.shared
+    @State private var showCaptureSheet = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Apple Watch 与健康采集同步")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(ChromaticPalette.fgMuted)
+                .padding(.top, 4)
+
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(connectivity.isPaired ? "手表已配对 · 待传 \(outbox.items.count) 项" : "健康与手表采集通道")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(ChromaticPalette.fgPrimary)
+                    Text(uploader.lastSyncMessage)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(ChromaticPalette.fgMuted)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Button {
+                    showCaptureSheet = true
+                } label: {
+                    Text("管理采集")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(ChromaticPalette.fgSecondary)
+                        .padding(.horizontal, 11)
+                        .frame(height: 27)
+                        .background(Capsule().fill(ChromaticPalette.bgWell))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(12)
+            .background(
+                RoundedRectangle(cornerRadius: ChromaticPalette.radiusInner, style: .continuous)
+                    .fill(ChromaticPalette.bgCanvas)
+            )
+        }
+        .sheet(isPresented: $showCaptureSheet) {
+            CompanionContentView()
+                .presentationDragIndicator(.visible)
         }
     }
 }
