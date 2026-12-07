@@ -515,12 +515,41 @@ export class MemoryStore {
     assistantMessage?: MessageRecord;
     toolExecutions: ToolExecutionRecord[];
   }): { lessonsAdded: number; gapsRecorded: number } {
-    if (params.toolExecutions.length === 0) {
-      return { lessonsAdded: 0, gapsRecorded: 0 };
-    }
-
     let lessonsAdded = 0;
     let gapsRecorded = 0;
+
+    // 1. Organic dialogue distillation: capture explicit long-term preferences stated directly by the user
+    // without generating noise on ordinary casual chat.
+    const userText = params.userMessage.content.trim();
+    if (
+      params.session.kind === "bot" &&
+      params.userMessage.dataClass !== "restricted" &&
+      userText.length >= 6 &&
+      userText.length <= 400
+    ) {
+      const explicitPrefMatch =
+        /(?:以后(?:都|请|尽量)?|记住(?:我)?|我的习惯是|我(?:平时|一般|比较)?喜欢|不要再|别再(?:给我|用)|请始终)(.{4,180})/.exec(userText);
+      if (explicitPrefMatch && !/[?？]$/.test(userText)) {
+        const distilledPref = userText.replace(/\s+/g, " ").slice(0, 220);
+        const addedPref = this.addMemory({
+          botId: params.session.botId,
+          kind: "preference",
+          content: distilledPref,
+          scope: "user_preference",
+          sourceRefs: [`session:${params.session.id}`, `msg:${params.userMessage.id}`],
+          confirmation: "inferred",
+          dataClass: params.userMessage.dataClass,
+        });
+        if (addedPref.memory && !addedPref.skippedReason) {
+          lessonsAdded += 1;
+        }
+      }
+    }
+
+    if (params.toolExecutions.length === 0) {
+      return { lessonsAdded, gapsRecorded };
+    }
+
     const failed = params.toolExecutions.filter((e) => e.status === "failed");
     const succeeded = params.toolExecutions.filter((e) => e.status === "completed");
     if (failed.length) for (const trace of this.db.listTurnTraces(20, params.session.id))
@@ -530,7 +559,8 @@ export class MemoryStore {
     if (failed.length > 0 && succeeded.length > 0) {
       const failTools = Array.from(new Set(failed.map((f) => f.toolName))).join(", ");
       const okTools = Array.from(new Set(succeeded.map((s) => s.toolName))).join(", ");
-      const lesson = `当 ${failTools} 执行失败（如：${(failed[0]?.errorText ?? "未知错误").slice(0, 80)}）时，改用或补充 ${okTools} 路径可顺利完成同类任务。`;
+      const contextGoal = userText ? `（场景：${userText.replace(/\s+/g, " ").slice(0, 60)}）` : "";
+      const lesson = `当 ${failTools} 执行失败（如：${(failed[0]?.errorText ?? "未知错误").slice(0, 80)}）时${contextGoal}，改用或补充 ${okTools} 路径可顺利完成同类任务。`;
       const added = this.addMemory({
         botId: params.session.botId,
         kind: "task_lesson",
@@ -794,19 +824,22 @@ export class MemoryStore {
       },
       {
         descriptor: {
-          name: "memory_record",
+          name: "memory_write",
           description:
-            "记录经筛选的长期认知（用户偏好/事实以 hypothesis 暂存，不把单次临时要求泛化为永久偏好）或可迁移执行经验（task_lesson）。",
+            "写入长期认知或经验反馈：action=record（默认）记录经筛选的长期认知/偏好/事实/执行经验（task_lesson）；action=feedback 记录历史经验的 helpful/unhelpful 反馈与反例。",
           parameters: {
             type: "object",
             properties: {
+              action: { type: "string", enum: ["record", "feedback"] },
               kind: { type: "string", enum: ["fact", "preference", "hypothesis", "principle", "task_lesson"] },
               content: { type: "string", minLength: 4, maxLength: 600 },
               scope: { type: "string", maxLength: 120 },
               counterExamples: { type: "array", items: { type: "string", maxLength: 200 } },
               subject: { type: "string", enum: ["user", "agent"] },
+              memoryId: { type: "string", minLength: 4, maxLength: 64 },
+              outcome: { type: "string", enum: ["helpful", "unhelpful"] },
+              counterExample: { type: "string", maxLength: 240 },
             },
-            required: ["kind", "content"],
             additionalProperties: false,
           },
           defaultPermission: "auto_allow",
@@ -816,10 +849,29 @@ export class MemoryStore {
         },
         execute: async (args, ctx) => {
           const sess = this.db.getSession(ctx.sessionId);
+          const botId = sess?.botId ?? DEFAULT_BOT_ID;
+          const action = typeof args.action === "string"
+            ? args.action
+            : typeof args.memoryId === "string" ? "feedback" : "record";
+          if (action === "feedback") {
+            if (typeof args.memoryId !== "string" || (args.outcome !== "helpful" && args.outcome !== "unhelpful")) {
+              throw new Error("`memoryId` and `outcome` ('helpful' | 'unhelpful') are required for action=feedback.");
+            }
+            const updated = this.recordLessonOutcome(
+              args.memoryId,
+              args.outcome,
+              typeof args.counterExample === "string" ? args.counterExample : undefined,
+              botId
+            );
+            return { output: updated, dataClass: updated.dataClass };
+          }
+          if (typeof args.kind !== "string" || typeof args.content !== "string") {
+            throw new Error("`kind` and `content` are required for action=record.");
+          }
           const res = this.addMemory({
-            botId: sess?.botId ?? DEFAULT_BOT_ID,
+            botId,
             kind: args.kind as MemoryKind,
-            content: String(args.content),
+            content: args.content,
             scope: typeof args.scope === "string" ? args.scope : null,
             counterExamples: Array.isArray(args.counterExamples) ? args.counterExamples.map(String) : [],
             sourceRefs: [`session:${ctx.sessionId}`],
@@ -828,35 +880,6 @@ export class MemoryStore {
             subject: args.subject === "agent" ? "agent" : "user",
           });
           return { output: res, dataClass: sess?.dataClass ?? "personal" };
-        },
-      },
-      {
-        descriptor: {
-          name: "memory_lesson_feedback",
-          description: "记录某条历史执行经验（task_lesson）在当前新任务中应用后的实际效果（helpful / unhelpful 及反例）。",
-          parameters: {
-            type: "object",
-            properties: {
-              memoryId: { type: "string", minLength: 4, maxLength: 64 },
-              outcome: { type: "string", enum: ["helpful", "unhelpful"] },
-              counterExample: { type: "string", maxLength: 240 },
-            },
-            required: ["memoryId", "outcome"],
-            additionalProperties: false,
-          },
-          defaultPermission: "auto_allow",
-          sideEffect: true,
-          egressTarget: "local",
-          resultDataClass: "personal",
-        },
-        execute: async (args, ctx) => {
-          const updated = this.recordLessonOutcome(
-            String(args.memoryId),
-            args.outcome as "helpful" | "unhelpful",
-            typeof args.counterExample === "string" ? args.counterExample : undefined,
-            this.db.getSession(ctx.sessionId)?.botId ?? DEFAULT_BOT_ID
-          );
-          return { output: updated, dataClass: updated.dataClass };
         },
       },
       {

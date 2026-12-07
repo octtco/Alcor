@@ -31,7 +31,7 @@ import type {
   ToolExecutionRecord,
   WorkerHarnessMode,
 } from "../types.ts";
-import { INVARIABLE_EXECUTION_PROTOCOL, type PersonaStore } from "./persona.ts";
+import { COMPANION_GROUNDING_PROTOCOL, INVARIABLE_EXECUTION_PROTOCOL, type PersonaStore } from "./persona.ts";
 import { parseToolArguments, reserveToolCallId, withTurnContext } from "./conversation_items.ts";
 import type { IdentityStore } from "./identity.ts";
 import { type ConcurrencyPriority, type ConcurrencyStats, SessionConcurrencyController } from "./scheduler_lock.ts";
@@ -39,6 +39,7 @@ import type { FeedbackAnalyzer } from "./feedback.ts";
 import type { TrialGuard } from "../kernel/trial_guard.ts";
 import type { AutonomySettings } from "./autonomy.ts";
 import type { SandboxWorkspaceManager } from "./sandbox_workspace.ts";
+import type { SpaceStore } from "./spaces.ts";
 
 import { estimateTokens, isContextOverflowError, resolveContextWindow } from "./compaction.ts";
 import { checkpointItem, compactConversation, modelMessagesFromItems, type CompactionEvent } from "./rolling_context.ts";
@@ -54,6 +55,8 @@ export interface RuntimeOptions {
   getAutonomySettings?: () => AutonomySettings;
   buildLiveWorkMap?: (session: SessionRecord) => string | null;
   sandboxWorkspace?: SandboxWorkspaceManager;
+  spaces?: SpaceStore;
+  onBeforeBotTurn?: (session: SessionRecord, userContent: string) => string | null;
   workspaceDir?: string;
   getBudgetSummary?: () => BudgetSummary;
   maxConcurrentSessions?: number;
@@ -143,19 +146,19 @@ const STREAM_FLUSH_INTERVAL_MS = 150;
 const RECENT_TOOL_TRACE_MESSAGES = 4;
 const SANDBOX_TOOLS = new Set(["sandbox_bash", "sandbox_read", "sandbox_edit", "sandbox_propose_diff"]);
 const LEGACY_CODING_TOOLS = new Set(["coding_list", "coding_read", "coding_grep", "coding_write", "coding_test"]);
-const COMPANION_CORE_TOOLS = new Set(["web_search", "web_fetch", "memory_search", "memory_record", "open_loop_manage",
-  "workspace_read", "workspace_write", "work_session_spawn", "work_session_control", "knowledge_read", "host_read_file"]);
+const COMPANION_CORE_TOOLS = new Set(["web_search", "memory_search", "memory_write", "open_loop_manage",
+  "work_session", "wakeup_manage"]);
 const TOOL_SEARCH: ToolDescriptor = {
   name: "tool_search",
-  description: "按关键词查找并临时启用当前回合所需的低频/扩展工具（如日历、提醒、闹钟、技能、空间、身份档案、Fast Path 订阅或 MCP 工具）。",
+  description: "按关键词查找并临时启用当前回合所需的低频/扩展工具（如日历、提醒、闹钟、网页抓取、知识库、工作区读写、技能、空间、身份档案、Fast Path 订阅或 MCP 工具）。",
   parameters: { type: "object", properties: { query: { type: "string", maxLength: 120,
     description: "关键词，留空可列出全部可用扩展工具名" } }, additionalProperties: false },
   defaultPermission: "auto_allow", sideEffect: false, egressTarget: "local", resultDataClass: "public",
 };
 const PRIVATE_SCOPE_TOOLS = new Set(["memory_search", "memory_save_raw", "fast_path_subscribe", "knowledge_read", "host_read_file"]);
-const COMPANION_ONLY_TOOLS = new Set(["calendar_list_events", "reminder_agent_inbox", "calendar_create_event",
-  "identity_write", "memory_save_raw", "workspace_list", "workspace_read", "workspace_write", "workspace_delete", "workspace_undo"]);
+const COMPANION_ONLY_TOOLS = new Set(["identity_write", "memory_save_raw"]);
 export const EXECUTION_PROTOCOL_PREFIX = INVARIABLE_EXECUTION_PROTOCOL;
+export const COMPANION_PROTOCOL_PREFIX = COMPANION_GROUNDING_PROTOCOL;
 
 function harnessAllows(name: string, kind: SessionRecord["kind"], mode: WorkerHarnessMode): boolean {
   if (kind === "bot") return name !== "work_request_clarification" && !SANDBOX_TOOLS.has(name) && !LEGACY_CODING_TOOLS.has(name);
@@ -186,7 +189,12 @@ function summarizeToolStart(toolName: string, args: Record<string, unknown>): st
     case "sandbox_bash": return `$ ${field("command").replace(/\s+/g, " ").slice(0, 70)}`;
     case "sandbox_read":
     case "sandbox_edit": return `沙箱${toolName === "sandbox_read" ? "读取" : "编辑"}：${field("path")}`;
-    case "work_session_spawn": return `派发后台任务：${field("title").slice(0, 60)}`;
+    case "work_session":
+    case "work_session_spawn": return field("action") === "spawn" || toolName === "work_session_spawn"
+      ? `派发后台任务：${field("title").slice(0, 60)}`
+      : `管理后台任务(${field("action") || "control"})：${field("workSessionId").slice(0, 24)}`;
+    case "wakeup_manage": return `管理自主闹钟(${field("action")})：${field("reason").slice(0, 50)}`;
+    case "memory_write": return field("action") === "feedback" ? `记录经验反馈：${field("outcome")}` : `写入长期记忆(${field("kind")})`;
     default: return toolName;
   }
 }
@@ -273,6 +281,8 @@ export class AssistantRuntime {
   private readonly getAutonomySettings?: RuntimeOptions["getAutonomySettings"];
   private readonly buildLiveWorkMap?: RuntimeOptions["buildLiveWorkMap"];
   private readonly sandboxWorkspace?: SandboxWorkspaceManager;
+  private readonly spaces?: SpaceStore;
+  private readonly onBeforeBotTurn?: RuntimeOptions["onBeforeBotTurn"];
   private readonly workspaceDir: string;
   private readonly getBudgetSummary?: RuntimeOptions["getBudgetSummary"];
   private readonly concurrency: SessionConcurrencyController;
@@ -306,6 +316,8 @@ export class AssistantRuntime {
     this.getAutonomySettings = options.getAutonomySettings;
     this.buildLiveWorkMap = options.buildLiveWorkMap;
     this.sandboxWorkspace = options.sandboxWorkspace;
+    this.spaces = options.spaces;
+    this.onBeforeBotTurn = options.onBeforeBotTurn;
     this.workspaceDir = options.workspaceDir ?? path.join(options.db.dataDir, "workspace");
     this.getBudgetSummary = options.getBudgetSummary;
     this.concurrency = new SessionConcurrencyController(options.maxConcurrentSessions ?? 3);
@@ -511,7 +523,8 @@ export class AssistantRuntime {
   ): ModelConversationItem[] {
     const traces = history.map((msg) => msg.role === "assistant" ? (msg.metadata.toolTrace ?? []).filter((entry) => {
       const dataClass = entry.dataClass ?? msg.dataClass;
-      return availableTools.has(entry.toolName) && (scope !== "public_only" || dataClass === "public")
+      const resolvedName = this.toolGateway?.resolveToolName(entry.toolName) ?? entry.toolName;
+      return (availableTools.has(entry.toolName) || availableTools.has(resolvedName)) && (scope !== "public_only" || dataClass === "public")
         && (!telegram || dataClass !== "restricted");
     }) : []);
     let olderTraces = traces.filter((entries) => entries.length > 0).length - RECENT_TOOL_TRACE_MESSAGES;
@@ -567,14 +580,72 @@ export class AssistantRuntime {
     const effectiveMaxSteps = session.kind === "work" ? this.maxWorkerToolSteps : this.maxToolSteps;
     let instructions = this.identityStore
       ? this.identityStore.compileSystemInstructions(session.kind === "work"
-        ? this.personaStore.compileSystemInstructions(persona, "work") : EXECUTION_PROTOCOL_PREFIX, session.kind, session.botId)
+        ? this.personaStore.compileSystemInstructions(persona, "work") : COMPANION_PROTOCOL_PREFIX, session.kind, session.botId)
       : this.personaStore.compileSystemInstructions(persona, session.kind);
     if (scope === "work_only" || scope === "public_only")
-      instructions = instructions.replace(/\n\[USER\.md\][\s\S]*?(?=\n\[(?:SOUL|STYLE|AGENTS)\.md\]|$)/, "");
+      instructions = instructions.replace(/(?:^|\n)\[USER\.md\][\s\S]*?(?=\n\[|$)/, "");
     const identityHashes = this.identityStore?.getHashes(session.botId) ?? this.readIdentityHashes();
     let recalledMemoryIds: string[] = [];
     const contextDataClasses: StoredDataClass[] = [];
     const turnDynamicContext: string[] = [];
+
+    if (session.kind === "bot" && this.onBeforeBotTurn) {
+      try {
+        const notice = this.onBeforeBotTurn(session, userMessage.content);
+        if (notice) {
+          turnDynamicContext.push(notice);
+          contextDataClasses.push("personal");
+        }
+      } catch { /* pre-turn hook never blocks a turn */ }
+    }
+
+    // Side Chat anchor context: inject original anchored parent message + immediate neighbors
+    if (session.kind === "bot" && session.channel === "web_sidechat" && scope !== "public_only") {
+      try {
+        const sideRow = this.db.raw.query<{ parent_session_id: string; anchor_message_id: string | null; topic: string }, [string]>(
+          "SELECT parent_session_id, anchor_message_id, topic FROM side_chats WHERE session_id = ?"
+        ).get(session.id);
+        if (sideRow) {
+          const anchorLines: string[] = [`旁聊主题：${sideRow.topic}`];
+          let anchorClass: StoredDataClass = "personal";
+          if (sideRow.anchor_message_id) {
+            const parentMsgs = this.db.listMessages(sideRow.parent_session_id).filter((m) => m.status === "committed");
+            const idx = parentMsgs.findIndex((m) => m.id === sideRow.anchor_message_id);
+            if (idx >= 0) {
+              const slice = parentMsgs.slice(Math.max(0, idx - 1), Math.min(parentMsgs.length, idx + 2));
+              for (const m of slice) {
+                if (telegram && m.dataClass === "restricted") continue;
+                if (m.dataClass === "restricted") anchorClass = "restricted";
+                const tag = m.id === sideRow.anchor_message_id ? "[锚定消息]" : "[邻近上文]";
+                anchorLines.push(`${tag} ${m.role === "user" ? "用户" : "助手"}：${m.content.slice(0, 1200)}`);
+              }
+            }
+          }
+          turnDynamicContext.push(`[SIDE CHAT ANCHOR]\n${anchorLines.join("\n")}\n[/SIDE CHAT ANCHOR]`);
+          contextDataClasses.push(anchorClass);
+        }
+      } catch { /* side chat anchor lookup never blocks turn */ }
+    }
+
+    // Bound Space context for Workers: inject briefMarkdown, checklist, and statusFields
+    if (session.kind === "work" && session.spaceId && this.spaces && scope !== "public_only") {
+      try {
+        const space = this.spaces.getSpace(session.spaceId, session.botId);
+        if (space && (!telegram || space.dataClass !== "restricted")) {
+          const checklistLines = space.checklist.slice(0, 20).map((item) => `- [${item.done ? "x" : " "}] ${item.label}`);
+          const statusEntries = Object.entries(space.statusFields ?? {}).slice(0, 12).map(([k, v]) => `- ${k}: ${v}`);
+          const parts = [
+            `[SPACE CONTEXT — ${space.title} (${space.id})]`,
+            space.briefMarkdown.trim() ? `简介：\n${space.briefMarkdown.trim().slice(0, 3000)}` : "",
+            checklistLines.length ? `清单：\n${checklistLines.join("\n")}` : "",
+            statusEntries.length ? `状态字段：\n${statusEntries.join("\n")}` : "",
+            `[/SPACE CONTEXT]`,
+          ].filter(Boolean);
+          turnDynamicContext.push(parts.join("\n"));
+          contextDataClasses.push(space.dataClass);
+        }
+      } catch { /* space context injection never blocks turn */ }
+    }
 
     if (session.kind === "bot" && scope !== "public_only" && settings?.liveWorkMapEnabled !== false) {
       const map = this.buildLiveWorkMap?.(session);
@@ -794,6 +865,14 @@ In isolated_copy mode, sandbox_propose_diff submits changes for host-side review
           instructions += `\n\n[SANDBOX RUNTIME]\nHarness: ${harnessMode}. Sandbox workspace initialization failed. Sandbox tools may report the configuration error.\n[/SANDBOX RUNTIME]`;
         }
       }
+      if (session.kind === "work" && session.taskSpecJson) {
+        try {
+          const parsedSpec = JSON.parse(session.taskSpecJson) as { profile?: string };
+          if (parsedSpec.profile === "coding") {
+            instructions += `\n\n[CODING WORKER PROFILE]\nThis is a coding-focused Work Session. Inspect the relevant files first, make minimal and well-scoped changes, run tests or build checks to verify your changes, and use sandbox_propose_diff to submit clean diffs when modifying an isolated repository.\n[/CODING WORKER PROFILE]`;
+          }
+        } catch { /* ignore invalid spec json */ }
+      }
       for (let step = 0; step < effectiveMaxSteps; step += 1) {
         if (controller.signal.aborted) {
           throw new DOMException("Turn aborted", "AbortError");
@@ -924,10 +1003,11 @@ In isolated_copy mode, sandbox_propose_diff submits changes for host-side review
         const results = await Promise.all(pendingCalls.map((call) => {
           if (!this.toolGateway && (!slimming || call.name !== TOOL_SEARCH.name)) return null;
           const callId = reserveToolCallId(call.callId, usedCallIds);
-          const descriptor = this.toolGateway?.getDescriptor(call.name) ?? null;
+          const resolvedName = this.toolGateway?.resolveToolName(call.name) ?? call.name;
+          const descriptor = this.toolGateway?.getDescriptor(resolvedName) ?? null;
           const permission = descriptor && this.toolGateway?.policy.resolveEffectivePermission(descriptor).mode;
           // Scoped handlers can escalate to single approval when invoked.
-          const admission = permission !== "scoped" && canRunToolInParallel(call.name, descriptor, permission ?? undefined)
+          const admission = permission !== "scoped" && canRunToolInParallel(resolvedName, descriptor, permission ?? undefined)
             ? "parallel" : "exclusive";
           const run = async (): Promise<ToolBatchResult | null> => {
             if (controller.signal.aborted || batchFailure.failed) return null;
@@ -948,8 +1028,8 @@ In isolated_copy mode, sandbox_propose_diff submits changes for host-side review
             };
 
             try {
-              const scopeBlocked = scope === "public_only" && PRIVATE_SCOPE_TOOLS.has(call.name);
-              if (scopeBlocked || !harnessAllows(call.name, session.kind, harnessMode)) {
+              const scopeBlocked = scope === "public_only" && (PRIVATE_SCOPE_TOOLS.has(call.name) || PRIVATE_SCOPE_TOOLS.has(resolvedName));
+              if (scopeBlocked || !harnessAllows(resolvedName, session.kind, harnessMode)) {
                 setOutput(scopeBlocked ? "Tool unavailable in public-only scope." : "Tool unavailable in this session harness.");
                 result.unavailable = true;
                 return result;

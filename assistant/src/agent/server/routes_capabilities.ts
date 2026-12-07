@@ -76,6 +76,11 @@ export async function handleCapabilityRoutes(
           return jsonResponse({ outcome, continuationError: error.message });
         }
       }
+      if (targetSession?.kind === "work") {
+        const { toolName } = outcome.execution;
+        const resumed = deps.workSessions.deliverApprovedToolOutput(targetSession.id, toolName, outcome.outputText);
+        return jsonResponse({ outcome, continuedSessionId: targetSession.id, resumedWork: resumed.resumed });
+      }
     }
     return jsonResponse({ outcome });
   }

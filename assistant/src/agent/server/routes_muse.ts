@@ -98,7 +98,7 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
   if (path === "/api/side-chats" && method === "POST")
     return jsonResponse({ sideChat: deps.sideChats.createSideChat({ ...await readJsonBody<Parameters<typeof deps.sideChats.createSideChat>[0]>(req), botId: botId() }) }, 201);
   const distill = /^\/api\/side-chats\/([^/]+)\/distill$/.exec(path);
-  if (distill && method === "POST") return jsonResponse({ sideChat: deps.sideChats.distillSideChat(distill[1]!,
+  if (distill && method === "POST") return jsonResponse({ sideChat: await deps.sideChats.distillSideChatAuto(distill[1]!,
     await readJsonBody(req), botId()) });
   if (path === "/api/spaces" && method === "GET") {
     const owner = url.searchParams.get("owner") ?? "all";
@@ -129,7 +129,7 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
   if (path === "/api/moments" && method === "GET") return jsonResponse({ moments: deps.moments.listMoments(50, botId()) });
   if (path === "/api/moments/wake" && method === "POST") {
     const body = await readJsonBody<{ kind?: "free" | "event" }>(req);
-    return jsonResponse({ trace: body.kind === "free" ? await deps.moments.runFreeWake(undefined, undefined, botId()) : deps.moments.runEventDrivenWake(undefined, botId()) });
+    return jsonResponse({ trace: body.kind === "free" ? await deps.moments.runFreeWake(undefined, undefined, botId()) : await deps.moments.runEventDrivenWake(undefined, botId()) });
   }
   const moment = /^\/api\/moments\/([^/]+)\/(react|side-chat|to-space)$/.exec(path);
   if (moment && method === "POST") {

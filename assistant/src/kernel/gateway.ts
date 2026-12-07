@@ -182,13 +182,21 @@ export class KernelGateway {
   }
 
   private recordPrefix(request: ModelStreamRequest, provider: ModelProvider, reasoningEffort?: ReasoningEffort): CachePrefixDrift | null {
+    const lane = request.metadata?.contextCompaction === true
+      ? "compaction"
+      : typeof request.metadata?.cacheLane === "string" && request.metadata.cacheLane.trim()
+        ? request.metadata.cacheLane.trim()
+        : request.taskKind === "moment_wake"
+          ? "wake"
+          : "turn";
+    const cacheKey = lane === "turn" ? request.sessionId : `${request.sessionId}:${lane}`;
     const fingerprint: PrefixFingerprint = {
       provider: provider.name, model: provider.model, instructionsHash: hashPrefix(request.instructions),
       toolsHash: hashPrefix(JSON.stringify(request.tools?.map(({ name, description, parameters }) =>
         ({ name, description, parameters })) ?? [])),
-      parallelToolCalls: request.parallelToolCalls ?? true, promptCacheKey: request.sessionId, reasoningEffort,
+      parallelToolCalls: request.parallelToolCalls ?? true, promptCacheKey: cacheKey, reasoningEffort,
     };
-    const key = request.sessionId + (request.metadata?.contextCompaction === true ? ":compaction" : ":turn");
+    const key = `${request.sessionId}:${lane}`;
     const drift = prefixDrift(this.prefixes.get(key), fingerprint);
     this.prefixes.delete(key);
     this.prefixes.set(key, fingerprint);

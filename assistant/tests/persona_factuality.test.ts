@@ -3,11 +3,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PersonaStore } from "../src/agent/persona.ts";
+import { IdentityStore } from "../src/agent/identity.ts";
 import { MockModelProvider } from "../src/agent/providers/mock.ts";
-import { AssistantRuntime } from "../src/agent/runtime.ts";
+import { AssistantRuntime, COMPANION_PROTOCOL_PREFIX } from "../src/agent/runtime.ts";
+import { WorkSessionManager } from "../src/agent/work_sessions.ts";
 import { BudgetLedger } from "../src/kernel/budget.ts";
 import { KernelDatabase } from "../src/kernel/db.ts";
 import { KernelGateway } from "../src/kernel/gateway.ts";
+import { SideEffectLedger } from "../src/kernel/side_effects.ts";
+import type { ModelProvider, ModelProviderRequest } from "../src/types.ts";
 
 const MIGRATIONS_DIR = path.resolve(import.meta.dir, "../migrations");
 const tempDirs: string[] = [];
@@ -94,6 +98,70 @@ describe("PersonaStore versioning & Slice 01 Persona Factuality Regression (Free
     const result = await turn.completion;
     expect(result.assistantMessage.status).toBe("error");
     expect(result.assistantMessage.content).toContain("数据出站拦截");
+    db.close();
+  });
+
+  test("IdentityStore separates Companion persona from Worker AGENTS.md and Companion digests full Worker output", async () => {
+    const dataDir = makeTempDir("pa-companion-worker-split-");
+    const db = new KernelDatabase({ dataDir, migrationsDir: MIGRATIONS_DIR });
+    const persona = new PersonaStore(db);
+    const ledger = new SideEffectLedger(db);
+    const identity = new IdentityStore(db, ledger);
+
+    const botPrompt = identity.compileSystemInstructions(COMPANION_PROTOCOL_PREFIX, "bot");
+    expect(botPrompt).toContain("[SOUL.md]");
+    expect(botPrompt).toContain("[STYLE.md]");
+    expect(botPrompt).toContain("[USER.md]");
+    expect(botPrompt).toContain("[COMPANION FACTUALITY GUARDRAIL]");
+    expect(botPrompt).not.toContain("[AGENTS.md]");
+    expect(botPrompt).not.toContain("[LOW-PRIORITY COGNITIVE MATERIAL");
+
+    const workPrompt = identity.compileSystemInstructions(persona.compileSystemInstructions(persona.getActive(), "work"), "work");
+    expect(workPrompt).toContain("[AGENTS.md]");
+    expect(workPrompt).toContain("[WORK SESSION MODE — NEUTRAL EXECUTION]");
+    expect(workPrompt).not.toContain("[SOUL.md]");
+    expect(workPrompt).not.toContain("[STYLE.md]");
+    expect(workPrompt).not.toContain("[USER.md]");
+
+    const captured: ModelProviderRequest[] = [];
+    const provider: ModelProvider = {
+      name: "split-capture",
+      model: "test",
+      isMock: true,
+      async *stream(req) {
+        captured.push(req);
+        const text = req.instructions.includes("[WORK SESSION MODE")
+          ? "完整调研结果：发现 3 个关键瓶颈，核心指标提升 42%。"
+          : "我帮你把调研跑完了，一共定位到 3 个关键瓶颈，核心指标能提升 42%，报告我也存好了。";
+        yield { type: "completed", text, usage: { inputTokens: 30, cachedTokens: 0, outputTokens: 15, estimatedCostUsd: 0 } };
+      },
+    };
+    const budget = new BudgetLedger(db, { dailyLimitUsd: 5, turnLimitUsd: 1 });
+    const gateway = new KernelGateway({ db, budget, provider, maxOutputTokensCap: 512 });
+    const runtime = new AssistantRuntime({ db, gateway, personaStore: persona, identityStore: identity });
+    const workMgr = new WorkSessionManager(db, ledger, runtime, gateway, undefined, identity, persona);
+
+    const botSession = db.createSession({ kind: "bot", title: "主对话" });
+    const { completion } = workMgr.spawnWorkSession({
+      parentSessionId: botSession.id,
+      title: "性能调研",
+      goal: "分析系统瓶颈",
+      fromCompanionTool: true,
+    });
+    await completion;
+
+    expect(captured).toHaveLength(2);
+    expect(captured[0]!.instructions).toContain("[WORK SESSION MODE — NEUTRAL EXECUTION]");
+    expect(captured[1]!.instructions).toContain("[WORKER RESULT HANDOFF]");
+    const handoffMsg = captured[1]!.messages.at(-1)?.content ?? "";
+    expect(handoffMsg).toContain("发现 3 个关键瓶颈，核心指标提升 42%");
+
+    const parentMsgs = db.listMessages(botSession.id);
+    // No robotic spawn announcement when spawned from Companion tool; only the Companion-digested final report!
+    expect(parentMsgs).toHaveLength(1);
+    expect(parentMsgs[0]!.content).toContain("3 个关键瓶颈");
+    expect(parentMsgs[0]!.content).not.toContain("详细真实状态见上方结构化事实卡片");
+    expect(parentMsgs[0]!.metadata.factCard?.kind).toBe("work_session");
     db.close();
   });
 });

@@ -190,6 +190,9 @@ export function bootstrapAssistant(
     snapshotsDir: path.join(config.dataDir, "workspace_snapshots"),
   });
   for (const t of createWorkspaceTools(workspace)) toolGateway.registerTool(t);
+  toolGateway.registerAlias("workspace_list", "workspace_read", (args) => ({ ...args, action: "list" }));
+  toolGateway.registerAlias("workspace_delete", "workspace_write", (args) => ({ ...args, action: "delete" }));
+  toolGateway.registerAlias("workspace_undo", "workspace_write", (args) => ({ ...args, action: "undo" }));
 
   const pimBackend: PimBackend =
     overrides.pimBackend ??
@@ -218,6 +221,8 @@ export function bootstrapAssistant(
   const mcpManager = new McpManager(db, toolGateway);
   const memoryStore = new MemoryStore(db);
   for (const t of memoryStore.createTools()) toolGateway.registerTool(t);
+  toolGateway.registerAlias("memory_record", "memory_write", (args) => ({ ...args, action: "record" }));
+  toolGateway.registerAlias("memory_lesson_feedback", "memory_write", (args) => ({ ...args, action: "feedback" }));
   const identity = new IdentityStore(db, sideEffectLedger, memoryStore, () => autonomy.getSettings().autoApproveCoreIdentity);
   for (const t of identity.createTools()) toolGateway.registerTool(t);
   const spaces = new SpaceStore(db);
@@ -238,6 +243,9 @@ export function bootstrapAssistant(
   for (const t of new SandboxTools({ db, spaces, sandbox, sandboxWorkspace }).createTools()) toolGateway.registerTool(t);
   const wakeQueue = new WakeQueue(db);
   for (const t of wakeQueue.createTools()) toolGateway.registerTool(t);
+  toolGateway.registerAlias("schedule_wakeup", "wakeup_manage", (args) => ({ ...args, action: "schedule" }));
+  toolGateway.registerAlias("cancel_wakeup", "wakeup_manage", (args) => ({ ...args, action: "cancel" }));
+  toolGateway.registerAlias("reschedule_wakeup", "wakeup_manage", (args) => ({ ...args, action: "reschedule" }));
   const feedback = new FeedbackAnalyzer(db);
 
   const personaStore = new PersonaStore(db);
@@ -254,29 +262,56 @@ export function bootstrapAssistant(
     identityStore: identity,
     toolGateway,
     sandboxWorkspace,
+    spaces,
+    onBeforeBotTurn: (session, userContent) => {
+      const resumed = workSessions?.tryResumePendingClarification(session.id, userContent);
+      if (!resumed) return null;
+      return `[CLARIFICATION DELIVERED]\n你此前暂停等待澄清的后台事务「${resumed.title}」(${resumed.resumedWorkSessionId}) 已自动收到用户的回复并恢复继续执行，请自然确认即可，无需重复追问原问题。\n[/CLARIFICATION DELIVERED]`;
+    },
     getAutonomySettings: () => autonomy.getSettings(),
     buildLiveWorkMap: (session) => {
       if (session.kind !== "bot") return null;
       const inline = (value: string) => value.replace(/[\r\n\u2028\u2029]/g, " ").slice(0, 160);
       const label = (value: string) => JSON.stringify(inline(value).slice(0, 80));
-      const activeSpaces = spaces.listSpaces("all", session.botId).filter((space) => space.status === "active").slice(0, 3);
-      const workers = db.listSessions("work", { botId: session.botId }).filter((worker) => worker.status === "active" || worker.status === "paused").slice(0, 3);
-      const deliveries = db.raw.query<{ id: string; spaceId: string; fileCount: number }, [string]>(
+      const CAP = 8;
+      const allActiveSpaces = spaces.listSpaces("all", session.botId).filter((space) => space.status === "active");
+      const activeSpaces = allActiveSpaces.slice(0, CAP);
+      const allWorkers = db.listSessions("work", { botId: session.botId }).filter((worker) => worker.status === "active" || worker.status === "paused");
+      const workers = allWorkers.slice(0, CAP);
+      const totalDeliveries = db.raw.query<{ count: number }, [string]>(
+        `SELECT COUNT(*) AS count FROM sandbox_deliveries d JOIN spaces sp ON sp.id=d.space_id WHERE d.status='pending' AND sp.bot_id=?`
+      ).get(session.botId)?.count ?? 0;
+      const deliveries = db.raw.query<{ id: string; spaceId: string; fileCount: number }, [string, number]>(
         `SELECT d.id,d.space_id AS spaceId,json_array_length(d.changed_files_json) AS fileCount
          FROM sandbox_deliveries d JOIN spaces sp ON sp.id=d.space_id
-         WHERE d.status='pending' AND sp.bot_id=? ORDER BY d.created_at DESC,d.rowid DESC LIMIT 3`).all(session.botId);
-      const subscriptions = fastPath.listSubscriptions("active", session.botId).slice(0, 3);
+         WHERE d.status='pending' AND sp.bot_id=? ORDER BY d.created_at DESC,d.rowid DESC LIMIT ?`).all(session.botId, CAP);
+      const allSubscriptions = fastPath.listSubscriptions("active", session.botId);
+      const subscriptions = allSubscriptions.slice(0, CAP);
+      const fmtMore = (total: number, shown: number, hint: string) =>
+        total > shown ? [`(+${total - shown} more; ${hint})`] : [];
       const lines = [
-        activeSpaces.map((space) => {
-          const restricted = space.dataClass === "restricted";
-          const repo = !restricted && space.boundRepoPath ? inline(path.basename(space.boundRepoPath)) : "scratch";
-          return `- space: ${space.id} ${label(restricted ? "受限空间" : space.title)} (mode=${space.sandboxMode}, repo=${repo})`;
-        }),
-        workers.map((worker) => `- worker: ${worker.id} ${label(worker.dataClass === "restricted" ? "受限事务" : worker.title)} (status=${worker.status}, space=${worker.spaceId ?? "none"})`),
-        deliveries.map((delivery) => `- pending_diff: ${delivery.id} space=${delivery.spaceId} (${delivery.fileCount} files)`),
-        subscriptions.map((thread) => `- thread: ${inline(thread.source)}:${inline(thread.threadKey)} -> worker=${thread.workSessionId} (events=${thread.eventCount})`),
+        [
+          ...activeSpaces.map((space) => {
+            const restricted = space.dataClass === "restricted";
+            const repo = !restricted && space.boundRepoPath ? inline(path.basename(space.boundRepoPath)) : "scratch";
+            return `- space: ${space.id} ${label(restricted ? "受限空间" : space.title)} (mode=${space.sandboxMode}, repo=${repo})`;
+          }),
+          ...fmtMore(allActiveSpaces.length, activeSpaces.length, "use space_manage(action=list)"),
+        ],
+        [
+          ...workers.map((worker) => `- worker: ${worker.id} ${label(worker.dataClass === "restricted" ? "受限事务" : worker.title)} (status=${worker.status}, space=${worker.spaceId ?? "none"})`),
+          ...fmtMore(allWorkers.length, workers.length, "use work_session(action=list)"),
+        ],
+        [
+          ...deliveries.map((delivery) => `- pending_diff: ${delivery.id} space=${delivery.spaceId} (${delivery.fileCount} files)`),
+          ...fmtMore(totalDeliveries, deliveries.length, "check inbox/sandbox deliveries"),
+        ],
+        [
+          ...subscriptions.map((thread) => `- thread: ${inline(thread.source)}:${inline(thread.threadKey)} -> worker=${thread.workSessionId} (events=${thread.eventCount})`),
+          ...fmtMore(allSubscriptions.length, subscriptions.length, "use fast_path_subscribe(action=list)"),
+        ],
       ].filter((category) => category.length).map((category) => category.join("  "));
-      return lines.length ? `[LIVE WORK MAP — use IDs with work_session_control / tool_search on demand]\n${lines.join("\n")}\n[/LIVE WORK MAP]` : null;
+      return lines.length ? `[LIVE WORK MAP — use IDs with work_session / tool_search on demand]\n${lines.join("\n")}\n[/LIVE WORK MAP]` : null;
     },
     getBudgetSummary: () => budgetLedger.getSummary(),
     feedback,
@@ -342,13 +377,16 @@ export function bootstrapAssistant(
 
   const workSessions = new WorkSessionManager(db, sideEffectLedger, runtime, gateway, (input) => {
     fastPath.subscribeThread(input);
-  });
+  }, identity, personaStore);
   const fastPath = new FastPathRouter({ db, workSessions, wakeQueue, runtime, spaces });
   for (const t of workSessions.createTools()) toolGateway.registerTool(t);
+  toolGateway.registerAlias("work_session_spawn", "work_session", (args) => ({ ...args, action: "spawn" }));
+  toolGateway.registerAlias("work_session_control", "work_session", (args) => ({ ...args }));
   for (const t of fastPath.createTools()) toolGateway.registerTool(t);
-  const sideChats = new SideChatManager(db, runtime, memoryStore, spaces);
+  const sideChats = new SideChatManager(db, runtime, memoryStore, spaces, gateway, identity);
   moments = new MomentsManager(db, gateway, memoryStore, sideChats, spaces, identity, runtime, wakeQueue, toolGateway, trialGuard,
-    (sessionId) => workSessions.isFastPathPassActive(sessionId));
+    (sessionId) => workSessions.isFastPathPassActive(sessionId),
+    (input) => workSessions.spawnWorkSession({ ...input, fromCompanionTool: true }));
   const skills = new SkillStore(db, sandbox);
   for (const t of skills.createTools()) toolGateway.registerTool(t);
   for (const t of new CodingTools(db, spaces, sandbox).createTools()) toolGateway.registerTool(t);
@@ -357,7 +395,14 @@ export function bootstrapAssistant(
     () => autonomy.getSettings().autoTrialCodeEvolution);
   const ablationSuites = new AblationSuites(db, gateway, memoryStore, identity);
 
-  const routines = new RoutineScheduler(db, memoryStore, pimBackend, runtime);
+  const routines = new RoutineScheduler(db, memoryStore, pimBackend, runtime, {}, {
+    gateway,
+    identity,
+    personaStore,
+    wakeQueue,
+    moments,
+    onSpawnWork: (input) => workSessions.spawnWorkSession(input),
+  });
 
   let telegram: TelegramAdapter | null = null;
   let serverUrl = `http://${config.host}:${config.port}`;
@@ -544,18 +589,23 @@ export function bootstrapAssistant(
       const settings = autonomy.getSettings(), now = new Date();
       if (trialGuard.isExpired(now)) trialGuard.rollback("inconclusive_reverted");
       if (db.getState("pause_all_background") !== "true" && db.getState("restore_paused") !== "true") {
-        for (const bot of db.listBots()) moments.runEventDrivenWake(now, bot.id);
+        routines.scanDueOpenLoops(now);
+        for (const bot of db.listBots()) void moments.runEventDrivenWake(now, bot.id).catch(() => undefined);
       }
       if (Date.now() - lastInteraction.at < settings.quietDayWakeHours * 3600_000 ||
         db.getState("pause_all_background") === "true" || db.getState("restore_paused") === "true") return;
-      const key = `quiet_day:${now.toISOString().slice(0, 10)}`;
-      if (db.getState(key)) return;
-      db.setState(key, now.toISOString());
-      wakeQueue.enqueueWakeEvent({ kind: "quiet_day_wake", dueAt: now.toISOString(),
-        reason: "Quiet-day independent wake", dedupeKey: key }, now);
-      const batches = wakeQueue.leaseDueEvents(now, ["quiet_day_wake"]);
-      void moments.runFreeWake(now).then(() => wakeQueue.complete(batches.flat().map((e) => e.id)))
-        .catch(() => wakeQueue.complete(batches.flat().map((e) => e.id), "failed"));
+      for (const bot of db.listBots()) {
+        const key = bot.id === DEFAULT_BOT_ID
+          ? `quiet_day:${now.toISOString().slice(0, 10)}`
+          : `bot:${bot.id}:quiet_day:${now.toISOString().slice(0, 10)}`;
+        if (db.getState(key)) continue;
+        db.setState(key, now.toISOString());
+        wakeQueue.enqueueWakeEvent({ botId: bot.id, kind: "quiet_day_wake", dueAt: now.toISOString(),
+          reason: "Quiet-day independent wake", dedupeKey: key }, now);
+        const batches = wakeQueue.leaseDueEvents(now, ["quiet_day_wake"], bot.id);
+        void moments.runFreeWake(now, undefined, bot.id).then(() => wakeQueue.complete(batches.flat().map((e) => e.id)))
+          .catch(() => wakeQueue.complete(batches.flat().map((e) => e.id), "failed"));
+      }
     }, 60_000);
     quietTimer.unref?.();
     mcpManager.connectEnabledOnStartup().catch(() => undefined);

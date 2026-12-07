@@ -161,7 +161,7 @@ describe("Stage 4 multi-bot isolation", () => {
     const wakeB = app.wakeQueue.enqueueWakeEvent({ kind: "state_delta", dueAt: dueAt.toISOString(),
       targetSessionId: b.id, reason: "bravo wake", dedupeKey: "same-key" }, dueAt);
     expect(wakeA.id).not.toBe(wakeB.id);
-    const eventWake = app.moments.runEventDrivenWake(dueAt, bot.id);
+    const eventWake = await app.moments.runEventDrivenWake(dueAt, bot.id);
     expect(eventWake.seedRefs).toContain(wakeB.id);
     expect(eventWake.seedRefs).not.toContain(wakeA.id);
     expect(app.wakeQueue.list()[0]?.status).toBe("pending");

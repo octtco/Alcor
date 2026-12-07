@@ -273,7 +273,8 @@ describe("Sandbox-first workspace and delivery gates", () => {
     await send("bot");
     expect(sandboxNames(requests[0]!)).toEqual([]);
     expect(names(requests[0]!).some((name) => name.startsWith("coding_"))).toBe(false);
-    expect(names(requests[0]!)).toContain("workspace_write");
+    expect(names(requests[0]!)).not.toContain("workspace_write");
+    expect(names(requests[0]!)).toContain("work_session");
     expect(executions).toBe(0);
     expect(requests[1]!.items?.at(-1)).toMatchObject({ output: "Tool unavailable in this session harness." });
 
@@ -281,7 +282,8 @@ describe("Sandbox-first workspace and delivery gates", () => {
     const turn = await send("work");
     expect(sandboxNames(requests[0]!)).toEqual(["sandbox_bash", "sandbox_edit", "sandbox_propose_diff", "sandbox_read"]);
     expect(names(requests[0]!)).not.toContain("coding_write");
-    expect(names(requests[0]!)).not.toContain("workspace_write");
+    expect(names(requests[0]!)).toContain("workspace_write");
+    expect(names(requests[0]!)).not.toContain("identity_write");
     expect(requests[0]!.instructions).toContain("[SANDBOX RUNTIME]");
     expect(requests[0]!.instructions).toContain("balanced_sandbox");
     expect(requests[1]!.items?.at(-1)).toMatchObject({ output: expect.stringContaining("[meter] step 1/36 | in 40 (cached 25%) out 5") });

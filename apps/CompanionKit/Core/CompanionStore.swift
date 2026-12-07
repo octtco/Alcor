@@ -352,6 +352,7 @@ public final class CompanionStore: ObservableObject {
         do {
             try await loadBotScopeData(botId: botId)
             await refreshBotsList()
+            startWebSocket()
             showToast(language == .zh ? "已切换至「\(activeBot.name)」隔离空间" : "Switched to “\(activeBot.name)”")
         } catch {
             showToast(error.localizedDescription)
@@ -402,8 +403,10 @@ public final class CompanionStore: ObservableObject {
 
     private func startWebSocket() {
         let currentURL = serverURL
+        let currentBotId = activeBotId
         ws.connect(
             baseURL: currentURL,
+            botId: currentBotId,
             onEvent: { [weak self] event in
                 Task { @MainActor in
                     self?.handleStreamEvent(event)
@@ -1281,7 +1284,7 @@ public final class CompanionStore: ObservableObject {
 
     public func distillActiveSideChat(summary rawSummary: String, toMemory: Bool) async {
         let summary = rawSummary.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !summary.isEmpty, let sid = activeSideChat?.sessionId else { return }
+        guard let sid = activeSideChat?.sessionId else { return }
         do {
             let updated = try await api.distillSideChat(baseURL: serverURL, sessionId: sid, summary: summary, toMemory: toMemory, botId: activeBotId)
             if let idx = sideChats.firstIndex(where: { $0.sessionId == updated.sessionId }) {

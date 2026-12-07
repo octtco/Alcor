@@ -119,14 +119,24 @@ export function createWebTools(options: WebToolsOptions = {}): ToolHandler[] {
           : { title: "", text: res.bodyText.slice(0, maxChars) };
         const text = stripInjectedInstructions(extracted.text);
         const summary = options.distillWithUtility ? await options.distillWithUtility(text, res.finalUrl) : undefined;
+        const cleanSummary = summary ? stripInjectedInstructions(summary).slice(0, maxChars) : "";
         return {
-          output: {
-            url: res.finalUrl,
-            contentType: res.contentType,
-            title: extracted.title,
-            text,
-            ...(summary ? { summary: stripInjectedInstructions(summary).slice(0, maxChars) } : {}),
-          },
+          output: cleanSummary
+            ? {
+                url: res.finalUrl,
+                contentType: res.contentType,
+                title: extracted.title,
+                summary: cleanSummary,
+                textPreview: text.slice(0, 600),
+                originalChars: text.length,
+                distilled: true,
+              }
+            : {
+                url: res.finalUrl,
+                contentType: res.contentType,
+                title: extracted.title,
+                text,
+              },
           dataClass: "public",
         };
       },
@@ -157,13 +167,28 @@ export function createWebTools(options: WebToolsOptions = {}): ToolHandler[] {
         const res = await fetchWithSafeRedirects(searchUrl, fetchImpl, ssrfOptions, maxBytes);
 
         const results: Array<{ title: string; url: string; snippet: string }> = [];
-        const linkRegex = /<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+        const linkRegex = /<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+        const snippetRegex = /<(?:a|div|span)[^>]*class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/(?:a|div|span)>/gi;
+        const linkMatches: Array<{ index: number; end: number; href: string; titleHtml: string }> = [];
         let match: RegExpExecArray | null;
-        while ((match = linkRegex.exec(res.bodyText)) !== null && results.length < limit) {
-          const href = match[1]!;
-          const title = extractReadableText(match[2]!, 200).text;
-          let resolvedUrl = href;
-          const uddg = /[?&]uddg=([^&]+)/.exec(href);
+        while ((match = linkRegex.exec(res.bodyText)) !== null && linkMatches.length < limit) {
+          linkMatches.push({
+            index: match.index,
+            end: match.index + match[0].length,
+            href: match[1]!,
+            titleHtml: match[2]!,
+          });
+        }
+        for (let i = 0; i < linkMatches.length; i += 1) {
+          const current = linkMatches[i]!;
+          const nextIndex = linkMatches[i + 1]?.index ?? Math.min(res.bodyText.length, current.end + 2500);
+          const windowHtml = res.bodyText.slice(current.end, nextIndex);
+          snippetRegex.lastIndex = 0;
+          const snipMatch = snippetRegex.exec(windowHtml);
+          const snippet = snipMatch ? extractReadableText(snipMatch[1]!, 320).text : "";
+          const title = extractReadableText(current.titleHtml, 200).text;
+          let resolvedUrl = current.href;
+          const uddg = /[?&]uddg=([^&]+)/.exec(current.href);
           if (uddg) {
             try {
               resolvedUrl = decodeURIComponent(uddg[1]!);
@@ -171,7 +196,7 @@ export function createWebTools(options: WebToolsOptions = {}): ToolHandler[] {
               // keep raw href
             }
           }
-          results.push({ title, url: resolvedUrl, snippet: "" });
+          results.push({ title, url: resolvedUrl, snippet });
         }
 
         return {

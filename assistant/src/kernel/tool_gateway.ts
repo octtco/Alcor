@@ -48,12 +48,18 @@ export interface ToolInvokeOutcome {
   outputText: string;
 }
 
+export interface ToolAlias {
+  targetName: string;
+  transformArgs: (args: Record<string, unknown>) => Record<string, unknown>;
+}
+
 /**
  * Single controlled Tool Gateway inside `src/kernel/`:
  * Every Native tool, MCP tool, and internal task-control tool executes ONLY through here.
  */
 export class KernelToolGateway {
   private readonly handlers = new Map<string, ToolHandler>();
+  private readonly aliases = new Map<string, ToolAlias>();
   private readonly untrustedTurns = new Set<string>();
   private turnKey(sessionId: string, messageId?: string | null): string { return `${sessionId}:${messageId ?? ''}`; }
   public clearTurn(sessionId: string, messageId?: string | null): void { this.untrustedTurns.delete(this.turnKey(sessionId, messageId)); }
@@ -66,6 +72,18 @@ export class KernelToolGateway {
 
   public registerTool(handler: ToolHandler): void {
     this.handlers.set(handler.descriptor.name, handler);
+  }
+
+  public registerAlias(legacyName: string, targetName: string, transformArgs: ToolAlias["transformArgs"]): void {
+    this.aliases.set(legacyName, { targetName, transformArgs });
+  }
+
+  public resolveToolName(name: string): string {
+    return this.aliases.get(name)?.targetName ?? name;
+  }
+
+  public isAlias(name: string): boolean {
+    return this.aliases.has(name);
   }
 
   public unregisterTool(name: string): void {
@@ -95,7 +113,8 @@ export class KernelToolGateway {
   }
 
   public getDescriptor(name: string): ToolDescriptor | null {
-    return this.handlers.get(name)?.descriptor ?? null;
+    const resolved = this.resolveToolName(name);
+    return this.handlers.get(resolved)?.descriptor ?? null;
   }
 
   public async invoke(
@@ -103,10 +122,15 @@ export class KernelToolGateway {
     rawArgs: Record<string, unknown>,
     ctx: ToolExecutionContext
   ): Promise<ToolInvokeOutcome> {
-    const handler = this.handlers.get(toolName);
+    const alias = this.aliases.get(toolName);
+    const effectiveName = alias ? alias.targetName : toolName;
+    const effectiveArgs = alias ? alias.transformArgs(rawArgs) : rawArgs;
+    const handler = this.handlers.get(effectiveName);
     if (!handler) {
       throw new Error(`Unknown tool: ${toolName}`);
     }
+    toolName = effectiveName;
+    rawArgs = effectiveArgs;
 
     const descriptor = handler.descriptor;
     const argsHash = computeApprovalBindingHash(toolName, rawArgs);

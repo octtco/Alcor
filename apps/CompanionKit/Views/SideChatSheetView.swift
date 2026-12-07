@@ -140,20 +140,30 @@ public struct SideChatSheetView: View {
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(ChromaticPalette.fgPrimary)
 
-                    TextEditor(text: $distillDraft)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(ChromaticPalette.fgPrimary)
-                        .scrollContentBackground(.hidden)
-                        .padding(8)
-                        .frame(height: 76)
-                        .background(
-                            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                .fill(ChromaticPalette.bgCanvas)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                        .strokeBorder(ChromaticPalette.hairline, lineWidth: 1)
-                                )
-                        )
+                    ZStack(alignment: .topLeading) {
+                        TextEditor(text: $distillDraft)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(ChromaticPalette.fgPrimary)
+                            .scrollContentBackground(.hidden)
+                            .padding(8)
+                            .frame(height: 76)
+                        if distillDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text(isZh ? "留空由伴侣自动总结旁聊，也可手写微调结论…" : "Leave blank to auto-summarize, or write a custom takeaway…")
+                                .font(.system(size: 12))
+                                .foregroundStyle(ChromaticPalette.fgMuted)
+                                .padding(.horizontal, 13)
+                                .padding(.vertical, 15)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .background(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(ChromaticPalette.bgCanvas)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .strokeBorder(ChromaticPalette.hairline, lineWidth: 1)
+                            )
+                    )
 
                     HStack(spacing: 8) {
                         HStack(spacing: 7) {

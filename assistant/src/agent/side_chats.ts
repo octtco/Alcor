@@ -1,7 +1,9 @@
 import type { KernelDatabase } from "../kernel/db.ts";
+import type { KernelGateway } from "../kernel/gateway.ts";
 import { DEFAULT_BOT_ID } from "../types.ts";
 import type { SideChatRecord } from "../types.ts";
-import type { AssistantRuntime } from "./runtime.ts";
+import type { IdentityStore } from "./identity.ts";
+import { COMPANION_PROTOCOL_PREFIX, type AssistantRuntime } from "./runtime.ts";
 import type { MemoryStore } from "./memory.ts";
 import type { SpaceStore } from "./spaces.ts";
 
@@ -12,7 +14,8 @@ interface RawSide {
 }
 export class SideChatManager {
   constructor(private readonly db: KernelDatabase, private readonly runtime: AssistantRuntime,
-    private readonly memory: MemoryStore, private readonly spaces: SpaceStore) {}
+    private readonly memory: MemoryStore, private readonly spaces: SpaceStore,
+    private readonly gateway?: KernelGateway, private readonly identity?: IdentityStore) {}
   private map(r: RawSide): SideChatRecord {
     return { sessionId: r.session_id, parentSessionId: r.parent_session_id, anchorMessageId: r.anchor_message_id,
       spaceId: r.space_id, topic: r.topic, status: r.status, distilledSummary: r.distilled_summary,
@@ -50,7 +53,7 @@ export class SideChatManager {
     this.runtime.emit({ type: "side_chat.updated", sideChat: side });
     return side;
   }
-  distillSideChat(id: string, input: { summary: string; toMemory?: boolean; spaceId?: string | null }, botId?: string): SideChatRecord {
+  distillSideChat(id: string, input: { summary: string; toMemory?: boolean; spaceId?: string | null; parentMessageText?: string }, botId?: string): SideChatRecord {
     const side = this.getSideChat(id), summary = input.summary?.trim();
     if (!side || !summary || summary.length > 5000) throw new Error("Side chat or summary invalid.");
     const parent = this.db.getSession(side.parentSessionId);
@@ -61,7 +64,7 @@ export class SideChatManager {
     if (spaceId && !this.spaces.getSpace(spaceId, parent.botId)) throw new Error("Space not found.");
     const refs = this.db.listMessages(id).filter((m) => m.status === "committed").map((m) => m.id);
     const message = this.db.insertMessage({ sessionId: side.parentSessionId, role: "assistant", status: "committed",
-      content: `支线「${side.topic}」结论：${summary}`, dataClass: parent.dataClass,
+      content: input.parentMessageText?.trim() || `支线「${side.topic}」结论：${summary}`, dataClass: parent.dataClass,
       metadata: { sideChatDistillation: { sessionId: id, anchorMessageId: side.anchorMessageId, messageRefs: refs, spaceId } } });
     this.runtime.emit({ type: "message.created", sessionId: parent.id, message });
     if (input.toMemory) this.memory.addMemory({ botId: parent.botId, originSource: "side_chat", kind: "hypothesis", content: summary, sourceRefs: [`side_chat:${id}`, ...refs],
@@ -78,5 +81,86 @@ export class SideChatManager {
     const updated = this.getSideChat(id)!;
     this.runtime.emit({ type: "side_chat.updated", sideChat: updated });
     return updated;
+  }
+
+  /**
+   * Auto-distills a side chat using the Companion model when `summary` is omitted/empty,
+   * and crafts a natural handoff message into the parent thread while keeping `sideChatDistillation` metadata.
+   */
+  async distillSideChatAuto(
+    id: string,
+    input: { summary?: string; toMemory?: boolean; spaceId?: string | null },
+    botId?: string,
+  ): Promise<SideChatRecord> {
+    const side = this.getSideChat(id);
+    if (!side) throw new Error("Side chat or summary invalid.");
+    const parent = this.db.getSession(side.parentSessionId);
+    if (!parent || this.db.getSession(id)?.botId !== parent.botId ||
+      (botId !== undefined && parent.botId !== botId)) throw new Error("Side chat not found.");
+    const manualSummary = input.summary?.trim() ?? "";
+    const committed = this.db.listMessages(id).filter((m) => m.status === "committed" && m.content.trim());
+    let summary = manualSummary;
+    let parentMessageText: string | undefined;
+
+    if (!summary && committed.length === 0) {
+      throw new Error("Side chat has no messages to summarize; please provide a summary.");
+    }
+
+    if (this.gateway && committed.length > 0 && (!summary || !this.gateway.getSlotInfo("companion").isMock)) {
+      try {
+        const scope = this.gateway.getChannelDataScope("companion");
+        if (scope !== "public_only" || parent.dataClass === "public") {
+          const transcript = committed
+            .filter((m) => scope !== "public_only" || m.dataClass === "public")
+            .slice(-24)
+            .map((m) => `${m.role === "user" ? "用户" : "助手"}：${m.content.slice(0, 600)}`)
+            .join("\n");
+          let instructions = this.identity
+            ? this.identity.compileSystemInstructions(COMPANION_PROTOCOL_PREFIX, "bot", parent.botId)
+            : COMPANION_PROTOCOL_PREFIX;
+          if (scope === "work_only" || scope === "public_only") {
+            instructions = instructions.replace(/(?:^|\n)\[USER\.md\][\s\S]*?(?=\n\[|$)/, "");
+          }
+          const prompt = manualSummary
+            ? `旁聊主题「${side.topic}」已完成，用户确认的结论是：\n${manualSummary}\n\n请用你自己的自然口吻写一段承接回主对话的话（1-3 句，直接说结论与下一步，不要生硬套模板）。`
+            : `请将以下关于「${side.topic}」的旁聊记录提炼成清晰、简洁的结论要点（2-5 句，保留关键决策、结论与遗留问题），用你自然的口吻直接输出结论正文：\n\n${transcript}`;
+          let generated = "";
+          for await (const chunk of this.gateway.streamModel({
+            sessionId: parent.id,
+            roleSlot: "companion",
+            taskKind: "side_chat",
+            identityHashes: this.identity?.getHashes(parent.botId),
+            instructions,
+            messages: [{ role: "user", content: prompt, dataClass: parent.dataClass }],
+            maxOutputTokens: 500,
+            metadata: { cacheLane: "side_distill", trustedConversation: true },
+            queryPreview: `distill:${side.topic}`,
+            allowRestrictedModelEgress: parent.dataClass === "restricted",
+          })) {
+            if (chunk.type === "delta") generated += chunk.text;
+            if (chunk.type === "completed") generated = chunk.text || generated;
+          }
+          const cleaned = generated.trim();
+          if (cleaned) {
+            if (!summary) {
+              summary = cleaned.slice(0, 4000);
+              parentMessageText = cleaned.slice(0, 4500);
+            } else {
+              parentMessageText = cleaned.slice(0, 4500);
+            }
+          }
+        }
+      } catch {
+        // Fall through to deterministic summary below
+      }
+    }
+
+    if (!summary) {
+      const lastAssistant = [...committed].reverse().find((m) => m.role === "assistant")?.content.trim();
+      const lastUser = [...committed].reverse().find((m) => m.role === "user")?.content.trim();
+      summary = (lastAssistant || lastUser || side.topic).slice(0, 1200);
+    }
+
+    return this.distillSideChat(id, { ...input, summary, parentMessageText }, botId);
   }
 }

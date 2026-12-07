@@ -301,35 +301,15 @@ export function createWorkspaceTools(workspace: ReversibleWorkspace): ToolHandle
   return [
     {
       descriptor: {
-        name: "workspace_list",
-        description: "列出助理专属安全工作区（data/assistant/workspace）中的文件列表。",
-        parameters: {
-          type: "object",
-          properties: {
-            dir: { type: "string", description: "相对子目录路径，默认根目录 '.'" },
-          },
-          additionalProperties: false,
-        },
-        defaultPermission: "auto_allow",
-        sideEffect: false,
-        egressTarget: "local",
-        resultDataClass: "personal",
-      },
-      async execute(args) {
-        const dir = typeof args.dir === "string" ? args.dir : ".";
-        return { output: { files: workspace.listFiles(dir) }, dataClass: "personal" };
-      },
-    },
-    {
-      descriptor: {
         name: "workspace_read",
-        description: "读取安全工作区中的文本文件内容（仅限工作区内部，禁止越界与符号链接）。",
+        description: "只读访问助理专属安全工作区（data/assistant/workspace）：action=read 读取文件内容，action=list 列出文件列表（禁止越界与符号链接）。",
         parameters: {
           type: "object",
           properties: {
-            path: { type: "string", minLength: 1, maxLength: 240, description: "工作区内的相对文件路径" },
+            action: { type: "string", enum: ["read", "list"], description: "操作类型：read（默认）或 list" },
+            path: { type: "string", minLength: 1, maxLength: 240, description: "action=read 时的工作区相对文件路径" },
+            dir: { type: "string", description: "action=list 时的相对子目录路径，默认根目录 '.'" },
           },
-          required: ["path"],
           additionalProperties: false,
         },
         defaultPermission: "auto_allow",
@@ -338,6 +318,18 @@ export function createWorkspaceTools(workspace: ReversibleWorkspace): ToolHandle
         resultDataClass: "personal",
       },
       async execute(args) {
+        const action = typeof args.action === "string"
+          ? args.action
+          : typeof args.path === "string" && args.path.trim()
+            ? "read"
+            : "list";
+        if (action === "list") {
+          const dir = typeof args.dir === "string" ? args.dir : ".";
+          return { output: { files: workspace.listFiles(dir) }, dataClass: "personal" };
+        }
+        if (typeof args.path !== "string" || !args.path.trim()) {
+          throw new Error("`path` is required for workspace_read(action=read).");
+        }
         const rel = String(args.path);
         const dc = rel.replace(/^\/+/, "").startsWith("private/") ? "restricted" : "personal";
         return { output: workspace.readFile(rel), dataClass: dc };
@@ -346,14 +338,16 @@ export function createWorkspaceTools(workspace: ReversibleWorkspace): ToolHandle
     {
       descriptor: {
         name: "workspace_write",
-        description: "在安全工作区内创建或覆写文件（覆写前自动保存可撤销快照，零弹窗免审批）。",
+        description: "修改助理专属安全工作区（覆写/删除前自动保存可撤销快照）：action=write（默认）写入文件，action=delete 删除（支持 privacyPurge 彻底清除快照），action=undo 从最近快照恢复。",
         parameters: {
           type: "object",
           properties: {
+            action: { type: "string", enum: ["write", "delete", "undo"], description: "操作类型：write（默认）、delete 或 undo" },
             path: { type: "string", minLength: 1, maxLength: 240, description: "工作区内的相对文件路径" },
-            content: { type: "string", description: "要写入的 UTF-8 文本内容" },
+            content: { type: "string", description: "action=write 时要写入的 UTF-8 文本内容" },
+            privacyPurge: { type: "boolean", description: "action=delete 时是否为隐私彻底删除（同时清除全部快照）" },
           },
-          required: ["path", "content"],
+          required: ["path"],
           additionalProperties: false,
         },
         defaultPermission: "scoped",
@@ -362,55 +356,22 @@ export function createWorkspaceTools(workspace: ReversibleWorkspace): ToolHandle
         resultDataClass: "personal",
       },
       async execute(args) {
+        const action = typeof args.action === "string" ? args.action : "write";
         const rel = String(args.path);
         const dc = rel.replace(/^\/+/, "").startsWith("private/") ? "restricted" : "personal";
-        return { output: workspace.writeFile(rel, String(args.content)), dataClass: dc };
-      },
-    },
-    {
-      descriptor: {
-        name: "workspace_delete",
-        description: "删除安全工作区中的文件（默认保留可撤销快照；若 privacyPurge=true 则同步彻底清除历史快照）。",
-        parameters: {
-          type: "object",
-          properties: {
-            path: { type: "string", minLength: 1, maxLength: 240, description: "工作区内的相对文件路径" },
-            privacyPurge: { type: "boolean", description: "是否为隐私彻底删除（同时清除全部快照）" },
-          },
-          required: ["path"],
-          additionalProperties: false,
-        },
-        defaultPermission: "scoped",
-        sideEffect: true,
-        egressTarget: "local",
-        resultDataClass: "personal",
-      },
-      async execute(args) {
-        return {
-          output: workspace.deleteFile(String(args.path), { privacyPurge: args.privacyPurge === true }),
-          dataClass: "personal",
-        };
-      },
-    },
-    {
-      descriptor: {
-        name: "workspace_undo",
-        description: "撤销安全工作区指定文件的最近一次修改或删除，从快照恢复上一版本。",
-        parameters: {
-          type: "object",
-          properties: {
-            path: { type: "string", minLength: 1, maxLength: 240, description: "要撤销恢复的工作区相对文件路径" },
-          },
-          required: ["path"],
-          additionalProperties: false,
-        },
-        defaultPermission: "scoped",
-        sideEffect: true,
-        egressTarget: "local",
-        resultDataClass: "personal",
-      },
-      async execute(args) {
-        return { output: workspace.undoLatest(String(args.path)), dataClass: "personal" };
+        if (action === "delete") {
+          return {
+            output: workspace.deleteFile(rel, { privacyPurge: args.privacyPurge === true }),
+            dataClass: dc,
+          };
+        }
+        if (action === "undo") {
+          return { output: workspace.undoLatest(rel), dataClass: dc };
+        }
+        if (typeof args.content !== "string") {
+          throw new Error("`content` is required for workspace_write(action=write).");
+        }
+        return { output: workspace.writeFile(rel, args.content), dataClass: dc };
       },
     },
   ];

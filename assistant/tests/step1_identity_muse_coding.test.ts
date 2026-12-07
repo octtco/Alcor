@@ -129,25 +129,25 @@ describe("Step 1 identity, Muse and coding", () => {
     db.close();
   });
 
-  test("Moments reject embodied fiction and semantic duplicates; silent wake and unanswered backoff persist", () => {
+  test("Moments reject embodied fiction and semantic duplicates; silent wake and unanswered backoff persist", async () => {
     const { db, primary, moments, spaces } = setup();
     expect(() => moments.createMoment({ title: "雨", content: "我看窗外的雨，喝咖啡", originRefs: [primary.id] })).toThrow();
     const first = moments.createMoment({ title: "研究想法", content: "我整理了今天的代码实验，发现两个不同的路径。", originRefs: [primary.id] });
     expect(() => moments.createMoment({ title: "研究想法", content: "我整理了今天的代码实验，发现两个不同的路径。", originRefs: [primary.id] })).toThrow(/overlaps/);
     moments.react(first.id, "resonated");
     expect(db.getState("moment_topic_weight:thought")).toBe("1");
-    expect(moments.runEventDrivenWake(new Date("2026-12-04T12:00:00Z")).decision).toBe("silent");
+    expect((await moments.runEventDrivenWake(new Date("2026-12-04T12:00:00Z"))).decision).toBe("silent");
     db.setState("proactive_outreach_enabled", "true");
     const space = spaces.createSpace({ title: "新进展" });
     const at = new Date(); at.setHours(12, 0, 0, 0);
-    const firstWake = moments.runEventDrivenWake(at);
+    const firstWake = await moments.runEventDrivenWake(at);
     expect(firstWake.decision).toBe("chat_outreach");
     const state = moments.getBackoffState(`event:${space.id}`, new Date(at.getTime() + 60_000));
     expect(state.level).toBe(1);
     expect(state.blocked).toBe(true);
     db.raw.query("UPDATE spaces SET updated_at=? WHERE id=?").run(new Date(at.getTime() + 7 * 3600_000).toISOString(), space.id);
-    expect(moments.runEventDrivenWake(new Date(at.getTime() + 60_000)).decision).not.toBe("chat_outreach");
-    expect(moments.runEventDrivenWake(new Date(at.getTime() + 7 * 3600_000)).backoffLevel).toBe(2);
+    expect((await moments.runEventDrivenWake(new Date(at.getTime() + 60_000))).decision).not.toBe("chat_outreach");
+    expect((await moments.runEventDrivenWake(new Date(at.getTime() + 7 * 3600_000))).backoffLevel).toBe(2);
     const next = moments.getBackoffState(`event:${space.id}`, new Date(at.getTime() + 7 * 3600_000));
     expect(Date.parse(next.nextAt!) - (at.getTime() + 7 * 3600_000)).toBe(12 * 3600_000);
     expect(db.getState("moment_topic_weight:thought")).toBe("1");

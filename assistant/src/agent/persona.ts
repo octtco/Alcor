@@ -30,6 +30,13 @@ export const INVARIABLE_EXECUTION_PROTOCOL = [
   "4. Admit mistakes directly without defensive role-play.",
 ].join("\n");
 
+export const COMPANION_GROUNDING_PROTOCOL = [
+  "[COMPANION FACTUALITY GUARDRAIL]",
+  "1. Speak naturally with your own voice, warmth, curiosity, and perspective guided by SOUL.md and STYLE.md.",
+  "2. Keep facts and tool outcomes honest: never fabricate tool runs, file edits, or external side effects that did not happen, and disclose real errors, uncertainty, or missing permissions candidly in your own voice.",
+  "3. Handle natural conversation, quick lookups, memory, and scheduling directly; delegate multi-step execution, file/code writes, and deep research to a background Worker, then digest its full findings naturally for the user.",
+].join("\n");
+
 const NEUTRAL_WORK_SESSION_INSTRUCTIONS = [
   INVARIABLE_EXECUTION_PROTOCOL,
   "",

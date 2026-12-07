@@ -581,23 +581,34 @@ public final class AssistantWebSocketClient: @unchecked Sendable {
         self.session = URLSession(configuration: config)
     }
 
-    public func connect(baseURL: String, onEvent: @escaping @Sendable (RuntimeStreamEvent) -> Void, onDisconnect: @escaping @Sendable () -> Void) {
+    public func connect(
+        baseURL: String,
+        botId: String = "primary",
+        onEvent: @escaping @Sendable (RuntimeStreamEvent) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) {
         disconnect()
         isStopped = false
 
         let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let wsString: String
+        let wsSchemeBase: String
         if trimmed.hasPrefix("https://") {
-            wsString = "wss://" + trimmed.dropFirst("https://".count) + "/ws"
+            wsSchemeBase = "wss://" + trimmed.dropFirst("https://".count)
         } else if trimmed.hasPrefix("http://") {
-            wsString = "ws://" + trimmed.dropFirst("http://".count) + "/ws"
+            wsSchemeBase = "ws://" + trimmed.dropFirst("http://".count)
         } else {
             return
         }
+        let encodedBot = botId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? botId
+        let wsString = botId.isEmpty ? "\(wsSchemeBase)/ws" : "\(wsSchemeBase)/ws?botId=\(encodedBot)"
         guard let url = URL(string: wsString) else { return }
 
-        let wsTask = session.webSocketTask(with: url)
+        var request = URLRequest(url: url)
+        if !botId.isEmpty {
+            request.setValue(botId, forHTTPHeaderField: "X-Bot-Id")
+        }
+        let wsTask = session.webSocketTask(with: request)
         self.task = wsTask
         wsTask.resume()
 

@@ -82,22 +82,63 @@ export class WakeQueue {
     return this.map(this.db.raw.query<RawWake, [string]>("SELECT * FROM wake_events WHERE id=?").get(id)!);
   }
   createTools(): ToolHandler[] {
-    const common = { defaultPermission: "auto_allow" as const, sideEffect: true, egressTarget: "local" as const,
-      resultDataClass: "personal" as const };
     return [
-      { descriptor: { ...common, name: "schedule_wakeup", description: "至少一分钟后设置持久化自主闹钟。",
-        parameters: { type: "object", properties: { dueAt: { type: "string" }, reason: { type: "string" },
-          dedupeKey: { type: "string" }, spaceId: { type: "string" } }, required: ["dueAt", "reason"], additionalProperties: false } },
-        execute: async (args, ctx) => ({ output: this.enqueueWakeEvent({ kind: "followup_timer", dueAt: String(args.dueAt),
-          reason: String(args.reason), targetSessionId: ctx.sessionId, dedupeKey: args.dedupeKey ? String(args.dedupeKey) : null,
-          spaceId: args.spaceId ? String(args.spaceId) : null }) }) },
-      { descriptor: { ...common, name: "cancel_wakeup", description: "取消未触发的闹钟。",
-        parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false } },
-        execute: async (args, ctx) => ({ output: { cancelled: this.cancel(String(args.id), this.db.getSession(ctx.sessionId)?.botId) } }) },
-      { descriptor: { ...common, name: "reschedule_wakeup", description: "重新安排未触发的闹钟。",
-        parameters: { type: "object", properties: { id: { type: "string" }, dueAt: { type: "string" } },
-          required: ["id", "dueAt"], additionalProperties: false } },
-        execute: async (args, ctx) => ({ output: this.reschedule(String(args.id), String(args.dueAt), this.db.getSession(ctx.sessionId)?.botId) }) },
+      {
+        descriptor: {
+          name: "wakeup_manage",
+          description: "管理持久化自主闹钟：设置（schedule，至少1分钟后）、取消（cancel）、改期（reschedule）或查看列表（list）。",
+          parameters: {
+            type: "object",
+            properties: {
+              action: { type: "string", enum: ["schedule", "cancel", "reschedule", "list"] },
+              id: { type: "string" },
+              dueAt: { type: "string" },
+              reason: { type: "string" },
+              dedupeKey: { type: "string" },
+              spaceId: { type: "string" },
+            },
+            required: ["action"],
+            additionalProperties: false,
+          },
+          defaultPermission: "auto_allow",
+          sideEffect: true,
+          egressTarget: "local",
+          resultDataClass: "personal",
+        },
+        execute: async (args, ctx) => {
+          const botId = this.db.getSession(ctx.sessionId)?.botId ?? DEFAULT_BOT_ID;
+          const action = String(args.action);
+          if (action === "list") {
+            return { output: { wakes: this.list(50, botId).filter((w) => w.status === "pending" || w.status === "leased") } };
+          }
+          if (action === "schedule") {
+            if (typeof args.dueAt !== "string" || typeof args.reason !== "string") {
+              throw new Error("`dueAt` and `reason` are required for action=schedule.");
+            }
+            return {
+              output: this.enqueueWakeEvent({
+                kind: "followup_timer",
+                dueAt: args.dueAt,
+                reason: args.reason,
+                targetSessionId: ctx.sessionId,
+                dedupeKey: args.dedupeKey ? String(args.dedupeKey) : null,
+                spaceId: args.spaceId ? String(args.spaceId) : null,
+              }),
+            };
+          }
+          if (action === "cancel") {
+            if (typeof args.id !== "string") throw new Error("`id` is required for action=cancel.");
+            return { output: { cancelled: this.cancel(args.id, botId) } };
+          }
+          if (action === "reschedule") {
+            if (typeof args.id !== "string" || typeof args.dueAt !== "string") {
+              throw new Error("`id` and `dueAt` are required for action=reschedule.");
+            }
+            return { output: this.reschedule(args.id, args.dueAt, botId) };
+          }
+          throw new Error(`Unsupported wakeup action: ${action}`);
+        },
+      },
     ];
   }
 }

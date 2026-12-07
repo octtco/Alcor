@@ -1,12 +1,13 @@
 # Personal Agent — 架构改造与待讨论总清单
 
-> 本文件作为跨会话的统一总清单：后续凡是已敲定的改造项、或暂存待讨论的想法，均持续汇总到本文件。
+> 本文件作为跨会话的统一总清单：后续凡是已敲定的改造项、或暂存待讨论的想法，均持续汇总到本文件。  
+> 全仓同类问题深度复盘与 10 条防再犯工程铁律已沉淀至 [ENGINEERING_RETROSPECTIVE.md](./ENGINEERING_RETROSPECTIVE.md)。
 
 ---
 
-## 一、已定方向（待统一实施）
+## 一、已定方向（已完成第一阶段实施 ✅）
 
-### 1. Companion / Worker 提示词与职责拆分（折中版）
+### 1. ✅ Companion / Worker 提示词与职责拆分（折中版）
 
 - **目标**：解放 Companion 层的情绪表达与扮演连贯性，让 Worker 层专注中性执行，且 Worker 跑完必须把**完整结果**交回 Companion 消化后再对用户开口，彻底干掉写死的系统模板汇报。
 - **具体改动点**：
@@ -23,7 +24,7 @@
      - 同步处理派发时的硬编码播报消息，避免在对话流里出现机械系统句。
   4. **同步更新测试契约**（[persona_factuality.test.ts](../assistant/tests/persona_factuality.test.ts)、[step1_identity_muse_coding.test.ts](../assistant/tests/step1_identity_muse_coding.test.ts) 及 Work Session 相关测试）：保留事实准确性与 Worker 中性回归验证，补充“Worker 完整结果经 Companion 消化汇报”的端到端测试。
 
-### 2. 主动搭话、每日简报与 Slow Path 唤醒：干掉硬编码，改为发挥主观能动性
+### 2. ✅ 主动搭话、每日简报与 Slow Path 唤醒：干掉硬编码，改为发挥主观能动性
 
 - **当前问题（已求证源码）**：
   - [moments.ts](../assistant/src/agent/moments.ts#L168-L204) 的 `runEventDrivenWake()` 消费 `state_delta`（含 `open_loops / spaces / work` 状态变化和 Fast Path 送过来的 `slow_path_router` 外部线索）时，**完全不调模型**，直接硬塞固定模板句（`「${summary}」有新进展，要不要一起看看？` 或 `关于「${summary}」的状态有新变化，留在这里备查。`）。
@@ -34,7 +35,7 @@
   2. **每日简报同样改由 Companion 消化开口**：系统继续生成结构化 `daily_brief` 事实卡片兜底，但对话文字交给 Companion 结合当天日程/状态自然说出来，不再背诵固定早安模板。
   3. **保留硬门禁防骚扰**：免打扰时段、每日主动上限、未回复指数退避与全局后台暂停开关依然由代码层硬控（模型可以自由决定“想不想说、怎么说”，但不能突破硬护栏刷屏）。
 
-### 3. 补齐全仓已查出的核心“断头路 / 弱实现”改造项
+### 3. ✅ 补齐全仓已查出的核心“断头路 / 弱实现”改造项
 
 - **Side Chat 自动总结沉淀**（[side_chats.ts](../assistant/src/agent/side_chats.ts#L53-L66)、[SideChatSheetView.swift](../apps/CompanionKit/Views/SideChatSheetView.swift#L143-L187)）：当前沉淀强依赖用户手填 `summary` 再硬拼 `支线「xxx」结论：...`；改为默认由模型自动提炼旁聊记录（保留用户微调草稿能力），并让 Companion 自然承接回主线。
 - **「动态」共鸣权重接入自由唤醒**（[moments.ts](../assistant/src/agent/moments.ts#L96-L98)、[moments.ts](../assistant/src/agent/moments.ts#L206-L241)）：用户点 `resonated / indifferent` 已持续写入 `moment_topic_weight:${topic}`，但全仓 0 处读取；将其真实喂给 `runFreeWake()` 作为探索与发动态的兴趣偏好信号。

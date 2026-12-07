@@ -46,8 +46,8 @@ function call(name: string, args: object = {}): ModelToolCall {
 }
 const names = (request: ModelProviderRequest) => request.tools?.map((tool) => tool.name) ?? [];
 const outputs = (request: ModelProviderRequest) => currentTurnToolOutputs(request.items);
-const core = ["web_search", "web_fetch", "memory_search", "memory_record", "open_loop_manage",
-  "workspace_read", "workspace_write", "work_session_spawn", "work_session_control", "knowledge_read", "host_read_file", "tool_search"];
+const core = ["web_search", "memory_search", "memory_write", "open_loop_manage",
+  "work_session", "wakeup_manage", "tool_search"];
 const usageData = { source: "github", threadKey: "pr:42" };
 
 describe("Companion tools and live work map", () => {
@@ -62,7 +62,7 @@ describe("Companion tools and live work map", () => {
     const next = names(requests[1]!);
     expect(next).toContain("calendar_create_event");
     expect(next).toContain("calendar_list_events");
-    for (const hidden of ["schedule_wakeup", "space_manage", "fast_path_subscribe", "work_request_clarification", "sandbox_bash"])
+    for (const hidden of ["space_manage", "fast_path_subscribe", "work_request_clarification", "sandbox_bash"])
       expect(next).not.toContain(hidden);
     expect(JSON.parse(outputs(requests[1]!)[0]!.output)).toMatchObject({
       unlocked: expect.arrayContaining([{ name: "calendar_create_event", description: expect.any(String) }]),
@@ -76,8 +76,9 @@ describe("Companion tools and live work map", () => {
 
     setResponse((request) => outputs(request).length ? [] : [call("tool_search")]);
     await send("Find extension tools");
-    expect(JSON.parse(outputs(requests[5]!)[0]!.output).unlocked).toHaveLength(8);
-    expect(names(requests[5]!)).toHaveLength(core.length + 8);
+    const unlockedCount = JSON.parse(outputs(requests[5]!)[0]!.output).unlocked.length;
+    expect(unlockedCount).toBe(8);
+    expect(names(requests[5]!)).toHaveLength(core.length + unlockedCount);
     expect(app.toolGateway.getDescriptor("tool_search")).toBeNull();
   });
 
@@ -101,7 +102,7 @@ describe("Companion tools and live work map", () => {
     app.autonomy.updateSettings({ companionToolSlimming: false });
     await send();
     const visible = names(requests[2]!);
-    expect(visible).toEqual(expect.arrayContaining(["calendar_create_event", "schedule_wakeup", "space_manage", "fast_path_subscribe"]));
+    expect(visible).toEqual(expect.arrayContaining(["calendar_create_event", "wakeup_manage", "space_manage", "fast_path_subscribe"]));
     expect(visible.some((name) => /^(?:sandbox_|coding_)|^(?:work_request_clarification|tool_search)$/.test(name))).toBe(false);
   });
 
@@ -179,7 +180,7 @@ describe("Fast Path event router", () => {
       title: "Follow this PR", goal: "Track pull request updates" });
     await completion;
     expect(app.db.getSession(workSession.id)?.status).toBe("completed");
-    app.moments.runEventDrivenWake();
+    await app.moments.runEventDrivenWake();
     const before = app.db.listMessages(primary.id);
     const sub = app.fastPath.subscribeThread({ ...usageData, workSessionId: workSession.id });
     const observed: RuntimeEvent[] = [];
@@ -190,16 +191,19 @@ describe("Fast Path event router", () => {
       targetWorkSessionId: workSession.id, title: "Review received", metadata: { attempt: 1 } });
     expect(routed.workerCompletion).toBeInstanceOf(Promise);
     await routed.workerCompletion;
-    expect(requests).toHaveLength(2);
-    expect(requests[1]!.messages.at(-1)?.content).toBe("[FAST-PATH TRIGGER | github:pr:42]\n标题：Review received\nOne approval");
-    expect(names(requests[1]!)).toContain("work_request_clarification");
-    expect(names(requests[1]!)).not.toContain("tool_search");
+    // 0: initial Worker; 1: Companion digest; 2: subjective event-driven wake; 3: Fast Path silent Worker pass.
+    expect(requests).toHaveLength(4);
+    expect(requests[1]!.instructions).toContain("[WORKER RESULT HANDOFF]");
+    expect(requests[3]!.instructions).toContain("[WORK SESSION MODE — NEUTRAL EXECUTION]");
+    expect(requests[3]!.messages.at(-1)?.content).toBe("[FAST-PATH TRIGGER | github:pr:42]\n标题：Review received\nOne approval");
+    expect(names(requests[3]!)).toContain("work_request_clarification");
+    expect(names(requests[3]!)).not.toContain("tool_search");
     expect(app.db.getSession(workSession.id)?.status).toBe("completed");
     expect(app.workSessions.listArtifacts(workSession.id)).toHaveLength(2);
     expect(app.fastPath.listSubscriptions("active")).toMatchObject([{ id: sub.id, eventCount: 1, lastEventAt: expect.any(String) }]);
     expect(observed).toContainEqual({ type: "fastpath.routed", event: routed.event });
     expect(app.db.listAuditEvents()).toContainEqual(expect.objectContaining({ eventType: "fastpath.routed", sessionId: workSession.id }));
-    expect(app.moments.runEventDrivenWake().reason).toContain("No state delta");
+    expect((await app.moments.runEventDrivenWake()).reason).toContain("No state delta");
     expect(app.db.listMessages(primary.id)).toEqual(before);
   });
 

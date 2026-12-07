@@ -28,9 +28,13 @@ final class SyncUploader: NSObject, ObservableObject {
 
     private let maxConcurrentUploads = 4
     private var backgroundSession: URLSession!
+    private var directSession: URLSession!
     private var inFlightIDs: Set<String> = []
     private var responseStatusCodes: [Int: Int] = [:]
     private var backgroundCompletionHandler: (() -> Void)?
+    private var pendingBackgroundOps: Int = 0
+    private var pendingFinishEvents: Bool = false
+    private var isDirectFlushing: Bool = false
     private var consecutiveFailures: Int = 0
     private var retryTask: Task<Void, Never>?
 
@@ -43,9 +47,23 @@ final class SyncUploader: NSObject, ObservableObject {
         cfg.allowsCellularAccess = true
         cfg.allowsExpensiveNetworkAccess = true
         cfg.allowsConstrainedNetworkAccess = true
+        cfg.httpMaximumConnectionsPerHost = maxConcurrentUploads
         cfg.timeoutIntervalForRequest = 120
         cfg.timeoutIntervalForResource = 1800
         self.backgroundSession = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+
+        // Regular default URLSession for immediate uploads during foreground or ~30s WCSession/BGTask wake windows.
+        // Unlike URLSession.background started in background, URLSession.default is NOT forced to isDiscretionary=true.
+        let directCfg = URLSessionConfiguration.default
+        directCfg.waitsForConnectivity = false
+        directCfg.allowsCellularAccess = true
+        directCfg.allowsExpensiveNetworkAccess = true
+        directCfg.allowsConstrainedNetworkAccess = true
+        directCfg.httpMaximumConnectionsPerHost = maxConcurrentUploads
+        directCfg.timeoutIntervalForRequest = 20
+        directCfg.timeoutIntervalForResource = 25
+        self.directSession = URLSession(configuration: directCfg)
+
         restoreInFlightTasks()
     }
 
@@ -78,14 +96,100 @@ final class SyncUploader: NSObject, ObservableObject {
         }
     }
 
-    /// Schedules queued Outbox items onto `URLSession.background` (safe to call from foreground or background).
+    /// Schedules queued Outbox items: tries direct immediate upload first (bypasses Apple's
+    /// forced `isDiscretionary=true` delay on background-initiated `URLSession.background`),
+    /// then hands any remaining items to `URLSession.background` as durable fallback.
     func flush() {
         retryTask?.cancel()
         retryTask = nil
-        Task { await scheduleBackgroundUploads() }
+        Task { await flushImmediateThenFallback(maxDurationSeconds: 22) }
     }
 
     func flushAsync() async {
+        await flushImmediateThenFallback(maxDurationSeconds: 22)
+    }
+
+    /// Fast-path direct upload for ~1.8 MB Watch chunks inside a ~30s WCSession / BGTask wake window,
+    /// falling back to `URLSession.background` only for items that fail or exceed the window.
+    func flushImmediateThenFallback(maxDurationSeconds: TimeInterval = 20) async {
+        let pruned = OutboxStore.shared.pruneOrphanedItems()
+        if pruned > 0 {
+            logEvent("已自动清理 \(pruned) 条失效/重复队列记录")
+        }
+
+        let base = config.endpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !base.isEmpty, URL(string: base) != nil else {
+            if !OutboxStore.shared.items.isEmpty {
+                lastSyncMessage = "请先填写有效的同步 Endpoint URL"
+            }
+            return
+        }
+
+        if !isDirectFlushing {
+            isDirectFlushing = true
+            defer { isDirectFlushing = false }
+            let deadline = Date().addingTimeInterval(max(4, maxDurationSeconds))
+            let activeTasks: [URLSessionTask] = await withCheckedContinuation { continuation in
+                backgroundSession.getAllTasks { tasks in
+                    continuation.resume(returning: tasks)
+                }
+            }
+            inFlightIDs = Set(activeTasks.compactMap { $0.taskDescription })
+
+            let snapshot = OutboxStore.shared.items
+            if !snapshot.isEmpty {
+                isSyncing = true
+                lastSyncMessage = "直传同步中（待传 \(snapshot.count) 项）"
+            }
+
+            var transientFailures = 0
+            for item in snapshot {
+                if Date() >= deadline { break }
+                if inFlightIDs.contains(item.id) { continue }
+                let localFile = OutboxStore.shared.fileURL(for: item)
+                if !FileManager.default.fileExists(atPath: localFile.path) {
+                    OutboxStore.shared.markDelivered(id: item.id)
+                    OutboxStore.shared.removeStagedUpload(for: item.id)
+                    continue
+                }
+                do {
+                    let (request, stagedURL) = try buildUploadRequestAndStageFile(item: item, baseURL: base)
+                    defer { OutboxStore.shared.removeStagedUpload(for: item.id) }
+                    let (_, response) = try await directSession.upload(for: request, fromFile: stagedURL)
+                    let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+                    if (200 ..< 300).contains(code) {
+                        consecutiveFailures = 0
+                        OutboxStore.shared.markDelivered(id: item.id)
+                        logEvent("直传成功: \(item.filename)")
+                    } else {
+                        let isPerItemError = code >= 400 && code != 401 && code != 403 && code != 429 && code != 502 && code != 503 && code != 504
+                        OutboxStore.shared.recordFailure(id: item.id, error: "HTTP \(code)", moveToBack: isPerItemError)
+                        logEvent("直传失败 \(item.filename): HTTP \(code)")
+                        if !isPerItemError {
+                            transientFailures += 1
+                            if transientFailures >= 2 { break } // Server/tunnel likely offline (e.g. Mac asleep)
+                        }
+                    }
+                } catch {
+                    OutboxStore.shared.recordFailure(id: item.id, error: error.localizedDescription, moveToBack: false)
+                    logEvent("直传受阻 \(item.filename): \(error.localizedDescription)")
+                    transientFailures += 1
+                    if transientFailures >= 2 { break }
+                }
+            }
+        }
+
+        if OutboxStore.shared.items.isEmpty {
+            isSyncing = !inFlightIDs.isEmpty
+            if !isSyncing {
+                lastSyncMessage = "同步完成"
+            }
+            scheduleSystemBackgroundTasks()
+            return
+        }
+
+        // Hand off ALL remaining undelivered items to URLSession.background so nothing is stranded.
         await scheduleBackgroundUploads()
     }
 
@@ -136,15 +240,10 @@ final class SyncUploader: NSObject, ObservableObject {
             return
         }
 
-        var availableSlots = max(0, maxConcurrentUploads - inFlightIDs.count)
-        if availableSlots == 0 {
-            isSyncing = true
-            return
-        }
-
+        // Enqueue ALL remaining pending items into nsurlsessiond at once (concurrency is bounded
+        // cleanly by `httpMaximumConnectionsPerHost = maxConcurrentUploads`) so items #5+ are never stranded.
         var submittedCount = 0
         for item in snapshot {
-            guard availableSlots > 0 else { break }
             if inFlightIDs.contains(item.id) { continue }
 
             let localFile = OutboxStore.shared.fileURL(for: item)
@@ -161,7 +260,6 @@ final class SyncUploader: NSObject, ObservableObject {
                 task.taskDescription = item.id
                 inFlightIDs.insert(item.id)
                 task.resume()
-                availableSlots -= 1
                 submittedCount += 1
             } catch {
                 let nsErr = error as NSError
@@ -297,7 +395,12 @@ final class SyncUploader: NSObject, ObservableObject {
             }
             isSyncing = !inFlightIDs.isEmpty
             if !OutboxStore.shared.items.isEmpty {
-                Task { await scheduleBackgroundUploads() }
+                pendingBackgroundOps += 1
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    await self.scheduleBackgroundUploads()
+                    self.completeOneBackgroundOp()
+                }
             } else if !isSyncing {
                 lastSyncMessage = "后台同步完成"
             }
@@ -316,9 +419,24 @@ final class SyncUploader: NSObject, ObservableObject {
         isSyncing = !inFlightIDs.isEmpty
         scheduleSystemBackgroundTasks()
         if isPerItemError && !OutboxStore.shared.items.isEmpty {
-            Task { await scheduleBackgroundUploads() }
+            pendingBackgroundOps += 1
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.scheduleBackgroundUploads()
+                self.completeOneBackgroundOp()
+            }
         } else if UIApplication.shared.applicationState == .active {
             scheduleBackoffRetry()
+        }
+    }
+
+    private func completeOneBackgroundOp() {
+        pendingBackgroundOps = max(0, pendingBackgroundOps - 1)
+        if pendingFinishEvents && pendingBackgroundOps == 0 {
+            pendingFinishEvents = false
+            let handler = backgroundCompletionHandler
+            backgroundCompletionHandler = nil
+            handler?()
         }
     }
 
@@ -358,17 +476,23 @@ extension SyncUploader: URLSessionDataDelegate, URLSessionTaskDelegate {
         let itemID = task.taskDescription
         let statusCode = (task.response as? HTTPURLResponse)?.statusCode
         Task { @MainActor in
+            self.pendingBackgroundOps += 1
             self.handleTaskCompletion(
                 taskIdentifier: taskID,
                 itemID: itemID,
                 statusCode: statusCode,
                 error: error
             )
+            self.completeOneBackgroundOp()
         }
     }
 
     nonisolated func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
         Task { @MainActor in
+            if self.pendingBackgroundOps > 0 {
+                self.pendingFinishEvents = true
+                return
+            }
             let handler = self.backgroundCompletionHandler
             self.backgroundCompletionHandler = nil
             handler?()

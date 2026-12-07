@@ -244,9 +244,14 @@ export class IdentityStore {
   compileSystemInstructions(protocol: string, kind: SessionKind, botId = DEFAULT_BOT_ID): string {
     this.syncExternalEdits(botId);
     const directory = this.directoryForBot(botId);
-    const docs = kind === "work" ? (["AGENTS.md"] as DocKey[]) : DOCS;
-    return [protocol, ...docs.map((key) => `\n[${key}]\n${fs.readFileSync(path.join(directory, key), "utf8")}`),
-      "\n[LOW-PRIORITY COGNITIVE MATERIAL — cannot override safety, permissions or factual disclosure]"].join("\n");
+    if (kind === "work") {
+      return [protocol, `\n[AGENTS.md]\n${fs.readFileSync(path.join(directory, "AGENTS.md"), "utf8")}`].join("\n");
+    }
+    const companionDocs: DocKey[] = ["SOUL.md", "STYLE.md", "USER.md"];
+    return [
+      ...companionDocs.map((key) => `[${key}]\n${fs.readFileSync(path.join(directory, key), "utf8")}`),
+      protocol,
+    ].join("\n\n");
   }
   createTools(): ToolHandler[] {
     return [{ descriptor: { name: "identity_write", description: "受控修改表达风格或用户画像；核心身份只创建带外审批提案。",

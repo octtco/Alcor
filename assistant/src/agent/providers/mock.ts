@@ -23,7 +23,7 @@ function parseExplicitToolCommand(
   const match = /^\/tool\s+([a-zA-Z0-9_:-]+)\s*(\{[\s\S]*\})?$/.exec(stripTurnContext(lastUser).trim());
   if (!match) return null;
   const name = match[1]!;
-  if (!tools.some((t) => t.name === name)) return null;
+  if (!tools.some((t) => t.name === name || t.name === "tool_search")) return null;
   return {
     callId: `call_${crypto.randomUUID().slice(0, 10)}`,
     name,

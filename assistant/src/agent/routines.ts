@@ -1,8 +1,22 @@
 import type { KernelDatabase } from "../kernel/db.ts";
-import type { StructuredFactCard } from "../types.ts";
+import type { KernelGateway } from "../kernel/gateway.ts";
+import { DEFAULT_BOT_ID, type StructuredFactCard } from "../types.ts";
+import type { IdentityStore } from "./identity.ts";
 import type { MemoryStore } from "./memory.ts";
-import type { AssistantRuntime } from "./runtime.ts";
+import type { MomentsManager } from "./moments.ts";
+import type { PersonaStore } from "./persona.ts";
+import { COMPANION_PROTOCOL_PREFIX, type AssistantRuntime } from "./runtime.ts";
 import type { PimBackend } from "./tools/macos_pim.ts";
+import type { WakeQueue } from "./wake_scheduler.ts";
+
+export interface RoutineDeps {
+  gateway?: KernelGateway;
+  identity?: IdentityStore;
+  personaStore?: PersonaStore;
+  wakeQueue?: WakeQueue;
+  moments?: MomentsManager;
+  onSpawnWork?: (input: { botId: string; parentSessionId: string; title: string; goal: string }) => { workSession: { id: string } };
+}
 
 export type RoutineCategory = "daily_brief" | "user_task" | "reminder_check" | "consolidation" | "exploration";
 export type RoutineScheduleKind = "daily_time" | "interval_minutes";
@@ -117,7 +131,8 @@ export class RoutineScheduler {
     private readonly memoryStore: MemoryStore,
     private readonly pimBackend: PimBackend,
     private readonly runtime: AssistantRuntime,
-    policyOverrides: Partial<RoutinePolicyConfig> = {}
+    policyOverrides: Partial<RoutinePolicyConfig> = {},
+    private readonly deps: RoutineDeps = {}
   ) {
     this.policy = {
       quietHoursStartHour: policyOverrides.quietHoursStartHour ?? 23,
@@ -266,6 +281,9 @@ export class RoutineScheduler {
     this.db.setState("last_heartbeat_at", now.toISOString());
 
     const runs: RoutineRunRecord[] = [];
+    if (!this.isGlobalBackgroundPaused() && this.db.getState("restore_paused") !== "true") {
+      this.scanDueOpenLoops(now);
+    }
     const routines = this.listRoutines().filter((r) => r.enabled);
 
     for (const routine of routines) {
@@ -278,6 +296,44 @@ export class RoutineScheduler {
     }
 
     return { wakeDetected, runs };
+  }
+
+  /**
+   * Scans open_loops whose dueAt has elapsed and enqueues deduplicated wake_events so Companion follows up.
+   */
+  public scanDueOpenLoops(now: Date = new Date()): number {
+    if (!this.deps.wakeQueue) return 0;
+    const nowIso = now.toISOString();
+    const dueRows = this.db.raw
+      .query<{ id: string; bot_id: string; title: string; due_at: string; details: string | null }, [string]>(
+        `SELECT l.id, l.bot_id, l.title, l.due_at, l.details
+         FROM open_loops l
+         JOIN bots b ON b.id = l.bot_id AND b.status = 'active'
+         WHERE l.status = 'open' AND l.due_at IS NOT NULL AND l.due_at <= ?
+         ORDER BY l.due_at ASC LIMIT 20`
+      )
+      .all(nowIso);
+    let enqueued = 0;
+    for (const row of dueRows) {
+      const seenKey = `open_loop_due_seen:${row.id}`;
+      if (this.db.getState(seenKey) === row.due_at) continue;
+      this.deps.wakeQueue.enqueueWakeEvent({
+        botId: row.bot_id,
+        kind: "state_delta",
+        dueAt: nowIso,
+        reason: `待办到期：${row.title}`,
+        dedupeKey: `open_loop_due:${row.id}:${row.due_at}`,
+        payload: {
+          sourceId: row.id,
+          title: `待办到期：${row.title}`,
+          contentPreview: row.details ? `${row.details.slice(0, 200)}（原定截止：${row.due_at}）` : `原定截止时间：${row.due_at}`,
+          source: "open_loops",
+        },
+      }, now);
+      this.db.setState(seenKey, row.due_at);
+      enqueued += 1;
+    }
+    return enqueued;
   }
 
   public async runNow(routineId: string, now: Date = new Date()): Promise<RoutineRunRecord> {
@@ -377,8 +433,49 @@ export class RoutineScheduler {
       if (routine.category === "daily_brief") {
         summary = await this.generateDailyBrief(ctx.now);
       } else if (routine.category === "consolidation") {
-        const res = this.memoryStore.runConsolidation();
-        summary = `已整理记忆与经验：归并重复 ${res.mergedDuplicates} 条，淘汰低效经验 ${res.retiredUnhelpful} 条。`;
+        let merged = 0;
+        let retired = 0;
+        for (const bot of this.db.listBots()) {
+          const res = this.memoryStore.runConsolidation(bot.id);
+          merged += res.mergedDuplicates;
+          retired += res.retiredUnhelpful;
+        }
+        summary = `已整理记忆与经验：归并重复 ${merged} 条，淘汰低效经验 ${retired} 条。`;
+      } else if (routine.category === "reminder_check") {
+        const dueCount = this.scanDueOpenLoops(ctx.now);
+        let inboxCount = 0;
+        try {
+          inboxCount = (await this.pimBackend.listAgentInboxReminders()).length;
+        } catch {
+          inboxCount = 0;
+        }
+        summary = `提醒巡检完成：入队到期事项 ${dueCount} 条，Agent Inbox 待办 ${inboxCount} 条。`;
+      } else if (routine.category === "exploration") {
+        if (this.deps.moments) {
+          const trace = await this.deps.moments.runFreeWake(ctx.now);
+          summary = `自主探索完成：${trace.decision}（${trace.reason ?? "ok"}）。`;
+        } else {
+          summary = "自主探索跳过（未挂载 MomentsManager）。";
+        }
+      } else if (routine.category === "user_task") {
+        const goal = typeof routine.config.goal === "string" && routine.config.goal.trim()
+          ? routine.config.goal.trim()
+          : typeof routine.config.prompt === "string" && routine.config.prompt.trim()
+            ? routine.config.prompt.trim()
+            : routine.name;
+        const botId = typeof routine.config.botId === "string" ? routine.config.botId : DEFAULT_BOT_ID;
+        if (this.deps.onSpawnWork) {
+          const primary = this.db.getOrCreatePrimaryBotSession(botId);
+          const { workSession } = this.deps.onSpawnWork({
+            botId,
+            parentSessionId: primary.id,
+            title: routine.name,
+            goal,
+          });
+          summary = `已按定时任务启动后台事务：${routine.name} (${workSession.id})。`;
+        } else {
+          summary = `定时任务「${routine.name}」已记录（未挂载后台事务执行器）。`;
+        }
       } else {
         summary = `例行检查完成（${routine.category}）。`;
       }
@@ -447,10 +544,57 @@ export class RoutineScheduler {
       this.db.listSessions("bot").find((s) => s.channel === "web") ??
       this.db.createSession({ kind: "bot", title: "日常对话", channel: "web" });
 
-    const briefText =
-      `早安，这是今天的精简简报（只发在对话流，不占用你的「待处理 Inbox」）：\n` +
-      `- 近期日程 ${eventsCount} 项、Agent Inbox 提醒 ${inboxRemindersCount} 项、未闭环事项 ${openLoops.length} 项、活跃后台事务 ${activeWork.length} 项。\n` +
-      `详细条目已按事实列在上方卡片中，想优先推进哪一件随时告诉我。`;
+    const fallbackBriefText =
+      `今天待关注事项汇总：近期日程 ${eventsCount} 项` +
+      `${eventLines.length && !eventLines[0]!.startsWith("（") ? `（${eventLines.join("、")}）` : ""}，` +
+      `提醒 ${inboxRemindersCount} 项，未闭环事项 ${openLoops.length} 项` +
+      `${openLoops.length ? `（${openLoops.slice(0, 3).map((l) => l.title).join("、")}）` : ""}，` +
+      `进行中/暂停事务 ${activeWork.length} 项。`;
+
+    let briefText = fallbackBriefText;
+    if (this.deps.gateway) {
+      try {
+        const scope = this.deps.gateway.getChannelDataScope("companion");
+        if (scope !== "public_only") {
+          const persona = this.deps.personaStore?.getActive();
+          let instructions = this.deps.identity
+            ? this.deps.identity.compileSystemInstructions(COMPANION_PROTOCOL_PREFIX, "bot", mainBotSession.botId)
+            : persona
+              ? this.deps.personaStore!.compileSystemInstructions(persona, "bot")
+              : COMPANION_PROTOCOL_PREFIX;
+          if (scope === "work_only") {
+            instructions = instructions.replace(/(?:^|\n)\[USER\.md\][\s\S]*?(?=\n\[|$)/, "");
+          }
+          instructions += "\n\n[DAILY BRIEFING]\n请用你自己的自然口吻把今天的简报说给用户听（简短、有重点、有温度，不要说「详细条目见上方卡片」之类的机械模板句，也不编造不存在的日程）。";
+          const briefMaterial = [
+            `日期：${now.toISOString().slice(0, 10)}`,
+            `近期日程（${eventsCount} 项）：${eventLines.join("；") || "暂无"}`,
+            `Agent Inbox 提醒（${inboxRemindersCount} 项）：${reminderLines.join("；") || "暂无"}`,
+            `未闭环事项（${openLoops.length} 项）：${openLoops.slice(0, 8).map((l) => `${l.title}${l.dueAt ? ` [截止 ${l.dueAt.slice(0, 16)}]` : ""}`).join("；") || "暂无"}`,
+            `进行中/暂停后台事务（${activeWork.length} 项）：${activeWork.slice(0, 6).map((w) => `${w.title} (${w.status})`).join("；") || "暂无"}`,
+          ].join("\n");
+          let generated = "";
+          for await (const chunk of this.deps.gateway.streamModel({
+            sessionId: mainBotSession.id,
+            roleSlot: "companion",
+            pool: "background_research",
+            taskKind: "main_chat",
+            identityHashes: this.deps.identity?.getHashes(mainBotSession.botId),
+            instructions,
+            messages: [{ role: "user", content: briefMaterial, dataClass: "personal" }],
+            maxOutputTokens: 500,
+            metadata: { cacheLane: "daily_brief", trustedConversation: true },
+            queryPreview: `daily_brief:${now.toISOString().slice(0, 10)}`,
+          })) {
+            if (chunk.type === "delta") generated += chunk.text;
+            if (chunk.type === "completed") generated = chunk.text || generated;
+          }
+          if (generated.trim()) briefText = generated.trim();
+        }
+      } catch {
+        // Keep clean fallback text on budget/provider failure
+      }
+    }
 
     const msg = this.db.insertMessage({
       sessionId: mainBotSession.id,

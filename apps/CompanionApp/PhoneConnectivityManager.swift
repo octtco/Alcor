@@ -92,7 +92,7 @@ extension PhoneConnectivityManager: WCSessionDelegate {
                 SyncUploader.shared.logEvent("收到手表音频切片: \(meta.filename)")
                 // Piggyback incremental HealthKit export when iPhone is unlocked (zero extra wakeup).
                 await HealthKitManager.shared.exportAutomaticallyIfDue(minIntervalHours: 1.5)
-                await SyncUploader.shared.flushAsync()
+                await SyncUploader.shared.flushImmediateThenFallback(maxDurationSeconds: 20)
             }
         }
     }
@@ -122,7 +122,7 @@ extension PhoneConnectivityManager: WCSessionDelegate {
             }
             if (try? OutboxStore.shared.enqueueMarker(marker)) != nil {
                 SyncUploader.shared.logEvent("收到手表打点: ★ \(marker.label)")
-                await SyncUploader.shared.flushAsync()
+                await SyncUploader.shared.flushImmediateThenFallback(maxDurationSeconds: 18)
             }
         }
     }
