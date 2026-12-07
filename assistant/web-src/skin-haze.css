@@ -1,0 +1,358 @@
+/*
+ * 晴雾 · Haze skin
+ * ------------------------------------------------------------------
+ * 关键词：少女暴君 · 晴朗的蓝天 · 雾气 · R&B · 生命力
+ *
+ *  - 晴朗的蓝天：主色是被阳光洗过的天蓝，文字用墨蓝而不是纯黑。
+ *  - 雾气：表面是半透明的乳白 + 背景模糊，边框几乎化在空气里，阴影是带蓝调的漫射光。
+ *  - 少女暴君：一点点任性的莓果粉——只出现在选区、光标、新动态、她的头像光环上。
+ *              不多，但一眼能认出是"她的地盘"。
+ *  - R&B：圆润、慢一点的缓动（像转音），深色模式是带紫调的午夜蓝。
+ *  - 生命力：背景里的几团光晕在非常缓慢地漂移、呼吸；她思考时头像会轻轻发光。
+ *
+ * 实现方式：基于 neutral 主题，只覆盖设计 token（CSS 变量），不改组件结构。
+ * 选择器挂在 html[data-pa-skin="haze"] 上，由 App 根据主题选项设置。
+ */
+
+html[data-pa-skin='haze'],
+html[data-pa-skin='haze'] [data-astryx-theme] {
+  /* ---------- 私有调色 ---------- */
+  --pa-ink: light-dark(#1f2a44, #e9edf8);
+  --pa-sky: light-dark(#5594e4, #8dbdff);
+  --pa-sky-soft: light-dark(#e4eefb, rgb(141 189 255 / 0.14));
+  --pa-rose: light-dark(#ec6a8e, #ff93b3);
+  --pa-rose-soft: light-dark(#fde7ee, rgb(255 147 179 / 0.16));
+  --pa-mint: light-dark(#4fb08c, #7fd8b4);
+  --pa-mist: light-dark(rgb(255 255 255 / 0.54), rgb(28 33 58 / 0.56));
+  --pa-mist-strong: light-dark(rgb(255 255 255 / 0.8), rgb(34 40 68 / 0.74));
+  --pa-hairline: light-dark(rgb(70 110 170 / 0.12), rgb(200 215 255 / 0.09));
+  --pa-ease-soul: cubic-bezier(0.22, 0.8, 0.3, 1);
+
+  /* ---------- 字体：圆一点、软一点 ---------- */
+  --font-family-body: Figtree, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB',
+    'Noto Sans CJK SC', sans-serif;
+  --font-family-heading: 'DM Sans', Figtree, -apple-system, BlinkMacSystemFont, 'PingFang SC',
+    'Hiragino Sans GB', sans-serif;
+
+  /* ---------- 背景与表面：雾 ---------- */
+  --color-background-body: transparent;
+  --color-background-surface: var(--pa-mist);
+  --color-background-card: var(--pa-mist-strong);
+  --color-background-popover: light-dark(rgb(255 255 255 / 0.94), rgb(30 35 62 / 0.96));
+  --color-background-muted: light-dark(rgb(110 150 210 / 0.07), rgb(200 215 255 / 0.05));
+  --color-background-inverted: light-dark(#1f2a44, #e9edf8);
+  --color-neutral: light-dark(rgb(90 135 200 / 0.1), rgb(200 215 255 / 0.08));
+  --color-overlay: light-dark(rgb(30 45 80 / 0.28), rgb(5 8 20 / 0.6));
+  --color-overlay-hover: light-dark(rgb(75 143 226 / 0.06), rgb(141 189 255 / 0.07));
+  --color-overlay-pressed: light-dark(rgb(75 143 226 / 0.12), rgb(141 189 255 / 0.13));
+  --color-tint-hover: light-dark(#2a4a80, #cfe0ff);
+  --color-skeleton: light-dark(rgb(110 150 210 / 0.14), rgb(200 215 255 / 0.1));
+
+  /* ---------- 文字：墨蓝，不用纯黑 ---------- */
+  --color-text-primary: var(--pa-ink);
+  --color-text-secondary: light-dark(#5e6a82, #a3acc6);
+  --color-text-disabled: light-dark(#aeb7c6, #5d6582);
+  --color-text-accent: light-dark(#2f6fc4, #a9cdff);
+
+  /* ---------- 主色：晴空 ---------- */
+  --color-accent: var(--pa-sky);
+  --color-accent-muted: var(--pa-sky-soft);
+  --color-on-accent: light-dark(#ffffff, #0f1a33);
+
+  /* ---------- 图标 ---------- */
+  --color-icon-primary: light-dark(#34405c, #dce3f3);
+  --color-icon-secondary: light-dark(#7c88a0, #8a93ae);
+  --color-icon-accent: var(--pa-sky);
+  --color-icon-disabled: light-dark(#c3cad6, #4b536e);
+
+  /* ---------- 边框：几乎化在空气里 ---------- */
+  --color-border: var(--pa-hairline);
+  --color-border-emphasized: light-dark(rgb(70 110 170 / 0.24), rgb(200 215 255 / 0.18));
+  --color-border-control: light-dark(rgb(70 110 170 / 0.3), rgb(200 215 255 / 0.22));
+
+  /* ---------- 状态色：降饱和、更温柔 ---------- */
+  --color-success: light-dark(#4aa784, #7fd8b4);
+  --color-success-muted: light-dark(#e2f4ec, rgb(127 216 180 / 0.14));
+  --color-text-success: light-dark(#2f7d61, #9fe4c8);
+  --color-warning: light-dark(#d39a3c, #f2c77a);
+  --color-warning-muted: light-dark(#fbf0dc, rgb(242 199 122 / 0.14));
+  --color-text-warning: light-dark(#97661c, #f5d396);
+  --color-error: light-dark(#e07489, #ff8fa6);
+  --color-error-muted: light-dark(#fce5ea, rgb(255 143 166 / 0.14));
+  --color-text-error: light-dark(#b23e57, #ffb0c0);
+  --color-info: var(--pa-sky);
+  --color-info-muted: var(--pa-sky-soft);
+  --color-text-info: light-dark(#2f6fc4, #a9cdff);
+
+  /* 分类色：淡彩，像雾里的颜色 */
+  --color-background-blue: light-dark(#dde9fb, rgb(141 189 255 / 0.16));
+  --color-text-blue: light-dark(#2f63ad, #b6d4ff);
+  --color-background-pink: light-dark(#fde4ec, rgb(255 147 179 / 0.16));
+  --color-text-pink: light-dark(#b8456a, #ffb6cb);
+  --color-background-green: light-dark(#dff3ea, rgb(127 216 180 / 0.15));
+  --color-text-green: light-dark(#2f7d61, #a6e6cc);
+  --color-background-purple: light-dark(#ece6fb, rgb(186 166 255 / 0.16));
+  --color-text-purple: light-dark(#6650b0, #cfc3ff);
+  --color-background-gray: light-dark(rgb(110 150 210 / 0.1), rgb(200 215 255 / 0.08));
+  --color-text-gray: light-dark(#56627a, #b3bbd1);
+
+  /* ---------- 形状：圆润、不锋利 ---------- */
+  --radius-inner: 0.625rem;
+  --radius-element: 0.875rem;
+  --radius-container: 1.25rem;
+  --radius-page: 1.75rem;
+  --radius-chat: 22px;
+
+  /* ---------- 阴影：带蓝调的漫射光 ---------- */
+  --color-shadow: light-dark(rgb(40 80 140 / 0.12), rgb(0 0 0 / 0.4));
+  --shadow-low:
+    0 1px 2px light-dark(rgb(40 70 120 / 0.04), rgb(0 0 0 / 0.25)),
+    0 4px 14px -4px light-dark(rgb(40 80 140 / 0.1), rgb(0 0 0 / 0.35)),
+    inset 0 0 0 1px light-dark(rgb(255 255 255 / 0.5), rgb(200 215 255 / 0.06));
+  --shadow-med:
+    0 2px 4px light-dark(rgb(40 70 120 / 0.04), rgb(0 0 0 / 0.3)),
+    0 12px 32px -10px light-dark(rgb(40 80 140 / 0.18), rgb(0 0 0 / 0.5)),
+    inset 0 0 0 1px light-dark(rgb(255 255 255 / 0.55), rgb(200 215 255 / 0.08));
+  --shadow-high:
+    0 4px 10px light-dark(rgb(40 70 120 / 0.05), rgb(0 0 0 / 0.35)),
+    0 28px 64px -18px light-dark(rgb(40 80 140 / 0.28), rgb(0 0 0 / 0.65)),
+    inset 0 0 0 1px light-dark(rgb(255 255 255 / 0.6), rgb(200 215 255 / 0.1));
+  --shadow-inset-hover: inset 0 0 0 2px light-dark(rgb(75 143 226 / 0.25), rgb(141 189 255 / 0.3));
+  --shadow-inset-selected: inset 0 0 0 2px light-dark(rgb(75 143 226 / 0.5), rgb(141 189 255 / 0.55));
+
+  --focus-outline-color: light-dark(rgb(75 143 226 / 0.55), rgb(141 189 255 / 0.6));
+
+  /* ---------- 动效：R&B 的转音，慢一点、圆一点 ---------- */
+  --ease-standard: var(--pa-ease-soul);
+  --ease-move: var(--pa-ease-soul);
+}
+
+/* ================================================================
+ * 天空与雾：整页底色
+ * ================================================================ */
+html[data-pa-skin='haze'] {
+  background-color: light-dark(#f2f6fc, #0f1324);
+  accent-color: var(--pa-sky);
+  caret-color: var(--pa-rose);
+}
+
+html[data-pa-skin='haze'] body {
+  background: transparent;
+  color: var(--pa-ink);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+html[data-pa-skin='haze'] ::selection {
+  background: var(--pa-rose-soft);
+  color: inherit;
+}
+
+/* 大气层：固定在最底下的几团光晕，非常缓慢地漂移 */
+.pa-atmosphere {
+  display: none;
+}
+
+html[data-pa-skin='haze'] .pa-atmosphere {
+  display: block;
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  overflow: hidden;
+  pointer-events: none;
+  background:
+    linear-gradient(
+      180deg,
+      light-dark(#dcebfb, #141a33) 0%,
+      light-dark(#eaf2fc, #11162b) 38%,
+      light-dark(#f6f8fc, #0f1324) 100%
+    );
+}
+
+html[data-pa-skin='haze'] .pa-atmosphere i {
+  position: absolute;
+  display: block;
+  border-radius: 50%;
+  filter: blur(80px);
+  will-change: transform;
+}
+
+/* 晴空 */
+html[data-pa-skin='haze'] .pa-atmosphere .pa-orb-sky {
+  width: 62vmax;
+  height: 46vmax;
+  left: -14vmax;
+  top: -18vmax;
+  background: light-dark(rgb(140 190 245 / 0.55), rgb(90 90 200 / 0.32));
+  animation: pa-drift-a 48s var(--pa-ease-soul, ease-in-out) infinite alternate;
+}
+
+/* 少女的脸颊（莓果粉） */
+html[data-pa-skin='haze'] .pa-atmosphere .pa-orb-rose {
+  width: 40vmax;
+  height: 34vmax;
+  right: -10vmax;
+  top: -8vmax;
+  background: light-dark(rgb(255 196 214 / 0.5), rgb(196 86 140 / 0.22));
+  animation: pa-drift-b 56s ease-in-out infinite alternate;
+}
+
+/* 新叶（生命力） */
+html[data-pa-skin='haze'] .pa-atmosphere .pa-orb-leaf {
+  width: 46vmax;
+  height: 36vmax;
+  right: 6vmax;
+  bottom: -20vmax;
+  background: light-dark(rgb(196 236 218 / 0.55), rgb(60 150 170 / 0.18));
+  animation: pa-drift-c 64s ease-in-out infinite alternate;
+}
+
+/* 一点点阳光 */
+html[data-pa-skin='haze'] .pa-atmosphere .pa-orb-sun {
+  width: 26vmax;
+  height: 22vmax;
+  left: 34vw;
+  top: 38vh;
+  background: light-dark(rgb(255 238 200 / 0.38), rgb(120 110 210 / 0.12));
+  animation: pa-drift-b 72s ease-in-out infinite alternate-reverse;
+}
+
+/* 细腻的颗粒感，让雾不至于"塑料" */
+html[data-pa-skin='haze'] .pa-atmosphere::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  opacity: 0.04;
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>");
+}
+
+@keyframes pa-drift-a {
+  0% { transform: translate3d(0, 0, 0) scale(1); }
+  100% { transform: translate3d(8vmax, 5vmax, 0) scale(1.08); }
+}
+@keyframes pa-drift-b {
+  0% { transform: translate3d(0, 0, 0) scale(1); }
+  100% { transform: translate3d(-6vmax, 6vmax, 0) scale(1.12); }
+}
+@keyframes pa-drift-c {
+  0% { transform: translate3d(0, 0, 0) scale(1.05); }
+  100% { transform: translate3d(-10vmax, -4vmax, 0) scale(0.95); }
+}
+
+/* ================================================================
+ * 雾面：主内容区的磨砂玻璃
+ * ================================================================ */
+html[data-pa-skin='haze'] .astryx-app-shell-main {
+  backdrop-filter: blur(28px) saturate(1.25);
+  -webkit-backdrop-filter: blur(28px) saturate(1.25);
+}
+
+html[data-pa-skin='haze'] .pa-side-pane {
+  background: light-dark(rgb(255 255 255 / 0.42), rgb(24 29 52 / 0.5));
+  border-left-color: var(--pa-hairline);
+}
+
+html[data-pa-skin='haze'] .pa-chat-header {
+  border-bottom-color: var(--pa-hairline);
+  padding: 14px 24px;
+}
+
+html[data-pa-skin='haze'] .pa-split-rail {
+  border-right-color: var(--pa-hairline);
+}
+
+html[data-pa-skin='haze'] .pa-table th,
+html[data-pa-skin='haze'] .pa-table td {
+  border-bottom-color: var(--pa-hairline);
+}
+
+html[data-pa-skin='haze'] .pa-mono-pre {
+  background: light-dark(rgb(110 150 210 / 0.07), rgb(200 215 255 / 0.05));
+  border-radius: 14px;
+}
+
+/* 浮层（抽屉 / 对话框 / 弹出）：雾要浓一些，不能透出下面的内容 */
+html[data-pa-skin='haze'] :is(dialog, [popover], [role='dialog'], [role='alertdialog'], [role='menu'], [role='listbox']) {
+  --color-background-surface: light-dark(rgb(250 252 255 / 0.97), rgb(24 29 52 / 0.97));
+  --color-background-card: light-dark(rgb(255 255 255 / 0.9), rgb(34 40 68 / 0.85));
+  backdrop-filter: blur(24px) saturate(1.2);
+  -webkit-backdrop-filter: blur(24px) saturate(1.2);
+}
+
+/* 标题：轻一点的字距，像呼吸 */
+html[data-pa-skin='haze'] :where(h1, h2, h3, h4) {
+  letter-spacing: -0.01em;
+}
+
+/* ================================================================
+ * 她：头像光环 —— 天蓝到莓果粉，思考时呼吸
+ * ================================================================ */
+.pa-halo {
+  display: inline-flex;
+  border-radius: 999px;
+}
+
+html[data-pa-skin='haze'] .pa-halo {
+  position: relative;
+  padding: 2px;
+  background: conic-gradient(from 200deg, var(--pa-sky), var(--pa-rose), #ffd6a8, var(--pa-sky));
+}
+
+html[data-pa-skin='haze'] .pa-halo > * {
+  border-radius: 999px;
+  box-shadow: 0 0 0 2px light-dark(#f4f8fd, #141a30);
+}
+
+html[data-pa-skin='haze'] .pa-halo[data-alive='true']::before {
+  content: '';
+  position: absolute;
+  inset: -4px;
+  border-radius: inherit;
+  background: inherit;
+  filter: blur(8px);
+  opacity: 0.55;
+  z-index: -1;
+  animation: pa-breathe 2.8s ease-in-out infinite;
+}
+
+@keyframes pa-breathe {
+  0%, 100% { opacity: 0.25; transform: scale(0.96); }
+  50% { opacity: 0.7; transform: scale(1.04); }
+}
+
+/* 空状态：一句问候，配一个小小的晴天 */
+.pa-greeting-mark {
+  display: none;
+}
+
+html[data-pa-skin='haze'] .pa-greeting-mark {
+  display: block;
+  width: 56px;
+  height: 56px;
+  margin: 0 auto 4px;
+  border-radius: 50%;
+  background:
+    radial-gradient(circle at 35% 30%, rgb(255 255 255 / 0.95), transparent 46%),
+    radial-gradient(circle at 70% 75%, var(--pa-rose), transparent 62%),
+    linear-gradient(140deg, #9cc8f5, var(--pa-sky));
+  box-shadow:
+    0 10px 30px -8px light-dark(rgb(75 143 226 / 0.55), rgb(141 189 255 / 0.35)),
+    0 0 0 6px light-dark(rgb(255 255 255 / 0.55), rgb(141 189 255 / 0.08));
+  animation: pa-float 7s ease-in-out infinite;
+}
+
+@keyframes pa-float {
+  0%, 100% { transform: translateY(0) rotate(0deg); }
+  50% { transform: translateY(-5px) rotate(6deg); }
+}
+
+/* ================================================================
+ * 尊重“减少动态效果”
+ * ================================================================ */
+@media (prefers-reduced-motion: reduce) {
+  html[data-pa-skin='haze'] .pa-atmosphere i,
+  html[data-pa-skin='haze'] .pa-halo::before,
+  html[data-pa-skin='haze'] .pa-greeting-mark {
+    animation: none !important;
+  }
+}

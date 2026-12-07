@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN" data-dna="chromatic" data-mode="light" data-accent="terracotta">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Personal Agent</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;450;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="./dna-base.css?v=2" />
+    <link rel="stylesheet" href="./chromatic.css?v=2" />
+  </head>
+  <body>
+    <div id="app" class="app-root">
+      <main id="stage" class="stage" role="main">
+        <div id="dialogue-layout" class="dialogue-layout">
+          <div class="main-chat-col">
+            <button id="bot-hub-trigger" class="companion-anchor" type="button" aria-haspopup="dialog" aria-expanded="false">
+              <span class="companion-avatar-wrap">
+                <span id="active-bot-avatar" class="muse-avatar"></span>
+                <span id="avatar-notice-dot" class="avatar-notice-dot hidden" aria-hidden="true"></span>
+              </span>
+              <span class="companion-meta">
+                <span id="active-bot-name" class="bot-name"></span>
+                <span id="active-bot-bio" class="companion-bio"></span>
+              </span>
+            </button>
+
+            <button id="side-edge-pill" class="side-edge-pill" type="button">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>
+              <span id="side-edge-label"></span>
+            </button>
+
+            <div id="main-chat-scroll" class="chat-scroll">
+              <div class="chat-inner"><div id="main-message-list" class="message-list"></div></div>
+            </div>
+
+            <div class="composer-dock">
+              <form id="main-composer-form" class="composer-pill" autocomplete="off">
+                <button id="composer-branch-btn" class="composer-icon-btn" type="button" title="New Side Chat">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>
+                </button>
+                <input id="main-composer-input" class="composer-input" type="text" />
+                <button class="composer-send-btn" type="submit" aria-label="Send">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+                </button>
+              </form>
+            </div>
+          </div>
+
+          <aside id="side-chat-sheet" class="side-chat-sheet hidden" aria-label="Side chats">
+            <div class="side-sheet-header">
+              <div class="side-sheet-top-row">
+                <div class="side-sheet-title-wrap">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>
+                  <span class="side-sheet-label" data-i18n="sideChatHeading">旁聊</span>
+                </div>
+                <div class="side-sheet-actions">
+                  <button id="side-distill-toggle" class="soft-pill-btn" type="button" data-i18n="distillBtn">沉淀回主线</button>
+                  <button id="side-close-btn" class="icon-sm-btn" type="button" aria-label="Close"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+                </div>
+              </div>
+              <div id="side-tabs-row" class="side-tabs-row"></div>
+            </div>
+            <div id="distill-expand" class="family-expand" data-open="false"><div class="family-expand-inner"><div class="distill-panel"><div class="distill-title" data-i18n="distillPanelTitle">沉淀这条旁聊的结论回主对话</div><textarea id="distill-textarea" class="distill-textarea" rows="3"></textarea><div class="distill-footer"><label class="distill-check"><input id="distill-memory-check" type="checkbox" checked /><span data-i18n="distillToMemory">同步写入该 Bot 隔离记忆</span></label><div class="distill-btns"><button id="distill-cancel-btn" class="soft-pill-btn" type="button" data-i18n="cancel">取消</button><button id="distill-confirm-btn" class="primary-sm-btn" type="button" data-i18n="confirmDistill">确认沉淀</button></div></div></div></div></div>
+            <div id="side-anchor-bar" class="side-anchor-bar hidden"></div>
+            <div id="side-message-list" class="side-message-list"></div>
+            <form id="side-composer-form" class="side-composer" autocomplete="off"><input id="side-composer-input" class="side-composer-input" type="text" /><button class="side-send-btn" type="submit" aria-label="Send"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg></button></form>
+          </aside>
+        </div>
+      </main>
+
+      <div id="hub-backdrop" class="hub-backdrop hidden"></div>
+      <section id="avatar-hub" class="avatar-hub hidden" role="dialog" aria-modal="true">
+        <div class="hub-top">
+          <div id="hub-bot-strip" class="hub-bot-strip"></div>
+          <div class="hub-top-right">
+            <button id="hub-back-chat" class="soft-pill-btn" type="button" data-i18n="backToChat">回到对话</button>
+            <button id="hub-close-btn" class="icon-sm-btn" type="button" aria-label="Close"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+          </div>
+        </div>
+        <div class="hub-nav-bar">
+          <div class="hub-bot-identity"><span id="hub-hero-avatar" class="muse-avatar muse-avatar-md"></span><div><div id="hub-hero-name" class="hub-hero-name"></div><div id="hub-hero-role" class="hub-hero-role"></div></div></div>
+          <nav id="hub-nav-tabs" class="cosmos-tabs" role="tablist">
+            <span id="hub-nav-thumb" class="cosmos-thumb" aria-hidden="true"></span>
+            <button class="cosmos-tab is-active" type="button" role="tab" data-hub-tab="spaces"><span data-i18n="tabSpaces">空间与动态</span><span id="hub-moments-dot" class="nav-dot hidden"></span></button>
+            <button class="cosmos-tab" type="button" role="tab" data-hub-tab="evolution"><span data-i18n="tabEvolution">演化与审批</span><span id="hub-approvals-badge" class="nav-badge hidden">0</span></button>
+            <button class="cosmos-tab" type="button" role="tab" data-hub-tab="profile"><span data-i18n="hubTabProfile">档案与技能</span></button>
+            <button class="cosmos-tab" type="button" role="tab" data-hub-tab="settings"><span data-i18n="drawerTabSettings">设置</span></button>
+          </nav>
+        </div>
+        <div id="hub-body" class="hub-body"></div>
+      </section>
+
+      <div id="modal-backdrop" class="hub-backdrop modal-backdrop hidden"></div>
+      <div id="new-bot-modal" class="modal-card hidden" role="dialog" aria-modal="true">
+        <div class="modal-header"><h2 class="modal-title" data-i18n="newBotModalTitle">新建独立 Bot</h2><button id="modal-close-btn" class="icon-sm-btn" type="button" aria-label="Close"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button></div>
+        <p class="modal-desc" data-i18n="newBotModalDesc"></p>
+        <form id="new-bot-form" class="modal-form">
+          <label class="field-group"><span class="field-label" data-i18n="botNameLabel">Bot 名称</span><input id="new-bot-name-input" class="text-input" type="text" required /></label>
+          <label class="field-group"><span class="field-label" data-i18n="botRoleLabel">定位与人设</span><input id="new-bot-role-input" class="text-input" type="text" required /></label>
+          <div class="field-group"><span class="field-label" data-i18n="botToneLabel">标志色</span><div class="color-choices"><button type="button" class="color-chip is-selected" data-color="terracotta" style="--chip:#a85540"></button><button type="button" class="color-chip" data-color="cobalt" style="--chip:#3b5482"></button><button type="button" class="color-chip" data-color="plum" style="--chip:#594b7a"></button><button type="button" class="color-chip" data-color="ink" style="--chip:#333b48"></button></div></div>
+          <div class="modal-actions"><button id="modal-cancel-btn" class="soft-btn" type="button" data-i18n="cancel">取消</button><button class="primary-btn" type="submit" data-i18n="createBotConfirm">创建并切换</button></div>
+        </form>
+      </div>
+
+      <div id="new-side-modal" class="modal-card hidden" role="dialog" aria-modal="true">
+        <div class="modal-header"><h2 class="modal-title" data-i18n="sideChatModalTitle">开启新旁聊</h2><button id="side-modal-close-btn" class="icon-sm-btn" type="button" aria-label="Close"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button></div>
+        <p class="modal-desc" data-i18n="sideChatModalDesc"></p>
+        <div id="side-modal-anchor-quote" class="modal-anchor-quote hidden"></div>
+        <form id="new-side-form" class="modal-form">
+          <label class="field-group"><span class="field-label" data-i18n="sideChatTopicLabel">旁聊主题</span><input id="new-side-topic-input" class="text-input" type="text" required /></label>
+          <div class="modal-actions"><button id="side-modal-cancel-btn" class="soft-btn" type="button" data-i18n="cancel">取消</button><button class="primary-btn" type="submit" data-i18n="sideChatCreateConfirm">开启旁聊</button></div>
+        </form>
+      </div>
+
+      <div id="new-space-modal" class="modal-card hidden" role="dialog" aria-modal="true">
+        <div class="modal-header"><h2 class="modal-title" data-i18n="spaceModalTitle">新建项目空间</h2><button id="space-modal-close-btn" class="icon-sm-btn" type="button" aria-label="Close"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button></div>
+        <p class="modal-desc" data-i18n="spaceModalDesc"></p>
+        <form id="new-space-form" class="modal-form">
+          <label class="field-group"><span class="field-label" data-i18n="spaceNameLabel">空间名称</span><input id="new-space-name-input" class="text-input" type="text" required /></label>
+          <label class="field-group"><span class="field-label" data-i18n="spaceBriefLabel">简短说明（可选）</span><input id="new-space-brief-input" class="text-input" type="text" /></label>
+          <div class="modal-actions"><button id="space-modal-cancel-btn" class="soft-btn" type="button" data-i18n="cancel">取消</button><button class="primary-btn" type="submit" data-i18n="spaceCreateConfirm">创建空间</button></div>
+        </form>
+      </div>
+
+      <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+    </div>
+    <script type="module" src="./dna-engine.js?v=2"></script>
+  </body>
+</html>

@@ -1,0 +1,691 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>阳光房 · 原型</title>
+<style>
+/* =====================================================================
+ * 阳光房 Sunroom —— 光线与动效原型（独立页面，假数据）
+ * 光线变量由 JS 按时间计算后写入 :root；动效统一使用弹簧曲线。
+ * ===================================================================== */
+:root {
+  /* 以下由 JS 覆盖 */
+  --bg-top: #f5f6f2;
+  --bg-bot: #fdfbf6;
+  --sun: rgba(255, 244, 220, 0.8);
+  --sun-x: 30%;
+  --sun-y: -10%;
+  --window-op: 0.5;
+  --window-x: 60%;
+  --window-skew: -12deg;
+  --lamp-op: 0;
+  --ink: #23262d;
+  --ink-soft: #6b6f78;
+  --ink-faint: #a3a6ad;
+  --paper: rgba(255, 255, 255, 0.72);
+  --paper-solid: #fffdf9;
+  --edge-light: rgba(255, 255, 255, 0.9);
+  --hair: rgba(60, 50, 40, 0.08);
+  --shadow-tint: 120, 95, 60;
+  --shadow-x: -6px;
+  --accent: #6d9fe0;
+  --accent-soft: rgba(109, 159, 224, 0.14);
+
+  --ease-spring: cubic-bezier(0.2, 0.9, 0.25, 1);
+  --dur-spring: 520ms;
+  --ease-bounce: cubic-bezier(0.3, 1.3, 0.4, 1);
+  --dur-bounce: 600ms;
+  --ease-out: cubic-bezier(0.22, 0.8, 0.3, 1);
+
+  --serif: ui-serif, 'New York', 'Songti SC', 'Noto Serif SC', 'Source Han Serif SC', serif;
+  --sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Hiragino Sans GB', sans-serif;
+
+  color-scheme: light;
+}
+
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  font-family: var(--sans);
+  color: var(--ink);
+  background: var(--bg-bot);
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+  transition: color 900ms var(--ease-out);
+}
+button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; padding: 0; }
+::selection { background: var(--accent-soft); }
+
+/* ---------------------------------------------------------------------
+ * 房间：光线层
+ * ------------------------------------------------------------------- */
+.room {
+  position: fixed; inset: 0; z-index: 0; overflow: hidden; pointer-events: none;
+  background: linear-gradient(172deg, var(--bg-top) 0%, var(--bg-bot) 70%);
+}
+/* 太阳（不可见的光源，只看到它的光晕） */
+.room .sun {
+  position: absolute;
+  left: var(--sun-x); top: var(--sun-y);
+  width: 120vmax; height: 120vmax;
+  transform: translate(-50%, -50%);
+  background: radial-gradient(closest-side, var(--sun), transparent 72%);
+  transition: left 1.2s var(--ease-out), top 1.2s var(--ease-out);
+}
+/* 窗光：投在“墙”上的两块斜光 */
+.room .window {
+  position: absolute; top: 6vh; left: var(--window-x);
+  width: 46vw; height: 88vh;
+  opacity: var(--window-op);
+  transform: translateX(-50%) skewX(var(--window-skew));
+  transition: left 1.2s var(--ease-out), transform 1.2s var(--ease-out), opacity 1.2s var(--ease-out);
+  filter: blur(26px);
+  mix-blend-mode: soft-light;
+}
+.room .window::before, .room .window::after {
+  content: ''; position: absolute; top: 0; bottom: 0; width: 38%;
+  background: linear-gradient(180deg, rgba(255, 250, 235, 0.95), rgba(255, 245, 225, 0.25));
+  border-radius: 6px;
+}
+.room .window::before { left: 4%; }
+.room .window::after { right: 4%; }
+/* 光斑：窗外树叶晃动的影子，很慢 */
+.room .dapple { position: absolute; inset: 0; opacity: calc(var(--window-op) * 1.1); transition: opacity 1.2s; }
+.room .dapple i {
+  position: absolute; border-radius: 50%;
+  background: rgba(255, 252, 240, 0.55);
+  filter: blur(18px);
+  mix-blend-mode: soft-light;
+  animation: sway 14s ease-in-out infinite alternate;
+}
+.room.no-dapple .dapple { display: none; }
+@keyframes sway {
+  0% { transform: translate(0, 0) scale(1); }
+  50% { transform: translate(14px, -8px) scale(1.06); }
+  100% { transform: translate(-10px, 10px) scale(0.96); }
+}
+body.typing .room .dapple i { animation-play-state: paused; }
+/* 夜里的台灯 */
+.room .lamp {
+  position: absolute; right: -18vmax; bottom: -22vmax; width: 70vmax; height: 70vmax;
+  background: radial-gradient(closest-side, rgba(255, 196, 140, 0.32), rgba(255, 180, 120, 0.08) 55%, transparent 75%);
+  opacity: var(--lamp-op); transition: opacity 1.2s var(--ease-out);
+}
+/* 她的签名色：一层极淡的环境色 */
+.room .aura {
+  position: absolute; left: -20vmax; bottom: -30vmax; width: 80vmax; height: 60vmax;
+  background: radial-gradient(closest-side, var(--accent-soft), transparent 70%);
+  transition: background 1s;
+}
+.room .grain {
+  position: absolute; inset: 0; opacity: 0.07; mix-blend-mode: overlay;
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='180' height='180'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>");
+}
+
+/* ---------------------------------------------------------------------
+ * 舞台
+ * ------------------------------------------------------------------- */
+.stage {
+  position: relative; z-index: 1; height: 100%;
+  display: flex; flex-direction: column;
+  transition: transform var(--dur-spring) var(--ease-spring), filter 500ms var(--ease-out), opacity 500ms var(--ease-out);
+  transform-origin: 40% 50%;
+}
+body.sheet-open .stage { transform: scale(0.975) translateX(-2%); filter: saturate(0.85); opacity: 0.6; }
+
+/* 顶部：几乎不存在的导航 */
+.topbar {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 18px 28px; flex-shrink: 0;
+}
+.signature {
+  display: flex; align-items: center; gap: 10px;
+  font-family: var(--serif); font-size: 15px; letter-spacing: 0.04em; color: var(--ink-soft);
+}
+.signature .light {
+  width: 10px; height: 10px; border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 4px var(--accent-soft), 0 0 18px 2px var(--accent);
+  transition: background 1s, box-shadow 1s;
+}
+body.thinking .signature .light { animation: breathe 2.4s ease-in-out infinite; }
+@keyframes breathe {
+  0%, 100% { transform: scale(1); box-shadow: 0 0 0 4px var(--accent-soft), 0 0 14px 1px var(--accent); }
+  50% { transform: scale(1.25); box-shadow: 0 0 0 8px var(--accent-soft), 0 0 26px 6px var(--accent); }
+}
+.signature .name { opacity: 0; transform: translateX(-4px); transition: opacity 500ms var(--ease-out), transform 500ms var(--ease-out); }
+.signature:hover .name, body.greeting .signature .name { opacity: 1; transform: none; }
+
+.nav { display: flex; gap: 4px; }
+.nav button {
+  position: relative; padding: 8px 14px; border-radius: 999px;
+  font-size: 13.5px; color: var(--ink-soft);
+  transition: color 300ms var(--ease-out), background 300ms var(--ease-out), transform var(--dur-bounce) var(--ease-bounce);
+}
+.nav button:hover { color: var(--ink); background: var(--paper); }
+.nav button:active { transform: scale(0.95); }
+.nav button .dot {
+  position: absolute; top: 7px; right: 8px; width: 5px; height: 5px; border-radius: 50%;
+  background: var(--accent); box-shadow: 0 0 8px var(--accent);
+}
+
+/* 对话 */
+.scroll { flex: 1; overflow-y: auto; scroll-behavior: smooth; mask-image: linear-gradient(180deg, transparent 0, #000 40px, #000 calc(100% - 30px), transparent 100%); }
+.thread { max-width: 680px; margin: 0 auto; padding: 40px 28px 160px; }
+
+/* 问候（空状态） */
+.intro { padding-top: 12vh; transition: opacity 500ms var(--ease-out), transform 600ms var(--ease-spring), filter 500ms; }
+.intro.leaving { opacity: 0; transform: translateY(-24px); filter: blur(6px); }
+.intro .eyebrow {
+  font-size: 12.5px; letter-spacing: 0.2em; color: var(--ink-soft); opacity: 0.8;
+}
+.intro h1 {
+  font-family: var(--serif); font-weight: 400; font-size: clamp(40px, 6vw, 60px);
+  letter-spacing: 0.02em; margin: 14px 0 18px; line-height: 1.15;
+}
+.intro p { font-size: 16px; line-height: 1.85; color: var(--ink-soft); margin: 0; max-width: 30em; }
+.chips { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 34px; }
+.chip {
+  padding: 10px 16px; border-radius: 999px; font-size: 14px; color: var(--ink);
+  background: var(--paper);
+  box-shadow: inset 0 1px 0 var(--edge-light), 0 0 0 1px var(--hair), var(--shadow-x) 8px 20px -12px rgba(var(--shadow-tint), 0.35);
+  backdrop-filter: blur(12px);
+  transition: transform var(--dur-bounce) var(--ease-bounce), box-shadow 400ms var(--ease-out), background 400ms;
+}
+.chip:hover { transform: translateY(-2px); box-shadow: inset 0 1px 0 var(--edge-light), 0 0 0 1px var(--hair), var(--shadow-x) 14px 28px -14px rgba(var(--shadow-tint), 0.45); }
+.chip:active { transform: scale(0.96); transition-duration: 120ms; }
+
+/* 入场动画（舞台上所有东西都“到场”，不是闪现） */
+.enter { animation: enter var(--dur-spring) var(--ease-spring) both; }
+@keyframes enter {
+  from { opacity: 0; transform: translateY(14px); filter: blur(6px); }
+  to { opacity: 1; transform: none; filter: blur(0); }
+}
+
+/* 消息 */
+.msg { margin: 0 0 30px; }
+.msg.her { font-size: 16px; line-height: 1.9; letter-spacing: 0.01em; }
+.msg.her p { margin: 0 0 0.9em; }
+.msg.her p:last-child { margin-bottom: 0; }
+.msg.her .w { display: inline; animation: word 520ms var(--ease-out) both; }
+@keyframes word { from { opacity: 0; filter: blur(4px); } to { opacity: 1; filter: blur(0); } }
+.msg.me { display: flex; justify-content: flex-end; }
+.msg.me > div { max-width: 78%; }
+.msg.me .bubble {
+  padding: 11px 18px; border-radius: 22px 22px 6px 22px;
+  font-size: 15px; line-height: 1.7;
+  background: var(--paper);
+  box-shadow: inset 0 1px 0 var(--edge-light), 0 0 0 1px var(--hair), var(--shadow-x) 10px 24px -14px rgba(var(--shadow-tint), 0.4);
+  backdrop-filter: blur(12px);
+}
+.msg .meta {
+  font-size: 12px; color: var(--ink-faint); margin-top: 8px;
+  opacity: 0; transform: translateY(-2px); transition: opacity 300ms, transform 300ms var(--ease-out);
+}
+.msg:hover .meta { opacity: 1; transform: none; }
+.msg.me .meta { text-align: right; }
+.thinking-line { display: flex; gap: 6px; padding: 10px 0 30px; }
+.thinking-line i {
+  width: 6px; height: 6px; border-radius: 50%; background: var(--accent); opacity: 0.4;
+  animation: hum 1.4s ease-in-out infinite;
+}
+.thinking-line i:nth-child(2) { animation-delay: 0.18s; }
+.thinking-line i:nth-child(3) { animation-delay: 0.36s; }
+@keyframes hum { 0%, 100% { transform: translateY(0); opacity: 0.3; } 40% { transform: translateY(-5px); opacity: 0.9; } }
+
+/* 输入框 */
+.composer-wrap { position: absolute; left: 0; right: 0; bottom: 0; padding: 0 28px 26px; pointer-events: none; }
+.composer {
+  pointer-events: auto;
+  max-width: 680px; margin: 0 auto; display: flex; align-items: flex-end; gap: 10px;
+  padding: 10px 10px 10px 22px; border-radius: 28px;
+  background: var(--paper);
+  backdrop-filter: blur(22px) saturate(1.2);
+  box-shadow: inset 0 1px 0 var(--edge-light), 0 0 0 1px var(--hair), var(--shadow-x) 22px 50px -24px rgba(var(--shadow-tint), 0.45);
+  transition: box-shadow 500ms var(--ease-out), transform var(--dur-spring) var(--ease-spring);
+}
+.composer:focus-within {
+  transform: translateY(-2px);
+  box-shadow: inset 0 1px 0 var(--edge-light), 0 0 0 1px var(--hair), 0 0 0 5px var(--accent-soft), var(--shadow-x) 28px 60px -24px rgba(var(--shadow-tint), 0.5);
+}
+.composer textarea {
+  flex: 1; resize: none; border: 0; outline: 0; background: transparent; color: var(--ink);
+  font: inherit; font-size: 15.5px; line-height: 1.6; padding: 8px 0; max-height: 160px; height: 42px;
+}
+.composer textarea::placeholder { color: var(--ink-faint); }
+.send {
+  width: 40px; height: 40px; border-radius: 50%; flex-shrink: 0;
+  display: grid; place-items: center;
+  background: var(--ink); color: var(--paper-solid);
+  transform: scale(0.85); opacity: 0.25;
+  transition: transform var(--dur-bounce) var(--ease-bounce), opacity 300ms, background 900ms;
+}
+.send.ready { transform: scale(1); opacity: 1; }
+.send.ready:hover { transform: scale(1.06); }
+.send:active { transform: scale(0.9); transition-duration: 100ms; }
+
+/* ---------------------------------------------------------------------
+ * 层：她的动态（从右侧滑入，叠在舞台上）
+ * ------------------------------------------------------------------- */
+.scrim {
+  position: fixed; inset: 0; z-index: 5; pointer-events: none; opacity: 0;
+  background: linear-gradient(90deg, transparent 20%, rgba(var(--shadow-tint), 0.08));
+  backdrop-filter: blur(3px); -webkit-backdrop-filter: blur(3px);
+  transition: opacity 500ms var(--ease-out);
+}
+body.sheet-open .scrim { pointer-events: auto; opacity: 1; }
+.sheet {
+  position: fixed; z-index: 6; top: 12px; right: 12px; bottom: 12px; width: min(440px, calc(100vw - 24px));
+  border-radius: 28px; padding: 26px 24px;
+  background: var(--paper);
+  backdrop-filter: blur(30px) saturate(1.3);
+  box-shadow: inset 0 1px 0 var(--edge-light), 0 0 0 1px var(--hair), -30px 40px 80px -30px rgba(var(--shadow-tint), 0.45);
+  transform: translateX(calc(100% + 160px));
+  transition: transform var(--dur-spring) var(--ease-spring);
+  overflow-y: auto;
+}
+body.sheet-open .sheet { transform: none; }
+.sheet header { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 22px; }
+.sheet h2 { font-family: var(--serif); font-weight: 400; font-size: 26px; margin: 0; letter-spacing: 0.03em; }
+.sheet .close {
+  width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center; color: var(--ink-soft);
+  transition: background 300ms, transform var(--dur-bounce) var(--ease-bounce);
+}
+.sheet .close:hover { background: var(--accent-soft); transform: rotate(90deg); }
+.moment {
+  display: block; width: 100%; text-align: left;
+  padding: 18px 18px 16px; border-radius: 20px; margin-bottom: 12px;
+  background: var(--paper);
+  box-shadow: inset 0 1px 0 var(--edge-light), 0 0 0 1px var(--hair);
+  opacity: 0; transform: translateY(16px);
+  transition: transform var(--dur-spring) var(--ease-spring), opacity 400ms var(--ease-out), box-shadow 400ms;
+}
+body.sheet-open .moment { opacity: 1; transform: none; }
+body.sheet-open .moment:nth-of-type(1) { transition-delay: 90ms; }
+body.sheet-open .moment:nth-of-type(2) { transition-delay: 150ms; }
+body.sheet-open .moment:nth-of-type(3) { transition-delay: 210ms; }
+.moment:hover { box-shadow: inset 0 1px 0 var(--edge-light), 0 0 0 1px var(--hair), var(--shadow-x) 16px 30px -18px rgba(var(--shadow-tint), 0.45); transform: translateY(-2px); transition-delay: 0ms !important; }
+.moment .when { font-size: 12px; color: var(--ink-faint); letter-spacing: 0.06em; }
+.moment .title { font-family: var(--serif); font-size: 18px; margin: 6px 0 6px; }
+.moment .body { font-size: 14px; line-height: 1.75; color: var(--ink-soft); }
+.moment .more { display: none; margin-top: 12px; font-size: 14.5px; line-height: 1.85; color: var(--ink); }
+.moment.open .more { display: block; }
+.moment.open .body { display: none; }
+::view-transition-group(*) { animation-duration: var(--dur-spring); animation-timing-function: var(--ease-spring); }
+
+/* ---------------------------------------------------------------------
+ * 原型控制台（不属于设计本身）
+ * ------------------------------------------------------------------- */
+.lab {
+  position: fixed; left: 50%; top: 16px; transform: translateX(-50%); z-index: 4;
+  transition: opacity 300ms var(--ease-out);
+  font-size: 12.5px; color: var(--ink-soft);
+}
+.lab .pill {
+  display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-radius: 999px;
+  background: var(--paper); backdrop-filter: blur(16px);
+  box-shadow: inset 0 1px 0 var(--edge-light), 0 0 0 1px var(--hair);
+  font-variant-numeric: tabular-nums;
+  transition: transform var(--dur-bounce) var(--ease-bounce);
+}
+.lab .pill:active { transform: scale(0.95); }
+.lab .panel {
+  position: absolute; left: 50%; margin-left: -150px; top: 46px; width: 300px; padding: 18px;
+  border-radius: 22px; background: var(--paper-solid); color: var(--ink);
+  box-shadow: 0 0 0 1px var(--hair), 0 24px 60px -20px rgba(var(--shadow-tint), 0.5);
+  transform-origin: 50% 0;
+  opacity: 0; transform: scale(0.92) translateY(8px); pointer-events: none;
+  transition: opacity 260ms var(--ease-out), transform var(--dur-bounce) var(--ease-bounce);
+}
+.lab.open .panel { opacity: 1; transform: none; pointer-events: auto; }
+body.sheet-open .lab { opacity: 0; pointer-events: none; }
+.lab .row { margin-bottom: 16px; }
+.lab .row:last-child { margin-bottom: 0; }
+.lab label { display: block; font-size: 12px; color: var(--ink-soft); margin-bottom: 8px; letter-spacing: 0.04em; }
+.lab input[type=range] { width: 100%; accent-color: var(--accent); }
+.lab .btns { display: flex; gap: 6px; flex-wrap: wrap; }
+.lab .btns button {
+  padding: 6px 11px; border-radius: 999px; background: var(--accent-soft); font-size: 12.5px;
+  transition: transform var(--dur-bounce) var(--ease-bounce), background 300ms;
+}
+.lab .btns button:hover { transform: translateY(-1px); }
+.lab .btns button:active { transform: scale(0.94); }
+.lab .btns button.on { background: var(--ink); color: var(--paper-solid); }
+.swatches { display: flex; gap: 10px; }
+.swatches button {
+  width: 26px; height: 26px; border-radius: 50%;
+  box-shadow: 0 0 0 2px var(--paper-solid), 0 0 0 3px transparent;
+  transition: transform var(--dur-bounce) var(--ease-bounce), box-shadow 300ms;
+}
+.swatches button:hover { transform: scale(1.12); }
+.swatches button.on { box-shadow: 0 0 0 2px var(--paper-solid), 0 0 0 4px var(--ink); }
+.lab .hint { font-size: 11.5px; color: var(--ink-faint); line-height: 1.6; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 1ms !important; transition-duration: 1ms !important; }
+}
+</style>
+</head>
+<body class="greeting">
+
+<div class="room" id="room" aria-hidden="true">
+  <div class="sun"></div>
+  <div class="window"></div>
+  <div class="dapple" id="dapple"></div>
+  <div class="aura"></div>
+  <div class="lamp"></div>
+  <div class="grain"></div>
+</div>
+
+<div class="stage">
+  <div class="topbar">
+    <div class="signature" title="她的签名光">
+      <span class="light"></span><span class="name">汐</span>
+    </div>
+    <nav class="nav">
+      <button data-open="moments">动态<span class="dot"></span></button>
+      <button>空间</button>
+      <button>实验室</button>
+      <button>待拍板</button>
+    </nav>
+  </div>
+
+  <div class="scroll" id="scroll">
+    <div class="thread" id="thread">
+      <section class="intro" id="greeting">
+        <div class="eyebrow enter" style="animation-delay:120ms">汐 · <span id="dateText"></span></div>
+        <h1 class="enter" style="animation-delay:260ms" id="hello">午后好。</h1>
+        <p class="enter" style="animation-delay:420ms" id="line">今天的光很好。你想先聊什么？——不想聊也行，我在这儿。</p>
+        <div class="chips enter" style="animation-delay:600ms">
+          <button class="chip">今天有点累</button>
+          <button class="chip">帮我理一下这周</button>
+          <button class="chip">你最近在想什么</button>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <div class="composer-wrap">
+    <form class="composer" id="composer">
+      <textarea id="input" rows="1" placeholder="说点什么…"></textarea>
+      <button class="send" id="send" type="submit" aria-label="发送">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 13V3M8 3L3.5 7.5M8 3l4.5 4.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    </form>
+  </div>
+</div>
+
+<div class="scrim" id="scrim"></div>
+<aside class="sheet" id="sheet" aria-label="她的动态">
+  <header>
+    <h2>她的动态</h2>
+    <button class="close" id="closeSheet" aria-label="关闭">
+      <svg width="14" height="14" viewBox="0 0 14 14"><path d="M2 2l10 10M12 2L2 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+    </button>
+  </header>
+  <button class="moment"><div class="when">今天 10:42</div><div class="title">关于记忆的一篇论文</div><div class="body">读到一个说法：人在睡前回忆的事情，第二天会记得更牢……</div><div class="more">读到一个说法：人在睡前回忆的事情，第二天会记得更牢。所以我想，以后晚上可以只问你一句"今天哪件事值得记住"，别的都不问。你觉得呢？不同意也得试一周。</div></button>
+  <button class="moment"><div class="when">昨天 21:15</div><div class="title">你周二说的那个项目</div><div class="body">我把它拆成了三步，第一步只要二十分钟……</div><div class="more">我把它拆成了三步，第一步只要二十分钟：把数据源列出来。就这一步，别的先别管。我已经放进空间里了，明早提醒你。</div></button>
+  <button class="moment"><div class="when">周三</div><div class="title">没什么事</div><div class="body">就是觉得今天的天特别蓝，想告诉你一声。</div><div class="more">就是觉得今天的天特别蓝，想告诉你一声。好了，说完了，你忙。</div></button>
+</aside>
+
+<div class="lab" id="lab">
+  <div class="panel">
+    <div class="row">
+      <label>时间 · <span id="timeLabel"></span></label>
+      <input type="range" id="time" min="0" max="24" step="0.05" />
+    </div>
+    <div class="row btns">
+      <button id="nowBtn" class="on">跟随现在</button>
+      <button id="playBtn">▶ 播放一天</button>
+      <button id="dappleBtn" class="on">光斑</button>
+    </div>
+    <div class="row">
+      <label>她的签名色</label>
+      <div class="swatches" id="swatches"></div>
+    </div>
+    <div class="row hint">这是原型控制台，不属于设计本身。试试：发消息、打开「动态」并点开卡片、拖时间滑块。</div>
+  </div>
+  <button class="pill" id="labPill"><span id="pillIcon">☀︎</span><span id="pillTime">--:--</span></button>
+</div>
+
+<script>
+/* =====================================================================
+ * 1. 弹簧：用物理模拟生成 CSS linear() 曲线
+ * ===================================================================== */
+function springCurve(stiffness, damping, mass = 1) {
+  let x = 0, v = 0; const dt = 1 / 120; const pts = []; let t = 0, settled = 0;
+  while (t < 3) {
+    const a = (-stiffness * (x - 1) - damping * v) / mass;
+    v += a * dt; x += v * dt; t += dt; pts.push(x);
+    if (Math.abs(x - 1) < 0.001 && Math.abs(v) < 0.01) { if (++settled > 6) break; } else settled = 0;
+  }
+  const step = Math.max(1, Math.floor(pts.length / 40));
+  const s = [0]; for (let i = step; i < pts.length; i += step) s.push(+pts[i].toFixed(4)); s.push(1);
+  return { easing: `linear(${s.join(', ')})`, duration: Math.round(t * 1000) };
+}
+if (CSS.supports('transition-timing-function', 'linear(0, 1)')) {
+  const soft = springCurve(170, 24);   // 几乎无回弹，柔和收尾
+  const bouncy = springCurve(260, 17); // 一点点回弹，按钮用
+  const r = document.documentElement.style;
+  r.setProperty('--ease-spring', soft.easing); r.setProperty('--dur-spring', Math.min(soft.duration, 700) + 'ms');
+  r.setProperty('--ease-bounce', bouncy.easing); r.setProperty('--dur-bounce', Math.min(bouncy.duration, 650) + 'ms');
+}
+
+/* =====================================================================
+ * 2. 光线：一天中的关键帧，按时间插值
+ * ===================================================================== */
+const KEYS = [
+  // h, 天空顶, 地面, 太阳光, 夜晚度(0-1)
+  { h: 0,    top: '#161c2e', bot: '#10141f', sun: 'rgba(120,140,220,0.10)', night: 1 },
+  { h: 4.5,  top: '#1b2133', bot: '#14182a', sun: 'rgba(140,150,220,0.12)', night: 1 },
+  { h: 5.8,  top: '#d9d5e6', bot: '#f1e7e4', sun: 'rgba(255,190,170,0.55)', night: 0 },
+  { h: 7.5,  top: '#dfe9f3', bot: '#f6f6f3', sun: 'rgba(255,222,190,0.75)', night: 0 },
+  { h: 12.5, top: '#f3f4ef', bot: '#fdfbf6', sun: 'rgba(255,248,226,0.85)', night: 0 },
+  { h: 16.5, top: '#f6ecdc', bot: '#fbf3e8', sun: 'rgba(255,206,150,0.70)', night: 0 },
+  { h: 18.5, top: '#f1d6c4', bot: '#f4e3d6', sun: 'rgba(255,150,105,0.60)', night: 0 },
+  { h: 19.4, top: '#3a3a58', bot: '#26283e', sun: 'rgba(230,140,140,0.20)', night: 1 },
+  { h: 21,   top: '#1d2336', bot: '#141827', sun: 'rgba(130,145,220,0.12)', night: 1 },
+  { h: 24,   top: '#161c2e', bot: '#10141f', sun: 'rgba(120,140,220,0.10)', night: 1 },
+];
+const parse = (c) => {
+  if (c.startsWith('#')) { const n = parseInt(c.slice(1), 16); return [n >> 16 & 255, n >> 8 & 255, n & 255, 1]; }
+  return c.match(/[\d.]+/g).map(Number);
+};
+const mix = (a, b, t) => { const A = parse(a), B = parse(b); return `rgba(${[0,1,2].map(i => Math.round(A[i] + (B[i]-A[i]) * t)).join(',')},${(A[3] + (B[3]-A[3]) * t).toFixed(3)})`; };
+const smooth = (t) => t * t * (3 - 2 * t);
+
+const SIGS = [
+  { name: '晴空', c: '#6d9fe0' },
+  { name: '莓果', c: '#e07a98' },
+  { name: '新叶', c: '#5fb58f' },
+  { name: '琥珀', c: '#e0a24f' },
+];
+let sig = SIGS[0];
+
+function applyLight(h) {
+  let i = 0; while (KEYS[i + 1].h < h) i++;
+  const a = KEYS[i], b = KEYS[i + 1];
+  const t = smooth((h - a.h) / (b.h - a.h));
+  const night = a.night + (b.night - a.night) * t;
+  const r = document.documentElement.style;
+  r.setProperty('--bg-top', mix(a.top, b.top, t));
+  r.setProperty('--bg-bot', mix(a.bot, b.bot, t));
+  r.setProperty('--sun', mix(a.sun, b.sun, t));
+
+  // 太阳轨迹：6 点在左侧低处，正午在上方，19 点到右侧
+  const p = Math.min(1, Math.max(0, (h - 5.8) / (19.4 - 5.8)));
+  const day = Math.sin(p * Math.PI); // 0..1..0
+  const sunX = 6 + p * 88;
+  const sunY = 30 - day * 46;
+  r.setProperty('--sun-x', (night > 0.5 ? 82 : sunX) + '%');
+  r.setProperty('--sun-y', (night > 0.5 ? -20 : sunY) + '%');
+  // 窗光：投在太阳对面，太阳越低越斜
+  const dayStrength = (1 - night) * (0.35 + 0.65 * day);
+  r.setProperty('--window-op', (dayStrength * 0.55).toFixed(3));
+  r.setProperty('--window-x', (100 - sunX * 0.8) + '%');
+  r.setProperty('--window-skew', ((sunX - 50) * -0.5).toFixed(1) + 'deg');
+  r.setProperty('--lamp-op', night.toFixed(3));
+  r.setProperty('--shadow-x', ((50 - sunX) / 50 * 10).toFixed(1) + 'px');
+
+  const dark = night > 0.5;
+  r.setProperty('--ink', dark ? '#e8e6ef' : '#23262d');
+  r.setProperty('--ink-soft', dark ? '#a9a8b8' : '#6b6f78');
+  r.setProperty('--ink-faint', dark ? '#7f7f94' : '#90939b');
+  r.setProperty('--paper', dark ? 'rgba(40,44,66,0.55)' : 'rgba(255,255,255,0.66)');
+  r.setProperty('--paper-solid', dark ? '#23263a' : '#fffdf9');
+  r.setProperty('--edge-light', dark ? 'rgba(255,255,255,0.07)' : 'rgba(255,255,255,0.95)');
+  r.setProperty('--hair', dark ? 'rgba(255,255,255,0.07)' : 'rgba(60,50,40,0.07)');
+  r.setProperty('--shadow-tint', dark ? '0,0,0' : (h > 15 ? '140,90,50' : '110,95,70'));
+  document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+
+  // 签名色：在夜里提亮一些
+  r.setProperty('--accent', sig.c);
+  const S = parse(sig.c);
+  r.setProperty('--accent-soft', `rgba(${S[0]},${S[1]},${S[2]},${dark ? 0.2 : 0.14})`);
+
+  // 问候语跟着时间走
+  const hello = h < 5 ? '夜深了。' : h < 11 ? '早上好。' : h < 13.5 ? '中午好。' : h < 18 ? '午后好。' : h < 19.8 ? '傍晚好。' : '晚上好。';
+  const line = h < 5 ? '还不睡？那就陪你一会儿。只一会儿。'
+    : h < 11 ? '光刚照进来。今天想先做哪件事？我帮你记着剩下的。'
+    : h < 13.5 ? '先吃饭。吃完再说别的，这个没得商量。'
+    : h < 18 ? '今天的光很好。你想先聊什么？——不想聊也行，我在这儿。'
+    : h < 19.8 ? '太阳要下去了。今天有什么想留下来的吗？'
+    : '灯开着呢。今天过得怎么样？';
+  const helloEl = document.getElementById('hello');
+  if (helloEl && helloEl.textContent !== hello) { helloEl.textContent = hello; document.getElementById('line').textContent = line; }
+
+  const hh = Math.floor(h) % 24, mm = Math.floor((h % 1) * 60);
+  const label = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+  document.getElementById('timeLabel').textContent = label;
+  document.getElementById('pillTime').textContent = label;
+  document.getElementById('pillIcon').textContent = dark ? '☾' : '☀︎';
+}
+
+/* 光斑 */
+const dapple = document.getElementById('dapple');
+for (let i = 0; i < 9; i++) {
+  const el = document.createElement('i');
+  const s = 60 + Math.random() * 120;
+  Object.assign(el.style, { width: s + 'px', height: s * (0.6 + Math.random() * 0.5) + 'px', left: 40 + Math.random() * 55 + '%', top: 8 + Math.random() * 70 + '%', animationDelay: -Math.random() * 14 + 's', animationDuration: 10 + Math.random() * 10 + 's' });
+  dapple.appendChild(el);
+}
+
+/* =====================================================================
+ * 3. 控制台
+ * ===================================================================== */
+const timeInput = document.getElementById('time');
+let followNow = true, playing = null;
+const nowHour = () => { const d = new Date(); return d.getHours() + d.getMinutes() / 60; };
+const setTime = (h) => { timeInput.value = h; applyLight(+h); };
+setTime(nowHour());
+document.getElementById('dateText').textContent = new Date().toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' });
+setInterval(() => followNow && setTime(nowHour()), 30000);
+
+timeInput.addEventListener('input', () => { followNow = false; stopPlay(); document.getElementById('nowBtn').classList.remove('on'); applyLight(+timeInput.value); });
+document.getElementById('nowBtn').onclick = (e) => { followNow = true; stopPlay(); e.currentTarget.classList.add('on'); setTime(nowHour()); };
+function stopPlay() { if (playing) { cancelAnimationFrame(playing); playing = null; document.getElementById('playBtn').classList.remove('on'); document.getElementById('playBtn').textContent = '▶ 播放一天'; } }
+document.getElementById('playBtn').onclick = (e) => {
+  if (playing) return stopPlay();
+  followNow = false; document.getElementById('nowBtn').classList.remove('on');
+  e.currentTarget.classList.add('on'); e.currentTarget.textContent = '❚❚ 暂停';
+  let last = performance.now();
+  const tick = (now) => { const h = (+timeInput.value + (now - last) / 1000 * 1.2) % 24; last = now; setTime(h); playing = requestAnimationFrame(tick); };
+  playing = requestAnimationFrame(tick);
+};
+document.getElementById('dappleBtn').onclick = (e) => { e.currentTarget.classList.toggle('on'); document.getElementById('room').classList.toggle('no-dapple'); };
+const sw = document.getElementById('swatches');
+SIGS.forEach((s, i) => {
+  const b = document.createElement('button'); b.style.background = s.c; b.title = s.name; if (!i) b.classList.add('on');
+  b.onclick = () => { sig = s; sw.querySelectorAll('button').forEach(x => x.classList.remove('on')); b.classList.add('on'); applyLight(+timeInput.value); };
+  sw.appendChild(b);
+});
+const lab = document.getElementById('lab');
+document.getElementById('labPill').onclick = () => lab.classList.toggle('open');
+
+/* =====================================================================
+ * 4. 对话（假数据）
+ * ===================================================================== */
+const REPLIES = {
+  '今天有点累': ['那就先别做计划了。', '把今天最烦的一件事告诉我，剩下的我来记着——你只负责喝口水。真的，现在就去。'],
+  '帮我理一下这周': ['这周你答应了三件事：周三交方案初稿，周四和导师对一次进度，周五之前把数据源整理好。', '我的建议是先做周五那件，它最小，但会让另外两件都变简单。不接受反驳，除非你有更好的理由。'],
+  '你最近在想什么': ['在想"记得"和"记住"的区别。', '前者是我把你说过的话存下来，后者是我知道哪些话对你重要。我还在学后面那个——所以如果我记错了重点，你要告诉我。'],
+};
+const thread = document.getElementById('thread');
+const scroll = document.getElementById('scroll');
+const input = document.getElementById('input');
+const sendBtn = document.getElementById('send');
+let busy = false;
+
+const fmt = () => new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+const toBottom = () => scroll.scrollTo({ top: scroll.scrollHeight, behavior: 'smooth' });
+
+function leaveGreeting() {
+  const g = document.getElementById('greeting');
+  if (!g) return Promise.resolve();
+  document.body.classList.remove('greeting');
+  g.classList.add('leaving');
+  return new Promise(r => setTimeout(() => { g.remove(); thread.style.paddingTop = '24px'; r(); }, 420));
+}
+
+async function send(text) {
+  if (busy || !text.trim()) return;
+  busy = true; input.value = ''; autosize(); updateSend();
+  await leaveGreeting();
+  const me = document.createElement('div'); me.className = 'msg me enter';
+  me.innerHTML = `<div><div class="bubble"></div><div class="meta">${fmt()}</div></div>`;
+  me.querySelector('.bubble').textContent = text;
+  thread.appendChild(me); toBottom();
+
+  document.body.classList.add('thinking');
+  const dots = document.createElement('div'); dots.className = 'thinking-line enter'; dots.innerHTML = '<i></i><i></i><i></i>';
+  await wait(380); thread.appendChild(dots); toBottom();
+  await wait(1100);
+  dots.remove();
+
+  const paras = REPLIES[text.trim()] || ['嗯，我听到了。', '这是原型，所以我只会说几句固定的话——但你可以看看字是怎么"浮"出来的。'];
+  const her = document.createElement('div'); her.className = 'msg her';
+  thread.appendChild(her);
+  for (const para of paras) {
+    const p = document.createElement('p'); her.appendChild(p);
+    const chunks = para.match(/[\u4e00-\u9fa5]{1,2}|[^\u4e00-\u9fa5]/g) || [];
+    for (const c of chunks) {
+      const s = document.createElement('span'); s.className = 'w'; s.textContent = c; p.appendChild(s);
+      await wait(28 + Math.random() * 26);
+      if (scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 200) scroll.scrollTop = scroll.scrollHeight;
+    }
+    await wait(180);
+  }
+  const meta = document.createElement('div'); meta.className = 'meta'; meta.textContent = fmt(); her.appendChild(meta);
+  document.body.classList.remove('thinking');
+  busy = false;
+}
+const wait = (ms) => new Promise(r => setTimeout(r, ms));
+
+document.querySelectorAll('.chip').forEach(c => c.onclick = () => send(c.textContent));
+document.getElementById('composer').onsubmit = (e) => { e.preventDefault(); send(input.value); };
+input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(input.value); } });
+let typingTimer;
+input.addEventListener('input', () => { autosize(); updateSend(); document.body.classList.add('typing'); clearTimeout(typingTimer); typingTimer = setTimeout(() => document.body.classList.remove('typing'), 1500); });
+function autosize() { input.style.height = '42px'; input.style.height = Math.min(input.scrollHeight, 160) + 'px'; }
+function updateSend() { sendBtn.classList.toggle('ready', !!input.value.trim()); }
+
+/* =====================================================================
+ * 5. 层：她的动态
+ * ===================================================================== */
+const openSheet = () => { document.body.classList.add('sheet-open'); document.querySelector('[data-open=moments] .dot')?.remove(); };
+const closeSheet = () => document.body.classList.remove('sheet-open');
+document.querySelector('[data-open=moments]').onclick = openSheet;
+document.getElementById('closeSheet').onclick = closeSheet;
+document.getElementById('scrim').onclick = closeSheet;
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeSheet(); lab.classList.remove('open'); } });
+document.querySelectorAll('.moment').forEach((m, i) => {
+  m.style.viewTransitionName = 'moment-' + i;
+  m.onclick = () => {
+    const toggle = () => { document.querySelectorAll('.moment').forEach(x => x !== m && x.classList.remove('open')); m.classList.toggle('open'); };
+    document.startViewTransition ? document.startViewTransition(toggle) : toggle();
+  };
+});
+</script>
+</body>
+</html>

@@ -2,6 +2,7 @@
 data/
 
 # TypeScript / Bun assistant
+node_modules/
 assistant/node_modules/
 *.db-wal
 *.db-shm

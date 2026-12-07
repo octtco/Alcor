@@ -1,0 +1,131 @@
+/* ==========================================================================
+   DEMO 1 — 青白瓷器与深靛墨（Porcelain & Indigo-Ink）
+   Metaphor: Modern celadon-white glazed porcelain + Prussian indigo fountain ink
+   - Cool 2% indigo-tinted porcelain neutrals (#FBFCFE / #F1F4F9 / #FFFFFF)
+   - Prussian Indigo (#1C2B4B) visual anchor (ZERO Hob beige, ZERO black bubbles!)
+   - Strict Concentric Radii: Outer 16px = Inner 10px + 6px pad
+   - Glazed Top Specular Highlight + Tight Porcelain Shadow
+   ========================================================================== */
+
+html[data-dna='porcelain'] {
+  --bg-dialogue: #fbfcfe;
+  --bg-canvas: #f3f6fb;
+  --bg-porcelain: #f6f8fc;
+  --bg-white: #ffffff;
+  --bg-tray: #eef2f8;
+  --bg-trace: #ffffff;
+  --bg-approval: #f1f4fa;
+  --bg-hover: #eef2f8;
+  --bg-well: #eaeff7;
+  --bg-well-hover: #e0e7f2;
+  --bg-dot-well: #edf1f8;
+  --bg-step-row: #f7f9fc;
+  --bg-dia: #ffffff;
+  --bg-dia-hover: #f7f9fd;
+
+  --fg-primary: #141c2c;
+  --fg-secondary: #4e5a73;
+  --fg-muted: #8490a8;
+  --hairline: rgba(28, 43, 75, 0.075);
+  --hairline-strong: rgba(28, 43, 75, 0.14);
+
+  --accent: #274a96;
+  --accent-soft: rgba(39, 74, 150, 0.11);
+
+  /* Prussian Indigo Ink Anchor (replaces generic black!) */
+  --bg-user-bubble: #1c2b4b;
+  --fg-user-bubble: #f7f9fc;
+  --btn-primary-bg: #1c2b4b;
+  --btn-primary-fg: #f8fafd;
+  --btn-primary-hover: #293d68;
+
+  --diff-del-bg: rgba(196, 68, 80, 0.09);
+  --diff-del-fg: #9c2b38;
+  --diff-add-bg: rgba(39, 74, 150, 0.10);
+  --diff-add-fg: #1d3d82;
+
+  /* Glazed Porcelain Directional Light: Specular Top Rim + Crisp Contact + Soft Cool Ambient */
+  --shadow-tactile: inset 0 1px 0 rgba(255, 255, 255, 0.96), 0 1px 2px rgba(24, 38, 68, 0.06), 0 4px 12px rgba(24, 38, 68, 0.045), 0 0 0 1px rgba(28, 43, 75, 0.065);
+  --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.96), 0 2px 5px rgba(24, 38, 68, 0.05), 0 10px 24px rgba(24, 38, 68, 0.055), 0 0 0 1px rgba(28, 43, 75, 0.06);
+  --shadow-float: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 8px 24px rgba(20, 32, 58, 0.09), 0 24px 56px rgba(20, 32, 58, 0.11), 0 0 0 1px rgba(28, 43, 75, 0.075);
+  --shadow-thumb: 0 1px 2.5px rgba(20, 32, 58, 0.09), 0 0 0 0.5px rgba(28, 43, 75, 0.05);
+  --shadow-page: 0 1px 2px rgba(20, 32, 58, 0.09), 0 2px 6px rgba(20, 32, 58, 0.055), 0 0 0 0.5px rgba(28, 43, 75, 0.07);
+  --shadow-dia: var(--shadow-tactile);
+
+  --r-avatar: 12px;
+  --r-card: 16px;
+  --r-inner: 10px;
+  --r-dia: 14px;
+  --r-tabs-out: 11px;
+  --r-tabs-in: 8px;
+  --r-btn: 999px;
+  --r-btn-sm: 999px;
+  --r-composer: 999px;
+  --r-send: 50%;
+  --r-hub: 22px;
+}
+
+html[data-dna='porcelain'][data-accent='terracotta'] { --accent: #b85236; --accent-soft: rgba(184, 82, 54, 0.11); }
+html[data-dna='porcelain'][data-accent='plum']       { --accent: #5e449e; --accent-soft: rgba(94, 68, 158, 0.11); }
+html[data-dna='porcelain'][data-accent='burgundy']   { --accent: #6b273e; --accent-soft: rgba(107, 39, 62, 0.11); }
+
+/* Glazed Prussian Indigo User Bubble */
+.user-bubble {
+  max-width: 72%;
+  padding: 9px 15px;
+  border-radius: 16px 16px 4px 16px;
+  background: linear-gradient(180deg, #22355c 0%, #192847 100%);
+  color: var(--fg-user-bubble);
+  font-size: 13.5px;
+  line-height: 1.54;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 2px 6px rgba(20, 34, 64, 0.18);
+}
+
+/* Signature Porcelain 2-Tile Tray (Concentric 16px outer = 6px pad + 10px inner!) */
+.porcelain-tray {
+  width: 100%;
+  max-width: 500px;
+  padding: 6px;
+  border-radius: 16px;
+  background: var(--bg-tray);
+  box-shadow: inset 0 1px 2px rgba(24, 38, 68, 0.045);
+}
+
+.porcelain-tiles-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.porcelain-mini-tile {
+  background: #ffffff;
+  border-radius: 10px;
+  padding: 11px 12px;
+  box-shadow: var(--shadow-tactile);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  transition: transform 180ms var(--spring);
+}
+.porcelain-mini-tile:hover { transform: translateY(-1px); }
+
+.pmt-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.pmt-title { font-size: 12.5px; font-weight: 600; color: var(--fg-primary); }
+.pmt-metric { font-family: var(--font-mono); font-size: 11.5px; font-weight: 500; color: var(--accent); font-variant-numeric: tabular-nums; }
+.pmt-note { font-size: 11.5px; color: var(--fg-muted); line-height: 1.45; }
+
+/* Cool Indigo-Slate Replay Card (NOT Hob black terminal!) */
+.replay-log-card {
+  width: 100%;
+  max-width: 500px;
+  background: linear-gradient(180deg, #1f2e4d 0%, #18243e 100%);
+  color: #dfe7f7;
+  border-radius: 14px;
+  padding: 11px 14px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.72;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 6px 18px rgba(20, 32, 58, 0.16);
+}
+.replay-log-line { display: flex; gap: 10px; }
+.rl-cmd { color: #8da4d6; min-width: 48px; }

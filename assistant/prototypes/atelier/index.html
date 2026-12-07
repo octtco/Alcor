@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="zh-CN" data-mode="light" data-accent="cobalt">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Atelier — Personal Agent</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;450;500;600&family=JetBrains+Mono:wght@400;500&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-root">
+      <!-- Ultra-Pure Top Horizon: ONLY Muse Portrait Avatar (left) + Side Chat Pill (right) -->
+      <header class="top-bar" role="banner">
+        <div class="top-left">
+          <button
+            id="bot-hub-trigger"
+            class="bot-trigger"
+            type="button"
+            aria-haspopup="dialog"
+            aria-expanded="false"
+          >
+            <span id="active-bot-avatar" class="muse-avatar"></span>
+            <span class="bot-trigger-text">
+              <span id="active-bot-name" class="bot-name"></span>
+            </span>
+            <span id="avatar-notice-dot" class="avatar-notice-dot hidden" aria-hidden="true"></span>
+          </button>
+        </div>
+
+        <div class="top-right">
+          <button id="side-edge-pill" class="side-edge-pill" type="button">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>
+            <span id="side-edge-label"></span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Main Stage: 100% Pure Calm Dialogue (+ Optional Porcelain Side Chat Sheet) -->
+      <main id="stage" class="stage" role="main">
+        <div id="dialogue-layout" class="dialogue-layout">
+          <div class="main-chat-col">
+            <div id="main-chat-scroll" class="chat-scroll">
+              <div class="chat-inner">
+                <div id="main-message-list" class="message-list"></div>
+              </div>
+            </div>
+
+            <!-- Sculptural Pure-White Floating Composer -->
+            <div class="composer-dock">
+              <form id="main-composer-form" class="composer-pill" autocomplete="off">
+                <button id="composer-branch-btn" class="composer-icon-btn" type="button" title="New Side Chat">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>
+                </button>
+                <input id="main-composer-input" class="composer-input" type="text" />
+                <button class="composer-send-btn" type="submit" aria-label="Send">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+                </button>
+              </form>
+            </div>
+          </div>
+
+          <!-- Porcelain Side Chat Sheet -->
+          <aside id="side-chat-sheet" class="side-chat-sheet hidden" aria-label="Side chats">
+            <div class="side-sheet-header">
+              <div class="side-sheet-top-row">
+                <div class="side-sheet-title-wrap">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>
+                  <span class="side-sheet-label" data-i18n="sideChatHeading">旁聊</span>
+                </div>
+                <div class="side-sheet-actions">
+                  <button id="side-distill-toggle" class="soft-pill-btn" type="button" data-i18n="distillBtn">沉淀回主线</button>
+                  <button id="side-close-btn" class="icon-sm-btn" type="button" aria-label="Close side chat">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                  </button>
+                </div>
+              </div>
+              <div id="side-tabs-row" class="side-tabs-row"></div>
+            </div>
+
+            <div id="distill-expand" class="family-expand" data-open="false">
+              <div class="family-expand-inner">
+                <div class="distill-panel">
+                  <div class="distill-title" data-i18n="distillPanelTitle">沉淀这条旁聊的结论回主对话</div>
+                  <textarea id="distill-textarea" class="distill-textarea" rows="3"></textarea>
+                  <div class="distill-footer">
+                    <label class="distill-check">
+                      <input id="distill-memory-check" type="checkbox" checked />
+                      <span data-i18n="distillToMemory">同步写入该 Bot 隔离记忆</span>
+                    </label>
+                    <div class="distill-btns">
+                      <button id="distill-cancel-btn" class="soft-pill-btn" type="button" data-i18n="cancel">取消</button>
+                      <button id="distill-confirm-btn" class="primary-sm-btn" type="button" data-i18n="confirmDistill">确认沉淀</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div id="side-anchor-bar" class="side-anchor-bar hidden"></div>
+            <div id="side-message-list" class="side-message-list"></div>
+
+            <form id="side-composer-form" class="side-composer" autocomplete="off">
+              <input id="side-composer-input" class="side-composer-input" type="text" />
+              <button class="side-send-btn" type="submit" aria-label="Send side message">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+              </button>
+            </form>
+          </aside>
+        </div>
+      </main>
+
+      <!-- ================================================================
+           AVATAR COMPANION HUB PAGE (Opens when clicking the Muse Avatar)
+           Houses: Isolated Bot Switcher · Spaces & Moments · Evolution & Approvals · Identity & Skills · Settings
+           ================================================================ -->
+      <div id="hub-backdrop" class="hub-backdrop hidden"></div>
+      <section id="avatar-hub" class="avatar-hub hidden" role="dialog" aria-modal="true" aria-label="Companion Hub">
+        <!-- Top Row: Isolated Bot Switcher Rail + Close -->
+        <div class="hub-top">
+          <div id="hub-bot-strip" class="hub-bot-strip"></div>
+          <div class="hub-top-right">
+            <button id="hub-back-chat" class="soft-pill-btn" type="button" data-i18n="backToChat">回到对话</button>
+            <button id="hub-close-btn" class="icon-sm-btn" type="button" aria-label="Close hub">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- Secondary Row: Active Bot Hero Summary + Cosmos Spring-Thumb Hub Navigation -->
+        <div class="hub-nav-bar">
+          <div class="hub-bot-identity">
+            <span id="hub-hero-avatar" class="muse-avatar muse-avatar-md"></span>
+            <div>
+              <div id="hub-hero-name" class="hub-hero-name"></div>
+              <div id="hub-hero-role" class="hub-hero-role"></div>
+            </div>
+          </div>
+
+          <nav id="hub-nav-tabs" class="cosmos-tabs" role="tablist">
+            <span id="hub-nav-thumb" class="cosmos-thumb" aria-hidden="true"></span>
+            <button class="cosmos-tab is-active" type="button" role="tab" data-hub-tab="spaces">
+              <span data-i18n="tabSpaces">空间与动态</span>
+              <span id="hub-moments-dot" class="nav-dot hidden"></span>
+            </button>
+            <button class="cosmos-tab" type="button" role="tab" data-hub-tab="evolution">
+              <span data-i18n="tabEvolution">演化与审批</span>
+              <span id="hub-approvals-badge" class="nav-badge hidden">0</span>
+            </button>
+            <button class="cosmos-tab" type="button" role="tab" data-hub-tab="profile">
+              <span data-i18n="hubTabProfile">档案与技能</span>
+            </button>
+            <button class="cosmos-tab" type="button" role="tab" data-hub-tab="settings">
+              <span data-i18n="drawerTabSettings">设置</span>
+            </button>
+          </nav>
+        </div>
+
+        <!-- Hub Scrollable Body -->
+        <div id="hub-body" class="hub-body"></div>
+      </section>
+
+      <!-- Modal: New Isolated Bot -->
+      <div id="modal-backdrop" class="hub-backdrop modal-backdrop hidden"></div>
+      <div id="new-bot-modal" class="modal-card hidden" role="dialog" aria-modal="true">
+        <div class="modal-header">
+          <h2 class="modal-title" data-i18n="newBotModalTitle">新建独立 Bot</h2>
+          <button id="modal-close-btn" class="icon-sm-btn" type="button" aria-label="Close">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <p class="modal-desc" data-i18n="newBotModalDesc">每个 Bot 拥有完全隔离的人设、记忆、主对话、旁聊与空间，互不串扰。</p>
+        <form id="new-bot-form" class="modal-form">
+          <label class="field-group">
+            <span class="field-label" data-i18n="botNameLabel">Bot 名称</span>
+            <input id="new-bot-name-input" class="text-input" type="text" required />
+          </label>
+          <label class="field-group">
+            <span class="field-label" data-i18n="botRoleLabel">定位与人设</span>
+            <input id="new-bot-role-input" class="text-input" type="text" required />
+          </label>
+          <div class="field-group">
+            <span class="field-label" data-i18n="botToneLabel">标志色</span>
+            <div id="bot-color-choices" class="color-choices">
+              <button type="button" class="color-chip is-selected" data-color="cobalt" style="--chip:#3f6ad8"></button>
+              <button type="button" class="color-chip" data-color="terracotta" style="--chip:#c46247"></button>
+              <button type="button" class="color-chip" data-color="plum" style="--chip:#7661b5"></button>
+              <button type="button" class="color-chip" data-color="amber" style="--chip:#c48836"></button>
+              <button type="button" class="color-chip" data-color="ink" style="--chip:#2c2f36"></button>
+            </div>
+          </div>
+          <div class="modal-actions">
+            <button id="modal-cancel-btn" class="soft-btn" type="button" data-i18n="cancel">取消</button>
+            <button class="primary-btn" type="submit" data-i18n="createBotConfirm">创建并切换</button>
+          </div>
+        </form>
+      </div>
+
+      <!-- Top Toast -->
+      <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+    </div>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
