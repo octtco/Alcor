@@ -193,6 +193,14 @@ public struct MessageDTO: Codable, Identifiable, Equatable, Sendable {
     public var isUser: Bool { role == "user" }
     public var isAssistant: Bool { role == "assistant" }
     public var isDistilled: Bool { metadata?["sideChatDistillation"] != nil }
+    public var isProactive: Bool { metadata?["proactive"]?.boolValue == true }
+    public var isWorkerDigest: Bool { metadata?["workerDigest"] != nil }
+    public var workClarificationQuestion: String? {
+        guard let obj = metadata?["workClarification"]?.objectValue,
+              let q = obj["question"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !q.isEmpty else { return nil }
+        return q
+    }
 
     public var isSystemContinuation: Bool {
         isUser && content.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -364,7 +372,8 @@ public struct MessageDTO: Codable, Identifiable, Equatable, Sendable {
             ))
             for (idx, item) in items.enumerated() {
                 let obj = item.objectValue ?? [:]
-                let label = obj["label"]?.stringValue ?? "步骤 \(idx + 1)"
+                let rawLabel = obj["label"]?.stringValue ?? "步骤 \(idx + 1)"
+                let label = ToolDisplayHelper.friendlyTitle(for: rawLabel)
                 let rawStatus = obj["status"]?.stringValue ?? "completed"
                 let detail = obj["detail"]?.stringValue ?? rawStatus
                 steps.append(TraceStepItem(
@@ -564,17 +573,36 @@ public enum ToolDisplayHelper {
         case "tool_search": return "按需检索扩展工具"
         case "knowledge_read": return "检索授权知识库"
         case "host_read_file": return "申请单次读取本地文件"
+        case "host_command": return "执行宿主机命令"
         case "workspace_read": return "读取工作区文件"
         case "workspace_write": return "写入工作区文件"
         case "workspace_list": return "查看工作区目录"
+        case "workspace_delete": return "删除工作区文件"
+        case "workspace_undo": return "撤销工作区改动"
         case "memory_search": return "检索隔离记忆"
-        case "memory_add": return "沉淀隔离记忆"
-        case "work_spawn": return "拉起后台 Worker"
+        case "memory_write", "memory_record", "memory_add": return "沉淀隔离记忆"
+        case "memory_save_raw": return "暂存原始阅读素材"
+        case "memory_lesson_feedback": return "记录任务经验反馈"
+        case "open_loop_manage": return "管理待跟进事项"
+        case "life_log_query": return "查阅手表录音与健康日志"
+        case "work_session", "work_session_spawn", "work_spawn": return "管理后台 Worker 事务"
+        case "work_session_control": return "控制后台 Worker 事务"
+        case "work_request_clarification": return "请求用户澄清确认"
+        case "wakeup_manage", "schedule_wakeup", "cancel_wakeup", "reschedule_wakeup": return "管理自主定时唤醒"
+        case "skill_load": return "载入本地技能"
+        case "skill_search": return "检索本地技能"
+        case "skill_upsert": return "更新本地技能"
+        case "skill_run_script": return "沙箱运行技能脚本"
+        case "space_manage": return "管理项目空间"
+        case "fast_path_subscribe": return "订阅外部快轨事件"
+        case "calendar_list_events": return "查看日历日程"
+        case "calendar_create_event": return "创建日历日程"
+        case "reminder_agent_inbox": return "管理提醒收件箱"
         case "sandbox_bash": return "沙箱执行命令"
         case "sandbox_read": return "读取沙箱文件"
         case "sandbox_edit": return "编辑沙箱代码"
         case "sandbox_propose_diff": return "生成沙箱改动 Diff"
-        case "identity_propose": return "提议修订认知档案"
+        case "identity_write", "identity_propose": return "修订认知档案"
         default: return toolName
         }
     }
@@ -938,10 +966,13 @@ public struct ApprovalDTO: Codable, Identifiable, Equatable, Sendable {
     }
 
     public var proposalId: String? {
-        details?["proposalId"]?.stringValue ?? details?["revisionId"]?.stringValue
+        details?["revisionId"]?.stringValue ?? details?["proposalId"]?.stringValue
     }
 
     public var diffText: String {
+        if let diff = details?["diff"]?.stringValue, !diff.isEmpty {
+            return diff
+        }
         if let diff = details?["diffText"]?.stringValue, !diff.isEmpty {
             return diff
         }
@@ -1293,5 +1324,7 @@ public enum RuntimeStreamEvent: Sendable {
     case identityUpdated(docKey: String, botId: String?)
     case inboxUpdated(approvalId: String, botId: String?)
     case workUpdated(sessionId: String, status: String)
+    case wakeCompleted(botId: String?)
+    case personaUpdated
     case systemStatus
 }

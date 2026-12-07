@@ -151,3 +151,14 @@
     - *路线 A（依赖系统入口，最稳省电）*：抬腕说话 / Hey Siri 走 `AppIntents`，或结合单手互点两下（Double Tap `.handGestureShortcut(.primaryAction)`）/ Ultra 操作按钮直接起录。
     - *路线 B（复用现有 24h PCM 流）*：前提是第 11 项先把手表的后台录音稳定性与续航跑通；在此基础上于现有 `installTap` 回调（过 `-38 dBFS` 阈值后）顺手挂极轻本地唤醒词检测，边际功耗低，但稳定性与 24h 录音强绑定。
   - **语音链路配套**：确定 TTS 合成位置（Mac 端生成流式音频回传 vs 端侧 `AVSpeechSynthesizer` 兜底）以及超时/长任务时的先语音回执再异步播报策略。
+
+---
+
+## 阶段落地速览（2026-12-08）
+
+- ✅ **清单 1、2、3（核心架构与角色解耦）**：已完成并验证（见主干提交及 [ENGINEERING_RETROSPECTIVE.md](./ENGINEERING_RETROSPECTIVE.md)）。
+- ✅ **清单 11 的基础底座（只读生活日志桥接 + Watch/iPhone 同步可靠化）**：
+  - 后端已新增只读工具 `life_log_query` 与 `[TODAY LIFE & HEALTH SNAPSHOT]` 上下文快照，自动剥离 `#private` 与密钥，打通 `data/logs/YYYY-MM-DD.md` 到伴侣大脑的第一步；
+  - Watch 原子写入/打点持久化、iPhone 同步落盘/直传+后台全量入队防卡死、HealthKit 跨夜睡眠/血氧/错误处理与 Python `pa-ingest` 重试+`auto_git_backup`+`pa-r2-pull` CLI 均已修复。
+  - *待继续讨论拍板*：全天候实时过滤模型（是否增加极轻实时筛选器决定哪些语音主动写入上下文）以及是否启用 R2 云端中转/手表单机直连。
+- ⏳ **清单 4–10、12**：保留作为后续迭代讨论议题（如语音唤醒路线 A/B 组合拍板、全双工语音流等）。

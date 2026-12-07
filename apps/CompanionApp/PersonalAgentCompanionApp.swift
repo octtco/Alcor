@@ -63,29 +63,50 @@ final class CompanionAppDelegate: NSObject, UIApplicationDelegate {
         }
     }
 
+    private func completeOnce(_ task: BGTask, flag: LockedFlag, success: Bool) {
+        if flag.claim() {
+            task.setTaskCompleted(success: success)
+        }
+    }
+
     private func handleAppRefresh(task: BGAppRefreshTask) {
+        let completed = LockedFlag()
         let work = Task { @MainActor in
             SyncUploader.shared.scheduleSystemBackgroundTasks()
             await HealthKitManager.shared.exportInBackgroundIfDue(hours: 6, minIntervalHours: 2.0)
             await SyncUploader.shared.flushAsync()
-            task.setTaskCompleted(success: true)
+            self.completeOnce(task, flag: completed, success: true)
         }
         task.expirationHandler = {
             work.cancel()
-            task.setTaskCompleted(success: false)
+            self.completeOnce(task, flag: completed, success: false)
         }
     }
 
     private func handleProcessing(task: BGProcessingTask) {
+        let completed = LockedFlag()
         let work = Task { @MainActor in
             SyncUploader.shared.scheduleSystemBackgroundTasks()
             await SyncUploader.shared.flushAsync()
-            task.setTaskCompleted(success: true)
+            self.completeOnce(task, flag: completed, success: true)
         }
         task.expirationHandler = {
             work.cancel()
-            task.setTaskCompleted(success: false)
+            self.completeOnce(task, flag: completed, success: false)
         }
+    }
+}
+
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if done { return false }
+        done = true
+        return true
     }
 }
 
@@ -111,9 +132,25 @@ struct PersonalAgentCompanionApp: App {
                         await store.bootstrapAndConnect()
                     }
                 case .background:
-                    SyncUploader.shared.flush()
-                    SyncUploader.shared.scheduleSystemBackgroundTasks()
-                    Task { await store.telemetry.flush() }
+                    Task { @MainActor in
+                        var bgTaskID: UIBackgroundTaskIdentifier = .invalid
+                        bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "PABackgroundHandoff") {
+                            Task { @MainActor in
+                                if bgTaskID != .invalid {
+                                    UIApplication.shared.endBackgroundTask(bgTaskID)
+                                    bgTaskID = .invalid
+                                }
+                            }
+                        }
+                        defer {
+                            if bgTaskID != .invalid {
+                                UIApplication.shared.endBackgroundTask(bgTaskID)
+                                bgTaskID = .invalid
+                            }
+                        }
+                        await SyncUploader.shared.flushForBackgroundTransition()
+                        await store.telemetry.flush()
+                    }
                 default:
                     break
                 }

@@ -14,10 +14,13 @@ import { Sparkles, RefreshCw, GitBranch, FolderPlus } from 'lucide-react';
 import { formatTime } from '../utils';
 
 const CATEGORY_LABELS: Record<string, string> = {
-  thought: '随想',
+  thought: '思考',
+  whim: '灵感',
+  discovery: '发现',
+  follow_up: '跟进',
+  lesson: '沉淀',
   reading: '阅读札记',
   care: '轻关怀',
-  follow_up: '事项跟进',
   observation: '观察',
 };
 
@@ -115,15 +118,14 @@ export function MomentsView(props: MomentsViewProps) {
                       <HStack gap={1.5} wrap="wrap">
                         {[
                           ['resonated', '共鸣'],
-                          ['interesting', '有意思'],
-                          ['noted', '收到'],
+                          ['indifferent', '一般'],
                         ].map(([key, label]) => (
                           <Button
                             key={key}
-                            label={m.userReaction === key ? `✓ ${label}` : label}
-                            variant={m.userReaction === key ? 'primary' : 'ghost'}
+                            label={m.reaction === key ? `✓ ${label}` : label}
+                            variant={m.reaction === key ? 'primary' : 'ghost'}
                             size="sm"
-                            clickAction={() => props.onReact(m.id, key)}
+                            clickAction={() => props.onReact(m.id, m.reaction === key ? 'none' : key)}
                           />
                         ))}
                       </HStack>

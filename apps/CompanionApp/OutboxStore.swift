@@ -32,22 +32,77 @@ final class OutboxStore: ObservableObject {
         self.indexURL = baseDir.appendingPathComponent("queue.json")
         try? FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
         load()
+        recoverPendingIncomingFiles()
+    }
+
+    nonisolated static func incomingDirectory() -> URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let dir = appSupport
+            .appendingPathComponent("PersonalAgentOutbox", isDirectory: true)
+            .appendingPathComponent("Incoming", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    /// Recovers any Watch files persisted into `Incoming/` before an abrupt iOS background suspension.
+    func recoverPendingIncomingFiles() {
+        let dir = Self.incomingDirectory()
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        for url in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+        where url.pathExtension.lowercased() == "m4a" {
+            let metaURL = url.appendingPathExtension("meta.json")
+            let meta: AudioChunkMeta
+            if let data = try? Data(contentsOf: metaURL),
+               let decoded = try? JSONDecoder().decode(AudioChunkMeta.self, from: data) {
+                meta = decoded
+            } else {
+                let now = Date()
+                meta = AudioChunkMeta(filename: url.lastPathComponent, startedAt: now, endedAt: now)
+            }
+            if (try? enqueueAudioFile(sourceURL: url, meta: meta)) != nil {
+                try? FileManager.default.removeItem(at: url)
+                try? FileManager.default.removeItem(at: metaURL)
+            }
+        }
     }
 
     func fileURL(for item: OutboxItem) -> URL {
         baseDir.appendingPathComponent(item.filename)
     }
 
-    func stagedUploadURL(for itemID: String) -> URL {
+    func stagedUploadURL(for itemID: String, tag: String? = nil) -> URL {
         let dir = baseDir.appendingPathComponent("Staged", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if let tag, !tag.isEmpty {
+            return dir.appendingPathComponent("\(itemID)_\(tag).upload")
+        }
         return dir.appendingPathComponent("\(itemID).upload")
     }
 
-    func removeStagedUpload(for itemID: String) {
-        let url = baseDir.appendingPathComponent("Staged", isDirectory: true)
-            .appendingPathComponent("\(itemID).upload")
+    func removeStagedUpload(at url: URL) {
         try? FileManager.default.removeItem(at: url)
+    }
+
+    func removeStagedUpload(for itemID: String) {
+        let dir = baseDir.appendingPathComponent("Staged", isDirectory: true)
+        try? FileManager.default.removeItem(at: dir.appendingPathComponent("\(itemID).upload"))
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        let prefix = "\(itemID)_"
+        for url in entries where url.lastPathComponent.hasPrefix(prefix) {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     func enqueueAudioFile(sourceURL: URL, meta: AudioChunkMeta) throws -> OutboxItem {

@@ -46,7 +46,7 @@ const fakeSandbox: SandboxRunner = {
 describe("v0.2.1 autonomy, skills, study and trial", () => {
   test("007 upgrades existing rows and widens Space/trial states without broken foreign keys", () => {
     const db = database();
-    expect(db.getAppliedMigrations().map((migration) => migration.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    expect(db.getAppliedMigrations().map((migration) => migration.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
     expect(db.raw.query("PRAGMA foreign_key_check").all()).toEqual([]);
     const space = new SpaceStore(db).createSpace({ title: "书房", owner: "agent", status: "dormant" });
     expect(space).toMatchObject({ owner: "agent", status: "dormant", accessMode: "read_write", allowTestNetwork: false });

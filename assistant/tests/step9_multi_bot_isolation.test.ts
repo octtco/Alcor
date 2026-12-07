@@ -97,7 +97,7 @@ describe("Stage 4 multi-bot isolation", () => {
         if (oldVersion === 11) pendingDelivery(old, "delivery_legacy", "space_legacy");
       } finally { old.close(); }
       const { app } = fixture(dataDir);
-      expect(app.db.getAppliedMigrations().at(-1)?.version).toBe(12);
+      expect(app.db.getAppliedMigrations().at(-1)?.version).toBe(13);
       expect(app.db.raw.query("PRAGMA foreign_key_check").all()).toEqual([]);
       expect(app.db.raw.query("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
       expect(app.db.getOrCreatePrimaryBotSession()).toMatchObject({ id: "sess_legacy", botId: DEFAULT_BOT_ID });

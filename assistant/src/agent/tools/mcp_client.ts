@@ -48,7 +48,8 @@ class StdioMcpConnection {
 
   constructor(
     private readonly server: McpServerRecord,
-    private readonly envLookup: Record<string, string | undefined> = process.env
+    private readonly envLookup: Record<string, string | undefined> = process.env,
+    private readonly onDisconnect?: () => void
   ) {}
 
   public async connect(): Promise<Array<{ name: string; description?: string; inputSchema?: Record<string, unknown> }>> {
@@ -171,6 +172,16 @@ class StdioMcpConnection {
         // Stream terminated
       } finally {
         reader.releaseLock();
+        if (!this.closed) {
+          this.closed = true;
+          for (const [id, p] of this.pending.entries()) {
+            clearTimeout(p.timer);
+            p.reject(new Error(`MCP server '${this.server.name}' process exited unexpectedly.`));
+            this.pending.delete(id);
+          }
+          this.proc = null;
+          this.onDisconnect?.();
+        }
       }
     })();
   }
@@ -292,7 +303,18 @@ export class McpManager {
     // Disconnect previous handle if any
     this.disconnectServer(id);
 
-    const conn = new StdioMcpConnection(server);
+    const conn = new StdioMcpConnection(server, process.env, () => {
+      if (this.connections.get(id) === conn) {
+        this.connections.delete(id);
+        this.discoveredTools.delete(id);
+        this.db.appendAuditEvent({
+          eventType: "mcp.server_disconnected",
+          actor: "kernel",
+          dataClass: "public",
+          payload: { id, name: server.name, reason: "process_exited" },
+        });
+      }
+    });
     const tools = await conn.connect();
     this.connections.set(id, conn);
 

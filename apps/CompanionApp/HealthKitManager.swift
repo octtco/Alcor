@@ -104,8 +104,9 @@ final class HealthKitManager: ObservableObject {
             (.oxygenSaturation, "blood_oxygen", .percent(), "%"),
         ]
 
+        var hadQueryError = false
         for (identifier, metricName, unit, unitLabel) in quantitySpecs {
-            let fetched = await fetchQuantitySamples(
+            let (fetched, failed) = await fetchQuantitySamples(
                 identifier: identifier,
                 metricName: metricName,
                 unit: unit,
@@ -113,21 +114,29 @@ final class HealthKitManager: ObservableObject {
                 start: start,
                 end: end
             )
+            if failed { hadQueryError = true }
             samples.append(contentsOf: fetched)
         }
 
-        let sleepSamples = await fetchSleepSamples(start: start, end: end)
+        let (sleepSamples, sleepFailed) = await fetchSleepSamples(start: start, end: end)
+        if sleepFailed { hadQueryError = true }
         samples.append(contentsOf: sleepSamples)
 
-        // Skip empty batches during silent background runs (e.g. if HealthKit was not yet authorized).
-        if !promptAuthorization && samples.isEmpty {
+        // Skip empty batches or protected-data errors without advancing `lastExportKey`,
+        // so missed windows retry cleanly on the next unlock.
+        if samples.isEmpty && (hadQueryError || !promptAuthorization) {
+            if hadQueryError {
+                lastExportStatus = "健康数据读取受限（设备锁屏或未授权），下次解锁自动重试"
+            }
             return
         }
 
         let batch = HealthBatchPayload(windowStart: start, windowEnd: end, samples: samples)
         do {
             _ = try OutboxStore.shared.enqueueHealthBatch(batch)
-            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.lastExportKey)
+            if !hadQueryError {
+                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.lastExportKey)
+            }
             lastExportStatus = "已入队 \(samples.count) 条健康记录（近 \(Int(hours)) 小时）"
             SyncUploader.shared.logEvent(lastExportStatus)
             await SyncUploader.shared.flushAsync()
@@ -143,8 +152,8 @@ final class HealthKitManager: ObservableObject {
         unitLabel: String,
         start: Date,
         end: Date
-    ) async -> [HealthSampleRecord] {
-        guard let type = HKObjectType.quantityType(forIdentifier: identifier) else { return [] }
+    ) async -> ([HealthSampleRecord], Bool) {
+        guard let type = HKObjectType.quantityType(forIdentifier: identifier) else { return ([], false) }
         let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
         let sort = NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: true)
 
@@ -154,26 +163,36 @@ final class HealthKitManager: ObservableObject {
                 predicate: predicate,
                 limit: HKObjectQueryNoLimit,
                 sortDescriptors: [sort]
-            ) { _, results, _ in
+            ) { _, results, error in
+                if error != nil {
+                    continuation.resume(returning: ([], true))
+                    return
+                }
                 let quantitySamples = (results as? [HKQuantitySample]) ?? []
                 let mapped = quantitySamples.map { sample in
-                    HealthSampleRecord(
+                    var val = sample.quantity.doubleValue(for: unit)
+                    // HealthKit `.percent()` reports a 0.0...1.0 fraction; convert to 0...100 for `%` display.
+                    if unitLabel == "%" && val <= 1.0 {
+                        val *= 100.0
+                    }
+                    return HealthSampleRecord(
                         metric: metricName,
                         start: sample.startDate,
                         end: sample.endDate,
-                        value: sample.quantity.doubleValue(for: unit),
+                        value: val,
                         unit: unitLabel
                     )
                 }
-                continuation.resume(returning: mapped)
+                continuation.resume(returning: (mapped, false))
             }
             store.execute(query)
         }
     }
 
-    private func fetchSleepSamples(start: Date, end: Date) async -> [HealthSampleRecord] {
-        guard let type = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) else { return [] }
-        let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
+    private func fetchSleepSamples(start: Date, end: Date) async -> ([HealthSampleRecord], Bool) {
+        guard let type = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) else { return ([], false) }
+        // Use empty options (overlap) so overnight sleep starting before `start` is never silently clipped.
+        let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: [])
         let sort = NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: true)
 
         return await withCheckedContinuation { continuation in
@@ -182,7 +201,11 @@ final class HealthKitManager: ObservableObject {
                 predicate: predicate,
                 limit: HKObjectQueryNoLimit,
                 sortDescriptors: [sort]
-            ) { _, results, _ in
+            ) { _, results, error in
+                if error != nil {
+                    continuation.resume(returning: ([], true))
+                    return
+                }
                 let categorySamples = (results as? [HKCategorySample]) ?? []
                 let mapped = categorySamples.map { sample in
                     HealthSampleRecord(
@@ -192,7 +215,7 @@ final class HealthKitManager: ObservableObject {
                         category: Self.sleepStageName(sample.value)
                     )
                 }
-                continuation.resume(returning: mapped)
+                continuation.resume(returning: (mapped, false))
             }
             store.execute(query)
         }

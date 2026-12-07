@@ -266,7 +266,7 @@ export function StudioDrawer(props: StudioDrawerProps) {
       api.listFastPathEvents(15),
       api.listWork().catch(() => ({ sessions: [] })),
     ]);
-    setLaunchd(lRes?.launchd ?? lRes);
+    setLaunchd(lRes?.status ?? lRes?.launchd ?? lRes);
     setRoutines(rRes?.routines || []);
     setBackups(bRes?.backups || []);
     setFpStats(fpS?.stats ?? null);
@@ -1019,17 +1019,21 @@ export function StudioDrawer(props: StudioDrawerProps) {
                       </HStack>
                       {loops.map((lp) => (
                         <HStack key={lp.id} justify="between" align="center">
-                          <Text size="sm" hasStrikethrough={lp.status === 'resolved'}>
+                          <Text size="sm" hasStrikethrough={lp.status === 'done' || lp.status === 'dismissed'}>
                             {lp.title}
                           </Text>
-                          {lp.status !== 'resolved' && (
+                          {lp.status === 'open' && (
                             <Button
                               label="标记完成"
                               variant="ghost"
                               size="sm"
                               clickAction={async () => {
-                                await api.updateOpenLoop(lp.id, 'resolved');
-                                await loadMemoryTab();
+                                try {
+                                  await api.updateOpenLoop(lp.id, 'done');
+                                  await loadMemoryTab();
+                                } catch (err: any) {
+                                  notify(`更新失败：${err.message}`, true);
+                                }
                               }}
                             />
                           )}
@@ -1181,12 +1185,15 @@ export function StudioDrawer(props: StudioDrawerProps) {
                                 value={mode}
                                 onChange={(v) => {
                                   if (!v) return;
-                                  void api.updateToolPolicy(t.name, v, enabled).then(() => loadToolsTab());
+                                  void api
+                                    .updateToolPolicy(t.name, v, enabled)
+                                    .then(() => loadToolsTab())
+                                    .catch((err: any) => notify(`更新权限策略失败：${err.message}`, true));
                                 }}
                                 options={[
                                   { value: 'auto_allow', label: '自动放行' },
-                                  { value: 'ask_each_time', label: '每次确认' },
-                                  { value: 'ask_on_risk', label: '风险确认' },
+                                  { value: 'scoped', label: '作用域内放行' },
+                                  { value: 'single_approval', label: '单次审批' },
                                   { value: 'deny', label: '禁用' },
                                 ]}
                               />
@@ -1522,7 +1529,7 @@ export function StudioDrawer(props: StudioDrawerProps) {
                       {routines.map((rt) => (
                         <HStack key={rt.id} justify="between" align="center" wrap="wrap" gap={2}>
                           <Switch
-                            label={`${rt.name}（${rt.schedule || rt.cronExpr || '定时'}）`}
+                            label={`${rt.name}（${rt.scheduleKind ? `${rt.scheduleKind}${rt.scheduleValue ? ` ${rt.scheduleValue}` : ''}` : rt.schedule || rt.cronExpr || '定时'}）`}
                             size="sm"
                             value={Boolean(rt.enabled)}
                             changeAction={async (checked) => {
@@ -1576,8 +1583,12 @@ export function StudioDrawer(props: StudioDrawerProps) {
                               variant="ghost"
                               size="sm"
                               clickAction={async () => {
-                                await api.verifyBackup(b.filename);
-                                notify(`校验通过：${b.filename}`);
+                                const res = await api.verifyBackup(b.filename);
+                                const ok = res?.verification?.ok ?? res?.ok ?? false;
+                                notify(
+                                  ok ? `校验通过：${b.filename}` : `校验失败：${res?.verification?.detail || b.filename}`,
+                                  !ok
+                                );
                               }}
                             />
                             <Button

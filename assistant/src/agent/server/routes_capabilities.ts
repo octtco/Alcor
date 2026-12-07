@@ -52,7 +52,7 @@ export async function handleCapabilityRoutes(
     const body = await readJsonBody<{ note?: string; continueInChat?: boolean } | null>(req).catch(() => null) ?? {};
     const scope = botId();
     const pending = requireApproval(id, scope);
-    if (pending?.details?.docKey || (pending as typeof pending & { toolName?: string } | null)?.toolName === "identity_proposal")
+    if (pending?.details?.docKey)
       return errorResponse("Identity proposals must be approved via /api/identity/proposals/:id/approve", 400);
     if (pending?.kind === "confirmation" && !pending.toolExecutionId) {
       const approval = deps.toolGateway.ledger.resolveApproval(id, "approved", body.note);
@@ -61,10 +61,10 @@ export async function handleCapabilityRoutes(
     }
     const outcome = await deps.toolGateway.approveAndExecute(id, body.note);
     deps.runtime.emit({ type: "inbox.updated", approvalId: id, botId: scope });
-    if (body.continueInChat === true && outcome.execution.status === "completed") {
+    if (body.continueInChat === true) {
       const targetSession = deps.db.getSession(outcome.execution.sessionId);
-      if (targetSession?.kind === "bot") {
-        const { toolName, dataClass } = outcome.execution;
+      const { toolName, dataClass, status, errorText } = outcome.execution;
+      if (targetSession?.kind === "bot" && status === "completed") {
         const continuationPrompt = `[系统通知：用户已在对话提权卡片中批准并执行了 ${toolName}]\n执行结果：\n${outcome.outputText.slice(0, 24_000)}\n\n请基于上述已批准获取的内容，直接继续完成用户刚才的请求。`;
         try {
           const handle = deps.runtime.sendMessage({ sessionId: targetSession.id, content: continuationPrompt, dataClass,
@@ -77,8 +77,12 @@ export async function handleCapabilityRoutes(
         }
       }
       if (targetSession?.kind === "work") {
-        const { toolName } = outcome.execution;
-        const resumed = deps.workSessions.deliverApprovedToolOutput(targetSession.id, toolName, outcome.outputText);
+        const workBody = status === "completed"
+          ? outcome.outputText
+          : status === "unknown"
+            ? `执行状态不确定（unknown）：${errorText ?? "外部操作超时或中断，请不要盲目重试，先向用户说明状态并等待核实。"}`
+            : `执行失败（${status}）：${errorText ?? outcome.outputText.slice(0, 2000)}\n\n请基于该失败结果调整计划或如实汇报。`;
+        const resumed = deps.workSessions.deliverApprovedToolOutput(targetSession.id, toolName, workBody);
         return jsonResponse({ outcome, continuedSessionId: targetSession.id, resumedWork: resumed.resumed });
       }
     }

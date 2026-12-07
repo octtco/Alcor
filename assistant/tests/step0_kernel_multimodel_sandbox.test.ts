@@ -57,7 +57,7 @@ describe("Step 0: v0.2 kernel, providers and Seatbelt", () => {
       .run(new Date().toISOString());
     oldDb.close();
     const db = new KernelDatabase({ dataDir, migrationsDir });
-    expect(db.getAppliedMigrations().map((migration) => migration.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    expect(db.getAppliedMigrations().map((migration) => migration.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
     expect(db.raw.query<{ subject: string }, []>("SELECT subject FROM memories WHERE id = 'm1'").get()?.subject).toBe("user");
     expect(db.raw.query<{ pool: string; role_slot: string }, []>("SELECT pool, role_slot FROM budget_ledger WHERE id = 'b1'").get())
       .toMatchObject({ pool: "foreground", role_slot: "companion" });

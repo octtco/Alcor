@@ -14,8 +14,12 @@ export class WakeQueue {
   private map(r: RawWake): WakeEvent { return { id: r.id, kind: r.kind, status: r.status, dueAt: r.due_at,
     leasedAt: r.leased_at, targetSessionId: r.target_session_id, spaceId: r.space_id, dedupeKey: r.dedupe_key,
     reason: r.reason, payload: JSON.parse(r.payload_json), createdAt: r.created_at, updatedAt: r.updated_at }; }
-  list(limit = 100, botId = DEFAULT_BOT_ID): WakeEvent[] { return this.db.raw.query<RawWake, [string, number]>(
-    "SELECT * FROM wake_events WHERE bot_id=? ORDER BY created_at DESC,rowid DESC LIMIT ?").all(botId, Math.min(500, Math.max(1, limit))).map((r) => this.map(r)); }
+  list(limit = 100, botId = DEFAULT_BOT_ID, statuses?: WakeEvent["status"][]): WakeEvent[] {
+    const statusClause = statuses?.length ? `AND status IN (${statuses.map(() => "?").join(",")})` : "";
+    return this.db.raw.query<RawWake, Array<string | number>>(
+      `SELECT * FROM wake_events WHERE bot_id=? ${statusClause} ORDER BY created_at DESC,rowid DESC LIMIT ?`
+    ).all(botId, ...(statuses ?? []), Math.min(500, Math.max(1, limit))).map((r) => this.map(r));
+  }
   enqueueWakeEvent(input: { kind: WakeEventKind; botId?: string; dueAt: string; targetSessionId?: string | null;
     spaceId?: string | null; dedupeKey?: string | null; reason: string; payload?: Record<string, unknown> }, now = new Date()): WakeEvent {
     const session = input.targetSessionId ? this.db.getSession(input.targetSessionId) : null;
@@ -109,7 +113,7 @@ export class WakeQueue {
           const botId = this.db.getSession(ctx.sessionId)?.botId ?? DEFAULT_BOT_ID;
           const action = String(args.action);
           if (action === "list") {
-            return { output: { wakes: this.list(50, botId).filter((w) => w.status === "pending" || w.status === "leased") } };
+            return { output: { wakes: this.list(50, botId, ["pending", "leased"]) } };
           }
           if (action === "schedule") {
             if (typeof args.dueAt !== "string" || typeof args.reason !== "string") {

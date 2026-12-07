@@ -44,6 +44,8 @@ class AsyncAudioWorker:
         self._ledger_path = self.data_dir / "raw" / ".pending_audio_queue.jsonl"
         self._lock = threading.Lock()
         self._pending_ids: set[str] = set()
+        self._attempts: dict[str, int] = {}
+        self.max_retries = 3
         self._q: queue.Queue[tuple[str, Path, dict[str, Any]]] = queue.Queue()
         self._stop = threading.Event()
         self._replay_pending()
@@ -107,8 +109,21 @@ class AsyncAudioWorker:
     def _remove_from_ledger(self, item_id: str) -> None:
         with self._lock:
             self._pending_ids.discard(item_id)
+            self._attempts.pop(item_id, None)
             records = [r for r in self._read_ledger_locked() if str(r.get("item_id") or "") != item_id]
             self._rewrite_ledger_locked(records)
+
+    def _schedule_retry(self, item_id: str, audio_path: Path, meta: dict[str, Any], delay_sec: float) -> None:
+        def _requeue() -> None:
+            if self._stop.is_set():
+                return
+            with self._lock:
+                if item_id in self._pending_ids:
+                    self._q.put((item_id, audio_path, meta))
+
+        timer = threading.Timer(delay_sec, _requeue)
+        timer.daemon = True
+        timer.start()
 
     def join(self, timeout: float = 10.0) -> None:
         self._q.join()
@@ -127,9 +142,30 @@ class AsyncAudioWorker:
                         self.ingest_proc.backup.commit_snapshot(f"ingest(audio): {audio_path.name}")
                 self._remove_from_ledger(item_id)
             except Exception:
-                logger.exception("Async audio processing failed for %s (%s)", item_id, audio_path)
                 with self._lock:
-                    self._pending_ids.discard(item_id)
+                    attempt = self._attempts.get(item_id, 0) + 1
+                    self._attempts[item_id] = attempt
+                if attempt < self.max_retries and not self._stop.is_set():
+                    delay = min(30.0, float(2 ** attempt))
+                    logger.exception(
+                        "Async audio processing failed for %s (%s) [attempt %d/%d]; retrying in %.1fs",
+                        item_id,
+                        audio_path,
+                        attempt,
+                        self.max_retries,
+                        delay,
+                    )
+                    self._schedule_retry(item_id, audio_path, meta, delay)
+                else:
+                    logger.exception(
+                        "Async audio processing permanently failed for %s (%s) after %d attempts",
+                        item_id,
+                        audio_path,
+                        attempt,
+                    )
+                    with self._lock:
+                        self._pending_ids.discard(item_id)
+                        self._attempts.pop(item_id, None)
             finally:
                 self._q.task_done()
 
@@ -241,7 +277,8 @@ def create_app(
             return {}
         try:
             return json.loads(base64.b64decode(meta_b64).decode("utf-8"))
-        except Exception:
+        except Exception as exc:
+            logger.warning("Malformed X-PA-Meta-Base64 header ignored: %s", exc)
             return {}
 
     @app.get("/healthz")
@@ -317,7 +354,7 @@ def main(argv: list[str] | None = None) -> int:
         data_dir=cfg.get("data_dir", "data"),
         bearer_token=ingest_cfg.get("bearer_token", ""),
         encryption_key_base64=ingest_cfg.get("encryption_key_base64", ""),
-        auto_backup=bool(ingest_cfg.get("auto_backup", False)),
+        auto_backup=bool(ingest_cfg.get("auto_git_backup", ingest_cfg.get("auto_backup", False))),
         auto_process_audio=bool(audio_cfg.get("auto_process", True)),
         async_audio_processing=bool(audio_cfg.get("async_processing", True)),
         asr_engine=str(audio_cfg.get("engine") or "auto"),

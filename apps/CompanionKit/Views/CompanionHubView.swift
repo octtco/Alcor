@@ -380,7 +380,7 @@ public struct CompanionHubView<CaptureSection: View>: View {
 
             HStack {
                 Button {
-                    Task { await store.createSideChat(topic: sp.title, anchorMessageId: nil) }
+                    Task { await store.createSideChat(topic: sp.title, anchorMessageId: nil, spaceId: sp.id) }
                 } label: {
                     Text(isZh ? "拉起旁聊" : "Side chat")
                         .font(.system(size: 11.5, weight: .medium))
@@ -578,21 +578,25 @@ public struct CompanionHubView<CaptureSection: View>: View {
                     }
                 }
             } else {
-                VStack(alignment: .leading, spacing: 2) {
-                    let lines = delivery.diffText.components(separatedBy: .newlines)
-                    ForEach(Array(lines.prefix(28).enumerated()), id: \.offset) { _, line in
-                        let isDel = line.hasPrefix("-") && !line.hasPrefix("---")
-                        let isAdd = line.hasPrefix("+") && !line.hasPrefix("+++")
-                        Text(line.isEmpty ? " " : line)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(isDel ? ChromaticPalette.diffDelFg : (isAdd ? ChromaticPalette.diffAddFg : ChromaticPalette.fgSecondary))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 1.5)
-                            .background(isDel ? ChromaticPalette.diffDelBg : (isAdd ? ChromaticPalette.diffAddBg : Color.clear))
+                let lines = delivery.diffText.components(separatedBy: .newlines)
+                ScrollView([.vertical, .horizontal], showsIndicators: true) {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                            let isDel = line.hasPrefix("-") && !line.hasPrefix("---")
+                            let isAdd = line.hasPrefix("+") && !line.hasPrefix("+++")
+                            Text(line.isEmpty ? " " : line)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(isDel ? ChromaticPalette.diffDelFg : (isAdd ? ChromaticPalette.diffAddFg : ChromaticPalette.fgSecondary))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 1.5)
+                                .background(isDel ? ChromaticPalette.diffDelBg : (isAdd ? ChromaticPalette.diffAddBg : Color.clear))
+                        }
                     }
+                    .padding(.vertical, 5)
+                    .textSelection(.enabled)
                 }
-                .padding(.vertical, 5)
+                .frame(maxHeight: 300)
                 .background(
                     RoundedRectangle(cornerRadius: ChromaticPalette.radiusInner, style: .continuous)
                         .fill(ChromaticPalette.bgDiff)
@@ -2087,6 +2091,10 @@ private struct ModelConfigSheetView: View {
         vendor = info?.vendor ?? "openai"
         modelName = info?.model ?? ""
         baseUrl = info?.baseUrl ?? ""
-        secretName = info?.secretName ?? (protocolName == "anthropic" ? "ANTHROPIC_API_KEY" : "CUSTOM_RELAY_API_KEY")
+        secretName = info?.secretName ?? (
+            protocolName == "anthropic" ? "ANTHROPIC_API_KEY" :
+            vendor == "gemini" ? "GEMINI_API_KEY" :
+            vendor == "openai" ? "OPENAI_API_KEY" : "CUSTOM_RELAY_API_KEY"
+        )
     }
 }

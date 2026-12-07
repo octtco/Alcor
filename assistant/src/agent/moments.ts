@@ -237,10 +237,27 @@ export class MomentsManager {
     if (!this.wakes && rows.length) this.db.setState(cursorKey, now.toISOString());
     const groups = this.wakes?.leaseDueEvents(now, ["state_delta", "followup_timer"], botId) ?? [];
     const timers = groups.flat().filter((event) => event.kind === "followup_timer");
-    for (const timer of timers) void this.runFreeWake(now, { reason: timer.reason,
-      spaceId: timer.spaceId, targetSessionId: timer.targetSessionId, isFollowupTimer: true }, botId)
-      .then(() => this.wakes?.complete([timer.id]), () => this.wakes?.complete([timer.id], "failed"));
-    const deltas = groups.flat().filter((event) => event.kind === "state_delta");
+    // Serialize due followup_timers so concurrent wakes never collide on tool turn state
+    if (timers.length) {
+      void (async () => {
+        for (const timer of timers) {
+          try {
+            await this.runFreeWake(now, { reason: timer.reason,
+              spaceId: timer.spaceId, targetSessionId: timer.targetSessionId, isFollowupTimer: true }, botId);
+            this.wakes?.complete([timer.id]);
+          } catch {
+            this.wakes?.complete([timer.id], "failed");
+          }
+        }
+      })();
+    }
+    const allDeltas = groups.flat().filter((event) => event.kind === "state_delta");
+    const deltas = allDeltas.slice(0, 10);
+    // Re-queue overflow deltas (#11+) cleanly so they are never silently dropped unseen!
+    for (const overflow of allDeltas.slice(10)) {
+      this.db.raw.query("UPDATE wake_events SET status='pending',leased_at=NULL,updated_at=? WHERE id=? AND status='leased'")
+        .run(now.toISOString(), overflow.id);
+    }
     const changed = deltas.map((e) => ({
       id: String(e.payload.sourceId ?? e.id),
       title: String(e.payload.title ?? e.reason),
@@ -385,6 +402,7 @@ export class MomentsManager {
     const outreachGate = this.checkOutreachGate(gateTopic, now, botId, { ignoreOutreachToggle: focus?.isFollowupTimer === true });
     let decision: WakeDecision = "silent", reason = "Chose to rest", outputRef: string | null = null, cost = 0;
     let crashed = false, usedWebTool = false;
+    const wakeTurnId = `wake_${crypto.randomUUID().slice(0, 12)}`;
     try {
       if (this.db.getState("pause_all_background") === "true" || this.db.getState("restore_paused") === "true") {
         decision = "skipped_paused"; reason = "Background paused";
@@ -413,7 +431,7 @@ export class MomentsManager {
             pool: "background_research", taskKind: "moment_wake", stepIndex: rounds,
             identityHashes: this.identity.getHashes(botId), instructions,
             messages: [{ role: "user", content: prompt, dataClass: promptClass }], items,
-            tools: callsRemaining > 0 && descriptors?.length ? descriptors : undefined, maxOutputTokens: 450,
+            tools: descriptors?.length ? descriptors : undefined, maxOutputTokens: 450,
             metadata: { trustedConversation: true, cacheLane: "wake" }, queryPreview: "free wake" })) {
             if (chunk.type === "delta") output += chunk.text;
             if (chunk.type === "completed") { output = chunk.text || output; cost += chunk.usage.estimatedCostUsd;
@@ -437,7 +455,7 @@ export class MomentsManager {
                   throw new Error("Exploration can update only agent-owned Spaces.");
               }
               const result = await this.tools.invoke(call.name, args, {
-                sessionId: primary.id, channel: "exploration", contextDataClasses: [promptClass], channelDataScope: scope });
+                sessionId: primary.id, messageId: wakeTurnId, channel: "exploration", contextDataClasses: [promptClass], channelDataScope: scope });
               response = result.outputText;
               responseClass = result.execution.dataClass;
             } catch (error) { response = error instanceof Error ? error.message : String(error); }
@@ -445,7 +463,7 @@ export class MomentsManager {
           }
           output = "";
         }
-        this.tools?.clearTurn(primary.id);
+        this.tools?.clearTurn(primary.id, wakeTurnId);
         const parsed = this.parseWakeJson(output) ?? { decision: "silent" };
         if (!this.parseWakeJson(output)) reason = "Invalid exploration JSON";
         if (parsed.text?.trim() && parsed.decision === "note") {
@@ -501,7 +519,7 @@ export class MomentsManager {
       if (!/budget|egress/i.test(reason))
         try { this.trialGuard?.recordRuntimeException(err); } catch { /* keep wake trace available */ }
       if (/budget/i.test(reason)) decision = "skipped_budget"; }
-    finally { this.tools?.clearTurn(primary.id); }
+    finally { this.tools?.clearTurn(primary.id, wakeTurnId); }
     if (!crashed) this.trialGuard?.recordRuntimeSuccess();
     const trace = this.trace("free_wake", decision, reason, now, botId, null, 0, notes.map((n) => n.id), outputRef, cost);
     if (crashed) throw new Error(reason);

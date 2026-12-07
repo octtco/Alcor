@@ -36,6 +36,7 @@ dev = [
 [project.scripts]
 pa-log = "pipeline.store.cli:main"
 pa-ingest = "pipeline.ingest.server:main"
+pa-r2-pull = "pipeline.ingest.r2_relay:main"
 pa-privacy = "pipeline.privacy.cli:main"
 
 [tool.setuptools.packages.find]

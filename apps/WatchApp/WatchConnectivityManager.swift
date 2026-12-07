@@ -39,6 +39,20 @@ final class WatchConnectivityManager: NSObject, ObservableObject {
         return dir
     }
 
+    nonisolated static func activeRecordingDirectory() -> URL {
+        let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dir = base.appendingPathComponent("ActiveRecording", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    nonisolated static func pendingMarkersDirectory() -> URL {
+        let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dir = base.appendingPathComponent("PendingMarkers", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
     nonisolated static func sidecarMetaURL(for audioFileURL: URL) -> URL {
         audioFileURL.appendingPathExtension("meta.json")
     }
@@ -191,22 +205,45 @@ final class WatchConnectivityManager: NSObject, ObservableObject {
         session.transferFile(fileURL, metadata: metadata)
     }
 
-    /// Reliably delivers a moment marker to iPhone even while the phone is locked.
+    /// Reliably delivers a moment marker to iPhone even while the phone is locked or WCSession is still activating.
     func sendMarker(_ marker: MarkerEvent) {
+        guard let data = try? JSONEncoder().encode(marker) else {
+            return
+        }
+        let markerURL = Self.pendingMarkersDirectory().appendingPathComponent("\(marker.id).json")
+        try? data.write(to: markerURL, options: .atomic)
+        lastTransferStatus = "已打点: \(marker.label)"
+        flushPendingMarkers()
+    }
+
+    func flushPendingMarkers() {
         guard WCSession.isSupported() else { return }
         let session = WCSession.default
         if session.activationState != .activated {
             session.activate()
-        }
-        guard let data = try? JSONEncoder().encode(marker),
-              let json = String(data: data, encoding: .utf8) else {
             return
         }
-        session.transferUserInfo([
-            WatchTransferKeys.kind: WatchTransferKeys.kindMarker,
-            WatchTransferKeys.payloadJSON: json,
-        ])
-        lastTransferStatus = "已打点: \(marker.label)"
+        let dir = Self.pendingMarkersDirectory()
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        for url in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+        where url.pathExtension.lowercased() == "json" {
+            guard let data = try? Data(contentsOf: url),
+                  let json = String(data: data, encoding: .utf8) else {
+                try? FileManager.default.removeItem(at: url)
+                continue
+            }
+            session.transferUserInfo([
+                WatchTransferKeys.kind: WatchTransferKeys.kindMarker,
+                WatchTransferKeys.payloadJSON: json,
+            ])
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     func refreshPendingCount() {
@@ -228,6 +265,7 @@ extension WatchConnectivityManager: WCSessionDelegate {
             if let error {
                 self.lastTransferStatus = "连接异常: \(error.localizedDescription)"
             } else if activationState == .activated {
+                self.flushPendingMarkers()
                 self.flushPendingChunks(force: false)
             }
             self.refreshPendingCount()
@@ -238,7 +276,8 @@ extension WatchConnectivityManager: WCSessionDelegate {
         let reachable = session.isReachable
         Task { @MainActor in
             if reachable {
-                self.flushPendingChunks(force: false)
+                self.flushPendingMarkers()
+                self.flushPendingChunks(force: true)
             }
         }
     }

@@ -187,22 +187,27 @@ public struct InlineApprovalCard: View {
         .onHover { isHovered = $0 }
     }
 
+    @ViewBuilder
     private var diffBlockView: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            let lines = approval.diffText.components(separatedBy: .newlines)
-            ForEach(Array(lines.prefix(24).enumerated()), id: \.offset) { _, line in
-                let isDel = line.hasPrefix("-") && !line.hasPrefix("---")
-                let isAdd = line.hasPrefix("+") && !line.hasPrefix("+++")
-                Text(line.isEmpty ? " " : line)
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .foregroundStyle(isDel ? ChromaticPalette.diffDelFg : (isAdd ? ChromaticPalette.diffAddFg : ChromaticPalette.fgSecondary))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 2)
-                    .background(isDel ? ChromaticPalette.diffDelBg : (isAdd ? ChromaticPalette.diffAddBg : Color.clear))
+        let lines = approval.diffText.components(separatedBy: .newlines)
+        ScrollView([.vertical, .horizontal], showsIndicators: true) {
+            LazyVStack(alignment: .leading, spacing: 2) {
+                ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                    let isDel = line.hasPrefix("-") && !line.hasPrefix("---")
+                    let isAdd = line.hasPrefix("+") && !line.hasPrefix("+++")
+                    Text(line.isEmpty ? " " : line)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(isDel ? ChromaticPalette.diffDelFg : (isAdd ? ChromaticPalette.diffAddFg : ChromaticPalette.fgSecondary))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 2)
+                        .background(isDel ? ChromaticPalette.diffDelBg : (isAdd ? ChromaticPalette.diffAddBg : Color.clear))
+                }
             }
+            .padding(.vertical, 5)
+            .textSelection(.enabled)
         }
-        .padding(.vertical, 5)
+        .frame(maxHeight: 280)
         .background(
             RoundedRectangle(cornerRadius: ChromaticPalette.radiusInner, style: .continuous)
                 .fill(ChromaticPalette.bgDiff)

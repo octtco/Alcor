@@ -127,11 +127,48 @@ export class SkillStore {
   searchRelevantSkills(query: string, limit = 3, botId = DEFAULT_BOT_ID): Pick<SkillRecord, "slug" | "title" | "description">[] {
     const queryTerms = terms(query).slice(0, 24);
     if (!queryTerms.length) return [];
+    const safeLimit = Math.min(20, Math.max(1, limit));
     return this.db.raw.query<Pick<SkillRecord, "slug" | "title" | "description">, Array<string | number>>(
       `SELECT s.slug,s.title,s.description FROM skills_index s JOIN skills_terms t ON t.bot_id=s.bot_id AND t.slug=s.slug
        WHERE s.bot_id=? AND s.status='active' AND t.term IN (${queryTerms.map(() => "?").join(",")})
-       GROUP BY s.slug ORDER BY COUNT(DISTINCT t.term) DESC,s.used_count DESC,s.updated_at DESC LIMIT ?`)
-      .all(botId, ...queryTerms, Math.min(3, Math.max(1, limit)));
+       GROUP BY s.slug
+       ORDER BY COUNT(DISTINCT t.term) DESC, (s.helpful_count - s.unhelpful_count) DESC, s.used_count DESC, s.updated_at DESC
+       LIMIT ?`)
+      .all(botId, ...queryTerms, safeLimit);
+  }
+
+  /**
+   * Builds a compact Skill Catalog ranked by helpfulness and usage.
+   * For <= 30 active skills, exposes the full active catalog so natural phrasing never misses a skill due to 2-gram keyword mismatch.
+   */
+  buildSkillCatalog(query: string, botId = DEFAULT_BOT_ID): {
+    skills: Pick<SkillRecord, "slug" | "title" | "description">[];
+    totalActive: number;
+    mode: "full_catalog" | "ranked_subset";
+  } {
+    const active = this.db.raw.query<RawSkill, [string]>(
+      `SELECT * FROM skills_index WHERE bot_id=? AND status='active'
+       ORDER BY (helpful_count - unhelpful_count) DESC, used_count DESC, updated_at DESC`
+    ).all(botId).map((r) => this.map(r));
+    if (active.length === 0) return { skills: [], totalActive: 0, mode: "full_catalog" };
+    if (active.length <= 30) {
+      return {
+        skills: active.map(({ slug, title, description }) => ({ slug, title, description })),
+        totalActive: active.length,
+        mode: "full_catalog",
+      };
+    }
+    const matched = this.searchRelevantSkills(query, 8, botId);
+    const seen = new Set(matched.map((s) => s.slug));
+    const combined = [...matched];
+    for (const s of active) {
+      if (combined.length >= 15) break;
+      if (!seen.has(s.slug)) {
+        seen.add(s.slug);
+        combined.push({ slug: s.slug, title: s.title, description: s.description });
+      }
+    }
+    return { skills: combined, totalActive: active.length, mode: "ranked_subset" };
   }
   load(slug: string, turnKey: string, botId = DEFAULT_BOT_ID) {
     const result = this.read(slug, botId), now = new Date().toISOString();

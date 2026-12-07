@@ -144,18 +144,22 @@ function isReasoningRejection(error: unknown): boolean {
 
 const STREAM_FLUSH_INTERVAL_MS = 150;
 const RECENT_TOOL_TRACE_MESSAGES = 4;
+const PROMPT_CACHE_WARM_WINDOW_MS = 5 * 60_000;
+const TOOL_CLEAR_HOT_THRESHOLD_CHARS = 40_000; // ~10k tokens
+const TOOL_OUTPUT_SPILL_THRESHOLD_CHARS = 10_000;
+const EXCLUDE_CLEAR_TOOLS = new Set(["memory_search", "skill_load", "knowledge_read", "life_log_query"]);
 const SANDBOX_TOOLS = new Set(["sandbox_bash", "sandbox_read", "sandbox_edit", "sandbox_propose_diff"]);
 const LEGACY_CODING_TOOLS = new Set(["coding_list", "coding_read", "coding_grep", "coding_write", "coding_test"]);
 const COMPANION_CORE_TOOLS = new Set(["web_search", "memory_search", "memory_write", "open_loop_manage",
-  "work_session", "wakeup_manage"]);
+  "work_session", "wakeup_manage", "skill_load", "life_log_query"]);
 const TOOL_SEARCH: ToolDescriptor = {
   name: "tool_search",
-  description: "按关键词查找并临时启用当前回合所需的低频/扩展工具（如日历、提醒、闹钟、网页抓取、知识库、工作区读写、技能、空间、身份档案、Fast Path 订阅或 MCP 工具）。",
+  description: "按关键词查找并临时启用当前回合所需的低频/扩展工具（如日历、提醒、网页抓取、知识库、工作区读写、技能管理、空间、身份档案、Fast Path 订阅或 MCP 工具）。",
   parameters: { type: "object", properties: { query: { type: "string", maxLength: 120,
     description: "关键词，留空可列出全部可用扩展工具名" } }, additionalProperties: false },
   defaultPermission: "auto_allow", sideEffect: false, egressTarget: "local", resultDataClass: "public",
 };
-const PRIVATE_SCOPE_TOOLS = new Set(["memory_search", "memory_save_raw", "fast_path_subscribe", "knowledge_read", "host_read_file"]);
+const PRIVATE_SCOPE_TOOLS = new Set(["memory_search", "memory_save_raw", "fast_path_subscribe", "knowledge_read", "host_read_file", "life_log_query"]);
 const COMPANION_ONLY_TOOLS = new Set(["identity_write", "memory_save_raw"]);
 export const EXECUTION_PROTOCOL_PREFIX = INVARIABLE_EXECUTION_PROTOCOL;
 export const COMPANION_PROTOCOL_PREFIX = COMPANION_GROUNDING_PROTOCOL;
@@ -195,6 +199,8 @@ function summarizeToolStart(toolName: string, args: Record<string, unknown>): st
       : `管理后台任务(${field("action") || "control"})：${field("workSessionId").slice(0, 24)}`;
     case "wakeup_manage": return `管理自主闹钟(${field("action")})：${field("reason").slice(0, 50)}`;
     case "memory_write": return field("action") === "feedback" ? `记录经验反馈：${field("outcome")}` : `写入长期记忆(${field("kind")})`;
+    case "skill_load": return `加载技能：${field("slug")}`;
+    case "life_log_query": return `查询生活与健康日志：${field("date") || field("keyword") || "近期"}`;
     default: return toolName;
   }
 }
@@ -514,7 +520,30 @@ export class AssistantRuntime {
     return context.reverse().filter((msg) => scope !== "public_only" || msg.dataClass === "public");
   }
 
+  private spillLargeToolOutput(callId: string, toolName: string, rawOutput: string): string {
+    if (
+      rawOutput.length <= TOOL_OUTPUT_SPILL_THRESHOLD_CHARS ||
+      toolName === "sandbox_bash" ||
+      detectInlineSecretPattern([rawOutput])
+    ) {
+      return rawOutput;
+    }
+    try {
+      const spillsDir = path.join(this.db.dataDir, "tool_spills");
+      fs.mkdirSync(spillsDir, { recursive: true });
+      const safeId = callId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48) || "spill";
+      const filePath = path.join(spillsDir, `${Date.now()}_${safeId}.txt`);
+      fs.writeFileSync(filePath, rawOutput, { encoding: "utf8", mode: 0o600 });
+      const head = rawOutput.slice(0, 4_000);
+      const tail = rawOutput.slice(-1_200);
+      return `${head}\n\n[... 已省略中间 ${rawOutput.length - 5_200} 字符；完整输出（共 ${rawOutput.length} 字符）已无损落盘至 ${filePath} ...]\n\n${tail}`;
+    } catch {
+      return rawOutput;
+    }
+  }
+
   private buildConversationItems(
+    session: SessionRecord,
     history: ContextMessage[],
     scope: ChannelDataScope,
     telegram: boolean,
@@ -527,16 +556,48 @@ export class AssistantRuntime {
       return (availableTools.has(entry.toolName) || availableTools.has(resolvedName)) && (scope !== "public_only" || dataClass === "public")
         && (!telegram || dataClass !== "restricted");
     }) : []);
-    let olderTraces = traces.filter((entries) => entries.length > 0).length - RECENT_TOOL_TRACE_MESSAGES;
+
+    // Monotonic Prompt-Cache-safe tool output clearing watermark:
+    // Freeze historical outputs during hot cache (<5m) unless clearable volume crosses a large batch threshold (~10k tokens).
+    const traceMsgIndices: number[] = [];
+    for (let i = 0; i < traces.length; i += 1) {
+      if (traces[i]!.length > 0) traceMsgIndices.push(i);
+    }
+    let effectiveCutoffIdx = session.toolClearCutoffMessageId
+      ? history.findIndex((m) => m.id === session.toolClearCutoffMessageId)
+      : -1;
+    const eligibleCutoffIdx = traceMsgIndices.length > RECENT_TOOL_TRACE_MESSAGES
+      ? traceMsgIndices[traceMsgIndices.length - RECENT_TOOL_TRACE_MESSAGES - 1]!
+      : -1;
+    if (eligibleCutoffIdx > effectiveCutoffIdx) {
+      const lastCallMs = session.lastModelCallAt ? Date.parse(session.lastModelCallAt) : NaN;
+      const cacheIsCold = !Number.isFinite(lastCallMs) || (Date.now() - lastCallMs) > PROMPT_CACHE_WARM_WINDOW_MS;
+      let clearableChars = 0;
+      for (let i = effectiveCutoffIdx + 1; i <= eligibleCutoffIdx; i += 1) {
+        for (const entry of traces[i]!) {
+          const resolvedName = this.toolGateway?.resolveToolName(entry.toolName) ?? entry.toolName;
+          if (EXCLUDE_CLEAR_TOOLS.has(entry.toolName) || EXCLUDE_CLEAR_TOOLS.has(resolvedName)) continue;
+          clearableChars += (entry.outputPreview || entry.errorText || "").length;
+        }
+      }
+      if ((cacheIsCold && clearableChars > 0) || clearableChars >= TOOL_CLEAR_HOT_THRESHOLD_CHARS) {
+        effectiveCutoffIdx = eligibleCutoffIdx;
+        const newCutoffId = history[effectiveCutoffIdx]!.id;
+        this.db.updateSessionToolClearState(session.id, { cutoffMessageId: newCutoffId });
+      }
+    }
+
     const usedCallIds = new Set<string>();
     const items: ModelConversationItem[] = [];
     for (const [msgIndex, msg] of history.entries()) {
       const start = items.length;
       const entries = traces[msgIndex]!;
-      const clearOutput = entries.length > 0 && olderTraces-- > 0;
+      const pastWatermark = msgIndex <= effectiveCutoffIdx;
       for (const [callIndex, entry] of entries.entries()) {
         const callId = reserveToolCallId(`hist_${msg.id}_${callIndex}_${entry.callId}`, usedCallIds);
         const dataClass = entry.dataClass ?? msg.dataClass;
+        const resolvedName = this.toolGateway?.resolveToolName(entry.toolName) ?? entry.toolName;
+        const clearOutput = pastWatermark && !EXCLUDE_CLEAR_TOOLS.has(entry.toolName) && !EXCLUDE_CLEAR_TOOLS.has(resolvedName);
         const output = clearOutput
           ? `[tool output cleared; status=${entry.status}${entry.errorText ? `; error=${entry.errorText.slice(0, 200)}` : ""}]`
           : (entry.outputPreview || entry.errorText || `[tool status=${entry.status}]`).slice(0, 1_500);
@@ -684,7 +745,7 @@ export class AssistantRuntime {
     const includedStart = checkpoint ? checkpointIndex : -1;
     const history = this.contextHistory(allMessages, session, userMessage.id, scope, includedStart);
     const itemMessageIds = new Map<ModelConversationItem, string>();
-    const items = this.buildConversationItems(history, scope, telegram, replayableTools, itemMessageIds);
+    const items = this.buildConversationItems(session, history, scope, telegram, replayableTools, itemMessageIds);
     const imageAttachments = new Map(history.filter((msg) => msg.role === "user" && msg.metadata.images?.length)
       .map((msg) => [msg.id, msg.metadata.images!]));
     const currentItem = items.find((item) => itemMessageIds.get(item) === userMessage.id);
@@ -828,7 +889,7 @@ export class AssistantRuntime {
     };
 
     const compact = async (request: ModelStreamRequest, trigger: CompactionEvent["trigger"], keepRecentTokens: number) => {
-      if (!canCompact) return false;
+      if (!canCompact && session.kind !== "work") return false;
       const result = await compactConversation({
         db: this.db, gateway: this.gateway, telemetry: this.telemetry, items, itemMessageIds,
         currentUserId: userMessage.id, request, checkpoint, keepRecentTokens, trigger,
@@ -1042,14 +1103,17 @@ In isolated_copy mode, sandbox_propose_diff submits changes for host-side review
                 const query = typeof parsedArgs.query === "string" ? parsedArgs.query.trim().toLowerCase() : "";
                 const matches = query
                   ? deferredTools.filter((tool) => tool.name.toLowerCase().includes(query) || tool.description.toLowerCase().includes(query))
-                  : deferredTools.slice(0, 12);
+                  : deferredTools;
                 const unlocked = matches.slice(0, 8).map(({ name, description }) => ({ name, description }));
                 if (validation.ok) for (const { name } of unlocked) unlockedDeferredTools.add(name);
                 const status = validation.ok ? "completed" : "failed";
                 const errorText = validation.ok ? undefined : validation.errors.join(" ");
-                const output = JSON.stringify(validation.ok ? { unlocked, totalDeferred: deferredTools.length,
-                  ...(!query && matches.length > unlocked.length ? { available: matches.slice(8).map((tool) => tool.name) } : {}) }
-                  : { error: errorText });
+                const remainingNames = matches.slice(8).map((tool) => tool.name);
+                const output = JSON.stringify(validation.ok ? {
+                  unlocked,
+                  totalDeferred: deferredTools.length,
+                  ...(remainingNames.length ? { available: remainingNames, truncated: true } : {}),
+                } : { error: errorText });
                 setOutput(output);
                 result.trace = { ...traceCall, status, dataClass: responseDataClass, outputPreview: toolTracePreview(output, 1_500),
                   errorText: errorText && toolTracePreview(errorText, 400) };
@@ -1098,7 +1162,10 @@ In isolated_copy mode, sandbox_propose_diff submits changes for host-side review
 
               const hideOutput = scope === "public_only" && traceDataClass !== "public";
               if (!hideOutput) callItem.dataClass = traceDataClass;
-              setOutput(hideOutput ? "Tool result unavailable in public-only scope." : outcome.outputText);
+              const modelOutput = hideOutput
+                ? "Tool result unavailable in public-only scope."
+                : this.spillLargeToolOutput(callId, resolvedName, outcome.outputText);
+              setOutput(modelOutput);
               return result;
             } catch (error) {
               if (!batchFailure.failed) Object.assign(batchFailure, { error, failed: true });
@@ -1162,16 +1229,18 @@ In isolated_copy mode, sandbox_propose_diff submits changes for host-side review
         }
 
         if (step + 1 < effectiveMaxSteps) drainSteers();
-
-        // If any step requires human approval, continue one final model narration pass or stop if last step
-        if (hitApprovalGate && step === effectiveMaxSteps - 1) {
-          break;
-        }
       }
 
+      this.db.updateSessionToolClearState(session.id, { lastModelCallAt: new Date().toISOString() });
       const factCard = buildToolFactCard(executedTools);
       assistantMessage = this.db.updateMessage(assistantMessage.id, {
-        content: accumulated || (factCard ? "已完成工具调用，详细结果见上方结构化事实卡片。" : ""),
+        content: accumulated || (factCard
+          ? factCard.pendingCount > 0
+            ? "有需要你确认的操作，批完我马上接着处理。"
+            : factCard.failedCount > 0
+              ? `刚才有 ${factCard.failedCount} 步工具执行失败了，你可以看下报错详情，或者告诉我怎么调整。`
+              : "这几步操作已经跑完了。"
+          : ""),
         status: "committed",
         metadata: {
           usage: aggregateUsage,

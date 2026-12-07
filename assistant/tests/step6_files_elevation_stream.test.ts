@@ -125,7 +125,7 @@ test("streams discovery and asynchronous execution in order to subscribers and W
 });
 
 test("replays native tool pairs, declares historical deferred tools and clears older outputs", async () => {
-  const { app, requests, send, setResponse } = setup();
+  const { app, requests, send, setResponse, session } = setup();
   const blockedUrl = `https://example.com/blocked/${"x".repeat(450)}`;
   const firstUrl = "https://example.com/first";
   const nextUrl = "https://example.com/next";
@@ -201,6 +201,12 @@ test("replays native tool pairs, declares historical deferred tools and clears o
     expect((await send("public").completion).assistantMessage.status).toBe("committed");
   }
   setResponse(() => []);
+  // Hot cache window (<5 min, <40k clearable chars) keeps historical outputs frozen to preserve Prompt Cache.
+  await send("public").completion;
+  const hotOutputs = requests.at(-1)!.items!.filter((item) => item.type === "function_call_output");
+  expect(hotOutputs[2]!.output).toContain(firstOutput);
+  // Once the 5-minute Prompt Cache window cools down, the monotonic watermark advances and clears older outputs in a batch.
+  app.db.updateSessionToolClearState(session.id, { lastModelCallAt: new Date(Date.now() - 6 * 60_000).toISOString() });
   await send("public").completion;
   const replay = requests.at(-1)!.items!;
   const replayCalls = replay.filter((item) => item.type === "function_call");

@@ -47,7 +47,7 @@ function call(name: string, args: object = {}): ModelToolCall {
 const names = (request: ModelProviderRequest) => request.tools?.map((tool) => tool.name) ?? [];
 const outputs = (request: ModelProviderRequest) => currentTurnToolOutputs(request.items);
 const core = ["web_search", "memory_search", "memory_write", "open_loop_manage",
-  "work_session", "wakeup_manage", "tool_search"];
+  "work_session", "wakeup_manage", "skill_load", "life_log_query", "tool_search"];
 const usageData = { source: "github", threadKey: "pr:42" };
 
 describe("Companion tools and live work map", () => {

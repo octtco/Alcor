@@ -80,7 +80,7 @@ export class SpaceStore {
   listSpaces(owner: "user" | "agent" | "all" = "all", botId?: string): SpaceRecord[] {
     return this.db.raw.query<RawSpace, string[]>(
       `SELECT * FROM spaces WHERE 1=1 ${owner === "all" ? "" : "AND owner=?"}
-       ${botId === undefined ? "" : "AND bot_id=?"} ORDER BY updated_at DESC`
+       ${botId === undefined ? "" : "AND bot_id=?"} ORDER BY updated_at DESC, rowid DESC`
     ).all(...(owner === "all" ? [] : [owner]), ...(botId === undefined ? [] : [botId])).map((r) => this.map(r));
   }
   updateSpace(id: string, patch: Partial<Pick<SpaceRecord, "title" | "subtitle" | "icon" | "status" | "boundRepoPath" | "briefMarkdown" | "checklist" | "statusFields" | "owner" | "accessMode" | "allowTestNetwork" | "sandboxMode">>, botId?: string): SpaceRecord {

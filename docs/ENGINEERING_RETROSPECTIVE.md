@@ -79,3 +79,22 @@
 8. **【全链路 `bot_id` 显式穿透律】** 多 Bot 架构下，任何表、目录、缓存键、WebSocket 连接、后台定时器与 HTTP 路由，必须默认显式传递 `botId`，严禁调用无参 `listSessions()` / `getOrCreatePrimaryBotSession()` 隐式回落到全局或 `primary`。
 9. **【安全单调升级、默认闭锁律】** 敏感度 `dataClass` 只允许单调升级（`public → personal → restricted → secret`）并同步回写持久化记录；鉴权白名单（如 Telegram `allowedUserIds`）和一次性 Token（`used_at`）默认 fail-closed 且原子核销。
 10. **【绝不静默吞错律】** 禁止无日志的 `catch {}` / `try?` 吞掉核心写入、上传、权限校验或网络错误；瞬时错误必须带上限与指数退避重试，不可恢复错误必须记入审计日志或向用户清晰暴露。
+
+---
+
+## 三、Step 4 全仓系统性完善落地状态（按「效果 > 消耗 > 安全」）
+
+本轮全仓盘点出的核心问题已按 4 个波次落地并全部通过自动化测试与真机目标编译验证：
+
+- **Wave 1（后端效果 + Prompt Cache 消耗 + 安全闭环）**：
+  - 新增迁移 `013_cache_watermark_and_fast_path_v2.sql`：会话单调工具清理水位线（`tool_clear_cutoff_message_id` / `last_model_call_at`）、Fast Path 规则 `cooldown_mode`（`thread` / `content`）、`(source, dedupe_key)` 作用域唯一索引。
+  - **Prompt Cache 大幅提效**：`gateway.ts` 分道 `promptCacheKey`（`:wake` / `:compaction` / `:web_distill`）真正透传至 OpenAI/Chat Completions/Anthropic；`runtime.ts` 用单调水位线替代破坏缓存的 4 轮滑动窗口（5 分钟热缓存期冻结前缀，冷窗或累计 ≥ 40k 字符时批量清理，保留 `memory_search / skill_load / knowledge_read / life_log_query`）；新增统一工具超大输出无损落盘（`>10k` 字符写入 `<dataDir>/tool_spills/`）与长 Worker 轮内软压缩（`rolling_context.ts`）。
+  - **7×24 手表/健康日志正式接通大脑**：新增只读桥接工具 `life_log_query` 与 `[TODAY LIFE & HEALTH SNAPSHOT]` 轻量上下文快照（自动剥离 `#private` 段与内联密钥），Companion 对话可直接查阅当日语音要点、手腕打点与睡眠/生理数据；`skills.ts` 新增 `buildSkillCatalog()`（≤30 个技能暴露全量精简目录并按有效度排序，避免 2-gram 漏召回）。
+  - **状态机、多 Bot 与安全根治**：修复 `controlWorkSession("update")` 双重执行、`rebindWorkerSessionIfChanged` 防暂停 Worker 升级模型变砖、`memory.ts` 先 SQL 过滤后 `LIMIT` 与无截断内部去重、`wake_scheduler.ts` 先按状态过滤再分页、`moments.ts` `state_delta` 溢出回队 + 串行 `followup_timer` + 稳定 `tools` 列表、`identity.ts` 持久化 `revisionId`、`tool_gateway.ts` 持久化运行时单调升级 `dataClass`、`mcp_client.ts` 崩溃子进程自动清理、`telegram.ts` 默认 fail-closed 白名单 + 一次性 `used_at` 防重放 + 接通 `work.updated` 安全通知、`main.ts` 按 Bot 隔离互动计时/顺风车 + 启动自动核实 `unknown` 执行、`server.ts` 支持可选 `ASSISTANT_API_TOKEN` 鉴权与 `/api/health`。
+- **Wave 2（Python `pipeline/` 采集与转写管线）**：
+  - 修复 `pipeline/ingest/server.py` `auto_git_backup` 配置键读取、增加 `AsyncAudioWorker` 指数退避重试（最多 3 次）与异常 meta 警告日志；修复 `pipeline/audio/voiceprints.py:209` 死三目以使用未降噪 `raw_pcm` 提声纹；补齐 `pipeline/ingest/r2_relay.py` `pa-r2-pull` CLI 入口。
+- **Wave 3（Swift Mac / iOS / Watch 三端可靠同步与交互体验）**：
+  - **Watch & iPhone 同步闭环**：`WatchAudioRecorder` 先录至 `ActiveRecording/` 完结再原子移入 `PendingChunks/` 并修复异常停录按钮状态；`WatchConnectivityManager` 持久化待传打点并在恢复连通时强制补传；`PhoneConnectivityManager` 同步落盘至 `Application Support/PersonalAgentOutbox/Incoming/` 并开机自动恢复；`SyncUploader` 拆分 `directInFlightIDs` 与独立暂存文件名、修正 5xx 退避与 `.main` 回调队列、`PersonalAgentCompanionApp` 保护 `BGTask` 单次完成与退后台 `beginBackgroundTask` 交接；`HealthKitManager` 修正血氧 ×100、跨夜睡眠重叠查询与报错不推进游标。
+  - **CompanionKit & MacApp 交互**：修复 `AssistantWebSocketClient` 单调 `connectionId` 消除 3 秒重连死循环、`CompanionStore` 离线指数退避重连 + `botScopeGeneration` 竞态保护 + Worker 不污染旁聊字典 + 保留自定义主 Bot 名称；升级主对话/旁聊为多行自适应输入框 + 智能贴底滚动（上翻不抢滚）+ 取消旁聊假总结预填以启用 AI 自动沉淀 + 全量可滚动 Diff 审阅 + 展示澄清/主动提醒/汇报徽标与完整工具友好名 + `PersonalAgentMacApp` 切回前台自动重连。
+- **Wave 4（Web 控制台修复与多 Bot 适配）**：
+  - 修复 `App.tsx` 点击 Space/Work 撕裂 WS 并把用户踢回聊天的严重 Bug；接入全局 `X-Bot-Id` 与多 Bot 切换、实时 `reasoning_delta` / `images` / `workClarification` / `activeTurn` 恢复；修复 `MomentsView`、`LabView`、`StudioDrawer`（Open Loop `done`、Tool Policy `scoped/single_approval`、Launchd `status`、Routine 周期、Backup `verification.ok`）全部前后端 DTO 漂移；`ChatView` 旁聊留空交由后端 AI 自动沉淀，并重新打包 `assistant/web/`。

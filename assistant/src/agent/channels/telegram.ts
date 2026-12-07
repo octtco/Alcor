@@ -36,6 +36,8 @@ export class TelegramAdapter {
   private running = false;
   private offset = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private unsubscribeWorkEvents: (() => void) | null = null;
+  private readonly lastNotifiedWorkStatus = new Map<string, string>();
   private readonly chatSessionMap = new Map<string, string>();
 
   constructor(
@@ -61,6 +63,34 @@ export class TelegramAdapter {
       clearTimeout(this.timer);
       this.timer = null;
     }
+    if (this.unsubscribeWorkEvents) {
+      this.unsubscribeWorkEvents();
+      this.unsubscribeWorkEvents = null;
+    }
+  }
+
+  /**
+   * Subscribes to Work Session terminal/paused updates and pushes privacy-safe notifications to allowed Telegram users.
+   */
+  public attachWorkNotifications(): void {
+    if (this.unsubscribeWorkEvents || this.allowedSet.size === 0) return;
+    this.unsubscribeWorkEvents = this.runtime.subscribe((event) => {
+      if (event.type !== "work.updated") return;
+      const ws = this.db.getSession(event.workSessionId);
+      if (!ws || ws.kind !== "work") return;
+      if (ws.status !== "completed" && ws.status !== "paused" && ws.status !== "failed") return;
+      if (this.lastNotifiedWorkStatus.get(ws.id) === ws.status) return;
+      this.lastNotifiedWorkStatus.set(ws.id, ws.status);
+      const text = this.formatSafeTaskNotification({
+        id: ws.id,
+        title: ws.title,
+        status: ws.status,
+        dataClass: ws.dataClass,
+      });
+      for (const chatId of this.allowedSet) {
+        void this.sendTelegramMessage(chatId, text).catch(() => undefined);
+      }
+    });
   }
 
   public isRunning(): boolean {
@@ -96,7 +126,8 @@ export class TelegramAdapter {
 
   public static verifyWebAuthToken(
     db: KernelDatabase,
-    token: string
+    token: string,
+    options: { consume?: boolean } = {}
   ): { valid: boolean; sessionId: string | null; scope: string | null; reason?: string } {
     const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
     const row = db.raw
@@ -105,8 +136,17 @@ export class TelegramAdapter {
       )
       .get(tokenHash);
     if (!row) return { valid: false, sessionId: null, scope: null, reason: "Invalid token" };
+    if (row.used_at) return { valid: false, sessionId: null, scope: null, reason: "Token already used" };
     if (Date.parse(row.expires_at) < Date.now()) {
       return { valid: false, sessionId: null, scope: null, reason: "Token expired" };
+    }
+    if (options.consume !== false) {
+      const updated = db.raw
+        .query("UPDATE web_auth_tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL")
+        .run(new Date().toISOString(), tokenHash);
+      if (updated.changes === 0) {
+        return { valid: false, sessionId: null, scope: null, reason: "Token already used" };
+      }
     }
     return { valid: true, sessionId: row.session_id, scope: row.scope };
   }
@@ -146,8 +186,17 @@ export class TelegramAdapter {
     const fromId = msg.from ? String(msg.from.id) : "";
     const chatId = String(msg.chat.id);
 
-    // 1. User ID allowlist check
-    if (this.allowedSet.size > 0 && !this.allowedSet.has(fromId)) {
+    // 1. User ID allowlist check (fail-closed: never accept messages if allowlist is unconfigured)
+    if (this.allowedSet.size === 0) {
+      this.db.appendAuditEvent({
+        eventType: "telegram.allowlist_empty_blocked",
+        actor: "kernel",
+        dataClass: "public",
+        payload: { updateId: update.update_id, fromId, chatId },
+      });
+      return { processed: false, reason: "allowlist_not_configured" };
+    }
+    if (!this.allowedSet.has(fromId)) {
       this.db.appendAuditEvent({
         eventType: "telegram.unauthorized_blocked",
         actor: "kernel",

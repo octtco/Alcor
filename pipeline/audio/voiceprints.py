@@ -206,7 +206,7 @@ class SherpaSpeakerDiarizer:
             return [], {}
 
         turns = self._merge_and_split_turns(raw_turns)
-        emb_source = pcm_for_diar if raw_pcm is None else pcm_for_diar
+        emb_source = pcm_for_diar if raw_pcm is None else raw_pcm
 
         profiles: dict[int, tuple[tuple[float, ...] | None, float]] = {}
         for spk in sorted({t.local_speaker for t in turns}):

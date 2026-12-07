@@ -95,10 +95,11 @@ export class OpenAIChatCompletionsProvider implements ModelProvider {
       }
     } else messages.push(...request.messages.map((item) => ({ role: item.role, content: messageContent(item) })));
 
+    const cacheKey = request.promptCacheKey ?? request.sessionId;
     const payload: Record<string, unknown> = {
       model: this.model, messages, stream: true,
       [/^(?:o[134]|gpt-[56])(?:[._-]|$)/i.test(this.model) ? "max_completion_tokens" : "max_tokens"]: request.maxOutputTokens,
-      ...(this.name === "openai" && request.sessionId ? { prompt_cache_key: request.sessionId } : {}),
+      ...(this.name === "openai" && cacheKey ? { prompt_cache_key: cacheKey } : {}),
     };
     const effort = request.reasoningEffort;
     if (effort && !request.omitReasoningParameters) {
@@ -119,8 +120,8 @@ export class OpenAIChatCompletionsProvider implements ModelProvider {
     const send = () => this.fetchImpl(this.baseUrl + "/chat/completions", {
       method: "POST", headers: {
         Authorization: "Bearer " + this.apiKey, "Content-Type": "application/json",
-        ...(request.sessionId && (this.name === "openrouter" || this.baseUrl.includes("openrouter.ai"))
-          ? { "x-session-id": request.sessionId } : {}),
+        ...(cacheKey && (this.name === "openrouter" || this.baseUrl.includes("openrouter.ai"))
+          ? { "x-session-id": cacheKey } : {}),
       },
       body: JSON.stringify(payload), signal: request.signal,
     });
@@ -145,7 +146,12 @@ export class OpenAIChatCompletionsProvider implements ModelProvider {
     let sawDone = false, sawFinishReason = false;
     for await (const frame of parseSseStream(response.body, request.signal, this.options.streamIdleTimeoutMs)) {
       if (frame.data === "[DONE]") { sawDone = true; break; }
-      const event: unknown = JSON.parse(frame.data);
+      let event: unknown;
+      try {
+        event = JSON.parse(frame.data);
+      } catch {
+        continue;
+      }
       const chunk = object(event);
       if (chunk.error) throw providerStreamError(this.name, chunk.error);
       if (typeof chunk.id === "string") responseId = chunk.id;

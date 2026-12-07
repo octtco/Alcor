@@ -131,6 +131,8 @@ public final class CompanionStore: ObservableObject {
     private let ws = AssistantWebSocketClient()
     private var toastTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
+    private var botScopeGeneration: Int = 0
+    private var reconnectAttempt: Int = 0
 
     public init() {
         let savedURL = UserDefaults.standard.string(forKey: "pa.beta.serverURL")
@@ -213,10 +215,15 @@ public final class CompanionStore: ObservableObject {
 
     public func bootstrapAndConnect() async {
         let connectStart = Date()
+        botScopeGeneration &+= 1
+        let myGen = botScopeGeneration
+        reconnectTask?.cancel()
+        reconnectTask = nil
         connectionState = .connecting
         ws.disconnect()
         do {
             if let remoteBots = try? await api.listBots(baseURL: serverURL), !remoteBots.isEmpty {
+                guard myGen == botScopeGeneration else { return }
                 self.bots = remoteBots
                 if !remoteBots.contains(where: { $0.id == self.activeBotId }) {
                     self.activeBotId = remoteBots.first(where: { $0.isDefault })?.id ?? remoteBots[0].id
@@ -229,7 +236,8 @@ public final class CompanionStore: ObservableObject {
             async let labReq = api.getLabOverview(baseURL: serverURL)
             async let fastPathReq = api.getFastPathStatus(baseURL: serverURL)
 
-            try await loadBotScopeData(botId: currentBotId)
+            try await loadBotScopeData(botId: currentBotId, expectedGeneration: myGen)
+            guard myGen == botScopeGeneration else { return }
 
             if let auto = try? await autonomyReq {
                 self.autonomySettings = auto
@@ -243,6 +251,7 @@ public final class CompanionStore: ObservableObject {
             self.labOverview = (try? await labReq) ?? nil
             self.fastPathStats = (try? await fastPathReq) ?? nil
 
+            reconnectAttempt = 0
             connectionState = .connected
             startWebSocket()
 
@@ -264,7 +273,9 @@ public final class CompanionStore: ObservableObject {
             await telemetry.flush()
             await refreshTelemetry()
         } catch {
+            guard myGen == botScopeGeneration else { return }
             connectionState = .offline(error.localizedDescription)
+            scheduleReconnect()
             telemetry.track(
                 "connection.result",
                 category: "performance",
@@ -275,7 +286,7 @@ public final class CompanionStore: ObservableObject {
         }
     }
 
-    private func loadBotScopeData(botId: String) async throws {
+    private func loadBotScopeData(botId: String, expectedGeneration: Int? = nil) async throws {
         async let statusReq = api.getStatus(baseURL: serverURL, botId: botId)
         async let mainReq = api.getMainChat(baseURL: serverURL, botId: botId)
         async let sideReq = api.listSideChats(baseURL: serverURL, botId: botId)
@@ -289,6 +300,8 @@ public final class CompanionStore: ObservableObject {
 
         let st = try await statusReq
         let main = try await mainReq
+        if let expectedGeneration, expectedGeneration != botScopeGeneration { return }
+        guard activeBotId == botId else { return }
         self.status = st
         self.mainSession = main.session
         self.mainMessages = main.messages
@@ -325,9 +338,16 @@ public final class CompanionStore: ObservableObject {
 
     public func switchBot(to botId: String) async {
         guard botId != activeBotId, bots.contains(where: { $0.id == botId }) else { return }
+        botScopeGeneration &+= 1
+        let myGen = botScopeGeneration
         isSwitchingBot = true
-        defer { isSwitchingBot = false }
+        defer {
+            if myGen == botScopeGeneration {
+                isSwitchingBot = false
+            }
+        }
 
+        ws.disconnect()
         activeBotId = botId
         pendingMainAttachments = []
         pendingSideAttachments = []
@@ -350,12 +370,15 @@ public final class CompanionStore: ObservableObject {
             target: botId
         )
         do {
-            try await loadBotScopeData(botId: botId)
+            try await loadBotScopeData(botId: botId, expectedGeneration: myGen)
+            guard myGen == botScopeGeneration else { return }
             await refreshBotsList()
             startWebSocket()
             showToast(language == .zh ? "已切换至「\(activeBot.name)」隔离空间" : "Switched to “\(activeBot.name)”")
         } catch {
-            showToast(error.localizedDescription)
+            if myGen == botScopeGeneration {
+                showToast(error.localizedDescription)
+            }
         }
     }
 
@@ -394,10 +417,14 @@ public final class CompanionStore: ObservableObject {
             }
         }
         if let idx = bots.firstIndex(where: { $0.id == "primary" }) {
-            if let name, !name.isEmpty {
+            // Preserve any custom name/bio saved on the Bot record; only fill blanks from Persona/SOUL.md.
+            if bots[idx].name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               let name, !name.isEmpty {
                 bots[idx].name = name
             }
-            bots[idx].bio = bio
+            if bots[idx].bio.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                bots[idx].bio = bio
+            }
         }
     }
 
@@ -425,10 +452,12 @@ public final class CompanionStore: ObservableObject {
 
     private func scheduleReconnect() {
         reconnectTask?.cancel()
-        reconnectTask = Task {
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+        reconnectAttempt = min(reconnectAttempt + 1, 5)
+        let delaySeconds = min(30.0, 3.0 * pow(2.0, Double(max(0, reconnectAttempt - 1))))
+        reconnectTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
             guard !Task.isCancelled else { return }
-            await bootstrapAndConnect()
+            await self?.bootstrapAndConnect()
         }
     }
 
@@ -589,8 +618,27 @@ public final class CompanionStore: ObservableObject {
                     self.sandboxDeliveries = deliveries
                 }
             }
-        case .systemStatus:
-            break
+        case .wakeCompleted(let eventBotId):
+            let targetBotId = activeBotId
+            guard (eventBotId ?? targetBotId) == targetBotId else { return }
+            Task {
+                if let list = try? await api.listMoments(baseURL: serverURL, botId: targetBotId),
+                   self.activeBotId == targetBotId {
+                    self.moments = list
+                }
+            }
+        case .personaUpdated, .systemStatus:
+            let targetBotId = activeBotId
+            Task {
+                if let st = try? await api.getStatus(baseURL: serverURL, botId: targetBotId),
+                   self.activeBotId == targetBotId {
+                    self.status = st
+                    self.backgroundPaused = st.pauseAllBackground ?? self.backgroundPaused
+                    if let model = st.provider?.model, !model.isEmpty {
+                        self.primaryModelName = model
+                    }
+                }
+            }
         }
     }
 
@@ -609,7 +657,7 @@ public final class CompanionStore: ObservableObject {
                     updatedAt: nil
                 ))
             }
-        } else {
+        } else if isTrackedSideSession(sessionId) {
             var arr = sideMessagesBySession[sessionId] ?? []
             if !arr.contains(where: { $0.id == messageId }) {
                 arr.append(MessageDTO(
@@ -901,7 +949,7 @@ public final class CompanionStore: ObservableObject {
                 showToast(language == .zh ? "支持图片或 UTF-8 文本/Markdown/代码文件" : "Supports images or UTF-8 text/Markdown/code files")
                 return
             }
-            let imported = try await api.importUpload(baseURL: serverURL, filename: url.lastPathComponent, content: text)
+            let imported = try await api.importUpload(baseURL: serverURL, filename: url.lastPathComponent, content: text, botId: activeBotId)
             appendPendingAttachment(imported, forSideChat: forSideChat)
             telemetry.track(
                 "attachment.file_upload",
@@ -931,7 +979,8 @@ public final class CompanionStore: ObservableObject {
             let uploaded = try await api.importImage(
                 baseURL: serverURL,
                 filename: normalized.filename,
-                dataBase64: normalized.data.base64EncodedString()
+                dataBase64: normalized.data.base64EncodedString(),
+                botId: activeBotId
             )
             WorkspaceImageCache.shared.store(data: normalized.data, baseURL: serverURL, workspacePath: uploaded.workspacePath)
             appendPendingImage(uploaded, forSideChat: forSideChat)
@@ -984,7 +1033,7 @@ public final class CompanionStore: ObservableObject {
         isImportingFile = true
         defer { isImportingFile = false }
         do {
-            let imported = try await api.importLocalPath(baseURL: serverURL, hostPath: cleaned)
+            let imported = try await api.importLocalPath(baseURL: serverURL, hostPath: cleaned, botId: activeBotId)
             appendPendingAttachment(imported, forSideChat: forSideChat)
             telemetry.track(
                 "attachment.local_path_import",
@@ -1189,7 +1238,7 @@ public final class CompanionStore: ObservableObject {
         }
     }
 
-    public func createSideChat(topic rawTopic: String, anchorMessageId: String?) async {
+    public func createSideChat(topic rawTopic: String, anchorMessageId: String?, spaceId: String? = nil) async {
         let topic = rawTopic.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !topic.isEmpty else { return }
         do {
@@ -1198,6 +1247,7 @@ public final class CompanionStore: ObservableObject {
                 parentSessionId: mainSession?.id,
                 topic: topic,
                 anchorMessageId: anchorMessageId,
+                spaceId: spaceId,
                 botId: activeBotId
             )
             if !sideChats.contains(where: { $0.sessionId == sc.sessionId }) {
@@ -1772,6 +1822,7 @@ public final class CompanionStore: ObservableObject {
                 autonomyPreset = updated.preset
             }
         } catch {
+            autonomyPreset = previous
             showToast(error.localizedDescription)
         }
     }

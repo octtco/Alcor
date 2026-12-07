@@ -362,48 +362,58 @@ public final class AssistantAPIClient: @unchecked Sendable {
 
     // MARK: - User-Initiated Workspace File Import
 
-    public func importUpload(baseURL: String, filename: String, content: String) async throws -> ImportedWorkspaceFileDTO {
+    public func importUpload(baseURL: String, filename: String, content: String, botId: String = "primary") async throws -> ImportedWorkspaceFileDTO {
         try await request(
             baseURL: baseURL,
             path: "/api/workspace/import-upload",
             method: "POST",
-            body: ["filename": filename, "content": content]
+            body: ["filename": filename, "content": content],
+            botId: botId
         )
     }
 
-    public func importLocalPath(baseURL: String, hostPath: String) async throws -> ImportedWorkspaceFileDTO {
+    public func importLocalPath(baseURL: String, hostPath: String, botId: String = "primary") async throws -> ImportedWorkspaceFileDTO {
         try await request(
             baseURL: baseURL,
             path: "/api/workspace/import-local-path",
             method: "POST",
-            body: ["hostPath": hostPath]
+            body: ["hostPath": hostPath],
+            botId: botId
         )
     }
 
-    public func importImage(baseURL: String, filename: String, dataBase64: String) async throws -> MessageImageAttachmentDTO {
+    public func importImage(baseURL: String, filename: String, dataBase64: String, botId: String = "primary") async throws -> MessageImageAttachmentDTO {
         let res: ImportedImageResponseDTO = try await request(
             baseURL: baseURL,
             path: "/api/workspace/import-image",
             method: "POST",
-            body: ["filename": filename, "dataBase64": dataBase64]
+            body: ["filename": filename, "dataBase64": dataBase64],
+            botId: botId
         )
         return res.image
     }
 
-    public func imageURL(baseURL: String, workspacePath: String) -> URL? {
+    public func imageURL(baseURL: String, workspacePath: String, botId: String = "primary") -> URL? {
         guard let root = try? normalizedBase(baseURL) else { return nil }
         var comps = URLComponents(url: root, resolvingAgainstBaseURL: false)
         comps?.path = "/api/workspace/image"
-        comps?.queryItems = [URLQueryItem(name: "path", value: workspacePath)]
+        var items = [URLQueryItem(name: "path", value: workspacePath)]
+        if !botId.isEmpty {
+            items.append(URLQueryItem(name: "botId", value: botId))
+        }
+        comps?.queryItems = items
         return comps?.url
     }
 
-    public func fetchImageData(baseURL: String, workspacePath: String) async throws -> Data {
-        guard let url = imageURL(baseURL: baseURL, workspacePath: workspacePath) else {
+    public func fetchImageData(baseURL: String, workspacePath: String, botId: String = "primary") async throws -> Data {
+        guard let url = imageURL(baseURL: baseURL, workspacePath: workspacePath, botId: botId) else {
             throw AssistantAPIError.invalidURL("\(baseURL)/api/workspace/image")
         }
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
+        if !botId.isEmpty {
+            req.setValue(botId, forHTTPHeaderField: "X-Bot-Id")
+        }
         let (data, response) = try await session.data(for: req)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -570,15 +580,22 @@ public final class AssistantAPIClient: @unchecked Sendable {
 // MARK: - Live WebSocket Event Stream
 
 public final class AssistantWebSocketClient: @unchecked Sendable {
+    private let lock = NSLock()
     private var task: URLSessionWebSocketTask?
     private let session: URLSession
     private var listenTask: Task<Void, Never>?
-    private var isStopped = false
+    private var activeConnectionId: UInt64 = 0
 
     public init() {
         let config = URLSessionConfiguration.default
         config.connectionProxyDictionary = [:]
         self.session = URLSession(configuration: config)
+    }
+
+    private func isCurrentConnection(_ id: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeConnectionId == id
     }
 
     public func connect(
@@ -587,9 +604,6 @@ public final class AssistantWebSocketClient: @unchecked Sendable {
         onEvent: @escaping @Sendable (RuntimeStreamEvent) -> Void,
         onDisconnect: @escaping @Sendable () -> Void
     ) {
-        disconnect()
-        isStopped = false
-
         let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let wsSchemeBase: String
@@ -598,25 +612,34 @@ public final class AssistantWebSocketClient: @unchecked Sendable {
         } else if trimmed.hasPrefix("http://") {
             wsSchemeBase = "ws://" + trimmed.dropFirst("http://".count)
         } else {
+            disconnect()
             return
         }
         let encodedBot = botId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? botId
         let wsString = botId.isEmpty ? "\(wsSchemeBase)/ws" : "\(wsSchemeBase)/ws?botId=\(encodedBot)"
-        guard let url = URL(string: wsString) else { return }
+        guard let url = URL(string: wsString) else {
+            disconnect()
+            return
+        }
 
         var request = URLRequest(url: url)
         if !botId.isEmpty {
             request.setValue(botId, forHTTPHeaderField: "X-Bot-Id")
         }
+
+        lock.lock()
+        activeConnectionId &+= 1
+        let myId = activeConnectionId
+        let oldListen = listenTask
+        let oldTask = task
         let wsTask = session.webSocketTask(with: request)
         self.task = wsTask
-        wsTask.resume()
-
-        listenTask = Task { [weak self] in
+        self.listenTask = Task { [weak self] in
             let decoder = JSONDecoder()
-            while let self, !self.isStopped, !Task.isCancelled {
+            while let self, self.isCurrentConnection(myId), !Task.isCancelled {
                 do {
                     let message = try await wsTask.receive()
+                    guard self.isCurrentConnection(myId) else { break }
                     let text: String?
                     switch message {
                     case .string(let s): text = s
@@ -628,21 +651,30 @@ public final class AssistantWebSocketClient: @unchecked Sendable {
                         onEvent(event)
                     }
                 } catch {
-                    if !self.isStopped {
+                    if self.isCurrentConnection(myId) {
                         onDisconnect()
                     }
                     break
                 }
             }
         }
+        lock.unlock()
+
+        oldListen?.cancel()
+        oldTask?.cancel(with: .normalClosure, reason: nil)
+        wsTask.resume()
     }
 
     public func disconnect() {
-        isStopped = true
-        listenTask?.cancel()
+        lock.lock()
+        activeConnectionId &+= 1
+        let oldListen = listenTask
+        let oldTask = task
         listenTask = nil
-        task?.cancel(with: .normalClosure, reason: nil)
         task = nil
+        lock.unlock()
+        oldListen?.cancel()
+        oldTask?.cancel(with: .normalClosure, reason: nil)
     }
 
     private static func parseEvent(data: Data, decoder: JSONDecoder) -> RuntimeStreamEvent? {
@@ -729,6 +761,10 @@ public final class AssistantWebSocketClient: @unchecked Sendable {
             return .inboxUpdated(approvalId: (root["approvalId"] as? String) ?? "", botId: root["botId"] as? String)
         case "work.updated":
             return .workUpdated(sessionId: (root["sessionId"] as? String) ?? "", status: (root["status"] as? String) ?? "")
+        case "wake.completed":
+            return .wakeCompleted(botId: root["botId"] as? String)
+        case "persona.updated":
+            return .personaUpdated
         case "system.status":
             return .systemStatus
         default:

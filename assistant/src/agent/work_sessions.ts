@@ -234,6 +234,7 @@ export class WorkSessionManager {
         ? "Worker is paused; trigger queued for next resume." : "Worker busy; trigger queued for next safe boundary." };
     }
 
+    this.gateway?.rebindWorkerSessionIfChanged(workSessionId);
     this.db.updateSessionStatus(workSessionId, "active");
     this.runtime.emit({ type: "work.updated", sessionId: workSessionId, status: "active" });
     const completion = this.runWorkPass(workSessionId, prompt, { silentParent: true });
@@ -267,9 +268,9 @@ export class WorkSessionManager {
       .run(JSON.stringify(spec), new Date().toISOString(), workSessionId);
     this.runtime.abortSession(workSessionId);
     this.db.updateSessionStatus(workSessionId, "paused");
-    if (spec.parentSessionId && !this.isFastPathPassActive(workSessionId)) {
+    if (spec.parentSessionId) {
       const message = this.db.insertMessage({ sessionId: spec.parentSessionId, role: "assistant", status: "committed",
-        content: `后台事务「${session.title}」需要你确认：${input.question}`, dataClass: session.dataClass,
+        content: `「${session.title}」这边暂停等你确认一下：${input.question}（直接回复我就自动接着跑）`, dataClass: session.dataClass,
         metadata: { workClarification: { workSessionId, requiresUser: true, question: input.question } } });
       this.runtime.emit({ type: "message.created", sessionId: spec.parentSessionId, message });
     }
@@ -361,16 +362,17 @@ export class WorkSessionManager {
 
     if (action === "update") {
       const spec = parseTaskSpec(session.taskSpecJson);
-      if (note?.trim()) {
+      const dispatchNow = session.status === "active" && !this.runtime.isSessionActive(workSessionId) && Boolean(note?.trim());
+      if (note?.trim() && !dispatchNow) {
         spec.pendingUpdates.push({ text: note.trim(), createdAt: now });
       }
       this.db.raw
         .query("UPDATE sessions SET task_spec_json = ?, revision = revision + 1, updated_at = ? WHERE id = ?")
         .run(JSON.stringify(spec), now, workSessionId);
 
-      // If idle & active, dispatch the update at safe boundary right away
-      if (session.status === "active" && !this.runtime.isSessionActive(workSessionId) && note?.trim()) {
-        this.runWorkPass(workSessionId, `用户补充要求（下一安全边界生效）：${note.trim()}`).catch(() => undefined);
+      // If idle & active, dispatch directly without leaving a duplicate entry in pendingUpdates!
+      if (dispatchNow) {
+        this.runWorkPass(workSessionId, `用户补充要求（下一安全边界生效）：${note!.trim()}`).catch(() => undefined);
       }
 
       const updated = this.db.getSession(workSessionId)!;
@@ -413,6 +415,7 @@ export class WorkSessionManager {
     if (this.db.getState("restore_paused") === "true" || this.db.getState("pause_all_background") === "true") {
       throw new Error("当前处于恢复暂停或全局后台暂停状态，请先解除暂停后再恢复事务。");
     }
+    this.gateway?.rebindWorkerSessionIfChanged(workSessionId);
     this.db.updateSessionStatus(workSessionId, "active");
     const updated = this.db.getSession(workSessionId)!;
     this.runtime.emit({ type: "work.updated", sessionId: workSessionId, status: "active" });
@@ -689,7 +692,7 @@ export class WorkSessionManager {
     for (const ex of executions) {
       if (ex.status === "completed") succeededCount += 1;
       else if (ex.status === "unknown") unknownCount += 1;
-      else if (ex.status === "awaiting_approval" || ex.status === "pending" || ex.status === "planned") pendingCount += 1;
+      else if (ex.status === "awaiting_approval" || ex.status === "pending" || ex.status === "planned" || ex.status === "approved") pendingCount += 1;
       else failedCount += 1;
     }
 

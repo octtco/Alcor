@@ -170,6 +170,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
             content: messageContent(m),
           }));
 
+    const cacheKey = request.promptCacheKey ?? request.sessionId;
     const payload: Record<string, unknown> = {
       model: this.model,
       instructions: request.instructions,
@@ -177,7 +178,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
       max_output_tokens: request.maxOutputTokens,
       store: false,
       parallel_tool_calls: request.parallelToolCalls ?? true,
-      ...(request.sessionId ? { prompt_cache_key: request.sessionId } : {}),
+      ...(cacheKey ? { prompt_cache_key: cacheKey } : {}),
       stream: true,
     };
 
@@ -201,7 +202,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
       headers: {
         Authorization: `Bearer ${this.apiKey}`,
         "Content-Type": "application/json",
-        ...(request.sessionId ? { session_id: request.sessionId } : {}),
+        ...(cacheKey ? { session_id: cacheKey } : {}),
       },
       body: JSON.stringify(payload),
       signal: request.signal,

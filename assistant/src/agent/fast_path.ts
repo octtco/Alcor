@@ -28,7 +28,7 @@ interface TriggerInput {
 
 const RULE_COLUMNS = `id,name,source,thread_pattern AS threadPattern,match_regex AS matchRegex,action,
   target_work_session_id AS targetWorkSessionId,target_space_id AS targetSpaceId,cooldown_seconds AS cooldownSeconds,
-  enabled,priority,created_at AS createdAt,updated_at AS updatedAt`;
+  cooldown_mode AS cooldownMode,enabled,priority,created_at AS createdAt,updated_at AS updatedAt`;
 const RULE_ORDER = "ORDER BY priority ASC, created_at ASC, rowid ASC";
 const SUBSCRIPTION_COLUMNS = `id,source,thread_key AS threadKey,work_session_id AS workSessionId,space_id AS spaceId,
   title,status,event_count AS eventCount,last_event_at AS lastEventAt,created_at AS createdAt,updated_at AS updatedAt`;
@@ -81,12 +81,13 @@ export class FastPathRouter {
 
   createRule(input: RuleInput): FastPathRuleRecord {
     const { action, matchRegex = null, targetWorkSessionId = null, targetSpaceId = null,
-      cooldownSeconds = 0, enabled = true, priority = 100 } = input;
+      cooldownSeconds = 0, cooldownMode = "thread", enabled = true, priority = 100 } = input;
     const name = checkedText(input.name, "rule name", 200);
     const source = normalizeSource(input.source ?? "*");
     const threadPattern = checkedText(input.threadPattern ?? "*", "thread pattern", 160);
     if (threadPattern.slice(0, -1).includes("*")) throw new Error("Thread pattern only supports a trailing wildcard.");
     if (!["drop_noise", "route_worker", "route_space"].includes(action)) throw new Error("Invalid rule action.");
+    if (cooldownMode !== "thread" && cooldownMode !== "content") throw new Error("Invalid cooldown mode.");
     if (matchRegex !== null) compileRuleRegex(matchRegex);
     if (!Number.isSafeInteger(cooldownSeconds) || cooldownSeconds < 0 || !Number.isSafeInteger(priority) ||
       typeof enabled !== "boolean") throw new Error("Invalid rule cooldown, priority or enabled flag.");
@@ -96,10 +97,10 @@ export class FastPathRouter {
     const id = `fpr_${crypto.randomUUID()}`, now = new Date().toISOString();
     return mapRule(this.deps.db.raw.query<RuleRow, (string | number | null)[]>(
       `INSERT INTO fast_path_rules (id,name,source,thread_pattern,match_regex,action,target_work_session_id,
-        target_space_id,cooldown_seconds,enabled,priority,created_at,updated_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING ${RULE_COLUMNS}`)
+        target_space_id,cooldown_seconds,cooldown_mode,enabled,priority,created_at,updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING ${RULE_COLUMNS}`)
       .get(id, name, source, threadPattern, matchRegex, action, targetWorkSessionId, targetSpaceId, cooldownSeconds,
-        Number(enabled), priority, now, now)!);
+        cooldownMode, Number(enabled), priority, now, now)!);
   }
 
   listRules(): FastPathRuleRecord[] {
@@ -176,7 +177,9 @@ export class FastPathRouter {
     if (dedupeKey !== null && typeof dedupeKey !== "string") throw new Error("Invalid dedupe key.");
     if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) throw new Error("Invalid metadata.");
     if (dedupeKey !== null) {
-      const existing = db.raw.query<EventRow, [string]>(`SELECT ${EVENT_COLUMNS} FROM trigger_events WHERE dedupe_key=?`).get(dedupeKey);
+      const existing = db.raw.query<EventRow, [string, string]>(
+        `SELECT ${EVENT_COLUMNS} FROM trigger_events WHERE source=? AND dedupe_key=?`
+      ).get(source, dedupeKey);
       if (existing) return { event: mapEvent(existing), deduped: true };
     }
 
@@ -199,11 +202,23 @@ export class FastPathRouter {
         (row.matchRegex === null || compileRuleRegex(row.matchRegex).test(content)));
     if (rule?.action === "drop_noise") return record("filtered_noise", `Matched drop_noise rule: ${rule.name}`, rule.id);
     if (rule && rule.cooldownSeconds > 0) {
-      const previous = db.raw.query<{ createdAt: string }, [string, string]>(
-        `SELECT created_at AS createdAt FROM trigger_events WHERE source=? AND thread_key=?
-         AND route NOT IN ('filtered_noise','deduped') ORDER BY created_at DESC LIMIT 1`).get(source, threadKey);
-      if (previous && now.getTime() - Date.parse(previous.createdAt) < rule.cooldownSeconds * 1000)
-        return record("filtered_noise", "Cooldown active", rule.id);
+      if (rule.cooldownMode === "content") {
+        const normalized = content.trim().replace(/\s+/g, " ");
+        const recent = db.raw.query<{ content: string; createdAt: string }, [string, string]>(
+          `SELECT content, created_at AS createdAt FROM trigger_events WHERE source=? AND thread_key=?
+           AND route NOT IN ('filtered_noise','deduped') ORDER BY created_at DESC LIMIT 8`).all(source, threadKey);
+        const dup = recent.find((row) =>
+          now.getTime() - Date.parse(row.createdAt) < rule.cooldownSeconds * 1000 &&
+          row.content.trim().replace(/\s+/g, " ") === normalized
+        );
+        if (dup) return record("filtered_noise", "Content cooldown active (duplicate content)", rule.id);
+      } else {
+        const previous = db.raw.query<{ createdAt: string }, [string, string]>(
+          `SELECT created_at AS createdAt FROM trigger_events WHERE source=? AND thread_key=?
+           AND route NOT IN ('filtered_noise','deduped') ORDER BY created_at DESC LIMIT 1`).get(source, threadKey);
+        if (previous && now.getTime() - Date.parse(previous.createdAt) < rule.cooldownSeconds * 1000)
+          return record("filtered_noise", "Cooldown active", rule.id);
+      }
     }
 
     let sub = db.raw.query<ThreadSubscriptionRecord, [string, string]>(

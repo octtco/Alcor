@@ -30,6 +30,7 @@ final class SyncUploader: NSObject, ObservableObject {
     private var backgroundSession: URLSession!
     private var directSession: URLSession!
     private var inFlightIDs: Set<String> = []
+    private var directInFlightIDs: Set<String> = []
     private var responseStatusCodes: [Int: Int] = [:]
     private var backgroundCompletionHandler: (() -> Void)?
     private var pendingBackgroundOps: Int = 0
@@ -50,7 +51,7 @@ final class SyncUploader: NSObject, ObservableObject {
         cfg.httpMaximumConnectionsPerHost = maxConcurrentUploads
         cfg.timeoutIntervalForRequest = 120
         cfg.timeoutIntervalForResource = 1800
-        self.backgroundSession = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+        self.backgroundSession = URLSession(configuration: cfg, delegate: self, delegateQueue: .main)
 
         // Regular default URLSession for immediate uploads during foreground or ~30s WCSession/BGTask wake windows.
         // Unlike URLSession.background started in background, URLSession.default is NOT forced to isDiscretionary=true.
@@ -109,6 +110,13 @@ final class SyncUploader: NSObject, ObservableObject {
         await flushImmediateThenFallback(maxDurationSeconds: 22)
     }
 
+    /// Called when entering background: hands remaining items directly to `URLSession.background`
+    /// so `nsurlsessiond` continues without risking direct-session suspension.
+    func flushForBackgroundTransition() async {
+        await scheduleBackgroundUploads()
+        scheduleSystemBackgroundTasks()
+    }
+
     /// Fast-path direct upload for ~1.8 MB Watch chunks inside a ~30s WCSession / BGTask wake window,
     /// falling back to `URLSession.background` only for items that fail or exceed the window.
     func flushImmediateThenFallback(maxDurationSeconds: TimeInterval = 20) async {
@@ -146,16 +154,19 @@ final class SyncUploader: NSObject, ObservableObject {
             var transientFailures = 0
             for item in snapshot {
                 if Date() >= deadline { break }
-                if inFlightIDs.contains(item.id) { continue }
+                if inFlightIDs.contains(item.id) || directInFlightIDs.contains(item.id) { continue }
                 let localFile = OutboxStore.shared.fileURL(for: item)
                 if !FileManager.default.fileExists(atPath: localFile.path) {
                     OutboxStore.shared.markDelivered(id: item.id)
                     OutboxStore.shared.removeStagedUpload(for: item.id)
                     continue
                 }
+                directInFlightIDs.insert(item.id)
+                defer { directInFlightIDs.remove(item.id) }
                 do {
-                    let (request, stagedURL) = try buildUploadRequestAndStageFile(item: item, baseURL: base)
-                    defer { OutboxStore.shared.removeStagedUpload(for: item.id) }
+                    let tag = "direct_\(UUID().uuidString.prefix(6))"
+                    let (request, stagedURL) = try buildUploadRequestAndStageFile(item: item, baseURL: base, stageTag: tag)
+                    defer { OutboxStore.shared.removeStagedUpload(at: stagedURL) }
                     let (_, response) = try await directSession.upload(for: request, fromFile: stagedURL)
                     let code = (response as? HTTPURLResponse)?.statusCode ?? -1
                     if (200 ..< 300).contains(code) {
@@ -163,7 +174,8 @@ final class SyncUploader: NSObject, ObservableObject {
                         OutboxStore.shared.markDelivered(id: item.id)
                         logEvent("直传成功: \(item.filename)")
                     } else {
-                        let isPerItemError = code >= 400 && code != 401 && code != 403 && code != 429 && code != 502 && code != 503 && code != 504
+                        // Only permanent 4xx client errors (excluding auth/timeout/rate-limit) count as per-item errors.
+                        let isPerItemError = (400 ..< 500).contains(code) && code != 401 && code != 403 && code != 408 && code != 429
                         OutboxStore.shared.recordFailure(id: item.id, error: "HTTP \(code)", moveToBack: isPerItemError)
                         logEvent("直传失败 \(item.filename): HTTP \(code)")
                         if !isPerItemError {
@@ -244,7 +256,7 @@ final class SyncUploader: NSObject, ObservableObject {
         // cleanly by `httpMaximumConnectionsPerHost = maxConcurrentUploads`) so items #5+ are never stranded.
         var submittedCount = 0
         for item in snapshot {
-            if inFlightIDs.contains(item.id) { continue }
+            if inFlightIDs.contains(item.id) || directInFlightIDs.contains(item.id) { continue }
 
             let localFile = OutboxStore.shared.fileURL(for: item)
             if !FileManager.default.fileExists(atPath: localFile.path) {
@@ -255,7 +267,8 @@ final class SyncUploader: NSObject, ObservableObject {
             }
 
             do {
-                let (request, stagedURL) = try buildUploadRequestAndStageFile(item: item, baseURL: base)
+                let tag = "bg_\(UUID().uuidString.prefix(6))"
+                let (request, stagedURL) = try buildUploadRequestAndStageFile(item: item, baseURL: base, stageTag: tag)
                 let task = backgroundSession.uploadTask(with: request, fromFile: stagedURL)
                 task.taskDescription = item.id
                 inFlightIDs.insert(item.id)
@@ -296,7 +309,11 @@ final class SyncUploader: NSObject, ObservableObject {
         }
     }
 
-    private func buildUploadRequestAndStageFile(item: OutboxItem, baseURL: String) throws -> (URLRequest, URL) {
+    private func buildUploadRequestAndStageFile(
+        item: OutboxItem,
+        baseURL: String,
+        stageTag: String? = nil
+    ) throws -> (URLRequest, URL) {
         let fileURL = OutboxStore.shared.fileURL(for: item)
         let rawData = try Data(contentsOf: fileURL)
 
@@ -311,7 +328,7 @@ final class SyncUploader: NSObject, ObservableObject {
             isEncrypted = true
         }
 
-        let stagedURL = OutboxStore.shared.stagedUploadURL(for: item.id)
+        let stagedURL = OutboxStore.shared.stagedUploadURL(for: item.id, tag: stageTag)
         try payloadData.write(to: stagedURL, options: .atomic)
 
         let endpointString = "\(baseURL)/ingest/\(item.kind.rawValue)"
@@ -409,7 +426,7 @@ final class SyncUploader: NSObject, ObservableObject {
 
         let httpCode = code ?? -1
         let errText = "HTTP \(httpCode)"
-        let isPerItemError = httpCode >= 400 && httpCode != 401 && httpCode != 403 && httpCode != 429 && httpCode != 502 && httpCode != 503 && httpCode != 504
+        let isPerItemError = (400 ..< 500).contains(httpCode) && httpCode != 401 && httpCode != 403 && httpCode != 408 && httpCode != 429
         if let itemID {
             OutboxStore.shared.recordFailure(id: itemID, error: errText, moveToBack: isPerItemError)
         }
@@ -418,14 +435,15 @@ final class SyncUploader: NSObject, ObservableObject {
         logEvent("失败 \(itemID ?? "?"): \(errText)")
         isSyncing = !inFlightIDs.isEmpty
         scheduleSystemBackgroundTasks()
-        if isPerItemError && !OutboxStore.shared.items.isEmpty {
+        let itemRetryCount = itemID.flatMap { id in OutboxStore.shared.items.first(where: { $0.id == id })?.retryCount } ?? 0
+        if isPerItemError && itemRetryCount < 5 && !OutboxStore.shared.items.isEmpty {
             pendingBackgroundOps += 1
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 await self.scheduleBackgroundUploads()
                 self.completeOneBackgroundOp()
             }
-        } else if UIApplication.shared.applicationState == .active {
+        } else if UIApplication.shared.applicationState == .active && consecutiveFailures <= 6 {
             scheduleBackoffRetry()
         }
     }

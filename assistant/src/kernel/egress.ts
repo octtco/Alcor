@@ -1,4 +1,8 @@
-import type { DataClass, EgressTarget, ModelRoleSlot } from "../types.ts";
+import type { DataClass, EgressTarget, ModelRoleSlot, StoredDataClass } from "../types.ts";
+
+export function toStoredDataClass(dc: DataClass): StoredDataClass {
+  return dc === "secret" ? "restricted" : dc;
+}
 
 export interface EgressDecision {
   allowed: boolean;

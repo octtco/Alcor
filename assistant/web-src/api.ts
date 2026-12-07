@@ -1,8 +1,33 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
+let currentBotId = (() => {
+  try {
+    return localStorage.getItem('pa.web.activeBotId') || 'primary';
+  } catch {
+    return 'primary';
+  }
+})();
+
+export function getActiveBotId(): string {
+  return currentBotId;
+}
+
+export function setActiveBotId(botId: string): void {
+  currentBotId = botId || 'primary';
+  try {
+    localStorage.setItem('pa.web.activeBotId', currentBotId);
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 async function requestJson<T = any>(url: string, options: RequestInit = {}): Promise<T> {
   const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Bot-Id': currentBotId,
+      ...(options.headers || {}),
+    },
     ...options,
   });
   const data = await res.json().catch(() => ({}));
@@ -24,6 +49,13 @@ export interface TrialStatusResponse {
 }
 
 export const api = {
+  // Multi-Bot Isolation
+  listBots: () => requestJson<any>('/api/bots').catch(() => ({ bots: [] })),
+  createBot: (payload: { name: string; bio?: string; colorKey?: string }) =>
+    requestJson<any>('/api/bots', { method: 'POST', body: JSON.stringify(payload) }),
+  updateBot: (botId: string, payload: Record<string, unknown>) =>
+    requestJson<any>(`/api/bots/${encodeURIComponent(botId)}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+
   // Core System & Legacy Connections
   getStatus: () => requestJson<any>('/api/status'),
   getConnections: () => requestJson<any>('/api/settings/connections'),

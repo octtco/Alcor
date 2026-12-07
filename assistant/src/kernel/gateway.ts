@@ -160,6 +160,35 @@ export class KernelGateway {
     return { name: selected.provider.name, model: selected.provider.model };
   }
 
+  /**
+   * Rebinds a paused/completed/restarted Worker session cleanly when the active Worker slot
+   * changed between passes, logging an audit record instead of permanently bricking the session.
+   */
+  public rebindWorkerSessionIfChanged(sessionId: string): boolean {
+    const session = this.options.db.getSession(sessionId);
+    if (!session || session.kind !== "work" || !session.lockedProvider) return false;
+    const selected = this.slots.get("worker") ?? this.slots.get("companion")!;
+    if (selected.provider.name === session.lockedProvider && selected.provider.model === session.lockedModel) {
+      this.lockedProviders.set(sessionId, selected);
+      return false;
+    }
+    this.options.db.lockSessionModel(sessionId, "worker", selected.provider.name, selected.provider.model, { forceRebind: true });
+    this.lockedProviders.set(sessionId, selected);
+    this.options.db.appendAuditEvent({
+      eventType: "worker.locked_provider_rebound",
+      sessionId,
+      actor: "kernel",
+      dataClass: "public",
+      payload: {
+        previousProvider: session.lockedProvider,
+        previousModel: session.lockedModel,
+        provider: selected.provider.name,
+        model: selected.provider.model,
+      },
+    });
+    return true;
+  }
+
   public getProviderInfo(): { name: string; model: string; isMock: boolean } {
     const { name, model, isMock } = this.getSlotInfo("companion");
     return { name, model, isMock };
@@ -181,7 +210,7 @@ export class KernelGateway {
     return (locked ? this.lockedProviders.get(sessionId) : undefined) ?? this.slots.get(slot) ?? this.slots.get("companion")!;
   }
 
-  private recordPrefix(request: ModelStreamRequest, provider: ModelProvider, reasoningEffort?: ReasoningEffort): CachePrefixDrift | null {
+  private resolveCacheKey(request: ModelStreamRequest): { lane: string; cacheKey: string } {
     const lane = request.metadata?.contextCompaction === true
       ? "compaction"
       : typeof request.metadata?.cacheLane === "string" && request.metadata.cacheLane.trim()
@@ -190,6 +219,11 @@ export class KernelGateway {
           ? "wake"
           : "turn";
     const cacheKey = lane === "turn" ? request.sessionId : `${request.sessionId}:${lane}`;
+    return { lane, cacheKey };
+  }
+
+  private recordPrefix(request: ModelStreamRequest, provider: ModelProvider, reasoningEffort?: ReasoningEffort): CachePrefixDrift | null {
+    const { lane, cacheKey } = this.resolveCacheKey(request);
     const fingerprint: PrefixFingerprint = {
       provider: provider.name, model: provider.model, instructionsHash: hashPrefix(request.instructions),
       toolsHash: hashPrefix(JSON.stringify(request.tools?.map(({ name, description, parameters }) =>
@@ -217,9 +251,9 @@ export class KernelGateway {
     let ttftMs: number | null = null;
     const sessionAtStart = this.options.db.getSession(request.sessionId);
     const selected = this.selectProvider(request.sessionId, slot, Boolean(sessionAtStart?.lockedProvider));
+    const provider = selected.provider;
     const lockedMismatch = Boolean(sessionAtStart?.lockedProvider &&
       (selected.provider.name !== sessionAtStart.lockedProvider || selected.provider.model !== sessionAtStart.lockedModel));
-    const provider = selected.provider;
     const slotReasoning = this.getSlotReasoning(slot);
     const reasoningEffort = request.reasoningEffort ?? selected.reasoningEffort ?? slotReasoning.reasoningEffort;
     const reasoningSummary = request.reasoningSummary ?? selected.reasoningSummary ?? slotReasoning.reasoningSummary ?? (reasoningEffort !== "off");
@@ -324,13 +358,15 @@ export class KernelGateway {
           ...(item.providerContext ? { providerContext: item.providerContext } : {}) };
         return { type: "function_call_output" as const, callId: item.callId, output: item.output };
       });
+      const { cacheKey } = this.resolveCacheKey(request);
       for await (const chunk of provider.stream({
         instructions: request.instructions, messages: messages.map(({ role, content, images }) =>
           ({ role, content, ...(images?.length ? { images } : {}) })),
         items, tools: request.tools, maxOutputTokens, signal: request.signal,
         currentTurnItemStart: selectedTurnIndex >= 0 ? selectedTurnIndex : undefined,
         reasoningEffort, reasoningSummary, omitReasoningParameters: request.omitReasoningParameters,
-        sessionId: request.sessionId, parallelToolCalls: request.parallelToolCalls, onRetry: () => { retryCount += 1; },
+        sessionId: request.sessionId, promptCacheKey: cacheKey, parallelToolCalls: request.parallelToolCalls,
+        onRetry: () => { retryCount += 1; },
       })) {
         if (chunk.type === "reasoning_delta" && !reasoningSummary) continue;
         if (chunk.type === "delta") {

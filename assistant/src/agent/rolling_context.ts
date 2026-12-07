@@ -40,19 +40,36 @@ export async function compactConversation(input: {
   const startedAt = new Date().toISOString();
   const history = checkpoint ? items.slice(1) : items;
   const currentUserIndex = history.findIndex((item) => itemMessageIds.get(item) === input.currentUserId);
-  if (currentUserIndex < 1) return null;
-  const allowCut = (index: number) => index <= currentUserIndex &&
-    itemMessageIds.get(history[index - 1]!) !== itemMessageIds.get(history[index]!);
-  const atUserTurn = (index: number) => {
-    const item = history[index];
-    return item?.type === "message" && item.role === "user" && allowCut(index);
-  };
-  const plan = prepareSafeCompaction(history, input.keepRecentTokens, atUserTurn, trigger === "threshold") ??
-    prepareSafeCompaction(history, 0, atUserTurn) ?? prepareSafeCompaction(history, 0, allowCut);
+  let plan: ReturnType<typeof prepareSafeCompaction> = null;
+  let inCurrentTurnOnly = false;
+
+  if (currentUserIndex >= 1) {
+    const allowCut = (index: number) => index <= currentUserIndex &&
+      itemMessageIds.get(history[index - 1]!) !== itemMessageIds.get(history[index]!);
+    const atUserTurn = (index: number) => {
+      const item = history[index];
+      return item?.type === "message" && item.role === "user" && allowCut(index);
+    };
+    plan = prepareSafeCompaction(history, input.keepRecentTokens, atUserTurn, trigger === "threshold") ??
+      prepareSafeCompaction(history, 0, atUserTurn) ?? prepareSafeCompaction(history, 0, allowCut);
+  } else if (history.length >= 4) {
+    // Long multi-step Worker (or work_only) turn: safely compact completed tool-call batches
+    // inside the current turn (in-memory only, preserving the original user goal + latest tool batches).
+    const allowMidTurnCut = (index: number) => {
+      const item = history[index];
+      const prev = history[index - 1];
+      return index >= 2 && item?.type === "function_call" && prev?.type === "function_call_output";
+    };
+    plan = prepareSafeCompaction(history, input.keepRecentTokens, allowMidTurnCut, trigger === "threshold") ??
+      prepareSafeCompaction(history, 0, allowMidTurnCut, true);
+    inCurrentTurnOnly = Boolean(plan);
+  }
   if (!plan) return null;
 
   const { historyToCompact, keptItems } = plan;
-  const cutoffMessageId = itemMessageIds.get(historyToCompact.at(-1)!);
+  const cutoffMessageId = inCurrentTurnOnly
+    ? input.currentUserId
+    : itemMessageIds.get(historyToCompact.at(-1)!);
   if (!cutoffMessageId) return null;
   const prompt = buildCompactionPrompt(historyToCompact, checkpoint?.summaryText);
   // Keep inline credentials on the original gateway path so it can block and audit them.
@@ -93,7 +110,7 @@ export async function compactConversation(input: {
 
   const nextItems = [checkpointItem(summary, dataClass), ...keptItems];
   const tokensAfter = estimateTokens(nextItems);
-  const persisted = input.canPersist(cutoffMessageId);
+  const persisted = !inCurrentTurnOnly && input.canPersist(cutoffMessageId);
   const nextCheckpoint = { sessionId: request.sessionId, summaryText: summary, cutoffMessageId,
     dataClass, tokensBefore, tokensAfter, updatedAt: new Date().toISOString() };
   const event: CompactionEvent = {

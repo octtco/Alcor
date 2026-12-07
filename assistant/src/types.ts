@@ -111,6 +111,7 @@ export interface FastPathRuleRecord {
   targetWorkSessionId: string | null;
   targetSpaceId: string | null;
   cooldownSeconds: number;
+  cooldownMode?: "thread" | "content";
   enabled: boolean;
   priority: number;
   createdAt: string;
@@ -227,6 +228,8 @@ export interface SessionRecord {
   lockedModel: string | null;
   spaceId: string | null;
   isPrimary: boolean;
+  toolClearCutoffMessageId?: string | null;
+  lastModelCallAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -528,6 +531,7 @@ export type ModelStreamChunk =
 
 export interface ModelProviderRequest {
   sessionId?: string;
+  promptCacheKey?: string;
   parallelToolCalls?: boolean;
   currentTurnItemStart?: number;
   reasoningEffort?: ReasoningEffort;

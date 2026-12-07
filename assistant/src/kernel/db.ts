@@ -83,6 +83,8 @@ interface RawSessionRow {
   locked_model: string | null;
   space_id: string | null;
   is_primary: number;
+  tool_clear_cutoff_message_id?: string | null;
+  last_model_call_at?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -476,15 +478,28 @@ export class KernelDatabase {
     return session;
   }
 
-  public lockSessionModel(sessionId: string, slot: ModelRoleSlot, provider: string, model: string): SessionRecord {
+  public lockSessionModel(
+    sessionId: string,
+    slot: ModelRoleSlot,
+    provider: string,
+    model: string,
+    options: { forceRebind?: boolean } = {}
+  ): SessionRecord {
     return this._db.transaction(() => {
       const current = this.getSession(sessionId);
       if (!current) throw new Error(`Session not found: ${sessionId}`);
-      if (current.lockedProvider && (current.lockedSlot !== slot || current.lockedProvider !== provider || current.lockedModel !== model)) {
+      if (!options.forceRebind && current.lockedProvider && (current.lockedSlot !== slot || current.lockedProvider !== provider || current.lockedModel !== model)) {
         throw new Error(`Session ${sessionId} is locked to ${current.lockedSlot}/${current.lockedProvider}/${current.lockedModel}.`);
       }
-      if (current.lockedProvider) return current;
-      return this.updateSessionLockMetadata(sessionId, { lockedSlot: slot, lockedProvider: provider, lockedModel: model });
+      if (current.lockedProvider && current.lockedSlot === slot && current.lockedProvider === provider && current.lockedModel === model) {
+        return current;
+      }
+      return this.updateSessionLockMetadata(sessionId, {
+        lockedSlot: slot,
+        lockedProvider: provider,
+        lockedModel: model,
+        spaceId: current.spaceId,
+      });
     }).immediate();
   }
 
@@ -520,9 +535,30 @@ export class KernelDatabase {
       lockedModel: row.locked_model,
       spaceId: row.space_id,
       isPrimary: row.is_primary === 1,
+      toolClearCutoffMessageId: row.tool_clear_cutoff_message_id ?? null,
+      lastModelCallAt: row.last_model_call_at ?? null,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
+  }
+
+  public updateSessionToolClearState(
+    sessionId: string,
+    patch: { cutoffMessageId?: string | null; lastModelCallAt?: string }
+  ): void {
+    const sets: string[] = [];
+    const params: Array<string | null> = [];
+    if (patch.cutoffMessageId !== undefined) {
+      sets.push("tool_clear_cutoff_message_id = ?");
+      params.push(patch.cutoffMessageId);
+    }
+    if (patch.lastModelCallAt !== undefined) {
+      sets.push("last_model_call_at = ?");
+      params.push(patch.lastModelCallAt);
+    }
+    if (!sets.length) return;
+    params.push(sessionId);
+    this.raw.query(`UPDATE sessions SET ${sets.join(", ")} WHERE id = ?`).run(...params);
   }
 
   // --- Messages Repository ---

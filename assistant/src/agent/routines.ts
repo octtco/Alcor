@@ -140,6 +140,10 @@ export class RoutineScheduler {
       dailyNotificationCap: policyOverrides.dailyNotificationCap ?? 3,
       briefCatchupWindowHours: policyOverrides.briefCatchupWindowHours ?? 4,
     };
+    const savedHeartbeat = Date.parse(this.db.getState("last_heartbeat_at") ?? "");
+    if (Number.isFinite(savedHeartbeat)) {
+      this.lastTickMs = savedHeartbeat;
+    }
     this.ensureDefaultRoutines();
   }
 
@@ -496,7 +500,7 @@ export class RoutineScheduler {
   /**
    * Generates a clean, zero-Inbox-pollution Daily Brief (structured facts card + concise summary in main Chat).
    */
-  public async generateDailyBrief(now: Date = new Date()): Promise<string> {
+  public async generateDailyBrief(now: Date = new Date(), botId: string = DEFAULT_BOT_ID): Promise<string> {
     let eventsCount = 0;
     let eventLines: string[] = [];
     try {
@@ -517,8 +521,8 @@ export class RoutineScheduler {
       reminderLines = [];
     }
 
-    const openLoops = this.memoryStore.listOpenLoops("open").filter((l) => l.dataClass !== "restricted");
-    const activeWork = this.db.listSessions("work").filter((s) => s.status === "active" || s.status === "paused");
+    const openLoops = this.memoryStore.listOpenLoops("open", botId).filter((l) => l.dataClass !== "restricted");
+    const activeWork = this.db.listSessions("work", { botId }).filter((s) => s.status === "active" || s.status === "paused");
 
     const factCard: StructuredFactCard = {
       kind: "daily_brief",
@@ -540,9 +544,7 @@ export class RoutineScheduler {
       ],
     };
 
-    const mainBotSession =
-      this.db.listSessions("bot").find((s) => s.channel === "web") ??
-      this.db.createSession({ kind: "bot", title: "日常对话", channel: "web" });
+    const mainBotSession = this.db.getOrCreatePrimaryBotSession(botId);
 
     const fallbackBriefText =
       `今天待关注事项汇总：近期日程 ${eventsCount} 项` +

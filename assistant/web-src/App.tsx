@@ -29,7 +29,7 @@ import {
   Monitor,
   RotateCcw,
 } from 'lucide-react';
-import { api, type TrialStatusResponse } from './api';
+import { api, getActiveBotId, setActiveBotId, type TrialStatusResponse } from './api';
 import {
   ASTRYX_THEMES,
   loadSavedColorMode,
@@ -71,6 +71,8 @@ function InnerApp({
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<StudioTab>('models');
   const [wsOnline, setWsOnline] = useState(true);
+  const [bots, setBots] = useState<any[]>([]);
+  const [activeBotId, setActiveBotIdState] = useState<string>(() => getActiveBotId());
 
   // Core Status & Models
   const [status, setStatus] = useState<any>(null);
@@ -165,36 +167,59 @@ function InnerApp({
     return mainRes.session.id as string;
   }, []);
 
+  const hydrateMessagesWithActiveTurn = useCallback((rawMessages: any[], activeTurn: any) => {
+    const list = Array.isArray(rawMessages) ? [...rawMessages] : [];
+    if (!activeTurn?.messageId) return list;
+    const idx = list.findIndex((m) => m.id === activeTurn.messageId);
+    const liveTools = Array.isArray(activeTurn.tools) ? activeTurn.tools : [];
+    const liveApprovals = liveTools.map((t: any) => t.approval).filter(Boolean);
+    const liveReasoning = typeof activeTurn.reasoningSummary === 'string' ? activeTurn.reasoningSummary : undefined;
+    if (idx >= 0) {
+      list[idx] = { ...list[idx], liveTools, liveApprovals, liveReasoning };
+    } else {
+      list.push({
+        id: activeTurn.messageId,
+        role: 'assistant',
+        content: '',
+        status: 'streaming',
+        liveTools,
+        liveApprovals,
+        liveReasoning,
+      });
+    }
+    return list;
+  }, []);
+
   const selectSession = useCallback(
-    async (sessionId: string) => {
+    async (sessionId: string, options: { keepCurrentView?: boolean } = {}) => {
       const seq = ++sessionLoadSeqRef.current;
       setActiveSessionId(sessionId);
       activeSessionRef.current = sessionId;
-      setActiveView('chat');
+      if (!options.keepCurrentView) setActiveView('chat');
       const data = await api.getSessionMessages(sessionId);
       if (seq !== sessionLoadSeqRef.current || activeSessionRef.current !== sessionId) return;
       const isPrimary = sessionId === primarySessionRef.current;
       setActiveSessionTitle(isPrimary ? data.session?.title || '日常对话' : data.session?.title || '话题讨论');
-      setMessages(data.messages || []);
-      setStreaming(Boolean(data.active));
+      setMessages(hydrateMessagesWithActiveTurn(data.messages || [], data.activeTurn));
+      setStreaming(Boolean(data.active || data.activeTurn));
       void refreshChatRail();
     },
-    [refreshChatRail]
+    [refreshChatRail, hydrateMessagesWithActiveTurn]
   );
 
   const openSideChat = useCallback(
-    async (sc: any) => {
+    async (sc: any, options: { keepCurrentView?: boolean } = {}) => {
       const seq = ++sideChatLoadSeqRef.current;
       setActiveSideChat(sc);
       activeSideChatRef.current = sc;
-      setActiveView('chat');
+      if (!options.keepCurrentView) setActiveView('chat');
       const data = await api.getSessionMessages(sc.sessionId);
       if (seq !== sideChatLoadSeqRef.current || activeSideChatRef.current?.sessionId !== sc.sessionId) return;
-      setSideMessages(data.messages || []);
-      setSideStreaming(Boolean(data.active));
+      setSideMessages(hydrateMessagesWithActiveTurn(data.messages || [], data.activeTurn));
+      setSideStreaming(Boolean(data.active || data.activeTurn));
       void refreshChatRail();
     },
-    [refreshChatRail]
+    [refreshChatRail, hydrateMessagesWithActiveTurn]
   );
 
   const refreshMoments = useCallback(async () => {
@@ -284,12 +309,43 @@ function InnerApp({
     setPendingIdentityByApprovalId(map);
   }, []);
 
+  const refreshBots = useCallback(async () => {
+    const res = await api.listBots();
+    if (Array.isArray(res?.bots)) setBots(res.bots);
+  }, []);
+
+  const switchBot = useCallback(
+    async (nextBotId: string) => {
+      if (!nextBotId || nextBotId === activeBotId) return;
+      setActiveBotId(nextBotId);
+      setActiveBotIdState(nextBotId);
+      setActiveSideChat(null);
+      activeSideChatRef.current = null;
+      setSideMessages([]);
+      setSelectedSpaceId(null);
+      setSelectedSpaceDetail(null);
+      setSelectedWorkId(null);
+      setSelectedWorkDetail(null);
+      wsHasConnectedRef.current = false;
+      try {
+        const [, mainId] = await Promise.all([refreshStatus(), refreshChatRail(), refreshInbox(), refreshBots()]);
+        if (mainId) await selectSession(mainId);
+        if (activeViewRef.current === 'moments') void refreshMoments();
+        if (activeViewRef.current === 'spaces') void refreshSpacesAndWork();
+        notify('已切换隔离角色空间');
+      } catch (err: any) {
+        notify(`切换角色失败：${err.message}`, true);
+      }
+    },
+    [activeBotId, refreshStatus, refreshChatRail, refreshInbox, refreshBots, selectSession, refreshMoments, refreshSpacesAndWork, notify]
+  );
+
   // Init & Deep-link handling (#36)
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
-        const [, mainId] = await Promise.all([refreshStatus(), refreshChatRail(), refreshInbox()]);
+        const [, mainId] = await Promise.all([refreshStatus(), refreshChatRail(), refreshInbox(), refreshBots()]);
         if (cancelled) return;
 
         const params = new URLSearchParams(location.search);
@@ -348,7 +404,30 @@ function InnerApp({
     }
   }, [activeView]);
 
-  // WebSocket live streaming & reconnect sync (#34)
+  const wsHandlersRef = useRef({
+    refreshStatus,
+    refreshChatRail,
+    refreshInbox,
+    refreshLab,
+    refreshMoments,
+    refreshSpacesAndWork,
+    refreshBots,
+    selectSession,
+    openSideChat,
+  });
+  wsHandlersRef.current = {
+    refreshStatus,
+    refreshChatRail,
+    refreshInbox,
+    refreshLab,
+    refreshMoments,
+    refreshSpacesAndWork,
+    refreshBots,
+    selectSession,
+    openSideChat,
+  };
+
+  // WebSocket live streaming & reconnect sync (#34) — scoped strictly to activeBotId so clicking Space/Work never tears down WS!
   useEffect(() => {
     let ws: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -357,16 +436,16 @@ function InnerApp({
     const connect = () => {
       if (disposed) return;
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(`${proto}//${location.host}/ws`);
+      ws = new WebSocket(`${proto}//${location.host}/ws?botId=${encodeURIComponent(activeBotId)}`);
 
       ws.addEventListener('open', () => {
         setWsOnline(true);
         const isReconnect = wsHasConnectedRef.current;
         wsHasConnectedRef.current = true;
         if (isReconnect) {
-          void refreshStatus();
-          if (activeSessionRef.current) void selectSession(activeSessionRef.current);
-          if (activeSideChatRef.current) void openSideChat(activeSideChatRef.current);
+          void wsHandlersRef.current.refreshStatus();
+          if (activeSessionRef.current) void wsHandlersRef.current.selectSession(activeSessionRef.current, { keepCurrentView: true });
+          if (activeSideChatRef.current) void wsHandlersRef.current.openSideChat(activeSideChatRef.current, { keepCurrentView: true });
         }
       });
 
@@ -382,29 +461,38 @@ function InnerApp({
         } catch {
           return;
         }
+        const h = wsHandlersRef.current;
 
+        if (ev.type === 'bot.updated') {
+          void h.refreshBots();
+          return;
+        }
+        if (ev.type === 'fastpath.routed') {
+          void h.refreshStatus();
+          return;
+        }
         if (ev.type === 'identity.updated' || ev.type === 'persona.updated' || ev.type === 'system.status') {
-          void refreshStatus();
+          void h.refreshStatus();
           return;
         }
         if (ev.type === 'inbox.updated') {
-          void refreshStatus();
-          void refreshInbox();
+          void h.refreshStatus();
+          void h.refreshInbox();
           return;
         }
         if (ev.type === 'work.updated' || ev.type === 'space.updated') {
-          void refreshStatus();
-          if (activeViewRef.current === 'spaces') void refreshSpacesAndWork();
+          void h.refreshStatus();
+          if (activeViewRef.current === 'spaces') void h.refreshSpacesAndWork();
           return;
         }
         if (ev.type === 'side_chat.updated') {
-          void refreshChatRail();
+          void h.refreshChatRail();
           return;
         }
         if (ev.type === 'moment.updated' || ev.type === 'wake.completed') {
-          if (activeViewRef.current === 'moments') void refreshMoments();
+          if (activeViewRef.current === 'moments') void h.refreshMoments();
           else if (ev.type === 'moment.updated') setHasNewMoment(true);
-          if (activeViewRef.current === 'lab') void refreshLab();
+          if (activeViewRef.current === 'lab') void h.refreshLab();
           return;
         }
 
@@ -412,12 +500,16 @@ function InnerApp({
           setter: React.Dispatch<React.SetStateAction<any[]>>,
           setStreamState: React.Dispatch<React.SetStateAction<boolean>>
         ) => {
-          if (ev.type === 'message.created') {
+          if (ev.type === 'message.created' || ev.type === 'turn.steered') {
             setter((prev) => (prev.some((m) => m.id === ev.message.id) ? prev : [...prev, ev.message]));
             if (ev.message.role === 'assistant' && ev.message.status === 'streaming') setStreamState(true);
           } else if (ev.type === 'message.delta') {
             setter((prev) =>
               prev.map((m) => (m.id === ev.messageId ? { ...m, content: `${m.content || ''}${ev.delta}` } : m))
+            );
+          } else if (ev.type === 'message.reasoning_delta') {
+            setter((prev) =>
+              prev.map((m) => (m.id === ev.messageId ? { ...m, liveReasoning: `${m.liveReasoning || ''}${ev.delta}` } : m))
             );
           } else if (ev.type === 'tool.started') {
             setter((prev) =>
@@ -471,7 +563,7 @@ function InnerApp({
               return exists ? prev.map((m) => (m.id === ev.message.id ? ev.message : m)) : [...prev, ev.message];
             });
             setStreamState(false);
-            void refreshStatus();
+            void h.refreshStatus();
           }
         };
 
@@ -480,7 +572,7 @@ function InnerApp({
         } else if (ev.sessionId === activeSessionRef.current) {
           applyStream(setMessages, setStreaming);
         } else if (ev.type === 'message.created') {
-          void refreshChatRail();
+          void h.refreshChatRail();
         }
       });
     };
@@ -491,9 +583,10 @@ function InnerApp({
       if (reconnectTimer) clearTimeout(reconnectTimer);
       ws?.close();
     };
-  }, [refreshStatus, refreshChatRail, refreshInbox, refreshLab, refreshMoments, refreshSpacesAndWork, selectSession, openSideChat]);
+  }, [activeBotId]);
 
-  const assistantName = status?.activePersona?.name || '汐';
+  const activeBot = bots.find((b) => b.id === activeBotId);
+  const assistantName = activeBot?.name || status?.activePersona?.name || '汐';
   const compSlot = modelSettings?.slots?.companion;
   const displayModel = compSlot?.model || status?.provider?.model || 'mock';
   const isMock = compSlot ? Boolean(compSlot.isMock) : Boolean(status?.provider?.isMock);
@@ -621,6 +714,17 @@ function InnerApp({
               hasChevron={false}
               menuWidth={210}
               items={[
+                ...(bots.length > 1
+                  ? [
+                      ...bots
+                        .filter((b) => b.status !== 'archived')
+                        .map((b) => ({
+                          label: `角色：${b.name}${b.id === activeBotId ? ' ✓' : ''}`,
+                          onClick: () => void switchBot(b.id),
+                        })),
+                      { type: 'divider' as const },
+                    ]
+                  : []),
                 {
                   label: `Haze · 晴雾${themeSlug === 'haze' ? ' ✓' : ''}`,
                   onClick: () => onThemeSlugChange('haze'),
@@ -929,7 +1033,8 @@ function InnerApp({
               await openSideChat(sideChat);
             }}
             onToSpace={async (id) => {
-              const { space } = await api.momentToSpace(id);
+              const res = await api.momentToSpace(id);
+              const space = res?.detail?.space ?? res?.space;
               notify(`已转入空间「${space?.title || '研究空间'}」`);
               setSelectedWorkId(null);
               setSelectedSpaceId(space?.id || null);

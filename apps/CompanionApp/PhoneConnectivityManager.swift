@@ -48,28 +48,35 @@ extension PhoneConnectivityManager: WCSessionDelegate {
     }
 
     /// Important: `file.fileURL` is only guaranteed to exist until this method returns,
-    /// so we synchronously copy it into a durable temp URL before hopping to MainActor.
+    /// so we synchronously persist both audio and sidecar meta into durable `OutboxStore.incomingDirectory()`
+    /// before returning — zero audio loss even if iOS suspends the process before the MainActor Task runs.
     nonisolated func session(_ session: WCSession, didReceive file: WCSessionFile) {
         let metaJSON = file.metadata?[WatchTransferKeys.payloadJSON] as? String
-        let tempCopy = FileManager.default.temporaryDirectory
-            .appendingPathComponent("pa_incoming_\(UUID().uuidString)_\(file.fileURL.lastPathComponent)")
+        let incomingDir = OutboxStore.incomingDirectory()
+        let durableCopy = incomingDir
+            .appendingPathComponent("\(UUID().uuidString)_\(file.fileURL.lastPathComponent)")
+        let sidecarMetaURL = durableCopy.appendingPathExtension("meta.json")
         do {
-            try FileManager.default.copyItem(at: file.fileURL, to: tempCopy)
+            try FileManager.default.copyItem(at: file.fileURL, to: durableCopy)
+            if let metaJSON, let data = metaJSON.data(using: .utf8) {
+                try? data.write(to: sidecarMetaURL, options: .atomic)
+            }
         } catch {
             return
         }
 
         Task { @MainActor in
-            // Protect background copy + URLSession.background handoff from immediate suspension.
+            // Protect background ingest + upload handoff from immediate suspension.
             var bgTaskID: UIBackgroundTaskIdentifier = .invalid
             bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "PAWatchFileIngest") {
-                if bgTaskID != .invalid {
-                    UIApplication.shared.endBackgroundTask(bgTaskID)
-                    bgTaskID = .invalid
+                Task { @MainActor in
+                    if bgTaskID != .invalid {
+                        UIApplication.shared.endBackgroundTask(bgTaskID)
+                        bgTaskID = .invalid
+                    }
                 }
             }
             defer {
-                try? FileManager.default.removeItem(at: tempCopy)
                 if bgTaskID != .invalid {
                     UIApplication.shared.endBackgroundTask(bgTaskID)
                     bgTaskID = .invalid
@@ -88,7 +95,9 @@ extension PhoneConnectivityManager: WCSessionDelegate {
                     endedAt: now
                 )
             }
-            if (try? OutboxStore.shared.enqueueAudioFile(sourceURL: tempCopy, meta: meta)) != nil {
+            if (try? OutboxStore.shared.enqueueAudioFile(sourceURL: durableCopy, meta: meta)) != nil {
+                try? FileManager.default.removeItem(at: durableCopy)
+                try? FileManager.default.removeItem(at: sidecarMetaURL)
                 SyncUploader.shared.logEvent("收到手表音频切片: \(meta.filename)")
                 // Piggyback incremental HealthKit export when iPhone is unlocked (zero extra wakeup).
                 await HealthKitManager.shared.exportAutomaticallyIfDue(minIntervalHours: 1.5)
@@ -109,9 +118,11 @@ extension PhoneConnectivityManager: WCSessionDelegate {
         Task { @MainActor in
             var bgTaskID: UIBackgroundTaskIdentifier = .invalid
             bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "PAWatchMarkerIngest") {
-                if bgTaskID != .invalid {
-                    UIApplication.shared.endBackgroundTask(bgTaskID)
-                    bgTaskID = .invalid
+                Task { @MainActor in
+                    if bgTaskID != .invalid {
+                        UIApplication.shared.endBackgroundTask(bgTaskID)
+                        bgTaskID = .invalid
+                    }
                 }
             }
             defer {

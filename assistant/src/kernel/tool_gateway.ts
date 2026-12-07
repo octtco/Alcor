@@ -482,6 +482,7 @@ export class KernelToolGateway {
       const completed = this.ledger.transitionExecution(pending.id, "completed", {
         result: res.output,
         errorText: null,
+        dataClass: res.dataClass,
       });
       if (handler.descriptor.untrustedOutput) this.untrustedTurns.add(this.turnKey(pending.sessionId, pending.messageId));
 

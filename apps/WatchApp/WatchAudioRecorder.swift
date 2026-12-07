@@ -308,8 +308,9 @@ private final class SeamlessChunkWriter: @unchecked Sendable {
     }
 
     private func openNextFileLocked(startDate: Date) throws {
-        let filename = "\(ISO8601Helper.fileStamp(from: startDate)).m4a"
-        let dir = WatchConnectivityManager.chunksDirectory()
+        let shortId = String(UUID().uuidString.prefix(6)).lowercased()
+        let filename = "\(ISO8601Helper.fileStamp(from: startDate))_\(shortId).m4a"
+        let dir = WatchConnectivityManager.activeRecordingDirectory()
         let url = dir.appendingPathComponent(filename)
 
         let aacSettings: [String: Any] = [
@@ -369,8 +370,19 @@ private final class SeamlessChunkWriter: @unchecked Sendable {
             return
         }
 
+        let finalURL = WatchConnectivityManager.chunksDirectory().appendingPathComponent(fileURL.lastPathComponent)
+        do {
+            if FileManager.default.fileExists(atPath: finalURL.path) {
+                try FileManager.default.removeItem(at: finalURL)
+            }
+            try FileManager.default.moveItem(at: fileURL, to: finalURL)
+        } catch {
+            try? FileManager.default.removeItem(at: fileURL)
+            return
+        }
+
         let meta = AudioChunkMeta(
-            filename: fileURL.lastPathComponent,
+            filename: finalURL.lastPathComponent,
             startedAt: startedAt,
             endedAt: endedAt,
             sampleRate: Int(targetSampleRate),
@@ -378,7 +390,7 @@ private final class SeamlessChunkWriter: @unchecked Sendable {
             bitRate: targetBitRate,
             interrupted: interrupted
         )
-        onChunkCompleted?(fileURL, meta)
+        onChunkCompleted?(finalURL, meta)
     }
 }
 
@@ -490,6 +502,7 @@ final class WatchAudioRecorder: NSObject, ObservableObject {
         guard isRecording else { return }
         if engine?.isRunning != true {
             isRecording = false
+            shouldKeepRecording = false
             isCapturingSpeech = false
             statusMessage = "后台录音被系统暂停，点击恢复"
         }

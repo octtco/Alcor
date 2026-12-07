@@ -178,7 +178,7 @@ export class MemoryStore {
 
     // Check active correction evidence to prevent resurrecting a user-rejected misconception
     const normalized = normalizeClaim(content);
-    const corrections = input.subject === "agent" ? [] : this.listCorrections(botId);
+    const corrections = input.subject === "agent" ? [] : this.listCorrections(botId, 0);
     for (const c of corrections) {
       const rejNorm = normalizeClaim(c.rejectedClaim);
       if (rejNorm && (normalized === rejNorm || normalized.includes(rejNorm) || rejNorm.includes(normalized))) {
@@ -192,11 +192,16 @@ export class MemoryStore {
       }
     }
 
-    // Deduplicate identical active memory
-    const active = this.listMemories({ status: "active", botId });
+    // Deduplicate identical active memory (unbounded scan so >200 active memories never bypass dedup)
+    const active = this.listMemories({
+      status: "active",
+      botId,
+      kind: input.kind,
+      subject: input.subject ?? "user",
+      limit: 0,
+    });
     const existing = active.find(
-      (m) => m.subject === (input.subject ?? "user") && m.tier === (input.tier ?? "long_term") &&
-        m.kind === input.kind && normalizeClaim(m.content) === normalized
+      (m) => m.tier === (input.tier ?? "long_term") && normalizeClaim(m.content) === normalized
     );
     if (existing) {
       return { memory: existing, skippedReason: "deduplicated" };
@@ -249,9 +254,11 @@ export class MemoryStore {
     return row ? this.mapMemory(row) : null;
   }
 
-  public listMemories(filter: { kind?: MemoryKind; status?: MemoryStatus; subject?: MemorySubject; botId?: string } = {}): MemoryRecord[] {
+  public listMemories(
+    filter: { kind?: MemoryKind; status?: MemoryStatus; subject?: MemorySubject; botId?: string; limit?: number } = {}
+  ): MemoryRecord[] {
     let sql = "SELECT * FROM memories WHERE bot_id = ?";
-    const params = [filter.botId ?? DEFAULT_BOT_ID];
+    const params: Array<string | number> = [filter.botId ?? DEFAULT_BOT_ID];
     if (filter.kind) {
       sql += " AND kind = ?";
       params.push(filter.kind);
@@ -261,8 +268,12 @@ export class MemoryStore {
       params.push(filter.status);
     }
     if (filter.subject) { sql += " AND subject = ?"; params.push(filter.subject); }
-    sql += " ORDER BY updated_at DESC LIMIT 200";
-    const rows = this.db.raw.query<RawMemoryRow, string[]>(sql).all(...params);
+    sql += " ORDER BY updated_at DESC";
+    if (filter.limit !== 0) {
+      sql += " LIMIT ?";
+      params.push(filter.limit ?? 200);
+    }
+    const rows = this.db.raw.query<RawMemoryRow, Array<string | number>>(sql).all(...params);
     return rows.map((r) => this.mapMemory(r));
   }
 
@@ -274,26 +285,47 @@ export class MemoryStore {
     const botId = options.botId ?? DEFAULT_BOT_ID;
     const limit = Math.min(Math.max(1, options.limit ?? 8), 30);
     const ftsQuery = buildFtsQuery(query);
-    const allowedClasses =
+    const allowedClassList: StoredDataClass[] =
       options.maxDataClass === "public"
-        ? new Set<StoredDataClass>(["public"])
+        ? ["public"]
         : options.maxDataClass === "personal"
-          ? new Set<StoredDataClass>(["public", "personal"])
-          : new Set<StoredDataClass>(["public", "personal", "restricted"]);
+          ? ["public", "personal"]
+          : ["public", "personal", "restricted"];
+    const allowedClasses = new Set<StoredDataClass>(allowedClassList);
+
+    const buildFilterClauses = (alias: string): { sql: string; params: string[] } => {
+      const clauses: string[] = [];
+      const params: string[] = [];
+      const prefix = alias ? `${alias}.` : "";
+      if (!options.includeRawMaterial) clauses.push(`${prefix}tier != 'raw_material'`);
+      if (options.subject) {
+        clauses.push(`${prefix}subject = ?`);
+        params.push(options.subject);
+      }
+      if (options.kinds && options.kinds.length > 0) {
+        clauses.push(`${prefix}kind IN (${options.kinds.map(() => "?").join(", ")})`);
+        params.push(...options.kinds);
+      }
+      if (allowedClassList.length < 3) {
+        clauses.push(`${prefix}data_class IN (${allowedClassList.map(() => "?").join(", ")})`);
+        params.push(...allowedClassList);
+      }
+      return { sql: clauses.length ? `AND ${clauses.join(" AND ")}` : "", params };
+    };
 
     let candidates: MemoryRecord[] = [];
     if (ftsQuery) {
       try {
+        const f = buildFilterClauses("m");
         const rows = this.db.raw
           .query<RawMemoryRow, Array<string | number>>(
             `SELECT m.* FROM memories_fts f
              JOIN memories m ON m.id = f.memory_id
-             WHERE memories_fts MATCH ? AND m.bot_id = ? AND m.status = 'active' ${options.includeRawMaterial ? "" : "AND m.tier != 'raw_material'"}
-             ${options.subject ? "AND m.subject = ?" : ""}
+             WHERE memories_fts MATCH ? AND m.bot_id = ? AND m.status = 'active' ${f.sql}
              ORDER BY rank ASC
              LIMIT ?`
           )
-          .all(ftsQuery, botId, ...(options.subject ? [options.subject] : []), limit * 2);
+          .all(ftsQuery, botId, ...f.params, limit * 2);
         candidates = rows.map((r) => this.mapMemory(r));
       } catch {
         candidates = [];
@@ -304,15 +336,15 @@ export class MemoryStore {
     if (candidates.length < limit && query.trim().length >= 2) {
       const likeTerm = `%${query.trim().slice(0, 40)}%`;
       const existingIds = new Set(candidates.map((c) => c.id));
+      const f = buildFilterClauses("");
       const fallbackRows = this.db.raw
         .query<RawMemoryRow, Array<string | number>>(
           `SELECT * FROM memories
-           WHERE bot_id = ? AND status = 'active' ${options.includeRawMaterial ? "" : "AND tier != 'raw_material'"}
+           WHERE bot_id = ? AND status = 'active' ${f.sql}
            AND (content LIKE ? OR COALESCE(scope, '') LIKE ?)
-           ${options.subject ? "AND subject = ?" : ""}
            ORDER BY updated_at DESC LIMIT ?`
         )
-        .all(botId, likeTerm, likeTerm, ...(options.subject ? [options.subject] : []), limit * 2);
+        .all(botId, ...f.params, likeTerm, likeTerm, limit * 2);
       for (const r of fallbackRows) {
         if (!existingIds.has(r.id)) {
           candidates.push(this.mapMemory(r));
@@ -395,9 +427,9 @@ export class MemoryStore {
   public recordRevokedClaim(claim: string, reason: string, botId = DEFAULT_BOT_ID): void {
     const content = claim.trim();
     if (content.length < 3) return;
-    const existing = this.listCorrections(botId).some((c) => c.rejectedClaim === content);
+    const existing = this.listCorrections(botId, 0).some((c) => c.rejectedClaim === content);
     if (existing) return;
-    const matches = this.listMemories({ status: "active", subject: "user", botId })
+    const matches = this.listMemories({ status: "active", subject: "user", botId, limit: 0 })
       .filter((m) => normalizeClaim(m.content).includes(normalizeClaim(content)) || normalizeClaim(content).includes(normalizeClaim(m.content)));
     const now = new Date().toISOString();
     this.db.raw.transaction(() => {
@@ -477,7 +509,11 @@ export class MemoryStore {
     return this.getMemory(memoryId)!;
   }
 
-  public listCorrections(botId = DEFAULT_BOT_ID): CorrectionRecord[] {
+  public listCorrections(botId = DEFAULT_BOT_ID, limit = 200): CorrectionRecord[] {
+    const sql = limit === 0
+      ? "SELECT * FROM corrections WHERE bot_id = ? ORDER BY created_at DESC"
+      : "SELECT * FROM corrections WHERE bot_id = ? ORDER BY created_at DESC LIMIT ?";
+    const params: Array<string | number> = limit === 0 ? [botId] : [botId, limit];
     const rows = this.db.raw
       .query<
         {
@@ -489,9 +525,9 @@ export class MemoryStore {
           keywords: string;
           created_at: string;
         },
-        [string]
-      >("SELECT * FROM corrections WHERE bot_id = ? ORDER BY created_at DESC LIMIT 200")
-      .all(botId);
+        Array<string | number>
+      >(sql)
+      .all(...params);
     return rows.map((r) => ({
       id: r.id,
       botId: r.bot_id,

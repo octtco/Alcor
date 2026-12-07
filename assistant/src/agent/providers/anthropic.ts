@@ -133,7 +133,12 @@ export class AnthropicMessagesProvider implements ModelProvider {
     let outputTokens = 0;
     let sawMessageStop = false;
     for await (const frame of parseSseStream(response.body, request.signal, this.options.streamIdleTimeoutMs)) {
-      const event = object(JSON.parse(frame.data) as unknown);
+      let event: Record<string, unknown>;
+      try {
+        event = object(JSON.parse(frame.data) as unknown);
+      } catch {
+        continue;
+      }
       const kind = typeof event.type === "string" ? event.type : frame.event;
       if (kind === "error") throw providerStreamError(this.name, event.error);
       if (kind === "message_start") {

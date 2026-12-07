@@ -156,8 +156,8 @@ export function LabView(props: LabViewProps) {
   const { overview, trialStatus, day0Data, tracesData, wakeEvents } = props;
   const fg = overview?.budget?.foregroundPool || {};
   const bg = overview?.budget?.researchPool || {};
-  const probe = overview?.sandbox;
-  const ledger: any[] = overview?.ledger || [];
+  const probe = overview?.sandboxProbe || overview?.sandbox;
+  const ledger: any[] = overview?.records || overview?.ledger || [];
   const snap = day0Data?.snapshot;
 
   return (
@@ -264,10 +264,10 @@ export function LabView(props: LabViewProps) {
                   前台对话日预算
                 </Text>
                 <Text size="xl" weight="semibold" hasTabularNumbers>
-                  ${Number(fg.spentUsd ?? 0).toFixed(4)} / ${Number(fg.dailyLimitUsd ?? 2).toFixed(2)}
+                  ${Number(fg.settledUsd ?? fg.spentUsd ?? 0).toFixed(4)} / ${Number(fg.dailyLimitUsd ?? 2).toFixed(2)}
                 </Text>
                 <Text type="supporting" size="xsm" color="secondary">
-                  缓存命中率 {pct(fg.cacheHitRate)}
+                  缓存命中率 {pct(fg.promptCacheHitRate ?? fg.cacheHitRate)}
                 </Text>
               </VStack>
             </Card>
@@ -277,10 +277,10 @@ export function LabView(props: LabViewProps) {
                   后台研究与探索日预算
                 </Text>
                 <Text size="xl" weight="semibold" hasTabularNumbers>
-                  ${Number(bg.spentUsd ?? 0).toFixed(4)} / ${Number(bg.dailyLimitUsd ?? 0.2).toFixed(2)}
+                  ${Number(bg.settledUsd ?? bg.spentUsd ?? 0).toFixed(4)} / ${Number(bg.dailyLimitUsd ?? 0.2).toFixed(2)}
                 </Text>
                 <Text type="supporting" size="xsm" color="secondary">
-                  缓存命中率 {pct(bg.cacheHitRate)}
+                  缓存命中率 {pct(bg.promptCacheHitRate ?? bg.cacheHitRate)}
                 </Text>
               </VStack>
             </Card>

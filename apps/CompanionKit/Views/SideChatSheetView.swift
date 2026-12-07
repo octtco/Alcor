@@ -47,9 +47,8 @@ public struct SideChatSheetView: View {
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
                                 store.isDistillOpen.toggle()
                                 if store.isDistillOpen {
-                                    distillDraft = isZh
-                                        ? "关于「\(sc.topic)」的旁聊结论已确认，按当前方案推进并保留隔离记录。"
-                                        : "Confirmed takeaway from “\(sc.topic)” and synced back into main dialogue."
+                                    // Keep blank by default so backend AI auto-distills the side chat unless user customizes it.
+                                    distillDraft = ""
                                 }
                             }
                             store.telemetry.track(
@@ -555,12 +554,15 @@ public struct SideChatSheetView: View {
                     store.isSendingSide
                         ? (isZh ? "回复中，输入可直接插话…" : "Replying — type to steer…")
                         : (isZh ? "在旁聊中继续深挖…" : "Explore in this side chat…"),
-                    text: $draftText
+                    text: $draftText,
+                    axis: .vertical
                 )
+                .lineLimit(1...5)
                 .textFieldStyle(.plain)
                 .font(.system(size: 12.5))
                 .foregroundStyle(ChromaticPalette.fgPrimary)
                 .focused($composerFocused)
+                .padding(.vertical, 5)
                 .onSubmit { sendSide() }
 
                 let canSendSide = (!draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.pendingSideAttachments.isEmpty || !store.pendingSideImages.isEmpty) && store.activeSideChat != nil
@@ -603,10 +605,11 @@ public struct SideChatSheetView: View {
             }
             .padding(.leading, 8)
             .padding(.trailing, 5)
-            .frame(height: 40)
-            .porcelainSurface(.tactile, radius: 999, accent: store.accent)
+            .padding(.vertical, 4)
+            .frame(minHeight: 40)
+            .porcelainSurface(.tactile, radius: 20, accent: store.accent)
             .overlay(
-                Capsule()
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
                     .strokeBorder(composerFocused ? store.accent.color.opacity(0.32) : .clear, lineWidth: 1.25)
             )
             .padding(.horizontal, 14)

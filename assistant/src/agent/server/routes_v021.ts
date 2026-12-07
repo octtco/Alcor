@@ -84,8 +84,9 @@ export async function handleV021Routes(req: Request, url: URL, deps: ApiRouterDe
       if (method === "POST") return jsonResponse({ rule: fastPath.createRule(await readJsonBody(req)) }, 201);
     }
     if (path === "/api/fast-path/threads") {
-      if (method === "GET") return jsonResponse({ subscriptions: fastPath.listSubscriptions(url.searchParams.get("status") ?? undefined) });
-      if (method === "POST") return jsonResponse({ subscription: fastPath.subscribeThread(await readJsonBody(req)) }, 201);
+      const scopeBotId = resolveBotId(req, url, deps);
+      if (method === "GET") return jsonResponse({ subscriptions: fastPath.listSubscriptions(url.searchParams.get("status") ?? undefined, scopeBotId) });
+      if (method === "POST") return jsonResponse({ subscription: fastPath.subscribeThread(await readJsonBody(req), scopeBotId) }, 201);
     }
     const resource = /^\/api\/fast-path\/(rules|threads)\/([^/]+)$/.exec(path);
     if (resource) {

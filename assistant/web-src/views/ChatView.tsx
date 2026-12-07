@@ -27,6 +27,7 @@ import { Text, Heading } from '@astryxdesign/core/Text';
 import { TextArea } from '@astryxdesign/core/TextArea';
 import { VStack } from '@astryxdesign/core/VStack';
 import { GitBranch, SlidersHorizontal, X, Code2, Briefcase, Paperclip, ShieldAlert, FileText } from 'lucide-react';
+import { getActiveBotId } from '../api';
 import { formatBytes, formatShortTime, timeGreeting } from '../utils';
 
 export interface PendingAttachment {
@@ -167,6 +168,10 @@ function renderMessageListContent(
       msg.metadata?.sideChatDistillation || msg.metadata?.sideChatId || msg.metadata?.distilledFromSideChat
     );
     const isProactive = Boolean(msg.metadata?.proactive);
+    const isWorkerDigest = Boolean(msg.metadata?.workerDigest);
+    const workClarification = msg.role === 'assistant' ? msg.metadata?.workClarification : null;
+    const reasoningText = String(msg.liveReasoning || msg.metadata?.reasoningSummary || '').trim();
+    const images: any[] = Array.isArray(msg.metadata?.images) ? msg.metadata.images : [];
     const factCard = msg.role === 'assistant' ? msg.metadata?.factCard : null;
     const persistedTrace: any[] =
       msg.role === 'assistant' && Array.isArray(msg.metadata?.toolTrace) ? msg.metadata.toolTrace : [];
@@ -187,6 +192,8 @@ function renderMessageListContent(
 
     const statusBadges = (
       <HStack gap={1.5} align="center" wrap="wrap">
+        {workClarification && <Badge variant="warning" label="等待你确认（直接回复继续）" />}
+        {isWorkerDigest && <Badge variant="info" label="后台事务汇报" />}
         {isProactive && <Badge variant="green" label="主动进展" />}
         {isDistilled && <Badge variant="info" label="支线沉淀" />}
         {msg.dataClass && msg.dataClass !== 'personal' && (
@@ -370,6 +377,36 @@ function renderMessageListContent(
               <Badge variant={wc.status === 'completed' ? 'success' : 'info'} label={wc.status || 'active'} />
             </HStack>
           </ClickableCard>
+        )}
+
+        {reasoningText && (
+          <Collapsible
+            defaultIsOpen={msg.status === 'streaming'}
+            trigger={
+              <Text type="supporting" size="xsm" color="secondary">
+                {msg.status === 'streaming' ? '正在深度思考…' : '已折叠思考摘要'}
+              </Text>
+            }
+          >
+            <Card padding={2.5} variant="muted">
+              <Text size="xsm" color="secondary" style={{ whiteSpace: 'pre-wrap' }}>
+                {reasoningText}
+              </Text>
+            </Card>
+          </Collapsible>
+        )}
+
+        {images.length > 0 && (
+          <HStack gap={2} wrap="wrap">
+            {images.map((img: any) => (
+              <img
+                key={img.workspacePath}
+                src={`/api/workspace/image?path=${encodeURIComponent(img.workspacePath)}&botId=${encodeURIComponent(getActiveBotId())}`}
+                alt={img.basename || 'image'}
+                style={{ maxWidth: 220, maxHeight: 160, borderRadius: 10, objectFit: 'cover' }}
+              />
+            ))}
+          </HStack>
         )}
 
         <ChatMessageBubble
@@ -714,7 +751,7 @@ export function ChatView(props: ChatViewProps) {
                     rows={2}
                     value={distillSummary}
                     onChange={setDistillSummary}
-                    placeholder="提炼一两句核心结论（留空自动截取最新回复）…"
+                    placeholder="留空由伴侣自动总结整段支线，也可手写微调…"
                   />
                   <CheckboxInput
                     label="同步写入长期记忆"
@@ -735,15 +772,8 @@ export function ChatView(props: ChatViewProps) {
                     variant="primary"
                     size="sm"
                     clickAction={async () => {
-                      const lastAssistant = [...props.sideMessages]
-                        .reverse()
-                        .find((m) => m.role === 'assistant' && m.content);
-                      const finalSummary =
-                        distillSummary.trim() ||
-                        (lastAssistant?.content ? String(lastAssistant.content).slice(0, 260) : '') ||
-                        `已完成支线「${props.activeSideChat.topic}」讨论。`;
                       await props.onDistillSideChat({
-                        summary: finalSummary,
+                        summary: distillSummary.trim(),
                         toMemory: distillToMemory,
                         spaceId: (distillSpaceId || props.activeSideChat.spaceId || '') || null,
                       });

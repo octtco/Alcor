@@ -11,6 +11,7 @@ public struct DialogueStreamView: View {
 
     @State private var draftText: String = ""
     @State private var didInitialScroll: Bool = false
+    @State private var isNearBottom: Bool = true
     @State private var isFileImporterPresented: Bool = false
     @State private var dismissedDetectedPath: String? = nil
     @State private var isDropTargeted: Bool = false
@@ -107,7 +108,11 @@ public struct DialogueStreamView: View {
                                 .padding(.top, 4)
                             }
 
-                            Color.clear.frame(height: 136).id("bottom-anchor")
+                            Color.clear
+                                .frame(height: 136)
+                                .id("bottom-anchor")
+                                .onAppear { isNearBottom = true }
+                                .onDisappear { isNearBottom = false }
                         }
                         .frame(maxWidth: 650, alignment: .leading)
                         .padding(.top, topPadding)
@@ -122,27 +127,29 @@ public struct DialogueStreamView: View {
                         guard lastId != nil else { return }
                         if !didInitialScroll {
                             snapToBottom(proxy: proxy, animated: false)
-                        } else {
+                        } else if isNearBottom || store.mainMessages.last?.isUser == true {
                             snapToBottom(proxy: proxy, animated: true)
                         }
                     }
                     .onChange(of: store.mainMessages.last?.content.count) { _, _ in
-                        if store.mainMessages.last?.status == "streaming" {
+                        if store.mainMessages.last?.status == "streaming", isNearBottom {
                             proxy.scrollTo("bottom-anchor", anchor: .bottom)
                         }
                     }
                     .onChange(of: store.liveActivitiesByMessage) { _, _ in
-                        if store.isSendingMain {
+                        if store.isSendingMain, isNearBottom {
                             proxy.scrollTo("bottom-anchor", anchor: .bottom)
                         }
                     }
                     .onChange(of: store.liveReasoningByMessage) { _, _ in
-                        if store.isSendingMain {
+                        if store.isSendingMain, isNearBottom {
                             proxy.scrollTo("bottom-anchor", anchor: .bottom)
                         }
                     }
                     .onChange(of: store.liveApprovalsByMessage) { _, _ in
-                        proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                        if isNearBottom {
+                            proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                        }
                     }
                     .onChange(of: store.approvals.count) { _, _ in
                         if !didInitialScroll {
@@ -503,12 +510,15 @@ public struct DialogueStreamView: View {
                     store.isSendingMain
                         ? (isZh ? "回复进行中，输入可直接插话转向…" : "Replying — type to steer mid-turn…")
                         : (isZh ? "和 \(store.activeBot.name) 对话…" : "Message \(store.activeBot.name)…"),
-                    text: $draftText
+                    text: $draftText,
+                    axis: .vertical
                 )
+                .lineLimit(1...6)
                 .textFieldStyle(.plain)
                 .font(.system(size: 13.5))
                 .foregroundStyle(ChromaticPalette.fgPrimary)
                 .focused($composerFocused)
+                .padding(.vertical, 6)
                 .onSubmit {
                     submitMainMessage()
                 }
@@ -570,11 +580,12 @@ public struct DialogueStreamView: View {
             }
             .padding(.leading, 8)
             .padding(.trailing, 7)
-            .frame(height: 46)
+            .padding(.vertical, 5)
+            .frame(minHeight: 46)
             .frame(maxWidth: 650)
-            .porcelainSurface(.card, radius: 999, accent: store.accent)
+            .porcelainSurface(.card, radius: 23, accent: store.accent)
             .overlay(
-                Capsule()
+                RoundedRectangle(cornerRadius: 23, style: .continuous)
                     .strokeBorder(
                         isDropTargeted
                             ? store.accent.color.opacity(0.65)
@@ -864,6 +875,17 @@ private struct MessageRowView: View {
                             .font(.system(size: 10, weight: .semibold))
                         Text(isZh ? "来自旁聊沉淀" : "Distilled from side chat")
                             .font(.system(size: 11, weight: .semibold))
+                        Spacer()
+                        if let scId = message.distilledSessionId {
+                            Button {
+                                onOpenSideChat(scId)
+                            } label: {
+                                Text(isZh ? "查看原旁聊" : "Open side chat")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(accent.color)
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                     .foregroundStyle(accent.color)
 
@@ -883,6 +905,34 @@ private struct MessageRowView: View {
                 .porcelainSurface(.tactile, radius: ChromaticPalette.radiusCard, accent: accent)
             } else {
                 VStack(alignment: .leading, spacing: 11) {
+                    if message.workClarificationQuestion != nil {
+                        HStack(spacing: 6) {
+                            Image(systemName: "questionmark.circle.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(isZh ? "后台任务等待你确认 · 直接回复即可自动继续" : "Background task awaiting your reply")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundStyle(accent.color)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(accent.color.opacity(0.11)))
+                    } else if message.isWorkerDigest {
+                        HStack(spacing: 5) {
+                            Image(systemName: "checkmark.seal")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text(isZh ? "后台事务完成汇报" : "Background task report")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .foregroundStyle(ChromaticPalette.fgMuted)
+                    } else if message.isProactive {
+                        HStack(spacing: 5) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(isZh ? "主动跟进" : "Proactive follow-up")
+                                .font(.system(size: 10.5, weight: .medium))
+                        }
+                        .foregroundStyle(accent.color.opacity(0.85))
+                    }
                     if !traceSteps.isEmpty {
                         FamilyTraceCard(
                             steps: traceSteps,

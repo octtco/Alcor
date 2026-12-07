@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 @main
@@ -9,6 +10,11 @@ struct PersonalAgentMacApp: App {
             CompanionRootView(store: store, captureSection: { EmptyView() })
                 .frame(minWidth: 680, minHeight: 560)
                 .preferredColorScheme(.light)
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    if !store.connectionState.isConnected {
+                        Task { await store.bootstrapAndConnect() }
+                    }
+                }
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1280, height: 840)

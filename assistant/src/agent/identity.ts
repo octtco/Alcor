@@ -201,7 +201,16 @@ export class IdentityStore {
     const approval = this.ledger.createApproval({ kind: "confirmation", sessionId, title: `认知档案修改：${key}`,
       summary: rationale, details: { docKey: key, parentHash: this.active(key, botId)!.contentHash,
         contentHash: hash(content), diff: unifiedDiff(this.read(key, botId), content, key) }, bindingHash });
-    return this.insert(botId, key, content, "agent_proposal", "pending_approval", rationale, triggerRefs, approval.id);
+    const rev = this.insert(botId, key, content, "agent_proposal", "pending_approval", rationale, triggerRefs, approval.id);
+    // Attach revisionId into approval.details so native Swift/Web clients can route approval directly to /api/identity/proposals/:id/*
+    const updatedDetails = {
+      ...approval.details,
+      revisionId: rev.id,
+      proposalId: rev.id,
+    };
+    this.db.raw.query("UPDATE approval_requests SET details_json = ? WHERE id = ?")
+      .run(JSON.stringify(updatedDetails), approval.id);
+    return rev;
   }
   resolveProposal(id: string, decision: "approved" | "rejected", scopeBotId?: string): IdentityRevisionRecord {
     const row = this.db.raw.query<RawRevision, string[]>(

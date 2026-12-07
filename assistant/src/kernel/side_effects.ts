@@ -6,6 +6,7 @@ import type {
   ToolExecutionStatus,
 } from "../types.ts";
 import type { KernelDatabase } from "./db.ts";
+import { resolveEffectiveDataClass, toStoredDataClass } from "./egress.ts";
 
 /**
  * Thrown by tool handlers when an external side effect timed out or its real-world outcome
@@ -135,7 +136,7 @@ export class SideEffectLedger {
   public transitionExecution(
     id: string,
     status: ToolExecutionStatus,
-    patch: { result?: unknown; errorText?: string | null } = {}
+    patch: { result?: unknown; errorText?: string | null; dataClass?: StoredDataClass } = {}
   ): ToolExecutionRecord {
     const existing = this.getExecution(id);
     if (!existing) throw new Error(`Tool execution not found: ${id}`);
@@ -143,16 +144,19 @@ export class SideEffectLedger {
     const now = nowIso();
     const resultJson = patch.result !== undefined ? JSON.stringify(patch.result) : existing.result !== null ? JSON.stringify(existing.result) : null;
     const errorText = patch.errorText !== undefined ? patch.errorText : existing.errorText;
+    const effectiveDataClass = patch.dataClass
+      ? toStoredDataClass(resolveEffectiveDataClass([existing.dataClass, patch.dataClass]))
+      : existing.dataClass;
 
     this.db.raw
-      .query("UPDATE tool_executions SET status = ?, result_json = ?, error_text = ?, updated_at = ? WHERE id = ?")
-      .run(status, resultJson, errorText, now, id);
+      .query("UPDATE tool_executions SET status = ?, data_class = ?, result_json = ?, error_text = ?, updated_at = ? WHERE id = ?")
+      .run(status, effectiveDataClass, resultJson, errorText, now, id);
 
     this.db.appendAuditEvent({
       eventType: "tool.state_transition",
       sessionId: existing.sessionId,
       actor: "kernel",
-      dataClass: existing.dataClass,
+      dataClass: effectiveDataClass,
       payload: {
         executionId: id,
         toolName: existing.toolName,
