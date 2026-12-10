@@ -3,7 +3,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { TelegramAdapter } from "../src/agent/channels/telegram.ts";
-import { PersonaStore } from "../src/agent/persona.ts";
 import { MockModelProvider } from "../src/agent/providers/mock.ts";
 import { AssistantRuntime } from "../src/agent/runtime.ts";
 import { createHostCommandTool } from "../src/agent/tools/host_command.ts";
@@ -173,7 +172,6 @@ describe("Slice 02: Workspace isolation, PIM auto-verify, host_command gate & Te
   test("Telegram deduplicates update_id, blocks unauthorized users, hides restricted titles, and signs Web links", async () => {
     const dataDir = makeTempDir("pa-s02-tg-");
     const db = new KernelDatabase({ dataDir, migrationsDir: MIGRATIONS_DIR });
-    const persona = new PersonaStore(db);
     const budget = new BudgetLedger(db, { dailyLimitUsd: 5, turnLimitUsd: 1 });
     const gateway = new KernelGateway({
       db,
@@ -181,7 +179,7 @@ describe("Slice 02: Workspace isolation, PIM auto-verify, host_command gate & Te
       provider: new MockModelProvider({ chunkDelayMs: 0 }),
       maxOutputTokensCap: 256,
     });
-    const runtime = new AssistantRuntime({ db, gateway, personaStore: persona });
+    const runtime = new AssistantRuntime({ db, gateway });
 
     const sentPayloads: Array<{ chat_id: string; text: string }> = [];
     const fakeFetch: typeof fetch = (async (_url, init) => {
@@ -249,7 +247,7 @@ describe("Slice 02: Workspace isolation, PIM auto-verify, host_command gate & Te
     const toolGw = new KernelToolGateway(db, policy, ledger);
     for (const t of createWorkspaceTools(ws)) toolGw.registerTool(t);
 
-    const runtimeWithTools = new AssistantRuntime({ db, gateway, personaStore: persona, toolGateway: toolGw });
+    const runtimeWithTools = new AssistantRuntime({ db, gateway, toolGateway: toolGw });
     const botSess = db.createSession({ kind: "bot", title: "工具演示" });
     const res = await runtimeWithTools.sendMessage({
       sessionId: botSess.id,

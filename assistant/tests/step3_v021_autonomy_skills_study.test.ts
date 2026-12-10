@@ -6,7 +6,6 @@ import { KernelDatabase } from "../src/kernel/db.ts";
 import { AutonomyManager } from "../src/agent/autonomy.ts";
 import { MemoryStore } from "../src/agent/memory.ts";
 import { SpaceStore } from "../src/agent/spaces.ts";
-import { CodingTools } from "../src/agent/tools/coding_tools.ts";
 import { SkillStore } from "../src/agent/skills.ts";
 import { WakeQueue } from "../src/agent/wake_scheduler.ts";
 import { FeedbackAnalyzer } from "../src/agent/feedback.ts";
@@ -23,7 +22,6 @@ import { MacOSSeatbeltSandboxRunner } from "../src/kernel/sandbox.ts";
 import { TrialGuard } from "../src/kernel/trial_guard.ts";
 import { LabRunner } from "../src/eval/lab_runner.ts";
 import { AssistantRuntime } from "../src/agent/runtime.ts";
-import { PersonaStore } from "../src/agent/persona.ts";
 import type { ModelProvider, ModelProviderRequest, ModelStreamChunk } from "../src/types.ts";
 import { handleV021Routes } from "../src/agent/server/routes_v021.ts";
 import { handleMuseRoutes } from "../src/agent/server/routes_muse.ts";
@@ -132,7 +130,7 @@ describe("v0.2.1 autonomy, skills, study and trial", () => {
       } };
     const gateway = new KernelGateway({ db, budget: new BudgetLedger(db, { dailyLimitUsd: 10, turnLimitUsd: 1,
       researchDailyLimitUsd: 5 }), provider, maxOutputTokensCap: 400 });
-    const session = db.createSession(), runtime = new AssistantRuntime({ db, gateway, personaStore: new PersonaStore(db),
+    const session = db.createSession(), runtime = new AssistantRuntime({ db, gateway,
       trustedConversationEgress: true });
     const first = await runtime.sendMessage({ sessionId: session.id, content: "我的体检报告包含隐私", dataClass: "restricted" }).completion;
     expect(first.error).toBeUndefined();
@@ -162,7 +160,7 @@ describe("v0.2.1 autonomy, skills, study and trial", () => {
     const gateway = new KernelGateway({ db, budget: new BudgetLedger(db, { dailyLimitUsd: 10, turnLimitUsd: 1,
       researchDailyLimitUsd: 5 }), provider, maxOutputTokensCap: 400 });
     const session = db.createSession({ channel: "telegram:123" });
-    const runtime = new AssistantRuntime({ db, gateway, personaStore: new PersonaStore(db), trustedConversationEgress: true });
+    const runtime = new AssistantRuntime({ db, gateway, trustedConversationEgress: true });
     db.insertMessage({ sessionId: session.id, role: "user", status: "committed", content: "restricted history", dataClass: "restricted" });
     const before = db.listMessages(session.id).length;
     expect(() => runtime.sendMessage({ sessionId: session.id, content: "我的 key 是 sk-proj-abcdefghijklmnopqrstuvwxyz9999" }))
@@ -181,26 +179,6 @@ describe("v0.2.1 autonomy, skills, study and trial", () => {
     expect(isAllowedLocalOrigin(request("http://[::1]:3000"))).toBe(true);
     expect(isAllowedLocalOrigin(request("https://evil.example"))).toBe(false);
     expect(isAllowedLocalOrigin(request("not-a-url"))).toBe(false);
-  });
-
-  test("bot reads bound code and grep; read-only Space blocks coding_write", async () => {
-    const db = database(), spaces = new SpaceStore(db), repo = temp();
-    fs.writeFileSync(path.join(repo, "example.ts"), "const alpha = 1;\nconst beta = alpha;");
-    const space = spaces.createSpace({ title: "Project", boundRepoPath: repo, accessMode: "read_only" });
-    const session = db.createSession();
-    db.updateSessionLockMetadata(session.id, { lockedSlot: null, lockedProvider: null, lockedModel: null, spaceId: space.id });
-    const tools = new CodingTools(db, spaces, fakeSandbox).createTools(), ctx = { sessionId: session.id, idempotencyKey: "test" };
-    const grep = await tools.find((t) => t.descriptor.name === "coding_grep")!.execute({ query: "alpha" }, ctx);
-    expect((grep.output as { matches: unknown[] }).matches).toHaveLength(2);
-    expect(await tools.find((t) => t.descriptor.name === "coding_read")!.execute({ path: "example.ts" }, ctx)).toMatchObject({ output: { content: "const alpha = 1;\nconst beta = alpha;" } });
-    await expect(tools.find((t) => t.descriptor.name === "coding_write")!.execute({ path: "example.ts", content: "no" }, ctx))
-      .rejects.toThrow(/Work Session/);
-    await expect(tools.find((t) => t.descriptor.name === "coding_test")!.execute({ command: "bun" }, ctx))
-      .rejects.toThrow(/Work Session/);
-    const work = db.createSession({ kind: "work", taskSpecJson: JSON.stringify({ profile: "coding" }) });
-    db.updateSessionLockMetadata(work.id, { lockedSlot: null, lockedProvider: null, lockedModel: null, spaceId: space.id });
-    await expect(tools.find((t) => t.descriptor.name === "coding_test")!.execute({ command: "bun" },
-      { ...ctx, sessionId: work.id })).rejects.toThrow("Space is read-only.");
   });
 
   test("skills inject only matching top three, load counts, whole-file revisions and snapshots", () => {
@@ -245,25 +223,6 @@ describe("v0.2.1 autonomy, skills, study and trial", () => {
         expect((result.output as { stdout: string }).stdout).toContain("ok");
       }
     }
-  });
-
-  test("default workspace coding tests use a disposable copy outside production data", async () => {
-    const db = database(), spaces = new SpaceStore(db), workspace = path.join(db.dataDir, "workspace");
-    fs.mkdirSync(workspace);
-    fs.writeFileSync(path.join(workspace, "sample.ts"), "original");
-    let isolated = "";
-    const sandbox: SandboxRunner = { ...fakeSandbox, run: async (spec) => {
-      isolated = spec.allowedWorkDirs![0]!;
-      expect(isolated.startsWith(db.dataDir)).toBe(false);
-      expect(fs.readFileSync(path.join(isolated, "sample.ts"), "utf8")).toBe("original");
-      fs.writeFileSync(path.join(isolated, "sample.ts"), "test changed");
-      return { exitCode: 0, stdout: "ok", stderr: "", timedOut: false };
-    } };
-    const session = db.createSession({ kind: "work", taskSpecJson: JSON.stringify({ profile: "coding" }) });
-    const tool = new CodingTools(db, spaces, sandbox).createTools().find((t) => t.descriptor.name === "coding_test")!;
-    await tool.execute({ command: "bun" }, { sessionId: session.id, idempotencyKey: "test" });
-    expect(fs.readFileSync(path.join(workspace, "sample.ts"), "utf8")).toBe("original");
-    expect(fs.existsSync(isolated)).toBe(false);
   });
 
   test("REST skills, wake events, autonomy and Space owner filtering expose the persisted state", async () => {

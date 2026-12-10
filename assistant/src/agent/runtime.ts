@@ -31,9 +31,13 @@ import type {
   ToolExecutionRecord,
   WorkerHarnessMode,
 } from "../types.ts";
-import { COMPANION_GROUNDING_PROTOCOL, INVARIABLE_EXECUTION_PROTOCOL, type PersonaStore } from "./persona.ts";
 import { parseToolArguments, reserveToolCallId, withTurnContext } from "./conversation_items.ts";
-import type { IdentityStore } from "./identity.ts";
+import {
+  COMPANION_GROUNDING_PROTOCOL,
+  INVARIABLE_EXECUTION_PROTOCOL,
+  NEUTRAL_WORK_SESSION_INSTRUCTIONS,
+  type IdentityStore,
+} from "./identity.ts";
 import { type ConcurrencyPriority, type ConcurrencyStats, SessionConcurrencyController } from "./scheduler_lock.ts";
 import type { FeedbackAnalyzer } from "./feedback.ts";
 import type { TrialGuard } from "../kernel/trial_guard.ts";
@@ -49,7 +53,6 @@ import { isImageInputRejectionError, materializeWireImages, readWorkspaceImage }
 export interface RuntimeOptions {
   db: KernelDatabase;
   gateway: KernelGateway;
-  personaStore: PersonaStore;
   identityStore?: IdentityStore;
   toolGateway?: KernelToolGateway;
   getAutonomySettings?: () => AutonomySettings;
@@ -149,7 +152,6 @@ const TOOL_CLEAR_HOT_THRESHOLD_CHARS = 40_000; // ~10k tokens
 const TOOL_OUTPUT_SPILL_THRESHOLD_CHARS = 10_000;
 const EXCLUDE_CLEAR_TOOLS = new Set(["memory_search", "skill_load", "knowledge_read", "life_log_query"]);
 const SANDBOX_TOOLS = new Set(["sandbox_bash", "sandbox_read", "sandbox_edit", "sandbox_propose_diff"]);
-const LEGACY_CODING_TOOLS = new Set(["coding_list", "coding_read", "coding_grep", "coding_write", "coding_test"]);
 const COMPANION_CORE_TOOLS = new Set(["web_search", "memory_search", "memory_write", "open_loop_manage",
   "work_session", "wakeup_manage", "skill_load", "life_log_query"]);
 const TOOL_SEARCH: ToolDescriptor = {
@@ -165,9 +167,9 @@ export const EXECUTION_PROTOCOL_PREFIX = INVARIABLE_EXECUTION_PROTOCOL;
 export const COMPANION_PROTOCOL_PREFIX = COMPANION_GROUNDING_PROTOCOL;
 
 function harnessAllows(name: string, kind: SessionRecord["kind"], mode: WorkerHarnessMode): boolean {
-  if (kind === "bot") return name !== "work_request_clarification" && !SANDBOX_TOOLS.has(name) && !LEGACY_CODING_TOOLS.has(name);
+  if (kind === "bot") return name !== "work_request_clarification" && !SANDBOX_TOOLS.has(name);
   if (mode === "legacy_tools") return !SANDBOX_TOOLS.has(name);
-  if (COMPANION_ONLY_TOOLS.has(name) || LEGACY_CODING_TOOLS.has(name)) return false;
+  if (COMPANION_ONLY_TOOLS.has(name)) return false;
   return mode !== "pure_freehand" || (name !== "sandbox_read" && name !== "sandbox_edit");
 }
 
@@ -281,7 +283,6 @@ export function buildToolFactCard(executions: readonly ToolExecutionRecord[]): S
 export class AssistantRuntime {
   private readonly db: KernelDatabase;
   private readonly gateway: KernelGateway;
-  private readonly personaStore: PersonaStore;
   private readonly identityStore?: IdentityStore;
   private readonly toolGateway?: KernelToolGateway;
   private readonly getAutonomySettings?: RuntimeOptions["getAutonomySettings"];
@@ -316,7 +317,6 @@ export class AssistantRuntime {
   constructor(options: RuntimeOptions) {
     this.db = options.db;
     this.gateway = options.gateway;
-    this.personaStore = options.personaStore;
     this.identityStore = options.identityStore;
     this.toolGateway = options.toolGateway;
     this.getAutonomySettings = options.getAutonomySettings;
@@ -634,15 +634,14 @@ export class AssistantRuntime {
     const settings = this.getAutonomySettings?.();
     const harnessMode = settings?.workerHarnessMode ?? "balanced_sandbox";
     try { this.feedback?.analyze(userMessage); } catch { /* feedback never blocks a turn */ }
-    const persona = this.personaStore.getActive();
     const roleSlot = session.kind === "work" ? "worker" : "companion";
     const telegram = session.channel.startsWith("telegram");
     const scope = this.gateway.getChannelDataScope(roleSlot);
     const effectiveMaxSteps = session.kind === "work" ? this.maxWorkerToolSteps : this.maxToolSteps;
+    const baseProtocol = session.kind === "work" ? NEUTRAL_WORK_SESSION_INSTRUCTIONS : COMPANION_PROTOCOL_PREFIX;
     let instructions = this.identityStore
-      ? this.identityStore.compileSystemInstructions(session.kind === "work"
-        ? this.personaStore.compileSystemInstructions(persona, "work") : COMPANION_PROTOCOL_PREFIX, session.kind, session.botId)
-      : this.personaStore.compileSystemInstructions(persona, session.kind);
+      ? this.identityStore.compileSystemInstructions(baseProtocol, session.kind, session.botId)
+      : baseProtocol;
     if (scope === "work_only" || scope === "public_only")
       instructions = instructions.replace(/(?:^|\n)\[USER\.md\][\s\S]*?(?=\n\[|$)/, "");
     const identityHashes = this.identityStore?.getHashes(session.botId) ?? this.readIdentityHashes();
@@ -780,7 +779,6 @@ export class AssistantRuntime {
         provider: providerInfo.name,
         model: providerInfo.model,
         isMock: providerInfo.isMock,
-        personaVersion: session.kind === "bot" ? persona.version : null,
         traceId,
         taskKind,
       },

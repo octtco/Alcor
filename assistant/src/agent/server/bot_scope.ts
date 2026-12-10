@@ -12,7 +12,6 @@ export function eventBotId(event: RuntimeEvent, deps: ApiRouterDeps): string | n
   if ("sessionId" in event) return sessionBotId(event.sessionId);
   switch (event.type) {
     case "bot.updated":
-    case "persona.updated":
     case "system.status": return null;
     case "identity.updated": return event.botId ?? event.revision.botId;
     case "space.updated": return event.space.botId;

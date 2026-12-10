@@ -6,10 +6,9 @@ import type { KernelGateway } from "../../kernel/gateway.ts";
 import type { SandboxRunner } from "../../kernel/sandbox.ts";
 import type { KernelToolGateway } from "../../kernel/tool_gateway.ts";
 import type { TelemetryStore } from "../../kernel/telemetry.ts";
-import type { PersonaInput, RecoveryReport, SessionKind, StoredDataClass } from "../../types.ts";
+import type { RecoveryReport, SessionKind, StoredDataClass } from "../../types.ts";
 import { TelegramAdapter } from "../channels/telegram.ts";
 import type { MemoryStore } from "../memory.ts";
-import type { PersonaStore } from "../persona.ts";
 import type { RoutineScheduler } from "../routines.ts";
 import type { AssistantRuntime } from "../runtime.ts";
 import { readWorkspaceImage } from "../image_attachments.ts";
@@ -65,7 +64,6 @@ export interface ApiRouterDeps {
   credBroker: CredentialBroker;
   gateway: KernelGateway;
   toolGateway: KernelToolGateway;
-  personaStore: PersonaStore;
   runtime: AssistantRuntime;
   workSessions: WorkSessionManager;
   mcpManager: McpManager;
@@ -123,7 +121,6 @@ export async function handleCoreRoutes(
     const activeBot = deps.db.getBot(botId)!;
     const provider = deps.gateway.getProviderInfo();
     const cred = deps.credBroker.getOpenAIStatus();
-    const persona = deps.personaStore.getActive();
     const restorePaused = deps.db.getState("restore_paused") === "true";
     const restorePausedReason = deps.db.getState("restore_paused_reason") || null;
     const pauseAllBackground = deps.routines.isGlobalBackgroundPaused();
@@ -155,7 +152,6 @@ export async function handleCoreRoutes(
         workerHarnessMode: deps.autonomy?.getSettings().workerHarnessMode ?? "balanced_sandbox",
       },
       lastBackupAt: deps.db.getState("last_backup_at"),
-      activePersona: { version: persona.version, name: persona.name },
       migrations: deps.db.getAppliedMigrations(),
     });
   }
@@ -339,38 +335,6 @@ export async function handleCoreRoutes(
     const sessionId = decodeURIComponent(sessionAbortMatch[1]!);
     if (deps.db.getSession(sessionId)?.botId !== resolveBotId(req, url, deps)) return errorResponse("Session not found", 404);
     return jsonResponse({ sessionId, aborted: deps.runtime.abortSession(sessionId) });
-  }
-
-  // --- Persona ---
-  if (method === "GET" && pathname === "/api/persona") {
-    return jsonResponse({
-      active: deps.personaStore.getActive(),
-      versions: deps.personaStore.listVersions(),
-    });
-  }
-
-  if (method === "PUT" && pathname === "/api/persona") {
-    const body = await readJsonBody<PersonaInput>(req);
-    const updated = deps.personaStore.update({
-      name: String(body.name ?? ""),
-      tagline: String(body.tagline ?? ""),
-      stylePrompt: String(body.stylePrompt ?? ""),
-      traits: Array.isArray(body.traits) ? body.traits.map(String) : [],
-      boundariesNote: typeof body.boundariesNote === "string" ? body.boundariesNote : undefined,
-    });
-    deps.runtime.emit({ type: "persona.updated", persona: updated });
-    return jsonResponse({ active: updated, versions: deps.personaStore.listVersions() });
-  }
-
-  if (method === "POST" && pathname === "/api/persona/rollback") {
-    const body = await readJsonBody<{ version?: number }>(req);
-    const version = Number(body.version);
-    if (!Number.isInteger(version) || version < 1) {
-      return errorResponse("`version` must be a positive integer.", 400);
-    }
-    const active = deps.personaStore.rollback(version);
-    deps.runtime.emit({ type: "persona.updated", persona: active });
-    return jsonResponse({ active, versions: deps.personaStore.listVersions() });
   }
 
   // --- Budget ---

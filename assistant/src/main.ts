@@ -12,9 +12,7 @@ import { SpaceStore } from "./agent/spaces.ts";
 import { SandboxWorkspaceManager } from "./agent/sandbox_workspace.ts";
 import { SideChatManager } from "./agent/side_chats.ts";
 import { MomentsManager } from "./agent/moments.ts";
-import { CodingTools } from "./agent/tools/coding_tools.ts";
 import { SandboxTools } from "./agent/tools/sandbox_tools.ts";
-import { PersonaStore } from "./agent/persona.ts";
 import { MockModelProvider } from "./agent/providers/mock.ts";
 import { OpenAIResponsesProvider } from "./agent/providers/openai.ts";
 import { RoutineScheduler } from "./agent/routines.ts";
@@ -61,7 +59,6 @@ export interface BootstrappedAssistant<Server = RunningAssistantServer> {
   pimBackend: PimBackend;
   mcpManager: McpManager;
   memoryStore: MemoryStore;
-  personaStore: PersonaStore;
   identity: IdentityStore;
   modelSettings: ModelSettingsManager;
   autonomy: AutonomyManager;
@@ -252,7 +249,6 @@ export function bootstrapAssistant(
   toolGateway.registerAlias("reschedule_wakeup", "wakeup_manage", (args) => ({ ...args, action: "reschedule" }));
   const feedback = new FeedbackAnalyzer(db);
 
-  const personaStore = new PersonaStore(db);
   let moments: MomentsManager;
   const piggybackTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let quietTimer: ReturnType<typeof setInterval> | undefined;
@@ -277,7 +273,6 @@ export function bootstrapAssistant(
     db,
     gateway,
     workspaceDir: workspace.workspaceDir,
-    personaStore,
     identityStore: identity,
     toolGateway,
     sandboxWorkspace,
@@ -412,7 +407,7 @@ export function bootstrapAssistant(
 
   const workSessions = new WorkSessionManager(db, sideEffectLedger, runtime, gateway, (input) => {
     fastPath.subscribeThread(input);
-  }, identity, personaStore);
+  }, identity);
   const fastPath = new FastPathRouter({ db, workSessions, wakeQueue, runtime, spaces });
   for (const t of workSessions.createTools()) toolGateway.registerTool(t);
   toolGateway.registerAlias("work_session_spawn", "work_session", (args) => ({ ...args, action: "spawn" }));
@@ -424,7 +419,6 @@ export function bootstrapAssistant(
     (input) => workSessions.spawnWorkSession({ ...input, fromCompanionTool: true }));
   const skills = new SkillStore(db, sandbox);
   for (const t of skills.createTools()) toolGateway.registerTool(t);
-  for (const t of new CodingTools(db, spaces, sandbox).createTools()) toolGateway.registerTool(t);
   const launchd = new LaunchdManager(process.execPath, path.join(import.meta.dir, "main.ts"), config.dataDir);
   const labRunner = new LabRunner(db, gateway, sandbox, sideEffectLedger, undefined, trialGuard,
     () => autonomy.getSettings().autoTrialCodeEvolution);
@@ -433,7 +427,6 @@ export function bootstrapAssistant(
   const routines = new RoutineScheduler(db, memoryStore, pimBackend, runtime, {}, {
     gateway,
     identity,
-    personaStore,
     wakeQueue,
     moments,
     onSpawnWork: (input) => {
@@ -589,7 +582,6 @@ export function bootstrapAssistant(
     gateway,
     toolGateway,
     workspace,
-    personaStore,
     runtime,
     workSessions,
     mcpManager,
@@ -701,7 +693,6 @@ export function bootstrapAssistant(
     pimBackend,
     mcpManager,
     memoryStore,
-    personaStore,
     identity,
     modelSettings,
     autonomy,

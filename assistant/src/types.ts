@@ -277,26 +277,6 @@ export interface AuditEventRecord {
   createdAt: string;
 }
 
-export interface PersonaVersionRecord {
-  id: number;
-  version: number;
-  name: string;
-  tagline: string;
-  stylePrompt: string;
-  traits: string[];
-  boundariesNote: string;
-  isActive: boolean;
-  createdAt: string;
-}
-
-export interface PersonaInput {
-  name: string;
-  tagline: string;
-  stylePrompt: string;
-  traits: string[];
-  boundariesNote?: string;
-}
-
 export interface BudgetLedgerRecord {
   id: string;
   sessionId: string | null;
@@ -665,10 +645,6 @@ export type RuntimeEvent =
       sessionId: string;
       message: MessageRecord;
       error: string;
-    }
-  | {
-      type: "persona.updated";
-      persona: PersonaVersionRecord;
     }
   | {
       type: "inbox.updated";

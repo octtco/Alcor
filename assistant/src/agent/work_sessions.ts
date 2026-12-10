@@ -6,7 +6,6 @@ import type { ModelInputMessage, SessionRecord, StoredDataClass, StructuredFactC
 import { COMPANION_PROTOCOL_PREFIX, type AssistantRuntime, type TurnResult } from "./runtime.ts";
 import type { KernelGateway } from "../kernel/gateway.ts";
 import type { IdentityStore } from "./identity.ts";
-import type { PersonaStore } from "./persona.ts";
 
 export interface ArtifactRecord {
   id: string;
@@ -81,7 +80,6 @@ export class WorkSessionManager {
     private readonly gateway?: KernelGateway,
     private readonly onSpawnSubscribe?: (input: SpawnThreadSubscription & { workSessionId: string; spaceId?: string | null }) => void,
     private readonly identity?: IdentityStore,
-    private readonly personaStore?: PersonaStore,
   ) {}
 
   public saveArtifact(params: {
@@ -620,12 +618,9 @@ export class WorkSessionManager {
       if (scope === "public_only" && workSession.dataClass !== "public") {
         return { text: fallbackText, digestedByCompanion: false };
       }
-      const persona = this.personaStore?.getActive();
       let instructions = this.identity
         ? this.identity.compileSystemInstructions(COMPANION_PROTOCOL_PREFIX, "bot", parentSession.botId)
-        : persona
-          ? this.personaStore!.compileSystemInstructions(persona, "bot")
-          : COMPANION_PROTOCOL_PREFIX;
+        : COMPANION_PROTOCOL_PREFIX;
       if (scope === "work_only" || scope === "public_only") {
         instructions = instructions.replace(/(?:^|\n)\[USER\.md\][\s\S]*?(?=\n\[|$)/, "");
       }

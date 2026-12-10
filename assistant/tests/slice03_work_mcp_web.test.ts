@@ -2,7 +2,6 @@ import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { PersonaStore } from "../src/agent/persona.ts";
 import { MockModelProvider } from "../src/agent/providers/mock.ts";
 import { AssistantRuntime } from "../src/agent/runtime.ts";
 import { McpManager } from "../src/agent/tools/mcp_client.ts";
@@ -173,7 +172,6 @@ describe("Slice 03: SSRF guard, Web reader, Two-tier MCP stdio client & Work Ses
   test("WorkSessionManager runs neutral background work, saves versioned artifacts, and discloses side effects on cancel", async () => {
     const dataDir = makeTempDir("pa-work-");
     const db = new KernelDatabase({ dataDir, migrationsDir: MIGRATIONS_DIR });
-    const persona = new PersonaStore(db);
     const ledger = new SideEffectLedger(db);
     const budget = new BudgetLedger(db, { dailyLimitUsd: 5, turnLimitUsd: 1 });
     const gateway = new KernelGateway({
@@ -182,7 +180,7 @@ describe("Slice 03: SSRF guard, Web reader, Two-tier MCP stdio client & Work Ses
       provider: new MockModelProvider({ chunkDelayMs: 5 }),
       maxOutputTokensCap: 512,
     });
-    const runtime = new AssistantRuntime({ db, gateway, personaStore: persona });
+    const runtime = new AssistantRuntime({ db, gateway });
     const workMgr = new WorkSessionManager(db, ledger, runtime);
 
     const botSess = db.createSession({ kind: "bot", title: "主对话" });

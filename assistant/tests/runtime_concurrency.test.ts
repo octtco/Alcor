@@ -2,7 +2,6 @@ import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { PersonaStore } from "../src/agent/persona.ts";
 import { MockModelProvider } from "../src/agent/providers/mock.ts";
 import { AssistantRuntime } from "../src/agent/runtime.ts";
 import { SessionConcurrencyController } from "../src/agent/scheduler_lock.ts";
@@ -85,14 +84,13 @@ describe("Runtime concurrency, foreground priority, streaming abort & restricted
   test("Immediate abort control channel interrupts streaming cleanly and preserves partial content", async () => {
     const dataDir = makeTempDir("pa-abort-");
     const db = new KernelDatabase({ dataDir, migrationsDir: MIGRATIONS_DIR });
-    const personaStore = new PersonaStore(db);
     const budget = new BudgetLedger(db, { dailyLimitUsd: 5, turnLimitUsd: 1 });
     const slowMock = new MockModelProvider({
       chunkDelayMs: 30,
       responseBuilder: () => "这是一段用于测试流式生成中途立即中断的足够长的文本内容，确保至少能产生多个分块。",
     });
     const gateway = new KernelGateway({ db, budget, provider: slowMock, maxOutputTokensCap: 512 });
-    const runtime = new AssistantRuntime({ db, gateway, personaStore });
+    const runtime = new AssistantRuntime({ db, gateway });
 
     const session = db.createSession({ kind: "bot", title: "中断测试" });
     const turn = runtime.sendMessage({ sessionId: session.id, content: "请长回复" });
@@ -115,7 +113,6 @@ describe("Runtime concurrency, foreground priority, streaming abort & restricted
   test("Restricted first message never leaks sensitive text into auto-generated session title (Freeze Note #4)", async () => {
     const dataDir = makeTempDir("pa-title-");
     const db = new KernelDatabase({ dataDir, migrationsDir: MIGRATIONS_DIR });
-    const personaStore = new PersonaStore(db);
     const budget = new BudgetLedger(db, { dailyLimitUsd: 5, turnLimitUsd: 1 });
     const gateway = new KernelGateway({
       db,
@@ -123,7 +120,7 @@ describe("Runtime concurrency, foreground priority, streaming abort & restricted
       provider: new MockModelProvider({ chunkDelayMs: 0 }),
       maxOutputTokensCap: 512,
     });
-    const runtime = new AssistantRuntime({ db, gateway, personaStore });
+    const runtime = new AssistantRuntime({ db, gateway });
 
     const session = db.createSession({ kind: "bot", title: "新对话" });
     const turn = runtime.sendMessage({

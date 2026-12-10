@@ -27,7 +27,7 @@ afterEach(() => {
 });
 
 describe("End-to-end HTTP + WebSocket Slice 01 acceptance", () => {
-  test("Streams chat over WebSocket, updates persona, creates & verifies backup, and rejects removed Web Console root", async () => {
+  test("Streams chat over WebSocket, creates & verifies backup, and rejects removed Web Console / Persona endpoints", async () => {
     const dataDir = makeTempDir("pa-e2e-");
     const config = loadConfig(["--data-dir", dataDir, "--port", "0", "--provider", "mock"], {});
     const app = bootstrapAssistant(config, {
@@ -91,30 +91,9 @@ describe("End-to-end HTTP + WebSocket Slice 01 acceptance", () => {
     expect(receivedEvents.some((e) => e.type === "message.delta")).toBe(true);
     expect(receivedEvents.some((e) => e.type === "message.completed")).toBe(true);
 
-    // 4. Update & rollback Persona via REST
-    const updateRes = await fetch(`${baseUrl}/api/persona`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        name: "晨汐",
-        tagline: "清爽利落的日常助理",
-        traits: ["清爽", "可靠"],
-        stylePrompt: "简洁自然。",
-      }),
-    });
-    expect(updateRes.status).toBe(200);
-    const updatedPersona = (await updateRes.json()) as { active: { version: number; name: string } };
-    expect(updatedPersona.active.version).toBe(2);
-    expect(updatedPersona.active.name).toBe("晨汐");
-
-    const rollbackRes = await fetch(`${baseUrl}/api/persona/rollback`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ version: 1 }),
-    });
-    expect(rollbackRes.status).toBe(200);
-    const rolled = (await rollbackRes.json()) as { active: { version: number } };
-    expect(rolled.active.version).toBe(1);
+    // 4. Retired /api/persona route returns 404 (IdentityStore markdown files are now single source of truth)
+    const personaRes = await fetch(`${baseUrl}/api/persona`);
+    expect(personaRes.status).toBe(404);
 
     // 5. Consistent backup + verify via REST
     const backupRes = await fetch(`${baseUrl}/api/backups`, {

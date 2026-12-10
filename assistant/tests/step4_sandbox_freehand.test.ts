@@ -299,10 +299,9 @@ describe("Sandbox-first workspace and delivery gates", () => {
     app.autonomy.updateSettings({ workerHarnessMode: "legacy_tools" });
     await send("work");
     expect(sandboxNames(requests.at(-1)!)).toEqual([]);
-    expect(names(requests.at(-1)!)).toContain("coding_read");
     expect(names(requests.at(-1)!)).toContain("workspace_write");
     expect(requests.at(-1)!.instructions).not.toContain("[SANDBOX RUNTIME]");
-    expect(app.toolGateway.listDescriptors(false).map((tool) => tool.name)).toContain("coding_write");
+    expect(app.toolGateway.listDescriptors(false).map((tool) => tool.name)).not.toContain("coding_write");
   });
 
   test("HTTP exposes settings, Space modes and the complete delivery lifecycle", async () => {

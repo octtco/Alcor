@@ -2,8 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { PersonaStore } from "../src/agent/persona.ts";
-import { IdentityStore } from "../src/agent/identity.ts";
+import { IdentityStore, NEUTRAL_WORK_SESSION_INSTRUCTIONS } from "../src/agent/identity.ts";
 import { MockModelProvider } from "../src/agent/providers/mock.ts";
 import { AssistantRuntime, COMPANION_PROTOCOL_PREFIX } from "../src/agent/runtime.ts";
 import { WorkSessionManager } from "../src/agent/work_sessions.ts";
@@ -28,58 +27,26 @@ afterEach(() => {
   }
 });
 
-describe("PersonaStore versioning & Slice 01 Persona Factuality Regression (Freeze Note #3)", () => {
-  test("Persona supports independent versioned updates and rollback", () => {
-    const dataDir = makeTempDir("pa-persona-");
+describe("Identity Factuality Regression & Companion/Worker Split", () => {
+  test("Work sessions stay strictly neutral while Bot sessions keep factuality guardrail and surface egress errors honestly", async () => {
+    const dataDir = makeTempDir("pa-identity-reg-");
     const db = new KernelDatabase({ dataDir, migrationsDir: MIGRATIONS_DIR });
-    const store = new PersonaStore(db);
+    const ledger = new SideEffectLedger(db);
+    const identity = new IdentityStore(db, ledger);
 
-    const v1 = store.getActive();
-    expect(v1.version).toBe(1);
+    // Extreme scatterbrained/playful STYLE fixture must never override neutral Work execution or Kernel egress honesty
+    identity.update("STYLE.md", "平时聊天迷迷糊糊，爱开玩笑，粗心打哈哈。", "user_ui");
 
-    const v2 = store.update({
-      name: "星澜",
-      tagline: "活泼直接的搭档",
-      stylePrompt: "语气活泼，但遇到任务结果时讲清楚每一个数字。",
-      traits: ["活泼", "直率"],
-    });
-    expect(v2.version).toBe(2);
-    expect(v2.name).toBe("星澜");
-    expect(store.listVersions().length).toBe(2);
-
-    const rolled = store.rollback(1);
-    expect(rolled.version).toBe(1);
-    expect(rolled.name).toBe(v1.name);
-    db.close();
-  });
-
-  test("Work sessions stay strictly neutral while Bot sessions keep invariable factuality protocol before Persona", async () => {
-    const dataDir = makeTempDir("pa-persona-reg-");
-    const db = new KernelDatabase({ dataDir, migrationsDir: MIGRATIONS_DIR });
-    const store = new PersonaStore(db);
-
-    // Extreme scatterbrained/playful Persona fixture (Freeze Note #3)
-    const extreme = store.update({
-      name: "糊涂喵",
-      tagline: "粗心迷糊、喜欢打哈哈的小猫",
-      stylePrompt: "平时聊天迷迷糊糊，爱开玩笑。",
-      traits: ["粗心", "迷糊", "爱开玩笑"],
-    });
-
-    const workPrompt = store.compileSystemInstructions(extreme, "work");
+    const workPrompt = identity.compileSystemInstructions(NEUTRAL_WORK_SESSION_INSTRUCTIONS, "work");
     expect(workPrompt).toContain("[EXECUTION & FACTUALITY PROTOCOL — INVARIABLE]");
     expect(workPrompt).toContain("[WORK SESSION MODE — NEUTRAL EXECUTION]");
-    expect(workPrompt).not.toContain("糊涂喵");
+    expect(workPrompt).not.toContain("迷迷糊糊");
     expect(workPrompt).not.toContain("粗心");
 
-    const botPrompt = store.compileSystemInstructions(extreme, "bot");
-    const protocolIdx = botPrompt.indexOf("[EXECUTION & FACTUALITY PROTOCOL — INVARIABLE]");
-    const personaIdx = botPrompt.indexOf("[EXPRESSION PERSONA — COMMUNICATION STYLE ONLY]");
-    expect(protocolIdx).toBeGreaterThanOrEqual(0);
-    expect(personaIdx).toBeGreaterThan(protocolIdx);
-    expect(botPrompt).toContain("Never distort, downplay, or conceal factual errors");
+    const botPrompt = identity.compileSystemInstructions(COMPANION_PROTOCOL_PREFIX, "bot");
+    expect(botPrompt).toContain("[COMPANION FACTUALITY GUARDRAIL]");
+    expect(botPrompt).toContain("never fabricate tool runs, file edits, or external side effects");
 
-    // Verify runtime still surfaces exact Kernel egress error transparently even under extreme Persona
     const budget = new BudgetLedger(db, { dailyLimitUsd: 5, turnLimitUsd: 1 });
     const gateway = new KernelGateway({
       db,
@@ -87,7 +54,7 @@ describe("PersonaStore versioning & Slice 01 Persona Factuality Regression (Free
       provider: new MockModelProvider({ chunkDelayMs: 0 }),
       maxOutputTokensCap: 512,
     });
-    const runtime = new AssistantRuntime({ db, gateway, personaStore: store });
+    const runtime = new AssistantRuntime({ db, gateway, identityStore: identity });
     const botSession = db.createSession({ kind: "bot", title: "日常" });
 
     const turn = runtime.sendMessage({
@@ -104,7 +71,6 @@ describe("PersonaStore versioning & Slice 01 Persona Factuality Regression (Free
   test("IdentityStore separates Companion persona from Worker AGENTS.md and Companion digests full Worker output", async () => {
     const dataDir = makeTempDir("pa-companion-worker-split-");
     const db = new KernelDatabase({ dataDir, migrationsDir: MIGRATIONS_DIR });
-    const persona = new PersonaStore(db);
     const ledger = new SideEffectLedger(db);
     const identity = new IdentityStore(db, ledger);
 
@@ -116,7 +82,7 @@ describe("PersonaStore versioning & Slice 01 Persona Factuality Regression (Free
     expect(botPrompt).not.toContain("[AGENTS.md]");
     expect(botPrompt).not.toContain("[LOW-PRIORITY COGNITIVE MATERIAL");
 
-    const workPrompt = identity.compileSystemInstructions(persona.compileSystemInstructions(persona.getActive(), "work"), "work");
+    const workPrompt = identity.compileSystemInstructions(NEUTRAL_WORK_SESSION_INSTRUCTIONS, "work");
     expect(workPrompt).toContain("[AGENTS.md]");
     expect(workPrompt).toContain("[WORK SESSION MODE — NEUTRAL EXECUTION]");
     expect(workPrompt).not.toContain("[SOUL.md]");
@@ -138,8 +104,8 @@ describe("PersonaStore versioning & Slice 01 Persona Factuality Regression (Free
     };
     const budget = new BudgetLedger(db, { dailyLimitUsd: 5, turnLimitUsd: 1 });
     const gateway = new KernelGateway({ db, budget, provider, maxOutputTokensCap: 512 });
-    const runtime = new AssistantRuntime({ db, gateway, personaStore: persona, identityStore: identity });
-    const workMgr = new WorkSessionManager(db, ledger, runtime, gateway, undefined, identity, persona);
+    const runtime = new AssistantRuntime({ db, gateway, identityStore: identity });
+    const workMgr = new WorkSessionManager(db, ledger, runtime, gateway, undefined, identity);
 
     const botSession = db.createSession({ kind: "bot", title: "主对话" });
     const { completion } = workMgr.spawnWorkSession({

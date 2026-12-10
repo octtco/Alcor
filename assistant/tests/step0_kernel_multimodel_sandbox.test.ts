@@ -4,7 +4,6 @@ import os from "node:os";
 import path from "node:path";
 import { AnthropicMessagesProvider } from "../src/agent/providers/anthropic.ts";
 import { MemoryStore } from "../src/agent/memory.ts";
-import { PersonaStore } from "../src/agent/persona.ts";
 import { AssistantRuntime } from "../src/agent/runtime.ts";
 import { OpenAIChatCompletionsProvider } from "../src/agent/providers/chat_completions.ts";
 import { MockModelProvider } from "../src/agent/providers/mock.ts";
@@ -302,7 +301,7 @@ describe("Step 0: v0.2 kernel, providers and Seatbelt", () => {
       confirmation: "confirmed", dataClass: "restricted" });
     const gateway = new KernelGateway({ db, budget: new BudgetLedger(db, { dailyLimitUsd: 5, turnLimitUsd: 1 }),
       provider: new MockModelProvider({ chunkDelayMs: 0 }), maxOutputTokensCap: 128 });
-    const runtime = new AssistantRuntime({ db, gateway, personaStore: new PersonaStore(db),
+    const runtime = new AssistantRuntime({ db, gateway,
       contextAugmenter: (params) => memory.buildContextAugmentationWithRefs(params) });
     const result = await runtime.sendMessage({ sessionId: session.id, content: "Hi",
       allowRestrictedModelEgress: true }).completion;

@@ -6,7 +6,6 @@ import {
   detectImageMime, materializeWireImages, MAX_IMAGE_UPLOAD_BYTES, resolveSafeWorkspaceImagePath, saveUploadedImage,
 } from "../src/agent/image_attachments.ts";
 import { ModelSettingsManager } from "../src/agent/model_settings.ts";
-import { PersonaStore } from "../src/agent/persona.ts";
 import { AnthropicMessagesProvider } from "../src/agent/providers/anthropic.ts";
 import { OpenAIChatCompletionsProvider } from "../src/agent/providers/chat_completions.ts";
 import { ProviderHttpError, StreamInterruptedError } from "../src/agent/providers/http_retry.ts";
@@ -50,8 +49,7 @@ function fixture(provider: ModelProvider, options: Partial<RuntimeOptions> = {})
   const gateway = new KernelGateway({ db, budget, provider, telemetry, maxOutputTokensCap: 2048 });
   const toolGateway = new KernelToolGateway(db, new PermissionPolicyStore(db), new SideEffectLedger(db));
   const workspace = new ReversibleWorkspace({ workspaceDir: path.join(dataDir, "workspace"), snapshotsDir: path.join(dataDir, "snapshots") });
-  const runtime = new AssistantRuntime({ db, gateway, telemetry, toolGateway, workspaceDir: workspace.workspaceDir,
-    personaStore: new PersonaStore(db), ...options });
+  const runtime = new AssistantRuntime({ db, gateway, telemetry, toolGateway, workspaceDir: workspace.workspaceDir, ...options });
   const events: RuntimeEvent[] = [];
   runtime.subscribe((event) => events.push(event));
   const request = (resource: string, body?: unknown) => {

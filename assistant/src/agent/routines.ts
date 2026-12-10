@@ -4,7 +4,6 @@ import { DEFAULT_BOT_ID, type StructuredFactCard } from "../types.ts";
 import type { IdentityStore } from "./identity.ts";
 import type { MemoryStore } from "./memory.ts";
 import type { MomentsManager } from "./moments.ts";
-import type { PersonaStore } from "./persona.ts";
 import { COMPANION_PROTOCOL_PREFIX, type AssistantRuntime } from "./runtime.ts";
 import type { PimBackend } from "./tools/macos_pim.ts";
 import type { WakeQueue } from "./wake_scheduler.ts";
@@ -12,7 +11,6 @@ import type { WakeQueue } from "./wake_scheduler.ts";
 export interface RoutineDeps {
   gateway?: KernelGateway;
   identity?: IdentityStore;
-  personaStore?: PersonaStore;
   wakeQueue?: WakeQueue;
   moments?: MomentsManager;
   onSpawnWork?: (input: { botId: string; parentSessionId: string; title: string; goal: string }) => { workSession: { id: string } };
@@ -558,12 +556,9 @@ export class RoutineScheduler {
       try {
         const scope = this.deps.gateway.getChannelDataScope("companion");
         if (scope !== "public_only") {
-          const persona = this.deps.personaStore?.getActive();
           let instructions = this.deps.identity
             ? this.deps.identity.compileSystemInstructions(COMPANION_PROTOCOL_PREFIX, "bot", mainBotSession.botId)
-            : persona
-              ? this.deps.personaStore!.compileSystemInstructions(persona, "bot")
-              : COMPANION_PROTOCOL_PREFIX;
+            : COMPANION_PROTOCOL_PREFIX;
           if (scope === "work_only") {
             instructions = instructions.replace(/(?:^|\n)\[USER\.md\][\s\S]*?(?=\n\[|$)/, "");
           }

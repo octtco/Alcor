@@ -3,7 +3,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { MemoryStore } from "../src/agent/memory.ts";
-import { PersonaStore } from "../src/agent/persona.ts";
 import { MockModelProvider } from "../src/agent/providers/mock.ts";
 import { RoutineScheduler } from "../src/agent/routines.ts";
 import { AssistantRuntime } from "../src/agent/runtime.ts";
@@ -32,7 +31,6 @@ describe("Slice 05: Deterministic Routines, 5-Class Mac Sleep Recovery, Daily Br
   test("Global background pause switch halts routines; quiet hours & wake sleep policies prevent notification storms", async () => {
     const dataDir = makeTempDir("pa-s05-");
     const db = new KernelDatabase({ dataDir, migrationsDir: MIGRATIONS_DIR });
-    const persona = new PersonaStore(db);
     const budget = new BudgetLedger(db, { dailyLimitUsd: 5, turnLimitUsd: 1 });
     const gateway = new KernelGateway({
       db,
@@ -40,7 +38,7 @@ describe("Slice 05: Deterministic Routines, 5-Class Mac Sleep Recovery, Daily Br
       provider: new MockModelProvider({ chunkDelayMs: 0 }),
       maxOutputTokensCap: 256,
     });
-    const runtime = new AssistantRuntime({ db, gateway, personaStore: persona });
+    const runtime = new AssistantRuntime({ db, gateway });
     const memory = new MemoryStore(db);
     const pim = new InMemoryPimBackend();
     const scheduler = new RoutineScheduler(db, memory, pim, runtime, {

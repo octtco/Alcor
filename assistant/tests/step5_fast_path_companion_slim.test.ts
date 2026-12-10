@@ -87,13 +87,12 @@ describe("Companion tools and live work map", () => {
     setResponse((request) => outputs(request).length ? [] : [
       call("space_manage", { action: "list" }), call("sandbox_bash", { command: "pwd" }),
       call("work_request_clarification", { question: "Can I continue?", objective: true, reversible: true }),
-      call("coding_list"),
     ]);
     const turn = await send();
     expect(turn.error).toBeUndefined();
     expect(turn.toolExecutions.map(({ toolName, status }) => ({ toolName, status })))
       .toEqual([{ toolName: "space_manage", status: "completed" }]);
-    expect(outputs(requests[1]!).filter((item) => item.output.includes("unavailable in this session harness"))).toHaveLength(3);
+    expect(outputs(requests[1]!).filter((item) => item.output.includes("unavailable in this session harness"))).toHaveLength(2);
 
     setResponse(() => []);
     const { companionToolSlimming, liveWorkMapEnabled, ...oldSettings } = app.autonomy.getSettings();

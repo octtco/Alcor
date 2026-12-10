@@ -4,7 +4,6 @@ import os from "node:os";
 import path from "node:path";
 import { COMPACTION_SYSTEM_PROMPT, estimateTokens, isContextOverflowError, prepareSafeCompaction } from "../src/agent/compaction.ts";
 import { currentTurnToolOutputs } from "../src/agent/conversation_items.ts";
-import { PersonaStore } from "../src/agent/persona.ts";
 import { AnthropicMessagesProvider } from "../src/agent/providers/anthropic.ts";
 import { OpenAIChatCompletionsProvider } from "../src/agent/providers/chat_completions.ts";
 import { parseRetryAfterMs, ProviderHttpError, StreamIdleTimeoutError, StreamInterruptedError } from "../src/agent/providers/http_retry.ts";
@@ -38,7 +37,7 @@ function fixture(provider: ModelProvider, options: Partial<RuntimeOptions> = {})
   const gateway = new KernelGateway({ db, telemetry, provider, maxOutputTokensCap: 2048,
     budget: new BudgetLedger(db, { dailyLimitUsd: 20, turnLimitUsd: 1 }) });
   const tools = new KernelToolGateway(db, new PermissionPolicyStore(db), new SideEffectLedger(db));
-  const runtime = new AssistantRuntime({ db, gateway, telemetry, personaStore: new PersonaStore(db), toolGateway: tools, ...options });
+  const runtime = new AssistantRuntime({ db, gateway, telemetry, toolGateway: tools, ...options });
   return { db, gateway, runtime, telemetry, tools };
 }
 
