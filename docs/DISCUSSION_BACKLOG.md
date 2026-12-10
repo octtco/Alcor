@@ -152,13 +152,29 @@
     - *路线 B（复用现有 24h PCM 流）*：前提是第 11 项先把手表的后台录音稳定性与续航跑通；在此基础上于现有 `installTap` 回调（过 `-38 dBFS` 阈值后）顺手挂极轻本地唤醒词检测，边际功耗低，但稳定性与 24h 录音强绑定。
   - **语音链路配套**：确定 TTS 合成位置（Mac 端生成流式音频回传 vs 端侧 `AVSpeechSynthesizer` 兜底）以及超时/长任务时的先语音回执再异步播报策略。
 
+### 13. Bug 待修：`main.ts` 中 `web_distill` 的 `cacheLane` 传错位置导致分车道未生效
+
+- **现状问题（已求证源码）**：[main.ts](../assistant/src/main.ts#L209-L213) 调 `gateway.streamModel({...})` 时把 `cacheLane: "web_distill"` 写在了请求对象**顶层**，没有包进 `metadata: { cacheLane: "web_distill" }`；而 [gateway.ts](../assistant/src/kernel/gateway.ts#L216-L217) 的 `resolveCacheKey()` 只读 `request.metadata?.cacheLane`，导致网页摘要蒸馏实际仍落回主对话车道 `sess_abc`（对比 `routines.ts`、`moments.ts`、`work_sessions.ts`、`side_chats.ts` 4 处均正确写在 `metadata` 内）。
+- **修复方式**：将 [main.ts](../assistant/src/main.ts#L210) 改为 `metadata: { cacheLane: "web_distill" }`，或在 `gateway.ts` / `types.ts` 统一类型定义防写错位置，并补一条单测校验 `web_distill` 实际发出 `sess_xxx:web_distill`。
+
+### 14. Worker 编排层演进：保留白盒通用 Worker + 接入外部 Coding Agent 与分级权限（已出方案草案，待跑阶段 0 探针）
+
+- **完整方案文档**：[WORKER_ORCHESTRATION_PROPOSAL.md](./WORKER_ORCHESTRATION_PROPOSAL.md)（2026-12-09 三方圆桌第 1–10 轮收敛，尚未改业务代码）。
+- **核心架构决断**：
+  1. **不照搬 Orca / T3 Code 控制面，也不外包 Companion 主体**：主对话、人格、记忆、`CompanionKit` 界面与 `Kernel` 全部坚持自研留在自己应用内；保留复用 `AssistantRuntime` 的白盒内置 Worker 负责个人生活事务、PIM、FastPath 与可控消融；
+  2. **薄编排层权责物理拆分**：确定性运行时外壳（进程生命周期、审批透传、禁区锁死、取消回收）归 `src/kernel/`（不可自演化）；编排策略（任务路由、上下文/经验 Brief 装配、结果反思）归 `src/agent/`（白盒可演化）；
+  3. **分级权限与防翻车兜底**：Companion 权限由我们 `Kernel` 全权管；外部 Coding Agent 复用原生机制，读走黑名单（普通参考目录免审批直读，核心禁区 `"none"` 内核锁死）、写按用户授权范围，审批支持「人工审批 / 模型代审（原生 `auto_review`，定位提效而非硬防线）/ 放手自动」，叠加草稿副本或任务前恢复点（复用 [sandbox_workspace.ts](../assistant/src/agent/sandbox_workspace.ts)）；
+  4. **L3 RSI 两阶段隔离与指标分账**：阶段 1 由外部 Coding Agent 在“家目录整棵 `"none"`、仅放开干净副本”的严格 Profile 下产出跨文件 `src/agent/**` 补丁，阶段 2 100% 回到现有断网 Seatbelt [lab_runner.ts](../assistant/src/eval/lab_runner.ts) 客观盲测与 `TrialGuard` 自动回滚；明确区分「内生 RSI / 工具辅助 RSI / 外源能力提升」。
+- **下一步唯一前置（阶段 0 独立探针 · 零侵入）**：针对本机已装的 `codex-cli 0.147.0`（已实测原生 `-P` Profile 支持 `"/"="read"` + 工作区 `"write"` + 禁区 `"none"`）跑独立脚本验证 3 个悬案——① `auto_review` 是否会绕过 Adapter 内部直批 `unsandboxed` 脱离禁区；② 广泛写授权 + 禁区 `"none"` 防符号链接/子进程/MCP 逃逸；③ `codex app-server`（`[experimental]`）结构化审批透传、强杀取消与 L3 补丁直喂 `LabRunner`。
+
 ---
 
-## 阶段落地速览（2026-12-08）
+## 阶段落地速览（2026-12-09）
 
 - ✅ **清单 1、2、3（核心架构与角色解耦）**：已完成并验证（见主干提交及 [ENGINEERING_RETROSPECTIVE.md](./ENGINEERING_RETROSPECTIVE.md)）。
 - ✅ **清单 11 的基础底座（只读生活日志桥接 + Watch/iPhone 同步可靠化）**：
   - 后端已新增只读工具 `life_log_query` 与 `[TODAY LIFE & HEALTH SNAPSHOT]` 上下文快照，自动剥离 `#private` 与密钥，打通 `data/logs/YYYY-MM-DD.md` 到伴侣大脑的第一步；
   - Watch 原子写入/打点持久化、iPhone 同步落盘/直传+后台全量入队防卡死、HealthKit 跨夜睡眠/血氧/错误处理与 Python `pa-ingest` 重试+`auto_git_backup`+`pa-r2-pull` CLI 均已修复。
   - *待继续讨论拍板*：全天候实时过滤模型（是否增加极轻实时筛选器决定哪些语音主动写入上下文）以及是否启用 R2 云端中转/手表单机直连。
-- ⏳ **清单 4–10、12**：保留作为后续迭代讨论议题（如语音唤醒路线 A/B 组合拍板、全双工语音流等）。
+- ⏳ **清单 4–10、12–13**：保留作为后续迭代讨论/修复议题（含第 13 项 `web_distill` 分车道小 Bug）。
+- 📋 **清单 14（外部 Agent 编排层与分级权限）**：已沉淀为 [WORKER_ORCHESTRATION_PROPOSAL.md](./WORKER_ORCHESTRATION_PROPOSAL.md)，随时可先跑零侵入的「阶段 0 独立探针」验证实机边界，再决定是否排期正式接入。
