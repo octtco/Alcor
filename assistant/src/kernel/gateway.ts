@@ -6,7 +6,6 @@ import type {
 import { BudgetExceededError, BudgetLedger } from "./budget.ts";
 import type { KernelDatabase } from "./db.ts";
 import { detectInlineSecretPattern, evaluateCrossProviderEgress, evaluateEgressPolicy, resolveEffectiveDataClass } from "./egress.ts";
-import type { TelemetryStore } from "./telemetry.ts";
 
 export class EgressBlockedError extends Error {
   public readonly code = "EGRESS_BLOCKED";
@@ -30,7 +29,6 @@ export interface KernelGatewayOptions {
   provider: ModelProvider;
   maxOutputTokensCap: number;
   defaultReserveUsd?: number;
-  telemetry?: TelemetryStore;
 }
 
 function toStoredDataClass(dc: DataClass): StoredDataClass {
@@ -244,10 +242,9 @@ export class KernelGateway {
 
   public async *streamModel(request: ModelStreamRequest): AsyncGenerator<ModelStreamChunk, void, unknown> {
     const startedAt = performance.now();
-    const startedIso = new Date().toISOString();
     const slot = request.roleSlot ?? "companion";
     const taskKind = request.taskKind ?? (slot === "worker" ? "work_session" : slot === "utility" ? "web_distill" : "main_chat");
-    const traceId = request.traceId ?? this.options.telemetry?.newTraceId("gw") ?? null;
+    const traceId = request.traceId ?? null;
     let ttftMs: number | null = null;
     const sessionAtStart = this.options.db.getSession(request.sessionId);
     const selected = this.selectProvider(request.sessionId, slot, Boolean(sessionAtStart?.lockedProvider));
@@ -427,42 +424,6 @@ export class KernelGateway {
           compaction,
         },
       });
-      if (this.options.telemetry && traceId) {
-        try {
-          const spanStatus = outcome === "aborted" ? "aborted" : outcome === "error" ? "failed" : "completed";
-          this.options.telemetry.recordSpan({
-            traceId,
-            taskKind,
-            spanKind: "model_call",
-            name: request.stepIndex ? `model.step_${request.stepIndex}` : `model.${slot}`,
-            sessionId: validSessionId,
-            messageId: request.messageId ?? null,
-            roleSlot: slot,
-            provider: provider.name,
-            model: provider.model,
-            status: spanStatus,
-            inputTokens: usage.inputTokens,
-            cachedTokens: usage.cachedTokens,
-            outputTokens: usage.outputTokens,
-            costUsd: usage.estimatedCostUsd,
-            ttftMs,
-            durationMs,
-            startedAt: startedIso,
-            endedAt: new Date().toISOString(),
-            attributes: {
-              pool,
-              crossProvider,
-              stepIndex: request.stepIndex ?? 1,
-              toolCount: request.tools?.length ?? 0,
-              cachePrefixDrift, retryCount,
-              contextCompaction: request.metadata?.contextCompaction === true,
-              cacheHitPct: usage.inputTokens > 0 ? Math.round((usage.cachedTokens / usage.inputTokens) * 100) : 0,
-            },
-          });
-        } catch {
-          // Telemetry must never break model completion
-        }
-      }
     }
   }
 }

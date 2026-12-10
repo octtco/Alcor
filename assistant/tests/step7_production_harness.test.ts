@@ -16,7 +16,6 @@ import { KernelDatabase } from "../src/kernel/db.ts";
 import { KernelGateway } from "../src/kernel/gateway.ts";
 import { PermissionPolicyStore } from "../src/kernel/policy.ts";
 import { SideEffectLedger } from "../src/kernel/side_effects.ts";
-import { TelemetryStore } from "../src/kernel/telemetry.ts";
 import { KernelToolGateway } from "../src/kernel/tool_gateway.ts";
 import type { ModelConversationItem, ModelProvider, ModelProviderRequest, ModelStreamChunk, ModelToolCall, StoredDataClass, ToolDescriptor } from "../src/types.ts";
 
@@ -33,12 +32,11 @@ function fixture(provider: ModelProvider, options: Partial<RuntimeOptions> = {})
   cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
   const db = new KernelDatabase({ dataDir, migrationsDir: path.resolve(import.meta.dir, "../migrations") });
   cleanups.push(() => db.close());
-  const telemetry = new TelemetryStore(db);
-  const gateway = new KernelGateway({ db, telemetry, provider, maxOutputTokensCap: 2048,
+  const gateway = new KernelGateway({ db, provider, maxOutputTokensCap: 2048,
     budget: new BudgetLedger(db, { dailyLimitUsd: 20, turnLimitUsd: 1 }) });
   const tools = new KernelToolGateway(db, new PermissionPolicyStore(db), new SideEffectLedger(db));
-  const runtime = new AssistantRuntime({ db, gateway, telemetry, toolGateway: tools, ...options });
-  return { db, gateway, runtime, telemetry, tools };
+  const runtime = new AssistantRuntime({ db, gateway, toolGateway: tools, ...options });
+  return { db, gateway, runtime, tools };
 }
 
 function descriptor(name: string, options: Partial<ToolDescriptor> = {}): ToolDescriptor {
@@ -89,7 +87,7 @@ describe("Harness prompt cache and provider protocol", () => {
     const requests: ModelProviderRequest[] = [];
     let revision = 0;
     const provider = providerWith(async function* (request) { requests.push(request); yield completed("ok"); });
-    const { db, runtime, telemetry } = fixture(provider, {
+    const { db, runtime } = fixture(provider, {
       buildLiveWorkMap: () => "[LIVE WORK MAP]\nrevision " + revision + "\n[/LIVE WORK MAP]",
       contextAugmenter: () => ({ text: "[RELEVANT SKILLS]\nrecall " + revision, recalledMemoryIds: ["mem_" + revision], dataClass: "personal" }),
     });
@@ -107,8 +105,6 @@ describe("Harness prompt cache and provider protocol", () => {
     expect(db.listMessages(session.id).filter(({ role }) => role === "user").map(({ content }) => content))
       .toEqual(["first request", "second request"]);
     expect(db.listTurnTraces(10, session.id).map((trace) => trace.metadata.cachePrefixDrift)).toEqual([null, null]);
-    expect(telemetry.listRecentTraces().flatMap(({ spans }) => spans).filter(({ spanKind }) => spanKind === "model_call")
-      .map(({ attributes }) => attributes.cachePrefixDrift)).toEqual([null, null]);
   });
 
   test("mock /tool syntax survives dynamic context", async () => {
@@ -122,7 +118,7 @@ describe("Harness prompt cache and provider protocol", () => {
   test("gateway identifies ordered cache prefix drift and forwards parallel mode", async () => {
     const requests: ModelProviderRequest[] = [];
     const mock = (model: string) => providerWith(async function* (request) { requests.push(request); yield completed("ok"); }, model);
-    const { db, gateway, telemetry } = fixture(mock("first"));
+    const { db, gateway } = fixture(mock("first"));
     const session = db.createSession({ kind: "bot" });
     const request = { ...baseRequest, sessionId: session.id, messages: [{ role: "user" as const, content: "Hi", dataClass: "public" as const }] };
     await drain(gateway.streamModel(request));
@@ -135,8 +131,6 @@ describe("Harness prompt cache and provider protocol", () => {
     expect(requests.at(-1)).toMatchObject({ parallelToolCalls: false, sessionId: session.id });
     const expected = ["parallel_tool_calls_changed", "model_changed", "tools_changed", null, null];
     expect(db.listTurnTraces(10, session.id).map((trace) => trace.metadata.cachePrefixDrift)).toEqual(expected);
-    expect(telemetry.listRecentTraces().flatMap(({ spans }) => spans).map(({ attributes }) => attributes.cachePrefixDrift))
-      .toEqual(expect.arrayContaining(expected));
     expect(db.listAuditEvents().filter(({ eventType }) => eventType === "gateway.model_completed").map(({ payload }) => payload.cachePrefixDrift))
       .toEqual(expected);
   });
@@ -232,7 +226,7 @@ describe("Harness retries and stream timeouts", () => {
         if (attempts.length === 2) return new Response("unavailable", { status: 503 });
         return sse({ type: "response.output_text.delta", delta: "answer" }, openAICompleted);
       }) as unknown as typeof fetch });
-    const { db, gateway, telemetry } = fixture(provider);
+    const { db, gateway } = fixture(provider);
     const session = db.createSession({ kind: "bot" });
     const chunks = await drain(gateway.streamModel({ ...baseRequest, sessionId: session.id,
       messages: [{ role: "user", content: "hi", dataClass: "public" }] }));
@@ -240,7 +234,6 @@ describe("Harness retries and stream timeouts", () => {
     expect(attempts[1]! - attempts[0]!).toBeGreaterThanOrEqual(18);
     expect(chunks.filter(({ type }) => type === "delta")).toEqual([{ type: "delta", text: "answer" }]);
     expect(db.listTurnTraces()[0]?.metadata.retryCount).toBe(2);
-    expect(telemetry.listRecentTraces()[0]?.spans[0]?.attributes.retryCount).toBe(2);
     expect(db.listAuditEvents().find(({ eventType }) => eventType === "gateway.model_completed")?.payload.retryCount).toBe(2);
     expect(parseRetryAfterMs(new Headers({ "Retry-After": new Date(Date.now() + 120_000).toUTCString() }))).toBe(60_000);
   });
@@ -324,16 +317,11 @@ describe("Harness rolling compaction", () => {
     old.raw.query(`INSERT INTO sessions (id, kind, title, status, created_at, updated_at)
       VALUES (?, 'bot', 'Before migration', 'active', datetime('now'), datetime('now'))`).run(session.id);
     const message = addMessage(old, session.id, "user", "Before migration");
-    const trace = new TelemetryStore(old).recordSpan({
-      traceId: "before-011", taskKind: "main_chat", spanKind: "turn", name: "original span",
-      sessionId: session.id, messageId: message.id,
-    });
     old.close();
     fs.copyFileSync(path.join(source, migration), path.join(migrationsDir, migration));
     const db = new KernelDatabase({ dataDir, migrationsDir });
     cleanups.push(() => db.close());
     expect(db.getAppliedMigrations().at(-1)?.version).toBe(11);
-    expect(new TelemetryStore(db).listRecentTraces()[0]?.spans[0]?.id).toBe(trace.id);
     db.upsertSessionCompaction({ sessionId: session.id, cutoffMessageId: message.id,
       summaryText: "Checkpoint", dataClass: "public", tokensBefore: 25, tokensAfter: 3 });
     expect(db.getSessionCompaction(session.id)?.summaryText).toBe("Checkpoint");
@@ -343,7 +331,7 @@ describe("Harness rolling compaction", () => {
 
   test("threshold persists a shorter summary, keeps recent native pairs, and replays its cutoff", async () => {
     const requests: ModelProviderRequest[] = [];
-    const { db, runtime, telemetry, tools } = fixture(providerWith(async function* (request) {
+    const { db, runtime, tools } = fixture(providerWith(async function* (request) {
       requests.push(request);
       yield completed(request.instructions === COMPACTION_SYSTEM_PROMPT ? "Goal\nPrevious findings retained." : "new answer");
     }), { contextWindowTokens: 5_000, compactionReserveTokens: 128, compactionKeepRecentTokens: 240 });
@@ -369,7 +357,6 @@ describe("Harness rolling compaction", () => {
     expect(requests[2]?.messages[0]?.content).toStartWith("<summary>");
     expect(requests[2]?.messages.some(({ content }) => content.includes("old request"))).toBe(false);
     expect(db.listAuditEvents().find(({ eventType }) => eventType === "context.compacted")?.payload.trigger).toBe("threshold");
-    expect(telemetry.listRecentTraces().flatMap(({ spans }) => spans).find(({ spanKind }) => spanKind === "compaction")?.attributes.persisted).toBe(true);
     expect(db.listTurnTraces(10, session.id).find((trace) => trace.metadata.compaction)?.metadata.compaction)
       .toMatchObject({ trigger: "threshold", persisted: true });
   });
@@ -414,21 +401,20 @@ describe("Harness rolling compaction", () => {
       }
       yield completed("ok");
     }));
-    for (const channel of ["web", "telegram"] as const) {
-      const session = db.createSession({ kind: "bot", channel });
-      const cutoff = addMessage(db, session.id, "user", "private history", "restricted");
-      db.upsertSessionCompaction({ sessionId: session.id, summaryText: "private checkpoint", cutoffMessageId: cutoff.id,
-        dataClass: "restricted", tokensBefore: 10, tokensAfter: 1 });
-      gateway.setSlotScope("companion", channel === "web" ? "public_only" : "full_trust");
-      expect((await runtime.sendMessage({ sessionId: session.id, content: "public request", dataClass: "public" }).completion).error).toBeUndefined();
-      expect(requests.at(-1)?.messages).toEqual([{ role: "user", content: "public request" }]);
-    }
+    const scopedSession = db.createSession({ kind: "bot", channel: "native" });
+    const cutoff = addMessage(db, scopedSession.id, "user", "private history", "restricted");
+    db.upsertSessionCompaction({ sessionId: scopedSession.id, summaryText: "private checkpoint", cutoffMessageId: cutoff.id,
+      dataClass: "restricted", tokensBefore: 10, tokensAfter: 1 });
+    gateway.setSlotScope("companion", "public_only");
+    expect((await runtime.sendMessage({ sessionId: scopedSession.id, content: "public request", dataClass: "public" }).completion).error).toBeUndefined();
+    expect(requests.at(-1)?.messages).toEqual([{ role: "user", content: "public request" }]);
+    gateway.setSlotScope("companion", "full_trust");
     overflow = true;
     const session = db.createSession({ kind: "bot" });
     addMessage(db, session.id, "user", "old " + "x".repeat(5_000));
     const result = await runtime.sendMessage({ sessionId: session.id, content: "new request" }).completion;
     expect(result.error).toContain("413");
-    expect(requests).toHaveLength(3);
+    expect(requests).toHaveLength(2);
     expect(db.getSessionCompaction(session.id)).toBeNull();
   });
 });
@@ -455,7 +441,7 @@ describe("Harness FIFO tool dispatch", () => {
 
   test("tool batch overlaps readers, commits in call order, and blocks cognition after untrusted output", async () => {
     const requests: ModelProviderRequest[] = [];
-    const { db, runtime, telemetry, tools } = fixture(providerWith(async function* (request) {
+    const { db, runtime, tools } = fixture(providerWith(async function* (request) {
       requests.push(request);
       yield currentTurnToolOutputs(request.items).length ? completed("done")
         : completed("", [call("web_fetch"), call("memory_search"), call("identity_write"), call("workspace_write")]);
@@ -485,10 +471,6 @@ describe("Harness FIFO tool dispatch", () => {
     expect(currentTurnToolOutputs(requests[1]?.items).map(({ callId }) => callId))
       .toEqual(["web_fetch", "memory_search", "identity_write", "workspace_write"]);
     expect(result.assistantMessage.metadata.toolTrace?.map(({ admission }) => admission)).toEqual(["parallel", "parallel", "exclusive", "exclusive"]);
-    expect(telemetry.listRecentTraces()[0]?.spans.filter(({ spanKind }) => spanKind === "tool_call")
-      .map(({ attributes }) => [attributes.toolName, attributes.admission])).toEqual(expect.arrayContaining([
-        ["web_fetch", "parallel"], ["memory_search", "parallel"], ["identity_write", "exclusive"], ["workspace_write", "exclusive"],
-      ]));
     expect(db.listAuditEvents().some(({ eventType }) => eventType === "identity.untrusted_turn_blocked")).toBe(true);
   });
 

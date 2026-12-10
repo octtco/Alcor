@@ -10,7 +10,6 @@
     "typecheck": "bun run scripts/verify.ts --only=typecheck",
     "lint": "bun run scripts/verify.ts --only=lint",
     "verify": "bun run scripts/verify.ts",
-    "backup": "bun run src/main.ts --backup-only",
-    "eval": "NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1 bun run src/eval/cli.ts"
+    "backup": "bun run src/main.ts --backup-only"
   }
 }

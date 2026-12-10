@@ -148,8 +148,6 @@ export class WorkSessionManager {
     const parent = params.parentSessionId ? this.db.getSession(params.parentSessionId) : null;
     const botId = params.botId ?? parent?.botId ?? DEFAULT_BOT_ID;
     if (params.parentSessionId && parent?.botId !== botId) throw new Error("Parent session not found.");
-    if (params.spaceId && !this.db.raw.query("SELECT 1 FROM spaces WHERE id=? AND bot_id=?").get(params.spaceId, botId))
-      throw new Error("Space not found.");
 
     const dataClass: StoredDataClass = params.dataClass ?? "personal";
     const safeTitle =

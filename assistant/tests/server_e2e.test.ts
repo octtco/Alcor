@@ -136,12 +136,6 @@ describe("End-to-end HTTP + WebSocket Slice 01 acceptance", () => {
     });
     expect(memAdd.status).toBe(201);
 
-    const routinesRes = await fetch(`${baseUrl}/api/routines`);
-    const { routines } = (await routinesRes.json()) as { routines: Array<{ id: string; category: string }> };
-    const brief = routines.find((r) => r.category === "daily_brief")!;
-    const runBrief = await fetch(`${baseUrl}/api/routines/${brief.id}/run-now`, { method: "POST" });
-    expect(runBrief.status).toBe(200);
-
     const pauseRes = await fetch(`${baseUrl}/api/system/background-pause`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },

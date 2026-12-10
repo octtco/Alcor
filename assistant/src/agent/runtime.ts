@@ -7,8 +7,6 @@ import type { KernelDatabase, SessionCompaction } from "../kernel/db.ts";
 import { detectInlineSecretPattern, resolveEffectiveDataClass } from "../kernel/egress.ts";
 import { EgressBlockedError, type KernelGateway } from "../kernel/gateway.ts";
 import type { KernelToolGateway } from "../kernel/tool_gateway.ts";
-import type { TelemetryStore } from "../kernel/telemetry.ts";
-import { validateToolArgs } from "../kernel/policy.ts";
 import type {
   ActiveTurnSnapshot,
   ApprovalRequestRecord,
@@ -27,9 +25,7 @@ import type {
   StoredDataClass,
   StructuredFactCard,
   TelemetryTaskKind,
-  ToolDescriptor,
   ToolExecutionRecord,
-  WorkerHarnessMode,
 } from "../types.ts";
 import { parseToolArguments, reserveToolCallId, withTurnContext } from "./conversation_items.ts";
 import {
@@ -39,11 +35,6 @@ import {
   type IdentityStore,
 } from "./identity.ts";
 import { type ConcurrencyPriority, type ConcurrencyStats, SessionConcurrencyController } from "./scheduler_lock.ts";
-import type { FeedbackAnalyzer } from "./feedback.ts";
-import type { TrialGuard } from "../kernel/trial_guard.ts";
-import type { AutonomySettings } from "./autonomy.ts";
-import type { SandboxWorkspaceManager } from "./sandbox_workspace.ts";
-import type { SpaceStore } from "./spaces.ts";
 
 import { estimateTokens, isContextOverflowError, resolveContextWindow } from "./compaction.ts";
 import { checkpointItem, compactConversation, modelMessagesFromItems, type CompactionEvent } from "./rolling_context.ts";
@@ -55,10 +46,7 @@ export interface RuntimeOptions {
   gateway: KernelGateway;
   identityStore?: IdentityStore;
   toolGateway?: KernelToolGateway;
-  getAutonomySettings?: () => AutonomySettings;
   buildLiveWorkMap?: (session: SessionRecord) => string | null;
-  sandboxWorkspace?: SandboxWorkspaceManager;
-  spaces?: SpaceStore;
   onBeforeBotTurn?: (session: SessionRecord, userContent: string) => string | null;
   workspaceDir?: string;
   getBudgetSummary?: () => BudgetSummary;
@@ -70,9 +58,6 @@ export interface RuntimeOptions {
   contextWindowTokens?: number;
   compactionReserveTokens?: number;
   compactionKeepRecentTokens?: number;
-  feedback?: FeedbackAnalyzer;
-  trialGuard?: TrialGuard;
-  telemetry?: TelemetryStore;
   resolveTaskKind?: (session: SessionRecord) => TelemetryTaskKind;
   trustedConversationEgress?: boolean;
   onForegroundActivity?: (completed: boolean, session: SessionRecord) => void;
@@ -150,27 +135,15 @@ const RECENT_TOOL_TRACE_MESSAGES = 4;
 const PROMPT_CACHE_WARM_WINDOW_MS = 5 * 60_000;
 const TOOL_CLEAR_HOT_THRESHOLD_CHARS = 40_000; // ~10k tokens
 const TOOL_OUTPUT_SPILL_THRESHOLD_CHARS = 10_000;
-const EXCLUDE_CLEAR_TOOLS = new Set(["memory_search", "skill_load", "knowledge_read", "life_log_query"]);
-const SANDBOX_TOOLS = new Set(["sandbox_bash", "sandbox_read", "sandbox_edit", "sandbox_propose_diff"]);
-const COMPANION_CORE_TOOLS = new Set(["web_search", "memory_search", "memory_write", "open_loop_manage",
-  "work_session", "wakeup_manage", "skill_load", "life_log_query"]);
-const TOOL_SEARCH: ToolDescriptor = {
-  name: "tool_search",
-  description: "按关键词查找并临时启用当前回合所需的低频/扩展工具（如日历、提醒、网页抓取、知识库、工作区读写、技能管理、空间、身份档案、Fast Path 订阅或 MCP 工具）。",
-  parameters: { type: "object", properties: { query: { type: "string", maxLength: 120,
-    description: "关键词，留空可列出全部可用扩展工具名" } }, additionalProperties: false },
-  defaultPermission: "auto_allow", sideEffect: false, egressTarget: "local", resultDataClass: "public",
-};
-const PRIVATE_SCOPE_TOOLS = new Set(["memory_search", "memory_save_raw", "fast_path_subscribe", "knowledge_read", "host_read_file", "life_log_query"]);
+const EXCLUDE_CLEAR_TOOLS = new Set(["memory_search"]);
+const PRIVATE_SCOPE_TOOLS = new Set(["memory_search", "memory_save_raw"]);
 const COMPANION_ONLY_TOOLS = new Set(["identity_write", "memory_save_raw"]);
 export const EXECUTION_PROTOCOL_PREFIX = INVARIABLE_EXECUTION_PROTOCOL;
 export const COMPANION_PROTOCOL_PREFIX = COMPANION_GROUNDING_PROTOCOL;
 
-function harnessAllows(name: string, kind: SessionRecord["kind"], mode: WorkerHarnessMode): boolean {
-  if (kind === "bot") return name !== "work_request_clarification" && !SANDBOX_TOOLS.has(name);
-  if (mode === "legacy_tools") return !SANDBOX_TOOLS.has(name);
-  if (COMPANION_ONLY_TOOLS.has(name)) return false;
-  return mode !== "pure_freehand" || (name !== "sandbox_read" && name !== "sandbox_edit");
+function toolAllowedInSession(name: string, kind: SessionRecord["kind"]): boolean {
+  if (kind === "bot") return name !== "work_request_clarification";
+  return !COMPANION_ONLY_TOOLS.has(name);
 }
 
 function commandDetail(ex: ToolExecutionRecord): string | undefined {
@@ -285,10 +258,7 @@ export class AssistantRuntime {
   private readonly gateway: KernelGateway;
   private readonly identityStore?: IdentityStore;
   private readonly toolGateway?: KernelToolGateway;
-  private readonly getAutonomySettings?: RuntimeOptions["getAutonomySettings"];
   private readonly buildLiveWorkMap?: RuntimeOptions["buildLiveWorkMap"];
-  private readonly sandboxWorkspace?: SandboxWorkspaceManager;
-  private readonly spaces?: SpaceStore;
   private readonly onBeforeBotTurn?: RuntimeOptions["onBeforeBotTurn"];
   private readonly workspaceDir: string;
   private readonly getBudgetSummary?: RuntimeOptions["getBudgetSummary"];
@@ -302,9 +272,6 @@ export class AssistantRuntime {
   private readonly compactionKeepRecentTokens: number;
   private readonly contextAugmenter?: RuntimeOptions["contextAugmenter"];
   private readonly onTurnCompleted?: RuntimeOptions["onTurnCompleted"];
-  private readonly feedback?: FeedbackAnalyzer;
-  private readonly trialGuard?: TrialGuard;
-  private readonly telemetry?: TelemetryStore;
   private readonly resolveTaskKind?: (session: SessionRecord) => TelemetryTaskKind;
   private readonly trustedConversationEgress: boolean;
   private readonly onForegroundActivity?: RuntimeOptions["onForegroundActivity"];
@@ -319,10 +286,7 @@ export class AssistantRuntime {
     this.gateway = options.gateway;
     this.identityStore = options.identityStore;
     this.toolGateway = options.toolGateway;
-    this.getAutonomySettings = options.getAutonomySettings;
     this.buildLiveWorkMap = options.buildLiveWorkMap;
-    this.sandboxWorkspace = options.sandboxWorkspace;
-    this.spaces = options.spaces;
     this.onBeforeBotTurn = options.onBeforeBotTurn;
     this.workspaceDir = options.workspaceDir ?? path.join(options.db.dataDir, "workspace");
     this.getBudgetSummary = options.getBudgetSummary;
@@ -336,9 +300,6 @@ export class AssistantRuntime {
     this.compactionKeepRecentTokens = Math.max(0, options.compactionKeepRecentTokens ?? 20_000);
     this.contextAugmenter = options.contextAugmenter;
     this.onTurnCompleted = options.onTurnCompleted;
-    this.feedback = options.feedback;
-    this.trialGuard = options.trialGuard;
-    this.telemetry = options.telemetry;
     this.resolveTaskKind = options.resolveTaskKind;
     this.trustedConversationEgress = options.trustedConversationEgress === true;
     this.onForegroundActivity = options.onForegroundActivity;
@@ -494,7 +455,6 @@ export class AssistantRuntime {
     ).catch((error) => {
       this.toolGateway?.clearTurn(session.id);
       this.onTurnFailed?.(session.id);
-      try { this.trialGuard?.recordRuntimeException(error); } catch { /* preserve original error */ }
       throw error;
     });
 
@@ -619,23 +579,15 @@ export class AssistantRuntime {
   }): Promise<TurnResult> {
     const { session, userMessage } = params;
     const startedAt = Date.now();
-    const turnStartedIso = new Date(startedAt).toISOString();
-    const ctxPerfStart = performance.now();
     const taskKind: TelemetryTaskKind = this.resolveTaskKind
       ? this.resolveTaskKind(session)
       : session.kind === "work"
         ? "work_session"
         : session.channel === "web_sidechat"
           ? "side_chat"
-          : session.channel.startsWith("eval")
-            ? "eval_lab"
-            : "main_chat";
-    const traceId = this.telemetry?.newTraceId("turn") ?? null;
-    const settings = this.getAutonomySettings?.();
-    const harnessMode = settings?.workerHarnessMode ?? "balanced_sandbox";
-    try { this.feedback?.analyze(userMessage); } catch { /* feedback never blocks a turn */ }
+          : "main_chat";
     const roleSlot = session.kind === "work" ? "worker" : "companion";
-    const telegram = session.channel.startsWith("telegram");
+    const telegram = false;
     const scope = this.gateway.getChannelDataScope(roleSlot);
     const effectiveMaxSteps = session.kind === "work" ? this.maxWorkerToolSteps : this.maxToolSteps;
     const baseProtocol = session.kind === "work" ? NEUTRAL_WORK_SESSION_INSTRUCTIONS : COMPANION_PROTOCOL_PREFIX;
@@ -687,30 +639,7 @@ export class AssistantRuntime {
       } catch { /* side chat anchor lookup never blocks turn */ }
     }
 
-    // Bound Space context for Workers: inject briefMarkdown, checklist, and statusFields
-    if (session.kind === "work" && session.spaceId && this.spaces && scope !== "public_only") {
-      try {
-        const space = this.spaces.getSpace(session.spaceId, session.botId);
-        if (space && (!telegram || space.dataClass !== "restricted")) {
-          const checklistLines = space.checklist.slice(0, 20).map((item) => {
-            const entry = item as { done?: unknown; label?: unknown };
-            return `- [${entry.done ? "x" : " "}] ${String(entry.label ?? "")}`;
-          });
-          const statusEntries = Object.entries(space.statusFields ?? {}).slice(0, 12).map(([k, v]) => `- ${k}: ${v}`);
-          const parts = [
-            `[SPACE CONTEXT — ${space.title} (${space.id})]`,
-            space.briefMarkdown.trim() ? `简介：\n${space.briefMarkdown.trim().slice(0, 3000)}` : "",
-            checklistLines.length ? `清单：\n${checklistLines.join("\n")}` : "",
-            statusEntries.length ? `状态字段：\n${statusEntries.join("\n")}` : "",
-            `[/SPACE CONTEXT]`,
-          ].filter(Boolean);
-          turnDynamicContext.push(parts.join("\n"));
-          contextDataClasses.push(space.dataClass);
-        }
-      } catch { /* space context injection never blocks turn */ }
-    }
-
-    if (session.kind === "bot" && scope !== "public_only" && settings?.liveWorkMapEnabled !== false) {
+    if (session.kind === "bot" && scope !== "public_only") {
       const map = this.buildLiveWorkMap?.(session);
       if (map) {
         turnDynamicContext.push(map);
@@ -721,7 +650,7 @@ export class AssistantRuntime {
     // Optional decoupled memory/task_lesson augmentation (never alters security policy)
     if (this.contextAugmenter && scope !== "public_only") {
       const extra = this.contextAugmenter({ session, userQuery: userMessage.content, scope });
-      if (extra?.text && (!telegram || extra.dataClass !== "restricted")) {
+      if (extra?.text) {
         turnDynamicContext.push(extra.text);
         recalledMemoryIds = extra.recalledMemoryIds;
         contextDataClasses.push(extra.dataClass);
@@ -729,13 +658,9 @@ export class AssistantRuntime {
     }
 
     const enabledTools = (this.toolGateway?.listDescriptors(false) ?? [])
-      .filter((tool) => harnessAllows(tool.name, session.kind, harnessMode) &&
+      .filter((tool) => toolAllowedInSession(tool.name, session.kind) &&
         (scope !== "public_only" || !PRIVATE_SCOPE_TOOLS.has(tool.name)));
-    const slimming = session.kind === "bot" && settings?.companionToolSlimming !== false;
-    const coreTools = slimming ? enabledTools.filter((tool) => COMPANION_CORE_TOOLS.has(tool.name)) : enabledTools;
-    const deferredTools = slimming ? enabledTools.filter((tool) => !COMPANION_CORE_TOOLS.has(tool.name) && tool.name !== TOOL_SEARCH.name) : [];
     const replayableTools = new Set(enabledTools.filter((tool) => tool.effectiveMode !== "deny").map((tool) => tool.name));
-    if (slimming) replayableTools.add(TOOL_SEARCH.name);
     const allMessages = this.db.listMessages(session.id);
     const canCompact = this.gateway.retainsModelHistory(session.id, roleSlot);
     const storedCheckpoint = canCompact ? this.db.getSessionCompaction(session.id) : null;
@@ -757,7 +682,6 @@ export class AssistantRuntime {
     }
     if (checkpoint) items.unshift(checkpointItem(checkpoint.summaryText, checkpoint.dataClass));
     const historicalCalls = items.filter((item) => item.type === "function_call");
-    const referencedTools = new Set(historicalCalls.map((item) => item.name));
     const usedCallIds = new Set(historicalCalls.map((item) => item.callId));
 
     const contextClasses = [userMessage.dataClass, ...contextDataClasses];
@@ -779,7 +703,6 @@ export class AssistantRuntime {
         provider: providerInfo.name,
         model: providerInfo.model,
         isMock: providerInfo.isMock,
-        traceId,
         taskKind,
       },
     });
@@ -788,33 +711,7 @@ export class AssistantRuntime {
     this.activeControllers.set(session.id, controller);
     this.activeSnapshots.set(session.id, snapshot);
     this.emit({ type: "message.created", sessionId: session.id, message: assistantMessage });
-    if (this.telemetry && traceId) {
-      try {
-        this.telemetry.recordSpan({
-          traceId,
-          taskKind,
-          spanKind: "context_assemble",
-          name: "context.assemble",
-          sessionId: session.id,
-          messageId: assistantMessage.id,
-          roleSlot: session.kind === "work" ? "worker" : "companion",
-          status: "completed",
-          durationMs: Math.max(0, Math.round(performance.now() - ctxPerfStart)),
-          startedAt: turnStartedIso,
-          endedAt: new Date().toISOString(),
-          attributes: {
-            recalledMemoryCount: recalledMemoryIds.length,
-            contextMessageCount: history.length + Number(Boolean(checkpoint)),
-            scope,
-            harnessMode,
-          },
-        });
-      } catch {
-        // telemetry never blocks a turn
-      }
-    }
 
-    const unlockedDeferredTools = new Set<string>();
     const executedTools: ToolExecutionRecord[] = [];
     const turnApprovals: ApprovalRequestRecord[] = [];
     const turnToolTrace: PersistedToolTraceEntry[] = [];
@@ -864,13 +761,6 @@ export class AssistantRuntime {
       });
       assistantMessage = this.db.updateMessage(assistantMessage.id, { dataClass: responseDataClass });
       this.emit({ type: "turn.steer_applied", sessionId: session.id, messageId: assistantMessage.id, steerMessageIds });
-      if (this.telemetry && traceId) {
-        try {
-          this.telemetry.recordSpan({ traceId, taskKind, spanKind: "other", name: "steer.applied",
-            sessionId: session.id, messageId: assistantMessage.id, roleSlot, status: "completed",
-            attributes: { steerMessageIds } });
-        } catch { /* Telemetry does not block the turn. */ }
-      }
       return true;
     };
 
@@ -892,7 +782,7 @@ export class AssistantRuntime {
     const compact = async (request: ModelStreamRequest, trigger: CompactionEvent["trigger"], keepRecentTokens: number) => {
       if (!canCompact && session.kind !== "work") return false;
       const result = await compactConversation({
-        db: this.db, gateway: this.gateway, telemetry: this.telemetry, items, itemMessageIds,
+        db: this.db, gateway: this.gateway, items, itemMessageIds,
         currentUserId: userMessage.id, request, checkpoint, keepRecentTokens, trigger,
         canPersist: (cutoffId) => {
           if (storedCheckpoint && includedStart < 0) return false;
@@ -911,30 +801,6 @@ export class AssistantRuntime {
     };
 
     try {
-      if (session.kind === "work" && harnessMode !== "legacy_tools" && this.sandboxWorkspace) {
-        try {
-          const ctx = this.sandboxWorkspace.resolveContext(session.spaceId, session.botId);
-          const visiblePath = (file: string) => scope === "public_only" ? "(available through tools)" : JSON.stringify(file);
-          if (scope !== "public_only") contextDataClasses.push("personal");
-          instructions += `\n\n[SANDBOX RUNTIME]
-Harness: ${harnessMode}. Writable sandbox directory: ${visiblePath(ctx.workDir)}.
-Bound repository: ${ctx.boundRepoPath ? visiblePath(ctx.boundRepoPath) : "none"}; sandboxMode: ${ctx.mode}.
-Shell starts in ${visiblePath(ctx.cwd)}. Network access: ${ctx.allowNetwork ? "enabled by this Space" : "disabled"}.
-Use sandbox_bash for commands inside the workspace. In read-only mode, keep generated files in the writable scratch directory.
-In isolated_copy mode, sandbox_propose_diff submits changes for host-side review and application; a proposal does not write to the bound repository.
-[/SANDBOX RUNTIME]`;
-        } catch {
-          instructions += `\n\n[SANDBOX RUNTIME]\nHarness: ${harnessMode}. Sandbox workspace initialization failed. Sandbox tools may report the configuration error.\n[/SANDBOX RUNTIME]`;
-        }
-      }
-      if (session.kind === "work" && session.taskSpecJson) {
-        try {
-          const parsedSpec = JSON.parse(session.taskSpecJson) as { profile?: string };
-          if (parsedSpec.profile === "coding") {
-            instructions += `\n\n[CODING WORKER PROFILE]\nThis is a coding-focused Work Session. Inspect the relevant files first, make minimal and well-scoped changes, run tests or build checks to verify your changes, and use sandbox_propose_diff to submit clean diffs when modifying an isolated repository.\n[/CODING WORKER PROFILE]`;
-          }
-        } catch { /* ignore invalid spec json */ }
-      }
       for (let step = 0; step < effectiveMaxSteps; step += 1) {
         if (controller.signal.aborted) {
           throw new DOMException("Turn aborted", "AbortError");
@@ -943,8 +809,6 @@ In isolated_copy mode, sandbox_propose_diff submits changes for host-side review
         let stepText = "";
         let pendingCalls: ModelToolCall[] = [];
 
-        const visibleTools = slimming ? [...coreTools, TOOL_SEARCH,
-          ...deferredTools.filter((tool) => unlockedDeferredTools.has(tool.name) || referencedTools.has(tool.name))] : coreTools;
         stepsExecuted = step + 1;
         const request: ModelStreamRequest = {
           sessionId: session.id,
@@ -952,7 +816,6 @@ In isolated_copy mode, sandbox_propose_diff submits changes for host-side review
           identityHashes,
           roleSlot,
           taskKind,
-          traceId: traceId ?? undefined,
           stepIndex: step + 1,
           recalledMemoryIds,
           contextDataClasses,
@@ -960,16 +823,16 @@ In isolated_copy mode, sandbox_propose_diff submits changes for host-side review
           messages: [],
           queryPreview: userMessage.content,
           items,
-          tools: visibleTools.length > 0 ? visibleTools : undefined,
+          tools: enabledTools.length > 0 ? enabledTools : undefined,
           maxOutputTokens: this.maxOutputTokens,
           allowRestrictedModelEgress,
           metadata: { trustedConversation: this.trustedConversationEgress && scope === "full_trust" && session.kind === "bot" },
           signal: controller.signal,
         };
-        const estimatedTokens = estimateTokens(instructions) + estimateTokens(visibleTools) + estimateTokens(items);
+        const estimatedTokens = estimateTokens(instructions) + estimateTokens(enabledTools) + estimateTokens(items);
         if (estimatedTokens > contextWindow - this.compactionReserveTokens) {
           await compact(request, "threshold", Math.min(this.compactionKeepRecentTokens,
-            Math.max(0, contextWindow - this.compactionReserveTokens - estimateTokens(instructions) - estimateTokens(visibleTools))));
+            Math.max(0, contextWindow - this.compactionReserveTokens - estimateTokens(instructions) - estimateTokens(enabledTools))));
         }
 
         let emittedOutput = false;
@@ -1051,7 +914,7 @@ In isolated_copy mode, sandbox_propose_diff submits changes for host-side review
           }
         }
 
-        if (pendingCalls.length === 0 || (!this.toolGateway && !slimming)) {
+        if (pendingCalls.length === 0 || !this.toolGateway) {
           if (step + 1 < effectiveMaxSteps && drainSteers(stepText)) continue;
           break;
         }
@@ -1063,18 +926,16 @@ In isolated_copy mode, sandbox_propose_diff submits changes for host-side review
         const admissions: Array<{ toolName: string; admission: ToolAdmission }> = [];
         const batchFailure: { error?: unknown; failed: boolean } = { failed: false };
         const results = await Promise.all(pendingCalls.map((call) => {
-          if (!this.toolGateway && (!slimming || call.name !== TOOL_SEARCH.name)) return null;
+          if (!this.toolGateway) return null;
           const callId = reserveToolCallId(call.callId, usedCallIds);
-          const resolvedName = this.toolGateway?.resolveToolName(call.name) ?? call.name;
-          const descriptor = this.toolGateway?.getDescriptor(resolvedName) ?? null;
-          const permission = descriptor && this.toolGateway?.policy.resolveEffectivePermission(descriptor).mode;
+          const resolvedName = this.toolGateway.resolveToolName(call.name);
+          const descriptor = this.toolGateway.getDescriptor(resolvedName) ?? null;
+          const permission = descriptor && this.toolGateway.policy.resolveEffectivePermission(descriptor).mode;
           // Scoped handlers can escalate to single approval when invoked.
           const admission: ToolAdmission = permission !== "scoped" && canRunToolInParallel(resolvedName, descriptor, permission ?? undefined)
             ? "parallel" : "exclusive";
           const run = async (): Promise<ToolBatchResult | null> => {
             if (controller.signal.aborted || batchFailure.failed) return null;
-            const toolPerf = performance.now();
-            const toolStartedIso = new Date().toISOString();
             const parsedArgs = parseToolArguments(call.argumentsJson) ?? {};
             const argumentsJson = JSON.stringify(parsedArgs);
             const traceVendorExtra = call.vendorExtra && !detectInlineSecretPattern([JSON.stringify(call.vendorExtra)])
@@ -1091,57 +952,12 @@ In isolated_copy mode, sandbox_propose_diff submits changes for host-side review
 
             try {
               const scopeBlocked = scope === "public_only" && (PRIVATE_SCOPE_TOOLS.has(call.name) || PRIVATE_SCOPE_TOOLS.has(resolvedName));
-              if (scopeBlocked || !harnessAllows(resolvedName, session.kind, harnessMode)) {
-                setOutput(scopeBlocked ? "Tool unavailable in public-only scope." : "Tool unavailable in this session harness.");
+              if (scopeBlocked || !toolAllowedInSession(resolvedName, session.kind)) {
+                setOutput(scopeBlocked ? "Tool unavailable in public-only scope." : "Tool unavailable in this session.");
                 result.unavailable = true;
                 return result;
               }
-              if (slimming && call.name === TOOL_SEARCH.name) {
-                this.emit({ type: "tool.started", ...activity, summary: summarizeToolStart(call.name, parsedArgs) });
-                const searchPerf = performance.now();
-                const searchStartedIso = new Date().toISOString();
-                const validation = validateToolArgs(TOOL_SEARCH.parameters, parsedArgs);
-                const query = typeof parsedArgs.query === "string" ? parsedArgs.query.trim().toLowerCase() : "";
-                const matches = query
-                  ? deferredTools.filter((tool) => tool.name.toLowerCase().includes(query) || tool.description.toLowerCase().includes(query))
-                  : deferredTools;
-                const unlocked = matches.slice(0, 8).map(({ name, description }) => ({ name, description }));
-                if (validation.ok) for (const { name } of unlocked) unlockedDeferredTools.add(name);
-                const status = validation.ok ? "completed" : "failed";
-                const errorText = validation.ok ? undefined : validation.errors.join(" ");
-                const remainingNames = matches.slice(8).map((tool) => tool.name);
-                const output = JSON.stringify(validation.ok ? {
-                  unlocked,
-                  totalDeferred: deferredTools.length,
-                  ...(remainingNames.length ? { available: remainingNames, truncated: true } : {}),
-                } : { error: errorText });
-                setOutput(output);
-                result.trace = { ...traceCall, status, dataClass: responseDataClass, outputPreview: toolTracePreview(output, 1_500),
-                  errorText: errorText && toolTracePreview(errorText, 400) };
-                this.emit({ type: "tool.completed", ...activity, status,
-                  detail: errorText ?? `已找到 ${unlocked.length} 个扩展工具` });
-                if (this.telemetry && traceId) {
-                  try {
-                    this.telemetry.recordSpan({
-                      traceId,
-                      taskKind,
-                      spanKind: "tool_search",
-                      name: "tool.tool_search",
-                      sessionId: session.id,
-                      messageId: assistantMessage.id,
-                      status: validation.ok ? "completed" : "failed",
-                      durationMs: Math.max(0, Math.round(performance.now() - searchPerf)),
-                      startedAt: searchStartedIso,
-                      endedAt: new Date().toISOString(),
-                      attributes: { queryLen: query.length, unlockedCount: unlocked.length, stepIndex: step + 1 },
-                    });
-                  } catch { /* ignore */ }
-                }
-                return result;
-              }
-
               if (!this.toolGateway) return null;
-              if (replayableTools.has(call.name)) referencedTools.add(call.name);
               this.emit({ type: "tool.started", ...activity, summary: summarizeToolStart(call.name, parsedArgs) });
               const outcome = await this.toolGateway.invoke(call.name, parsedArgs, {
                 sessionId: session.id,
@@ -1174,23 +990,6 @@ In isolated_copy mode, sandbox_propose_diff submits changes for host-side review
               result.trace = { ...traceCall, status: "failed", dataClass: responseDataClass, errorText: toolTracePreview(detail, 400) };
               this.emit({ type: "tool.completed", ...activity, status: "failed", detail });
               return result;
-            } finally {
-              if (this.telemetry && traceId) {
-                try {
-                  const status = result.unavailable ? "rejected" : result.trace?.status;
-                  this.telemetry.recordSpan({
-                    traceId, taskKind, spanKind: "tool_call", name: "tool." + call.name,
-                    sessionId: session.id, messageId: assistantMessage.id, roleSlot,
-                    status: status === "completed" ? "completed" : status === "awaiting_approval" ? "awaiting_approval"
-                      : status === "rejected" ? "blocked" : "failed",
-                    durationMs: Math.max(0, Math.round(performance.now() - toolPerf)),
-                    startedAt: toolStartedIso, endedAt: new Date().toISOString(),
-                    attributes: { toolName: call.name, sideEffect: descriptor?.sideEffect ?? false,
-                      permissionMode: result.execution?.permissionMode, approvalGated: Boolean(result.approval),
-                      stepIndex: step + 1, admission },
-                  });
-                } catch { /* Telemetry does not block the turn. */ }
-              }
             }
           };
           return admission === "parallel" ? rwLock.runShared(run) : rwLock.runExclusive(run);
@@ -1219,8 +1018,7 @@ In isolated_copy mode, sandbox_propose_diff submits changes for host-side review
 
         items.push(...stepCalls, ...stepOutputs);
         const lastItem = items.at(-1);
-        if (settings?.sandboxMeterEnabled !== false && executedTools.length > initialExecutionCount &&
-          lastItem?.type === "function_call_output" && pendingCalls.at(-1)?.name !== TOOL_SEARCH.name) {
+        if (executedTools.length > initialExecutionCount && lastItem?.type === "function_call_output") {
           const { inputTokens, cachedTokens, outputTokens, estimatedCostUsd } = aggregateUsage;
           const cachedPct = inputTokens ? Math.round(100 * cachedTokens / inputTokens) : 0;
           const budget = this.getBudgetSummary?.();
@@ -1251,34 +1049,9 @@ In isolated_copy mode, sandbox_propose_diff submits changes for host-side review
           inlineApprovals: turnApprovals,
           toolTrace: turnToolTrace.length ? turnToolTrace : undefined,
           reasoningSummary: reasoningSummary(),
-          traceId,
           taskKind,
         },
       });
-      if (this.telemetry && traceId) {
-        try {
-          this.telemetry.recordSpan({
-            traceId,
-            taskKind,
-            spanKind: "turn",
-            name: `${taskKind}.turn`,
-            sessionId: session.id,
-            messageId: assistantMessage.id,
-            roleSlot: session.kind === "work" ? "worker" : "companion",
-            provider: providerInfo.name,
-            model: providerInfo.model,
-            status: "completed",
-            inputTokens: aggregateUsage.inputTokens,
-            cachedTokens: aggregateUsage.cachedTokens,
-            outputTokens: aggregateUsage.outputTokens,
-            costUsd: aggregateUsage.estimatedCostUsd,
-            durationMs: Math.max(0, Date.now() - startedAt),
-            startedAt: turnStartedIso,
-            endedAt: new Date().toISOString(),
-            attributes: { steps: stepsExecuted, toolCount: executedTools.length, channel: session.channel },
-          });
-        } catch { /* ignore */ }
-      }
 
       this.emit({
         type: "message.completed",
@@ -1299,7 +1072,6 @@ In isolated_copy mode, sandbox_propose_diff submits changes for host-side review
           // Post-turn hooks must never fail the committed turn
         }
       }
-      this.trialGuard?.recordRuntimeSuccess();
       if (session.kind === "bot") this.onForegroundActivity?.(true, session);
 
       return {
@@ -1323,31 +1095,9 @@ In isolated_copy mode, sandbox_propose_diff submits changes for host-side review
             toolTrace: turnToolTrace.length ? turnToolTrace : undefined,
             reasoningSummary: reasoningSummary(),
             factCard: factCard ?? null,
-            traceId,
             taskKind,
           },
         });
-        if (this.telemetry && traceId) {
-          try {
-            this.telemetry.recordSpan({
-              traceId,
-              taskKind,
-              spanKind: "turn",
-              name: `${taskKind}.turn`,
-              sessionId: session.id,
-              messageId: assistantMessage.id,
-              status: "aborted",
-              inputTokens: aggregateUsage.inputTokens,
-              cachedTokens: aggregateUsage.cachedTokens,
-              outputTokens: aggregateUsage.outputTokens,
-              costUsd: aggregateUsage.estimatedCostUsd,
-              durationMs: Math.max(0, Date.now() - startedAt),
-              startedAt: turnStartedIso,
-              endedAt: new Date().toISOString(),
-              attributes: { steps: stepsExecuted, toolCount: executedTools.length, reason: "user_aborted" },
-            });
-          } catch { /* ignore */ }
-        }
         this.emit({
           type: "message.interrupted",
           sessionId: session.id,
@@ -1358,8 +1108,6 @@ In isolated_copy mode, sandbox_propose_diff submits changes for host-side review
       }
 
       const errorText = formatHonestError(err);
-      if (!(err instanceof EgressBlockedError) && !(err instanceof BudgetExceededError))
-        try { this.trialGuard?.recordRuntimeException(err); } catch { /* report the original turn error */ }
       assistantMessage = this.db.updateMessage(assistantMessage.id, {
         content: accumulated ? `${accumulated}\n\n[错误] ${errorText}` : `[错误] ${errorText}`,
         status: "error",
@@ -1377,35 +1125,9 @@ In isolated_copy mode, sandbox_propose_diff submits changes for host-side review
           toolTrace: turnToolTrace.length ? turnToolTrace : undefined,
           reasoningSummary: reasoningSummary(),
           factCard: factCard ?? null,
-          traceId,
           taskKind,
         },
       });
-      if (this.telemetry && traceId) {
-        try {
-          this.telemetry.recordSpan({
-            traceId,
-            taskKind,
-            spanKind: "turn",
-            name: `${taskKind}.turn`,
-            sessionId: session.id,
-            messageId: assistantMessage.id,
-            status: "failed",
-            inputTokens: aggregateUsage.inputTokens,
-            cachedTokens: aggregateUsage.cachedTokens,
-            outputTokens: aggregateUsage.outputTokens,
-            costUsd: aggregateUsage.estimatedCostUsd,
-            durationMs: Math.max(0, Date.now() - startedAt),
-            startedAt: turnStartedIso,
-            endedAt: new Date().toISOString(),
-            attributes: {
-              steps: stepsExecuted,
-              toolCount: executedTools.length,
-              errorCode: err instanceof EgressBlockedError ? err.code : err instanceof BudgetExceededError ? err.code : "MODEL_ERROR",
-            },
-          });
-        } catch { /* ignore */ }
-      }
       this.emit({
         type: "message.error",
         sessionId: session.id,

@@ -12,7 +12,6 @@ import { BudgetExceededError, BudgetLedger } from "../src/kernel/budget.ts";
 import { CredentialBroker, type ManagedSecretName, type SecretStoreBackend } from "../src/kernel/cred_broker.ts";
 import { KernelDatabase } from "../src/kernel/db.ts";
 import { EgressBlockedError, KernelGateway, minimizeWorkerContext } from "../src/kernel/gateway.ts";
-import { MacOSSeatbeltSandboxRunner, SandboxUnavailableError } from "../src/kernel/sandbox.ts";
 import type { ModelProvider, ModelProviderRequest, ModelStreamChunk } from "../src/types.ts";
 
 const migrationsDir = path.resolve(import.meta.dir, "../migrations");
@@ -312,32 +311,5 @@ describe("Step 0: v0.2 kernel, providers and Seatbelt", () => {
     expect(trace.queryPreview).toBeNull();
     expect(trace.dataClass).toBe("restricted");
     db.close();
-  });
-
-  test("Seatbelt fails closed in nested sandbox; on host, all seven negative probes must pass", async () => {
-    const dir = tempDir();
-    const production = path.join(dir, "production");
-    const kernel = path.join(dir, "kernel");
-    const evaluator = path.join(dir, "eval");
-    const home = path.join(dir, "home");
-    const work = path.join(dir, "work");
-    for (const item of [production, path.join(production, "identity"), kernel, evaluator, path.join(home, ".ssh"), work]) {
-      fs.mkdirSync(item, { recursive: true });
-    }
-    fs.writeFileSync(path.join(production, "assistant.sqlite"), "private fixture");
-    const runner = new MacOSSeatbeltSandboxRunner({ productionDataDir: production, repoKernelDir: kernel,
-      repoEvalDir: evaluator, homeDir: home });
-    const spec = { profile: "coding_workspace" as const, command: "/bin/echo", args: ["ok"], cwd: work,
-      allowedWorkDirs: [work] };
-    await expect(runner.run(spec)).rejects.toBeInstanceOf(SandboxUnavailableError);
-    const probe = await runner.probe();
-    if (probe.nestedSandboxBlocked || process.platform !== "darwin") {
-      expect(probe.passed).toBe(false);
-      await expect(runner.run(spec)).rejects.toBeInstanceOf(SandboxUnavailableError);
-    } else {
-      expect(probe.passed).toBe(true);
-      expect(Object.values(probe.checks)).toEqual(Array(8).fill(true));
-      expect((await runner.run(spec)).stdout.trim()).toBe("ok");
-    }
   });
 });

@@ -1,35 +1,22 @@
+import { randomUUID } from "node:crypto";
 import type { BackupService } from "../../kernel/backup.ts";
 import { classifyLocalSensitivity } from "../../kernel/classifier.ts";
 import type { CredentialBroker } from "../../kernel/cred_broker.ts";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import type { KernelGateway } from "../../kernel/gateway.ts";
-import type { SandboxRunner } from "../../kernel/sandbox.ts";
 import type { KernelToolGateway } from "../../kernel/tool_gateway.ts";
-import type { TelemetryStore } from "../../kernel/telemetry.ts";
 import type { RecoveryReport, SessionKind, StoredDataClass } from "../../types.ts";
-import { TelegramAdapter } from "../channels/telegram.ts";
-import type { MemoryStore } from "../memory.ts";
-import type { RoutineScheduler } from "../routines.ts";
-import type { AssistantRuntime } from "../runtime.ts";
-import { readWorkspaceImage } from "../image_attachments.ts";
-import type { McpManager } from "../tools/mcp_client.ts";
-import type { WorkSessionManager } from "../work_sessions.ts";
 import type { IdentityStore } from "../identity.ts";
+import { readWorkspaceImage, saveUploadedImage } from "../image_attachments.ts";
+import type { MemoryStore } from "../memory.ts";
 import type { ModelSettingsManager } from "../model_settings.ts";
+import type { AssistantRuntime } from "../runtime.ts";
 import type { SideChatManager } from "../side_chats.ts";
-import type { SpaceStore } from "../spaces.ts";
-import type { SandboxWorkspaceManager } from "../sandbox_workspace.ts";
 import type { ReversibleWorkspace } from "../tools/workspace.ts";
-import type { MomentsManager } from "../moments.ts";
-import type { LaunchdManager } from "../../kernel/launchd.ts";
-import type { AutonomyManager } from "../autonomy.ts";
-import type { SkillStore } from "../skills.ts";
-import type { WakeQueue } from "../wake_scheduler.ts";
-import type { FastPathRouter } from "../fast_path.ts";
-import type { FeedbackAnalyzer } from "../feedback.ts";
-import type { LabRunner } from "../../eval/lab_runner.ts";
-import { resolveBotId } from "./bot_scope.ts";
+import type { WorkSessionManager } from "../work_sessions.ts";
 import { errorResponse, jsonResponse, readJsonBody } from "./http_helpers.ts";
+
+const MAX_UPLOAD_TEXT_BYTES = 1_048_576;
 
 export interface ConnectionSettingsSnapshot {
   storeKind: "keychain" | "local_file";
@@ -41,21 +28,12 @@ export interface ConnectionSettingsSnapshot {
     model: string;
     baseUrl: string;
   };
-  telegram: {
-    present: boolean;
-    source: string;
-    maskedPreview: string | null;
-    enabled: boolean;
-    allowedUserIds: string[];
-  };
 }
 
 export interface ConnectionSettingsUpdate {
   openaiApiKey?: string;
   openaiModel?: string;
   openaiBaseUrl?: string;
-  telegramBotToken?: string;
-  telegramAllowedUserIds?: string[];
 }
 
 export interface ApiRouterDeps {
@@ -66,37 +44,20 @@ export interface ApiRouterDeps {
   toolGateway: KernelToolGateway;
   runtime: AssistantRuntime;
   workSessions: WorkSessionManager;
-  mcpManager: McpManager;
   memoryStore: MemoryStore;
-  routines: RoutineScheduler;
   identity: IdentityStore;
   modelSettings: ModelSettingsManager;
   sideChats: SideChatManager;
-  spaces: SpaceStore;
-  moments: MomentsManager;
-  launchd: LaunchdManager;
-  autonomy?: AutonomyManager;
-  sandbox?: SandboxRunner;
-  sandboxWorkspace?: SandboxWorkspaceManager;
   workspace?: ReversibleWorkspace;
-  skills?: SkillStore;
-  wakeQueue?: WakeQueue;
-  fastPath?: FastPathRouter;
-  feedback?: FeedbackAnalyzer;
-  telemetry?: TelemetryStore;
-  labRunner?: LabRunner;
-  ablationSuites?: { run(names?: Array<"personalization" | "capability_transfer" | "metacognition" | "persona_regression">): Promise<unknown> };
   getConnectionSettings: () => ConnectionSettingsSnapshot;
-  updateConnectionSettings: (patch: ConnectionSettingsUpdate) => ConnectionSettingsSnapshot;
-  clearConnectionSecret: (secret: "OPENAI_API_KEY" | "TELEGRAM_BOT_TOKEN") => ConnectionSettingsSnapshot;
+  updateConnectionSettings: (update: ConnectionSettingsUpdate) => ConnectionSettingsSnapshot;
+  clearConnectionSecret: (key: "OPENAI_API_KEY") => ConnectionSettingsSnapshot;
   recoveryReport: RecoveryReport;
   startedAt: string;
 }
 
 function parseDataClass(value: unknown): StoredDataClass | undefined {
-  if (value === "public" || value === "personal" || value === "restricted") {
-    return value;
-  }
+  if (value === "public" || value === "personal" || value === "restricted") return value;
   return undefined;
 }
 
@@ -104,38 +65,46 @@ function parseSessionKind(value: unknown): SessionKind {
   return value === "work" ? "work" : "bot";
 }
 
-/**
- * Handles core Slice 01 endpoints: status, auth token verify, sessions, messages, persona, budget, backups & audit.
- */
-export async function handleCoreRoutes(
-  req: Request,
-  url: URL,
-  deps: ApiRouterDeps
-): Promise<Response | null> {
+function importWorkspaceUpload(workspace: ReversibleWorkspace, filename: string, content: string) {
+  const name = filename.replace(/[^\p{L}\p{N}._-]/gu, "").replace(/^\.+/, "");
+  const stamp = `${Date.now()}-${randomUUID().slice(0, 8)}`;
+  let safeName = "";
+  for (const char of Array.from(name).slice(0, 80)) {
+    if (Buffer.byteLength(`${stamp}-${safeName}${char}`) > 240) break;
+    safeName += char;
+  }
+  safeName ||= "attachment";
+  const file = workspace.writeFile(`inbox_files/${stamp}-${safeName}`, content);
+  const fullIncluded = content.length <= 16_000;
+  return {
+    workspacePath: file.path,
+    basename: safeName,
+    sizeBytes: file.sizeBytes,
+    preview: content.slice(0, 4_000),
+    fullIncluded,
+    content: fullIncluded ? content : undefined,
+  };
+}
+
+export async function handleCoreRoutes(req: Request, url: URL, deps: ApiRouterDeps): Promise<Response | null> {
   const { pathname } = url;
   const method = req.method.toUpperCase();
 
-  // --- System Status & Controls ---
   if (method === "GET" && pathname === "/api/status") {
-    const botId = resolveBotId(req, url, deps);
-    const activeBot = deps.db.getBot(botId)!;
     const provider = deps.gateway.getProviderInfo();
     const cred = deps.credBroker.getOpenAIStatus();
     const restorePaused = deps.db.getState("restore_paused") === "true";
     const restorePausedReason = deps.db.getState("restore_paused_reason") || null;
-    const pauseAllBackground = deps.routines.isGlobalBackgroundPaused();
-    const pendingInboxCount = deps.toolGateway.ledger.listApprovals("pending", botId).length;
-
-    const conn = deps.getConnectionSettings();
+    const pauseAllBackground = deps.db.getState("pause_all_background") === "true";
+    const pendingInboxCount = deps.toolGateway.ledger.listApprovals("pending").length;
 
     return jsonResponse({
       online: true,
-      slice: "05",
+      slice: "core",
       startedAt: deps.startedAt,
       provider,
       credentialSource: cred.source,
       credentialPresent: cred.present,
-      telegramEnabled: conn.telegram.enabled,
       budget: deps.gateway.getBudgetSummary(),
       concurrency: deps.runtime.getConcurrencyStats(),
       recovery: deps.recoveryReport,
@@ -143,20 +112,11 @@ export async function handleCoreRoutes(
       restorePausedReason,
       pauseAllBackground,
       pendingInboxCount,
-      activeBot,
-      fastPathStats: deps.fastPath?.getStats() ?? null,
-      pendingDeliveriesCount: deps.sandboxWorkspace?.listDeliveries({ status: "pending", botId }).length ?? 0,
-      sandbox: {
-        backend: deps.sandbox?.backendKind ?? "seatbelt",
-        probePassed: deps.sandbox?.getProbeResult()?.passed ?? null,
-        workerHarnessMode: deps.autonomy?.getSettings().workerHarnessMode ?? "balanced_sandbox",
-      },
       lastBackupAt: deps.db.getState("last_backup_at"),
       migrations: deps.db.getAppliedMigrations(),
     });
   }
 
-  // --- In-App Persistent Connections & Credentials (stored in Keychain + hot-reloaded) ---
   if (method === "GET" && pathname === "/api/settings/connections") {
     return jsonResponse({ connections: deps.getConnectionSettings() });
   }
@@ -167,10 +127,6 @@ export async function handleCoreRoutes(
       openaiApiKey: typeof body.openaiApiKey === "string" ? body.openaiApiKey : undefined,
       openaiModel: typeof body.openaiModel === "string" ? body.openaiModel : undefined,
       openaiBaseUrl: typeof body.openaiBaseUrl === "string" ? body.openaiBaseUrl : undefined,
-      telegramBotToken: typeof body.telegramBotToken === "string" ? body.telegramBotToken : undefined,
-      telegramAllowedUserIds: Array.isArray(body.telegramAllowedUserIds)
-        ? body.telegramAllowedUserIds.map(String)
-        : undefined,
     });
     return jsonResponse({ connections: updated });
   }
@@ -178,11 +134,8 @@ export async function handleCoreRoutes(
   const clearSecretMatch = /^\/api\/settings\/connections\/secret\/([^/]+)$/.exec(pathname);
   if (method === "DELETE" && clearSecretMatch) {
     const key = decodeURIComponent(clearSecretMatch[1]!);
-    if (key !== "OPENAI_API_KEY" && key !== "TELEGRAM_BOT_TOKEN") {
-      return errorResponse(`Unsupported secret key: ${key}`, 400);
-    }
-    const updated = deps.clearConnectionSecret(key);
-    return jsonResponse({ connections: updated });
+    if (key !== "OPENAI_API_KEY") return errorResponse(`Unsupported secret key: ${key}`, 400);
+    return jsonResponse({ connections: deps.clearConnectionSecret(key) });
   }
 
   if (method === "POST" && pathname === "/api/system/clear-restore-pause") {
@@ -193,36 +146,69 @@ export async function handleCoreRoutes(
 
   if (method === "POST" && pathname === "/api/system/background-pause") {
     const body = await readJsonBody<{ paused?: boolean }>(req);
-    const paused = deps.routines.setGlobalBackgroundPaused(Boolean(body.paused));
+    const paused = Boolean(body.paused);
+    deps.db.setState("pause_all_background", String(paused));
     return jsonResponse({ ok: true, pauseAllBackground: paused });
   }
 
-  if (method === "GET" && pathname === "/api/auth/verify") {
-    const token = url.searchParams.get("token") ?? "";
-    if (!token) return errorResponse("Missing token", 400);
-    return jsonResponse(TelegramAdapter.verifyWebAuthToken(deps.db, token));
+  // --- Workspace file & image attachments ---
+  if (pathname === "/api/workspace/import-image" && method === "POST") {
+    if (!deps.workspace) return errorResponse("Workspace unavailable.", 503);
+    const body = await readJsonBody<{ filename?: unknown; dataBase64?: unknown } | null>(req);
+    if (typeof body?.dataBase64 !== "string" || (body.filename !== undefined && typeof body.filename !== "string")) {
+      return errorResponse("Expected image base64 and an optional filename.", 400);
+    }
+    const image = saveUploadedImage(deps.workspace.workspaceDir, {
+      filename: typeof body.filename === "string" ? body.filename : "image",
+      dataBase64: body.dataBase64,
+    });
+    return jsonResponse({ image, url: "/api/workspace/image?path=" + encodeURIComponent(image.workspacePath) }, 201);
+  }
+
+  if (pathname === "/api/workspace/image" && method === "GET") {
+    if (!deps.workspace) return errorResponse("Workspace unavailable.", 503);
+    const workspacePath = url.searchParams.get("path");
+    if (!workspacePath) return errorResponse("An image path is required.", 400);
+    try {
+      const { bytes, attachment } = readWorkspaceImage(deps.workspace.workspaceDir, workspacePath, true);
+      return new Response(bytes, {
+        headers: {
+          "Content-Type": attachment.mimeType,
+          "Cache-Control": "private, max-age=3600",
+          "X-Content-Type-Options": "nosniff",
+        },
+      });
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ENOENT"
+        ? errorResponse("Image not found.", 404)
+        : errorResponse("Invalid workspace image path or file.", 400);
+    }
+  }
+
+  if (pathname === "/api/workspace/import-upload" && method === "POST") {
+    if (!deps.workspace) return errorResponse("Workspace unavailable.", 503);
+    const body = await readJsonBody<{ filename?: unknown; content?: unknown } | null>(req);
+    if (typeof body?.filename !== "string" || !body.filename.trim()) return errorResponse("A filename is required.");
+    if (typeof body.content !== "string" || body.content.includes("\0") || Buffer.byteLength(body.content) > MAX_UPLOAD_TEXT_BYTES) {
+      return errorResponse(`Content must be text without NUL bytes and at most ${MAX_UPLOAD_TEXT_BYTES} bytes.`);
+    }
+    return jsonResponse(importWorkspaceUpload(deps.workspace, body.filename, body.content), 201);
   }
 
   // --- Sessions ---
   if (method === "GET" && pathname === "/api/sessions") {
     const kindParam = url.searchParams.get("kind");
     const kind = kindParam === "bot" || kindParam === "work" ? kindParam : undefined;
-    return jsonResponse({ sessions: deps.db.listSessions(kind, { botId: resolveBotId(req, url, deps) }) });
+    return jsonResponse({ sessions: deps.db.listSessions(kind) });
   }
 
   if (method === "POST" && pathname === "/api/sessions") {
-    const body = await readJsonBody<{
-      title?: string;
-      kind?: string;
-      dataClass?: string;
-      channel?: string;
-    }>(req);
+    const body = await readJsonBody<{ title?: string; kind?: string; dataClass?: string; channel?: string }>(req);
     const session = deps.db.createSession({
-      botId: resolveBotId(req, url, deps),
       title: typeof body.title === "string" ? body.title : undefined,
       kind: parseSessionKind(body.kind),
       dataClass: parseDataClass(body.dataClass) ?? "personal",
-      channel: typeof body.channel === "string" ? body.channel : "web",
+      channel: typeof body.channel === "string" ? body.channel : "native",
     });
     return jsonResponse({ session }, 201);
   }
@@ -231,10 +217,9 @@ export async function handleCoreRoutes(
   if (sessionMessagesMatch) {
     const sessionId = decodeURIComponent(sessionMessagesMatch[1]!);
     const isSteerRoute = sessionMessagesMatch[2] === "steer";
-    if (deps.db.getSession(sessionId)?.botId !== resolveBotId(req, url, deps)) return errorResponse("Session not found", 404);
+    const session = deps.db.getSession(sessionId);
+    if (!session) return errorResponse("Session not found", 404);
     if (method === "GET" && !isSteerRoute) {
-      const session = deps.db.getSession(sessionId);
-      if (!session) return errorResponse("Session not found", 404);
       return jsonResponse({
         session,
         messages: deps.db.listMessages(sessionId),
@@ -252,8 +237,9 @@ export async function handleCoreRoutes(
         autoClassify?: boolean;
         steerIfActive?: boolean;
       } | null>(req);
-      if (!body || (body.content !== undefined && typeof body.content !== "string"))
+      if (!body || (body.content !== undefined && typeof body.content !== "string")) {
         return errorResponse("`content` must be a string.", 400);
+      }
       const content = typeof body.content === "string" ? body.content : "";
       const images = [];
       if (body.images !== undefined) {
@@ -270,7 +256,6 @@ export async function handleCoreRoutes(
       }
       if (!content.trim() && !images.length) return errorResponse("Message content cannot be empty.", 400);
 
-      // Zero-overhead local sensitivity check before storing or dispatching to cloud models
       const localScan = classifyLocalSensitivity([content, ...images.map(({ basename }) => basename)].join("\n"));
       if (localScan.level === "secret") {
         deps.db.appendAuditEvent({
@@ -290,9 +275,13 @@ export async function handleCoreRoutes(
         );
       }
 
-      if (body.autoClassify === true && localScan.level === "restricted" && body.allowRestrictedModelEgress !== true)
-        return jsonResponse({ needsRestrictedConfirm: true, matchedSignals: localScan.matchedSignals,
-          summary: localScan.summary });
+      if (body.autoClassify === true && localScan.level === "restricted" && body.allowRestrictedModelEgress !== true) {
+        return jsonResponse({
+          needsRestrictedConfirm: true,
+          matchedSignals: localScan.matchedSignals,
+          summary: localScan.summary,
+        });
+      }
 
       const explicitClass = parseDataClass(body.dataClass);
       const effectiveClass: StoredDataClass | undefined =
@@ -306,9 +295,9 @@ export async function handleCoreRoutes(
         allowRestrictedModelEgress: body.allowRestrictedModelEgress === true,
       };
       if (isSteerRoute || (body.steerIfActive === true && deps.runtime.isSessionActive(sessionId))) {
-        const { mode, session, userMessage, completion } = deps.runtime.steerSession(input);
+        const { mode, session: steeredSession, userMessage, completion } = deps.runtime.steerSession(input);
         completion?.catch(() => undefined);
-        return jsonResponse({ mode, session, userMessage, accepted: true }, 202);
+        return jsonResponse({ mode, session: steeredSession, userMessage, accepted: true }, 202);
       }
       const handle = deps.runtime.sendMessage(input);
 
@@ -333,7 +322,7 @@ export async function handleCoreRoutes(
   const sessionAbortMatch = /^\/api\/sessions\/([^/]+)\/abort$/.exec(pathname);
   if (method === "POST" && sessionAbortMatch) {
     const sessionId = decodeURIComponent(sessionAbortMatch[1]!);
-    if (deps.db.getSession(sessionId)?.botId !== resolveBotId(req, url, deps)) return errorResponse("Session not found", 404);
+    if (!deps.db.getSession(sessionId)) return errorResponse("Session not found", 404);
     return jsonResponse({ sessionId, aborted: deps.runtime.abortSession(sessionId) });
   }
 
@@ -372,13 +361,10 @@ export async function handleCoreRoutes(
     return jsonResponse({ result, backups: deps.backupService.listBackups() });
   }
 
-  // --- Audit & Capability Gaps ---
   if (method === "GET" && pathname === "/api/audit") {
     const limit = Number(url.searchParams.get("limit") ?? 50);
-    const botId = resolveBotId(req, url, deps);
     return jsonResponse({
-      events: deps.db.listAuditEvents(Number.isFinite(limit) ? limit : 50, botId),
-      capabilityGaps: deps.memoryStore.listCapabilityGaps(botId),
+      events: deps.db.listAuditEvents(Number.isFinite(limit) ? limit : 50),
     });
   }
 

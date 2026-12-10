@@ -5,7 +5,6 @@ import type { SideChatRecord } from "../types.ts";
 import type { IdentityStore } from "./identity.ts";
 import { COMPANION_PROTOCOL_PREFIX, type AssistantRuntime } from "./runtime.ts";
 import type { MemoryStore } from "./memory.ts";
-import type { SpaceStore } from "./spaces.ts";
 
 interface RawSide {
   session_id: string; parent_session_id: string; anchor_message_id: string | null; space_id: string | null;
@@ -14,7 +13,7 @@ interface RawSide {
 }
 export class SideChatManager {
   constructor(private readonly db: KernelDatabase, private readonly runtime: AssistantRuntime,
-    private readonly memory: MemoryStore, private readonly spaces: SpaceStore,
+    private readonly memory: MemoryStore,
     private readonly gateway?: KernelGateway, private readonly identity?: IdentityStore) {}
   private map(r: RawSide): SideChatRecord {
     return { sessionId: r.session_id, parentSessionId: r.parent_session_id, anchorMessageId: r.anchor_message_id,
@@ -40,7 +39,6 @@ export class SideChatManager {
     if (!parent || parent.kind !== "bot" || !input.topic?.trim()) throw new Error("Valid bot parent and topic required.");
     if (input.anchorMessageId && this.db.getMessage(input.anchorMessageId)?.sessionId !== parentId)
       throw new Error("Anchor message does not belong to parent.");
-    if (input.spaceId && !this.spaces.getSpace(input.spaceId, parent.botId)) throw new Error("Space not found.");
     const session = this.db.createSession({ kind: "bot", channel: "web_sidechat", title: input.topic.slice(0, 80),
       dataClass: parent.dataClass, botId: parent.botId });
     const now = new Date().toISOString();
@@ -60,24 +58,18 @@ export class SideChatManager {
     if (!parent || this.db.getSession(id)?.botId !== parent.botId ||
       (botId !== undefined && parent.botId !== botId)) throw new Error("Side chat not found.");
     this.db.assertActiveBot(parent.botId);
-    const spaceId = input.spaceId ?? side.spaceId;
-    if (spaceId && !this.spaces.getSpace(spaceId, parent.botId)) throw new Error("Space not found.");
     const refs = this.db.listMessages(id).filter((m) => m.status === "committed").map((m) => m.id);
     const message = this.db.insertMessage({ sessionId: side.parentSessionId, role: "assistant", status: "committed",
       content: input.parentMessageText?.trim() || `支线「${side.topic}」结论：${summary}`, dataClass: parent.dataClass,
-      metadata: { sideChatDistillation: { sessionId: id, anchorMessageId: side.anchorMessageId, messageRefs: refs, spaceId } } });
+      metadata: { sideChatDistillation: { sessionId: id, anchorMessageId: side.anchorMessageId, messageRefs: refs, spaceId: null } } });
     this.runtime.emit({ type: "message.created", sessionId: parent.id, message });
     if (input.toMemory) this.memory.addMemory({ botId: parent.botId, originSource: "side_chat", kind: "hypothesis", content: summary, sourceRefs: [`side_chat:${id}`, ...refs],
       dataClass: parent.dataClass });
-    if (spaceId) {
-      const space = this.spaces.getSpace(spaceId, parent.botId)!;
-      this.spaces.updateSpace(spaceId, { briefMarkdown: `${space.briefMarkdown}\n\n### ${side.topic}\n${summary}`.trim() });
-    }
     this.db.raw.query(`UPDATE side_chats SET status='distilled',distilled_summary=?,distilled_refs_json=?,
-      space_id=?,updated_at=? WHERE session_id=?`).run(summary, JSON.stringify([...refs, message.id]), spaceId ?? null,
+      space_id=NULL,updated_at=? WHERE session_id=?`).run(summary, JSON.stringify([...refs, message.id]),
         new Date().toISOString(), id);
     this.db.appendAuditEvent({ eventType: "side_chat.distilled", sessionId: parent.id, actor: "user", dataClass: parent.dataClass,
-      payload: { id, messageId: message.id, toMemory: !!input.toMemory, spaceId } });
+      payload: { id, messageId: message.id, toMemory: !!input.toMemory } });
     const updated = this.getSideChat(id)!;
     this.runtime.emit({ type: "side_chat.updated", sideChat: updated });
     return updated;

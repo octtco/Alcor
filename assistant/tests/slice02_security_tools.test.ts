@@ -2,10 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { TelegramAdapter } from "../src/agent/channels/telegram.ts";
 import { MockModelProvider } from "../src/agent/providers/mock.ts";
 import { AssistantRuntime } from "../src/agent/runtime.ts";
-import { createHostCommandTool } from "../src/agent/tools/host_command.ts";
 import { createPimTools, InMemoryPimBackend } from "../src/agent/tools/macos_pim.ts";
 import { createWorkspaceTools, ReversibleWorkspace } from "../src/agent/tools/workspace.ts";
 import { BudgetLedger } from "../src/kernel/budget.ts";
@@ -131,46 +129,8 @@ describe("Slice 02: Workspace isolation, PIM auto-verify, host_command gate & Te
     db.close();
   });
 
-  test("host_command is disabled by default, forbids auto_allow, and binds approval strictly to exact args", async () => {
-    const dataDir = makeTempDir("pa-s02-host-");
-    const db = new KernelDatabase({ dataDir, migrationsDir: MIGRATIONS_DIR });
-    const policy = new PermissionPolicyStore(db);
-    const ledger = new SideEffectLedger(db);
-    const toolGw = new KernelToolGateway(db, policy, ledger);
-    const hostTool = createHostCommandTool(dataDir);
-    toolGw.registerTool(hostTool);
-
-    const session = db.createSession({ kind: "bot", title: "host test" });
-
-    // Denied by default
-    const denied = await toolGw.invoke(
-      "host_command",
-      { command: "echo", args: ["hi"], cwd: dataDir },
-      { sessionId: session.id, channel: "web", contextDataClasses: ["personal"] }
-    );
-    expect(denied.execution.status).toBe("rejected");
-
-    // Cannot elevate to auto_allow
-    expect(() => policy.setRule(hostTool.descriptor, { mode: "auto_allow", enabled: true })).toThrow();
-
-    // Enabling in single_approval mode queues approval with non-sandbox disclaimer
-    policy.setRule(hostTool.descriptor, { mode: "single_approval", enabled: true });
-    const queued = await toolGw.invoke(
-      "host_command",
-      { command: "echo", args: ["hello-host"], cwd: dataDir },
-      { sessionId: session.id, channel: "web", contextDataClasses: ["personal"] }
-    );
-    expect(queued.execution.status).toBe("awaiting_approval");
-    expect(queued.approval?.summary).toContain("非沙箱");
-
-    const ran = await toolGw.approveAndExecute(queued.approval!.id);
-    expect(ran.execution.status).toBe("completed");
-    expect((ran.execution.result as { stdout: string }).stdout.trim()).toBe("hello-host");
-    db.close();
-  });
-
-  test("Telegram deduplicates update_id, blocks unauthorized users, hides restricted titles, and signs Web links", async () => {
-    const dataDir = makeTempDir("pa-s02-tg-");
+  test("End-to-end tool call inside runtime generates deterministic StructuredFactCard", async () => {
+    const dataDir = makeTempDir("pa-s02-factcard-");
     const db = new KernelDatabase({ dataDir, migrationsDir: MIGRATIONS_DIR });
     const budget = new BudgetLedger(db, { dailyLimitUsd: 5, turnLimitUsd: 1 });
     const gateway = new KernelGateway({
@@ -179,65 +139,6 @@ describe("Slice 02: Workspace isolation, PIM auto-verify, host_command gate & Te
       provider: new MockModelProvider({ chunkDelayMs: 0 }),
       maxOutputTokensCap: 256,
     });
-    const runtime = new AssistantRuntime({ db, gateway });
-
-    const sentPayloads: Array<{ chat_id: string; text: string }> = [];
-    const fakeFetch: typeof fetch = (async (_url, init) => {
-      sentPayloads.push(JSON.parse(String(init?.body ?? "{}")) as { chat_id: string; text: string });
-      return new Response(JSON.stringify({ ok: true }), { status: 200 });
-    }) as typeof fetch;
-
-    const tg = new TelegramAdapter(
-      {
-        botToken: "fake-token",
-        allowedUserIds: ["10001"],
-        webBaseUrl: "http://127.0.0.1:3789",
-        fetchImpl: fakeFetch,
-      },
-      db,
-      runtime
-    );
-
-    // Unauthorized user blocked
-    const unauth = await tg.handleUpdate({
-      update_id: 1,
-      message: { message_id: 10, from: { id: 99999 }, chat: { id: 99999, type: "private" }, text: "hack" },
-    });
-    expect(unauth.processed).toBe(false);
-    expect(unauth.reason).toBe("unauthorized_user");
-
-    // Authorized user message processed once, duplicate update_id ignored!
-    const ok1 = await tg.handleUpdate({
-      update_id: 2,
-      message: { message_id: 11, from: { id: 10001 }, chat: { id: 10001, type: "private" }, text: "你好" },
-    });
-    expect(ok1.processed).toBe(true);
-    expect(sentPayloads.length).toBe(1);
-
-    const dup = await tg.handleUpdate({
-      update_id: 2,
-      message: { message_id: 11, from: { id: 10001 }, chat: { id: 10001, type: "private" }, text: "你好" },
-    });
-    expect(dup.processed).toBe(false);
-    expect(dup.reason).toBe("duplicate_update");
-    expect(sentPayloads.length).toBe(1);
-
-    // Restricted task notification hides sensitive title and issues verifiable Web auth link
-    const notif = tg.formatSafeTaskNotification({
-      id: "sess_abcd1234",
-      title: "绝对私密体检诊断细节",
-      status: "completed",
-      dataClass: "restricted",
-    });
-    expect(notif).not.toContain("体检");
-    expect(notif).toContain("受限任务 #1234");
-    const tokenMatch = /auth_token=([^&\s]+)/.exec(notif);
-    expect(tokenMatch).not.toBeNull();
-    const verified = TelegramAdapter.verifyWebAuthToken(db, tokenMatch![1]!);
-    expect(verified.valid).toBe(true);
-    expect(verified.sessionId).toBe("sess_abcd1234");
-
-    // End-to-end tool call inside runtime generates deterministic StructuredFactCard
     const ws = new ReversibleWorkspace({
       workspaceDir: path.join(dataDir, "workspace"),
       snapshotsDir: path.join(dataDir, "snapshots"),

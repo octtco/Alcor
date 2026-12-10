@@ -5,7 +5,6 @@ import type { KernelDatabase } from "../kernel/db.ts";
 import type { SideEffectLedger } from "../kernel/side_effects.ts";
 import type { ToolHandler } from "../kernel/tool_gateway.ts";
 import { DEFAULT_BOT_ID } from "../types.ts";
-import { botDirectory, ensureDirectory } from "./bot_paths.ts";
 import type { IdentityRevisionRecord, SessionKind } from "../types.ts";
 import type { MemoryStore } from "./memory.ts";
 
@@ -81,10 +80,9 @@ export class IdentityStore {
     this.syncExternalEdits();
   }
 
-  directoryForBot(botId = DEFAULT_BOT_ID): string {
-    const directory = botDirectory(this.db, botId, "identity");
-    ensureDirectory(path.join(directory, "snapshots"));
-    return directory;
+  directoryForBot(_botId = DEFAULT_BOT_ID): string {
+    fs.mkdirSync(path.join(this.directory, "snapshots"), { recursive: true, mode: 0o700 });
+    return this.directory;
   }
 
   private map(row: RawRevision): IdentityRevisionRecord {

@@ -20,7 +20,6 @@ import { KernelDatabase } from "../src/kernel/db.ts";
 import { KernelGateway } from "../src/kernel/gateway.ts";
 import { PermissionPolicyStore } from "../src/kernel/policy.ts";
 import { SideEffectLedger } from "../src/kernel/side_effects.ts";
-import { TelemetryStore } from "../src/kernel/telemetry.ts";
 import { KernelToolGateway } from "../src/kernel/tool_gateway.ts";
 import type { ModelProvider, ModelProviderRequest, ModelStreamChunk, ModelToolCall, RuntimeEvent } from "../src/types.ts";
 
@@ -45,11 +44,10 @@ function fixture(provider: ModelProvider, options: Partial<RuntimeOptions> = {})
   const db = new KernelDatabase({ dataDir, migrationsDir: path.resolve(import.meta.dir, "../migrations") });
   cleanups.push(() => db.close());
   const budget = new BudgetLedger(db, { dailyLimitUsd: 20, turnLimitUsd: 1 });
-  const telemetry = new TelemetryStore(db);
-  const gateway = new KernelGateway({ db, budget, provider, telemetry, maxOutputTokensCap: 2048 });
+  const gateway = new KernelGateway({ db, budget, provider, maxOutputTokensCap: 2048 });
   const toolGateway = new KernelToolGateway(db, new PermissionPolicyStore(db), new SideEffectLedger(db));
   const workspace = new ReversibleWorkspace({ workspaceDir: path.join(dataDir, "workspace"), snapshotsDir: path.join(dataDir, "snapshots") });
-  const runtime = new AssistantRuntime({ db, gateway, telemetry, toolGateway, workspaceDir: workspace.workspaceDir, ...options });
+  const runtime = new AssistantRuntime({ db, gateway, toolGateway, workspaceDir: workspace.workspaceDir, ...options });
   const events: RuntimeEvent[] = [];
   runtime.subscribe((event) => events.push(event));
   const request = (resource: string, body?: unknown) => {
@@ -58,7 +56,7 @@ function fixture(provider: ModelProvider, options: Partial<RuntimeOptions> = {})
     return handleApiRequest(req, new URL(req.url), { db, workspace, runtime } as ApiRouterDeps);
   };
   const upload = (filename: string) => saveUploadedImage(workspace.workspaceDir, { filename, dataBase64 });
-  return { db, budget, workspace, telemetry, gateway, toolGateway, runtime, events, request, upload };
+  return { db, budget, workspace, gateway, toolGateway, runtime, events, request, upload };
 }
 
 async function collect(stream: AsyncIterable<ModelStreamChunk>) {
@@ -347,7 +345,7 @@ describe("Stage 2 steering and reconnect", () => {
     const running = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const requests: ModelProviderRequest[] = [];
-    const { db, runtime, telemetry, toolGateway, events, request, upload } = fixture(model(async function* (request) {
+    const { db, runtime, toolGateway, events, request, upload } = fixture(model(async function* (request) {
       requests.push(request);
       if (requests.length === 1) {
         yield { type: "reasoning_delta", text: "Checking the workspace" };
@@ -397,8 +395,6 @@ describe("Stage 2 steering and reconnect", () => {
     ]);
     const queuedIds = events.flatMap((event) => event.type === "turn.steered" ? [event.message.id] : []);
     expect(events).toContainEqual(expect.objectContaining({ type: "turn.steer_applied", steerMessageIds: queuedIds }));
-    const trace = telemetry.listRecentTraces().find(({ traceId }) => traceId === result.assistantMessage.metadata.traceId);
-    expect(trace?.spans.some((span) => span.name === "steer.applied")).toBe(true);
     expect(await (await request(routes + "/messages")).json()).toMatchObject({ active: false, activeTurn: null });
   });
 

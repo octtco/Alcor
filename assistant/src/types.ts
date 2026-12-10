@@ -57,107 +57,6 @@ export interface IdentityRevisionRecord {
   resolvedAt: string | null;
 }
 
-export type SpaceSandboxMode = "isolated_copy" | "direct_write" | "read_only";
-export type WorkerHarnessMode = "balanced_sandbox" | "pure_freehand" | "legacy_tools";
-export type SandboxBackendKind = "seatbelt" | "container";
-
-export interface SandboxDeliveryRecord {
-  id: string;
-  spaceId: string;
-  sessionId: string | null;
-  sandboxDir: string;
-  targetRepoPath: string;
-  strategy: "git_worktree" | "directory_copy";
-  baseRef: string | null;
-  summary: string;
-  diffText: string;
-  changedFiles: string[];
-  status: "pending" | "applied" | "discarded" | "failed";
-  approvalId: string | null;
-  appliedBackupPath: string | null;
-  errorText: string | null;
-  createdAt: string;
-  resolvedAt: string | null;
-}
-
-export interface SpaceRecord {
-  id: string;
-  botId: string;
-  title: string;
-  subtitle: string;
-  icon: string;
-  status: "active" | "dormant" | "paused" | "archived" | "completed";
-  owner: "user" | "agent";
-  accessMode: "read_write" | "read_only";
-  sandboxMode: SpaceSandboxMode;
-  allowTestNetwork: boolean;
-  boundRepoPath: string | null;
-  briefMarkdown: string;
-  checklist: unknown[];
-  statusFields: Record<string, unknown>;
-  revision: number;
-  dataClass: StoredDataClass;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface FastPathRuleRecord {
-  id: string;
-  name: string;
-  source: string;
-  threadPattern: string;
-  matchRegex: string | null;
-  action: "drop_noise" | "route_worker" | "route_space";
-  targetWorkSessionId: string | null;
-  targetSpaceId: string | null;
-  cooldownSeconds: number;
-  cooldownMode?: "thread" | "content";
-  enabled: boolean;
-  priority: number;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface ThreadSubscriptionRecord {
-  id: string;
-  source: string;
-  threadKey: string;
-  workSessionId: string;
-  spaceId: string | null;
-  title: string;
-  status: "active" | "paused" | "closed";
-  eventCount: number;
-  lastEventAt: string | null;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface TriggerEventRecord {
-  id: string;
-  source: string;
-  threadKey: string;
-  dedupeKey: string | null;
-  title: string;
-  content: string;
-  metadata: Record<string, unknown>;
-  route: "filtered_noise" | "fast_path_worker" | "slow_path_router" | "deduped";
-  matchedRuleId: string | null;
-  subscriptionId: string | null;
-  targetWorkSessionId: string | null;
-  wakeEventId: string | null;
-  reason: string;
-  createdAt: string;
-}
-
-export interface FastPathStats {
-  totalEvents: number;
-  filteredNoise: number;
-  fastPathWorker: number;
-  slowPathRouter: number;
-  enabledRules: number;
-  activeSubscriptions: number;
-}
-
 export interface SideChatRecord {
   sessionId: string;
   parentSessionId: string;
@@ -169,48 +68,6 @@ export interface SideChatRecord {
   distilledRefs: string[];
   createdAt: string;
   updatedAt: string;
-}
-
-export interface MomentRecord {
-  id: string;
-  botId: string;
-  category: "thought" | "whim" | "discovery" | "follow_up" | "lesson";
-  title: string;
-  content: string;
-  originRefs: string[];
-  semanticTokens: string;
-  reaction: "none" | "resonated" | "indifferent";
-  linkedSideChatId: string | null;
-  linkedSpaceId: string | null;
-  dataClass: StoredDataClass;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface EvolutionLedgerRecord {
-  id: string;
-  groupId: string | null;
-  kind: "baseline_eval" | "ablation_suite" | "targeted_experiment" | "open_discovery" | "simplification_test";
-  targetModule: string | null;
-  hypothesis: string | null;
-  competingCauses: string[];
-  triggerEvidenceIds: string[];
-  baselineHash: string | null;
-  candidatePatchHash: string | null;
-  candidatePatchPath: string | null;
-  modelFingerprint: Record<string, unknown>;
-  datasetVersion: string | null;
-  unitSummary: Record<string, unknown>;
-  replaySummary: Record<string, unknown>;
-  liveEvalSummary: Record<string, unknown>;
-  complexityDelta: Record<string, unknown>;
-  verdict: "improved" | "regressed" | "inconclusive" | "no_gain" | null;
-  decision: "baseline_recorded" | "candidate_pending" | "live_trial" | "inconclusive_reverted" | "promoted" | "rejected" | "cooldown_tombstone" | "rolled_back";
-  approvalId: string | null;
-  cooldownUntil: string | null;
-  notes: string | null;
-  createdAt: string;
-  resolvedAt: string | null;
 }
 
 export interface SessionRecord {
@@ -610,13 +467,8 @@ export type RuntimeEvent =
   | { type: "turn.steer_applied"; sessionId: string; messageId: string; steerMessageIds: string[] }
   | { type: "tool.started"; sessionId: string; messageId: string; callId: string; toolName: string; summary: string }
   | { type: "tool.completed"; sessionId: string; messageId: string; callId: string; toolName: string; status: string; detail?: string; approval?: ApprovalRequestRecord }
-  | { type: "fastpath.routed"; event: TriggerEventRecord }
-  | { type: "bot.updated"; bot: BotRecord }
   | { type: "identity.updated"; botId?: string; docKey: IdentityRevisionRecord["docKey"]; revision: IdentityRevisionRecord }
-  | { type: "space.updated"; space: SpaceRecord }
   | { type: "side_chat.updated"; sideChat: SideChatRecord }
-  | { type: "moment.updated"; moment: MomentRecord }
-  | { type: "wake.completed"; botId?: string; trace: WakeTraceRecord }
   | {
       type: "message.created";
       sessionId: string;

@@ -2,7 +2,6 @@ import type { ModelConversationItem, ModelInputMessage, ModelStreamRequest, Stor
 import type { KernelDatabase, SessionCompaction } from "../kernel/db.ts";
 import { detectInlineSecretPattern, resolveEffectiveDataClass } from "../kernel/egress.ts";
 import type { KernelGateway } from "../kernel/gateway.ts";
-import type { TelemetryStore } from "../kernel/telemetry.ts";
 import {
   buildCompactionPrompt, buildDeterministicFallbackSummary, COMPACTION_PREFIX, COMPACTION_SUFFIX,
   COMPACTION_SYSTEM_PROMPT, estimateTokens, prepareSafeCompaction,
@@ -25,7 +24,6 @@ export interface CompactionEvent {
 export async function compactConversation(input: {
   db: KernelDatabase;
   gateway: KernelGateway;
-  telemetry?: TelemetryStore;
   request: ModelStreamRequest;
   items: ModelConversationItem[];
   itemMessageIds: ReadonlyMap<ModelConversationItem, string>;
@@ -36,8 +34,6 @@ export async function compactConversation(input: {
   canPersist: (cutoffId: string) => boolean;
 }): Promise<{ checkpoint: SessionCompaction; event: CompactionEvent } | null> {
   const { request, items, checkpoint, trigger, itemMessageIds } = input;
-  const started = performance.now();
-  const startedAt = new Date().toISOString();
   const history = checkpoint ? items.slice(1) : items;
   const currentUserIndex = history.findIndex((item) => itemMessageIds.get(item) === input.currentUserId);
   let plan: ReturnType<typeof prepareSafeCompaction> = null;
@@ -123,16 +119,6 @@ export async function compactConversation(input: {
       dataClass, payload: { ...event, messageId: request.messageId, stepIndex: request.stepIndex } });
   })();
   items.splice(0, items.length, ...nextItems);
-  if (input.telemetry && request.traceId) {
-    try {
-      input.telemetry.recordSpan({ traceId: request.traceId, taskKind: request.taskKind ?? "other",
-        spanKind: "compaction", name: "context.compacted", sessionId: request.sessionId,
-        messageId: request.messageId, roleSlot: request.roleSlot, status: "completed",
-        startedAt, endedAt: new Date().toISOString(), durationMs: Math.round(performance.now() - started),
-        attributes: { ...event, stepIndex: request.stepIndex },
-      });
-    } catch { /* Telemetry does not block the turn. */ }
-  }
   return { checkpoint: nextCheckpoint, event };
 }
 

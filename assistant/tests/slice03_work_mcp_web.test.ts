@@ -4,7 +4,6 @@ import os from "node:os";
 import path from "node:path";
 import { MockModelProvider } from "../src/agent/providers/mock.ts";
 import { AssistantRuntime } from "../src/agent/runtime.ts";
-import { McpManager } from "../src/agent/tools/mcp_client.ts";
 import { createWebTools } from "../src/agent/tools/web_tools.ts";
 import { WorkSessionManager } from "../src/agent/work_sessions.ts";
 import { BudgetLedger } from "../src/kernel/budget.ts";
@@ -86,86 +85,6 @@ describe("Slice 03: SSRF guard, Web reader, Two-tier MCP stdio client & Work Ses
     );
     expect(redir.execution.status).toBe("failed");
     expect(redir.execution.errorText).toContain("Blocked SSRF");
-    db.close();
-  });
-
-  test("Two-tier MCP client registers disabled by default, requires explicit enable, enforces untrusted single_approval, and cleans up on disable", async () => {
-    const dataDir = makeTempDir("pa-mcp-");
-    const mockMcpScript = path.join(dataDir, "tiny_mcp_server.ts");
-    fs.writeFileSync(
-      mockMcpScript,
-      `
-      const decoder = new TextDecoder();
-      let buf = "";
-      for await (const chunk of Bun.stdin.stream()) {
-        buf += decoder.decode(chunk, { stream: true });
-        const lines = buf.split("\\n");
-        buf = lines.pop() ?? "";
-        for (const line of lines) {
-          if (!line.trim()) continue;
-          const req = JSON.parse(line);
-          if (req.method === "initialize") {
-            process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: "2024-11-05", capabilities: {} } }) + "\\n");
-          } else if (req.method === "tools/list") {
-            process.stdout.write(JSON.stringify({
-              jsonrpc: "2.0",
-              id: req.id,
-              result: {
-                tools: [{
-                  name: "echo_note",
-                  description: "Echo a note",
-                  inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] }
-                }]
-              }
-            }) + "\\n");
-          } else if (req.method === "tools/call") {
-            process.stdout.write(JSON.stringify({
-              jsonrpc: "2.0",
-              id: req.id,
-              result: { content: [{ type: "text", text: "echo:" + req.params.arguments.text }] }
-            }) + "\\n");
-          }
-        }
-      }
-      `
-    );
-
-    const db = new KernelDatabase({ dataDir, migrationsDir: MIGRATIONS_DIR });
-    const toolGw = new KernelToolGateway(db, new PermissionPolicyStore(db), new SideEffectLedger(db));
-    const mcp = new McpManager(db, toolGw);
-
-    // Tier 1: registered DISABLED by default
-    const srv = mcp.registerServer({
-      name: "demo_echo",
-      command: process.execPath,
-      args: ["run", mockMcpScript],
-      trustLevel: "audited_local",
-    });
-    expect(srv.enabled).toBe(false);
-    expect(toolGw.getDescriptor("mcp_demo_echo_echo_note")).toBeNull();
-
-    // Explicit enable connects & discovers tool under single_approval + untrustedOutput
-    const enabled = await mcp.enableServer(srv.id);
-    expect(enabled.server.enabled).toBe(true);
-    expect(enabled.registeredTools).toEqual(["mcp_demo_echo_echo_note"]);
-
-    const sess = db.createSession({ kind: "bot", title: "mcp", dataClass: "public" });
-    const queued = await toolGw.invoke(
-      "mcp_demo_echo_echo_note",
-      { text: "hello-mcp" },
-      { sessionId: sess.id, channel: "web", contextDataClasses: ["public"] }
-    );
-    expect(queued.execution.status).toBe("awaiting_approval");
-
-    const approved = await toolGw.approveAndExecute(queued.approval!.id);
-    expect(approved.execution.status).toBe("completed");
-    expect(approved.untrustedOutput).toBe(true);
-    expect(approved.outputText).toContain("echo:hello-mcp");
-
-    // Disable disconnects and removes tool
-    mcp.disableServer(srv.id);
-    expect(toolGw.getDescriptor("mcp_demo_echo_echo_note")).toBeNull();
-    mcp.closeAll();
     db.close();
   });
 

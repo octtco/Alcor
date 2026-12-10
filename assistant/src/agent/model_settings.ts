@@ -114,11 +114,6 @@ export class ModelSettingsManager {
     this.db.raw.transaction(() => {
       this.db.setState("model_slots_v02", JSON.stringify(next));
       if (patch.proactiveOutreachEnabled !== undefined) this.db.setState("proactive_outreach_enabled", String(patch.proactiveOutreachEnabled));
-      if (patch.proactiveOutreachEnabled !== undefined) {
-        const autonomy = this.db.getState("autonomy_v021");
-        if (autonomy) this.db.setState("autonomy_v021", JSON.stringify({ ...JSON.parse(autonomy),
-          proactiveOutreachEnabled: patch.proactiveOutreachEnabled }));
-      }
       if (patch.webUtilityDistillationEnabled !== undefined) this.db.setState("web_utility_distillation", String(patch.webUtilityDistillationEnabled));
       if (patch.proactiveDailyCap !== undefined) this.db.setState("proactive_daily_cap", String(patch.proactiveDailyCap));
       this.db.appendAuditEvent({ eventType: "settings.models_updated", actor: "user", dataClass: "public",
