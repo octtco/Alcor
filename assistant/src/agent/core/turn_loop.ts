@@ -59,13 +59,27 @@ export class SessionConcurrencyController {
     while ((tail = this.sessionQueues.get(sessionId))) await tail.catch(() => undefined);
   }
 
+  public async waitForAllIdle(timeoutMs = 5000): Promise<boolean> {
+    const deadline = Date.now() + Math.max(100, timeoutMs);
+    while (this.sessionQueues.size > 0) {
+      const rem = deadline - Date.now();
+      if (rem <= 0) return false;
+      const done = await Promise.race([
+        Promise.allSettled(Array.from(this.sessionQueues.values())).then(() => true),
+        new Promise<boolean>((r) => setTimeout(() => r(false), rem)),
+      ]);
+      if (!done) return false;
+    }
+    return true;
+  }
+
   public runInSession<T>(sessionId: string, priority: ConcurrencyPriority, fn: () => Promise<T>): Promise<T> {
     const prev = this.sessionQueues.get(sessionId) ?? Promise.resolve();
     const task = prev.catch(() => undefined).then(async () => {
       await this.acquire(priority);
       try { return await fn(); } finally { this.release(priority); }
     });
-    const tail = task.finally(() => { if (this.sessionQueues.get(sessionId) === tail) this.sessionQueues.delete(sessionId); });
+    const tail = task.then(() => undefined, () => undefined).finally(() => { if (this.sessionQueues.get(sessionId) === tail) this.sessionQueues.delete(sessionId); });
     this.sessionQueues.set(sessionId, tail);
     return task;
   }
@@ -131,6 +145,7 @@ export class AssistantRuntime {
   private readonly pendingSteers = new Map<string, PendingSteer[]>();
   private readonly activeSnapshots = new Map<string, ActiveTurnSnapshot>();
   private readonly listeners = new Set<EventListener>();
+  private acceptingTurns = true;
 
   constructor(private readonly opts: RuntimeOptions) {
     this.db = opts.db;
@@ -181,7 +196,16 @@ export class AssistantRuntime {
     this.activeControllers.clear(); this.activeSnapshots.clear(); this.pendingSteers.clear();
   }
 
+  public async quiesce(timeoutMs = 5000): Promise<boolean> {
+    this.acceptingTurns = false;
+    for (const c of this.activeControllers.values()) c.abort();
+    this.pendingSteers.clear();
+    return this.concurrency.waitForAllIdle(timeoutMs);
+  }
+  public resumeAccepting(): void { this.acceptingTurns = true; }
+
   private prepareMessage(input: SendMessageInput) {
+    if (!this.acceptingTurns) throw new Error("Runtime is temporarily paused for maintenance/restore.");
     const images = (input.images ?? []).map(({ workspacePath }) => readWorkspaceImage(this.workspaceDir, workspacePath, false).attachment);
     const trimmed = input.content.trim() || (images.length ? "请查看我发送的图片。" : "");
     if (!trimmed) throw new Error("Message content cannot be empty.");
@@ -238,6 +262,11 @@ export class AssistantRuntime {
   }
 
   private async executeTurn(session: SessionRecord, userMessage: MessageRecord, initialRestrictedOptIn?: boolean): Promise<TurnResult> {
+    const fresh = this.db.getSession(session.id);
+    if (!this.acceptingTurns || !fresh || (fresh.kind === "work" && (fresh.status !== "active" || this.db.getState("restore_paused") === "true" || this.db.getState("pause_all_background") === "true"))) {
+      return { assistantMessage: { ...userMessage, role: "assistant", content: "", status: "interrupted" }, toolExecutions: [], aborted: true };
+    }
+    session = fresh;
     const startedAt = Date.now(), { opts } = this;
     const taskKind: TelemetryTaskKind = session.kind === "work" ? "work_session" : session.channel === "web_sidechat" ? "side_chat" : "main_chat";
     const roleSlot = session.kind === "work" ? "worker" : "companion";
@@ -279,7 +308,10 @@ export class AssistantRuntime {
     if (checkpoint) items.unshift(checkpointItem(checkpoint.summaryText, checkpoint.dataClass));
     const usedCallIds = new Set(items.filter((i) => i.type === "function_call").map((i) => i.callId));
 
-    let responseDataClass: StoredDataClass = resolveEffectiveDataClass([userMessage.dataClass, ...contextDataClasses]) as StoredDataClass;
+    let responseDataClass: StoredDataClass = resolveEffectiveDataClass([
+      ...(scope === "public_only" ? [] : [session.dataClass]), userMessage.dataClass, ...contextDataClasses, ...items.map((i) => i.dataClass),
+    ]) as StoredDataClass;
+    if (!contextDataClasses.includes(responseDataClass)) contextDataClasses.push(responseDataClass);
     const providerInfo = this.gateway.getSessionProviderInfo(session.id, roleSlot);
     const contextWindow = opts.contextWindowTokens ?? resolveContextWindow(providerInfo.model);
 
@@ -347,6 +379,9 @@ export class AssistantRuntime {
     };
 
     try {
+      if (scope === "public_only" && userMessage.dataClass !== "public") {
+        throw new EgressBlockedError("Public-only slot cannot receive private user messages.", userMessage.dataClass);
+      }
       for (let step = 0; step < effectiveMaxSteps; step += 1) {
         if (controller.signal.aborted) throw new DOMException("Turn aborted", "AbortError");
         let stepText = "", pendingCalls: ModelToolCall[] = [];
@@ -420,12 +455,19 @@ export class AssistantRuntime {
           if (step + 1 < effectiveMaxSteps && drainSteers(stepText)) continue;
           break;
         }
+        const beforeTools = executedTools.length;
         await executeToolBatch({
           db: this.db, toolGateway: opts.toolGateway, rwLock, session, assistantMessageId: assistantMessage.id,
           userDataClass: userMessage.dataClass, contextDataClasses, responseDataClass, scope, pendingCalls, usedCallIds,
           stepIndex: step + 1, effectiveMaxSteps, startedAt, aggregateUsage, getBudgetSummary: opts.getBudgetSummary,
           signal: controller.signal, emit: (e) => this.emit(e), items, executedTools, turnApprovals, turnToolTrace,
         });
+        const nextDc = resolveEffectiveDataClass([responseDataClass, ...executedTools.slice(beforeTools).map((e) => e.dataClass)]) as StoredDataClass;
+        if (nextDc !== responseDataClass) {
+          responseDataClass = nextDc;
+          contextDataClasses.push(nextDc);
+          assistantMessage = this.db.updateMessage(assistantMessage.id, { dataClass: responseDataClass });
+        }
         if (step + 1 < effectiveMaxSteps) drainSteers();
       }
 
@@ -441,6 +483,9 @@ export class AssistantRuntime {
       const completedEvent = { session, userMessage, assistantMessage, toolExecutions: executedTools };
       for (const hook of [opts.lifecycleHooks?.onTurnCompleted, opts.onTurnCompleted]) {
         if (hook) { try { hook(completedEvent); } catch { /* Post-turn hook never fails committed turn. */ } }
+      }
+      if (!this.pendingSteers.get(session.id)?.length && opts.lifecycleHooks?.onIdle) {
+        try { opts.lifecycleHooks.onIdle(session); } catch { /* Idle hook never fails committed turn. */ }
       }
       return { assistantMessage, toolExecutions: executedTools, factCard, usage: aggregateUsage, aborted: false };
     } catch (err) {

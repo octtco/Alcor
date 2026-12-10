@@ -119,7 +119,7 @@ const RECENT_TOOL_TRACE_MESSAGES = 4;
 const PROMPT_CACHE_WARM_WINDOW_MS = 5 * 60_000;
 const TOOL_CLEAR_HOT_THRESHOLD_CHARS = 40_000;
 const EXCLUDE_CLEAR_TOOLS = new Set(["memory_search"]);
-export const PRIVATE_SCOPE_TOOLS = new Set(["memory_search", "memory_save_raw"]);
+export const PRIVATE_SCOPE_TOOLS = new Set(["memory_search", "memory_write", "memory_save_raw"]);
 const COMPANION_ONLY_TOOLS = new Set(["identity_write", "memory_save_raw"]);
 export type ContextMessage = MessageRecord & { role: ModelInputMessage["role"] };
 

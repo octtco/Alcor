@@ -18,7 +18,7 @@ export interface StoredPermissionRule {
   toolName: string; mode: PermissionMode; scope: Record<string, unknown>; enabled: boolean; updatedAt: string;
 }
 export interface LegacyMigrationReport {
-  coldBackupPath: string; migratedSessions: number; migratedMessages: number;
+  coldBackupPath: string; migratedSessions: number; skippedSessions: number; migratedMessages: number;
   migratedMemories: number; migratedCorrections: number;
 }
 export interface RestoreResult {
@@ -115,7 +115,7 @@ export function runVacuumBackup(rawDb: Database, backupsDir: string, reason: str
   return { filename, path: targetPath, sizeBytes: fs.statSync(targetPath).size, createdAt: now.toISOString(), reason: cleanReason };
 }
 
-/** Minimal 6-table SQLite runtime DB + atomic `state.json` + append-only `audit.jsonl` + lossless legacy migration. */
+/** Minimal 6-table SQLite runtime DB + atomic `state.json` + append-only `audit.jsonl` + archived legacy migration. */
 export class KernelDatabase {
   public readonly dataDir: string;
   public readonly dbPath: string;
@@ -140,6 +140,7 @@ export class KernelDatabase {
     fs.mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
     fs.mkdirSync(this.backupsDir, { recursive: true, mode: 0o700 });
     this.state = this.loadStateFile();
+    this.auditSeq = this.readLastAuditSeq();
     this.legacyMigrationReport = this.migrateLegacyDatabaseIfNeeded();
     this.db = this.openConnection();
     this.applyMigrations();
@@ -162,9 +163,24 @@ export class KernelDatabase {
           permissionRules: p.permissionRules && typeof p.permissionRules === "object" ? { ...p.permissionRules } : {},
           migrations: Array.isArray(p.migrations) ? [...p.migrations] : [],
         };
-      } catch { /* Recover clean defaults if state.json was truncated. */ }
+      } catch {
+        // Preserve corrupt state.json before falling back so rules/settings are never silently lost.
+        try { fs.copyFileSync(this.statePath, `${this.statePath}.corrupt.${Date.now()}`); } catch { /* best effort */ }
+      }
     }
     return { kv: {}, permissionRules: {}, migrations: [] };
+  }
+
+  private readLastAuditSeq(): number {
+    if (!fs.existsSync(this.auditPath)) return 0;
+    try {
+      for (const line of fs.readFileSync(this.auditPath, "utf8").trim().split("\n").reverse()) {
+        if (!line.trim()) continue;
+        const id = (JSON.parse(line) as { id?: unknown }).id;
+        if (typeof id === "number" && Number.isFinite(id)) return id;
+      }
+    } catch { /* ignore unreadable tail */ }
+    return 0;
   }
 
   private saveStateFile(): void { atomicWriteJson(this.statePath, this.state); }
@@ -178,13 +194,15 @@ export class KernelDatabase {
 
     const legacy = new Database(this.dbPath);
     legacy.exec("PRAGMA busy_timeout = 5000;");
+    // Keep pre-v2 legacy cold backup in a dedicated non-rotating archive directory.
+    const archiveDir = path.join(this.dataDir, "migration_archive");
     let coldBackupPath: string;
-    try { coldBackupPath = runVacuumBackup(legacy, this.backupsDir, "pre-v2-core-cold", Math.max(this.maxBackups, 20)).path; }
+    try { coldBackupPath = runVacuumBackup(legacy, archiveDir, "pre-v2-core-cold", 100).path; }
     catch (error) { legacy.close(); throw error; }
 
     const tmpDbPath = `${this.dbPath}.v2.${randomUUID().slice(0, 8)}.tmp`;
     const nextDb = new Database(tmpDbPath, { create: true });
-    let migratedSessions = 0, migratedMessages = 0;
+    let migratedSessions = 0, skippedSessions = 0, migratedMessages = 0;
 
     try {
       nextDb.exec("PRAGMA foreign_keys = ON;");
@@ -203,9 +221,12 @@ export class KernelDatabase {
       })]));
 
       const sessIds = new Set<string>();
+      const allLegacySessions = allRows("sessions", false);
+      const primarySessions = allRows("sessions", true);
+      skippedSessions = Math.max(0, allLegacySessions.length - primarySessions.length);
       nextDb.transaction(() => {
         const insSess = nextDb.query("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
-        for (const r of allRows("sessions", true)) {
+        for (const r of primarySessions) {
           const id = str(r.id); sessIds.add(id); migratedSessions += 1;
           insSess.run(id, r.kind === "work" ? "work" : "bot", str(r.title, "对话"), str(r.status, "active"),
             str(r.channel, "native"), str(r.data_class, "personal"), Number(r.revision ?? 1), opt(r.task_spec_json),
@@ -293,7 +314,9 @@ export class KernelDatabase {
       if (!check.ok) throw new Error(`Migrated database failed integrity check: ${check.error ?? check.integrity}`);
       for (const s of ["-wal", "-shm"]) if (fs.existsSync(`${this.dbPath}${s}`)) fs.unlinkSync(`${this.dbPath}${s}`);
       fs.renameSync(tmpDbPath, this.dbPath);
-      return { coldBackupPath, migratedSessions, migratedMessages, migratedMemories: exportedMemories.length, migratedCorrections: exportedCorrections.length };
+      const report: LegacyMigrationReport = { coldBackupPath, migratedSessions, skippedSessions, migratedMessages, migratedMemories: exportedMemories.length, migratedCorrections: exportedCorrections.length };
+      this.appendAuditEvent({ eventType: "db.legacy_migrated", actor: "kernel", dataClass: "public", payload: { ...report } });
+      return report;
     } catch (error) {
       try { nextDb.close(); } catch { /* already closed */ }
       try { legacy.close(); } catch { /* already closed */ }
@@ -480,11 +503,18 @@ export class KernelDatabase {
   }
 
   public replaceDatabaseFile(verifiedBackupPath: string): void {
-    this.db.close();
-    const tmp = `${this.dbPath}.restoring.${Date.now()}`;
+    // Stage copy before closing live DB so a missing/unreadable source never leaves the daemon DB closed.
+    const tmp = `${this.dbPath}.restoring.${randomUUID().slice(0, 8)}.tmp`;
     fs.copyFileSync(verifiedBackupPath, tmp);
-    for (const s of ["-wal", "-shm"]) if (fs.existsSync(`${this.dbPath}${s}`)) fs.unlinkSync(`${this.dbPath}${s}`);
-    fs.renameSync(tmp, this.dbPath);
+    this.db.close();
+    try {
+      for (const s of ["-wal", "-shm"]) if (fs.existsSync(`${this.dbPath}${s}`)) fs.unlinkSync(`${this.dbPath}${s}`);
+      fs.renameSync(tmp, this.dbPath);
+    } catch (error) {
+      try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* cleanup */ }
+      this.db = this.openConnection();
+      throw error;
+    }
     this.db = this.openConnection();
     this.applyMigrations();
   }
@@ -534,24 +564,29 @@ export class BackupService {
     if (!candidate.startsWith(`${this.db.backupsDir}${path.sep}`)) throw new Error(`Backup path escapes backups directory: ${filename}`);
     return candidate;
   }
-  /** Safe restore: verifies target, takes pre-restore snapshot, swaps DB, and pauses active work sessions. */
+  /** Safe restore: stages target outside rotation, verifies it, takes pre-restore snapshot, swaps DB, and pauses active work sessions. */
   public restoreFromBackup(backupPath: string): RestoreResult {
     const resolved = path.resolve(backupPath), verification = verifyBackupFile(resolved);
     if (!verification.ok) throw new Error(`Cannot restore invalid backup (${resolved}): ${verification.error ?? verification.integrity}`);
-    const preRestore = runVacuumBackup(this.db.raw, this.db.backupsDir, "pre-restore", this.maxBackups);
-    this.db.replaceDatabaseFile(resolved);
-    const now = nowIso();
-    let pausedWorkSessions = 0, interruptedStreamingMessages = 0, recoveredBudgetReservations = 0;
-    this.db.raw.transaction(() => {
-      pausedWorkSessions = this.db.raw.query("UPDATE sessions SET status = 'paused', updated_at = ? WHERE kind = 'work' AND status = 'active'").run(now).changes;
-      interruptedStreamingMessages = this.db.raw.query("UPDATE messages SET status = 'interrupted', updated_at = ? WHERE status = 'streaming'").run(now).changes;
-      recoveredBudgetReservations = this.db.raw.query("UPDATE budget_ledger SET status = 'stale_recovered', settled_at = ? WHERE status = 'reserved'").run(now).changes;
-      this.db.raw.query("UPDATE approvals_executions SET status = 'unknown', error_text = 'Restored from backup while pending', updated_at = ? WHERE record_kind = 'execution' AND status = 'pending'").run(now);
-      this.db.setState("restore_paused", "true");
-      this.db.setState("restore_paused_reason", `已于 ${now} 从备份 ${path.basename(resolved)} 恢复；所有未完成后台事务已默认暂停，请核实后手动恢复。`);
-      this.db.appendAuditEvent({ eventType: "db.restored_paused", actor: "kernel", dataClass: "public", payload: { restoredFrom: path.basename(resolved), preRestoreBackup: preRestore.filename, pausedWorkSessions, interruptedStreamingMessages, recoveredBudgetReservations } });
-    })();
-    return { restoredFrom: resolved, preRestoreBackupPath: preRestore.path, pausedWorkSessions, interruptedStreamingMessages, recoveredBudgetReservations };
+    const staged = `${this.db.dbPath}.restore-stage.${randomUUID().slice(0, 8)}.tmp`;
+    fs.copyFileSync(resolved, staged);
+    try {
+      if (!verifyBackupFile(staged).ok) throw new Error("Staged backup verification failed.");
+      const preRestore = runVacuumBackup(this.db.raw, this.db.backupsDir, "pre-restore", this.maxBackups);
+      this.db.replaceDatabaseFile(staged);
+      const now = nowIso();
+      let pausedWorkSessions = 0, interruptedStreamingMessages = 0, recoveredBudgetReservations = 0;
+      this.db.raw.transaction(() => {
+        pausedWorkSessions = this.db.raw.query("UPDATE sessions SET status = 'paused', updated_at = ? WHERE kind = 'work' AND status = 'active'").run(now).changes;
+        interruptedStreamingMessages = this.db.raw.query("UPDATE messages SET status = 'interrupted', updated_at = ? WHERE status = 'streaming'").run(now).changes;
+        recoveredBudgetReservations = this.db.raw.query("UPDATE budget_ledger SET status = 'stale_recovered', settled_at = ? WHERE status = 'reserved'").run(now).changes;
+        this.db.raw.query("UPDATE approvals_executions SET status = 'unknown', error_text = 'Restored from backup while pending', updated_at = ? WHERE record_kind = 'execution' AND status = 'pending'").run(now);
+        this.db.setState("restore_paused", "true");
+        this.db.setState("restore_paused_reason", `已于 ${now} 从备份 ${path.basename(resolved)} 恢复；所有未完成后台事务已默认暂停，请核实后手动恢复。`);
+        this.db.appendAuditEvent({ eventType: "db.restored_paused", actor: "kernel", dataClass: "public", payload: { restoredFrom: path.basename(resolved), preRestoreBackup: preRestore.filename, pausedWorkSessions, interruptedStreamingMessages, recoveredBudgetReservations } });
+      })();
+      return { restoredFrom: resolved, preRestoreBackupPath: preRestore.path, pausedWorkSessions, interruptedStreamingMessages, recoveredBudgetReservations };
+    } finally { try { if (fs.existsSync(staged)) fs.unlinkSync(staged); } catch { /* cleanup */ } }
   }
 }
 

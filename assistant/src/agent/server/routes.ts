@@ -142,6 +142,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   if (m === "POST" && p === "/api/system/background-pause") {
     const paused = Boolean((await readJson<{ paused?: boolean }>(req)).paused);
     deps.db.setState("pause_all_background", String(paused));
+    if (paused) for (const s of deps.db.listSessions("work")) if (s.status === "active") deps.workSessions.controlWorkSession(s.id, "pause", "全局后台暂停");
     return json({ ok: true, pauseAllBackground: paused });
   }
 
@@ -250,10 +251,13 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   if (m === "POST" && p === "/api/backups/restore") {
     const b = await readJson<{ filename?: string }>(req);
     if (!b.filename) return err("`filename` is required.");
-    deps.runtime.abortAll();
-    const result = deps.backupService.restoreFromBackup(deps.backupService.resolveManagedBackup(b.filename));
-    deps.runtime.emit({ type: "system.status", status: { restorePaused: true, restoredFrom: b.filename } });
-    return json({ result, backups: deps.backupService.listBackups() });
+    const [rtIdle, wkIdle] = await Promise.all([deps.runtime.quiesce(5000), deps.workSessions.quiesce(5000)]);
+    if (!rtIdle || !wkIdle) { deps.runtime.resumeAccepting(); return err("Active tasks did not stop in time; restore aborted.", 409); }
+    try {
+      const result = deps.backupService.restoreFromBackup(deps.backupService.resolveManagedBackup(b.filename));
+      deps.runtime.emit({ type: "system.status", status: { restorePaused: true, restoredFrom: b.filename } });
+      return json({ result, backups: deps.backupService.listBackups() });
+    } finally { deps.runtime.resumeAccepting(); }
   }
   if (m === "GET" && p === "/api/audit") {
     const limit = Number(url.searchParams.get("limit") ?? 50);

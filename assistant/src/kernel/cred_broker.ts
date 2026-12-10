@@ -34,30 +34,20 @@ export class MacKeychainSecretStore implements SecretStoreBackend {
 
   public get(account: ManagedSecretName): string | null {
     try {
-      const proc = Bun.spawnSync(
-        ["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account, "-w"],
-        { stdout: "pipe", stderr: "pipe" }
-      );
-      return proc.exitCode === 0 ? new TextDecoder().decode(proc.stdout).trim() || null : null;
-    } catch {
-      return null;
-    }
+      const p = Bun.spawnSync(["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account, "-w"], { stdout: "pipe", stderr: "pipe" });
+      return p.exitCode === 0 ? new TextDecoder().decode(p.stdout).trim() || null : null;
+    } catch { return null; }
   }
 
   public set(account: ManagedSecretName, value: string): void {
     const clean = value.trim();
     if (!clean) throw new Error(`Secret '${account}' cannot be empty.`);
     const escaped = clean.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\r|\n/g, "");
-    const cmdLine = `add-generic-password -U -s "${KEYCHAIN_SERVICE}" -a "${account}" -w "${escaped}"\n`;
     const proc = Bun.spawnSync(["security", "-i"], {
-      stdin: new TextEncoder().encode(cmdLine),
-      stdout: "pipe",
-      stderr: "pipe",
+      stdin: new TextEncoder().encode(`add-generic-password -U -s "${KEYCHAIN_SERVICE}" -a "${account}" -w "${escaped}"\n`),
+      stdout: "pipe", stderr: "pipe",
     });
-    if (proc.exitCode !== 0) {
-      const stderr = new TextDecoder().decode(proc.stderr).trim();
-      throw new Error(`Failed to store '${account}' in macOS Keychain: ${stderr || `exit ${proc.exitCode}`}`);
-    }
+    if (proc.exitCode !== 0) throw new Error(`Failed to store '${account}' in macOS Keychain: ${new TextDecoder().decode(proc.stderr).trim() || `exit ${proc.exitCode}`}`);
     // `security -i` can exit 0 even if an interactive subcommand failed, so verify persistence directly.
     if (this.get(account) !== clean) {
       const stderr = new TextDecoder().decode(proc.stderr).trim();
@@ -66,10 +56,7 @@ export class MacKeychainSecretStore implements SecretStoreBackend {
   }
 
   public delete(account: ManagedSecretName): void {
-    Bun.spawnSync(["security", "delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account], {
-      stdout: "pipe",
-      stderr: "pipe",
-    });
+    Bun.spawnSync(["security", "delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account], { stdout: "pipe", stderr: "pipe" });
   }
 }
 
@@ -77,41 +64,32 @@ export class MacKeychainSecretStore implements SecretStoreBackend {
 export class LocalFileSecretStore implements SecretStoreBackend {
   public readonly kind = "local_file" as const;
   private readonly filePath: string;
-
-  constructor(dataDir: string) {
-    this.filePath = path.join(path.resolve(dataDir), ".secrets.local.json");
-  }
-
-  public get(account: ManagedSecretName): string | null {
-    return this.readAll()[account]?.trim() || null;
-  }
-
+  constructor(dataDir: string) { this.filePath = path.join(path.resolve(dataDir), ".secrets.local.json"); }
+  public get(account: ManagedSecretName): string | null { return this.readAll()[account]?.trim() || null; }
   public set(account: ManagedSecretName, value: string): void {
     const clean = value.trim();
     if (!clean) throw new Error(`Secret '${account}' cannot be empty.`);
     const map = this.readAll();
     map[account] = clean;
-    fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
-    fs.writeFileSync(this.filePath, JSON.stringify(map, null, 2), { encoding: "utf8", mode: 0o600 });
-    fs.chmodSync(this.filePath, 0o600);
+    this.writeAll(map);
   }
-
   public delete(account: ManagedSecretName): void {
     const map = this.readAll();
     if (!(account in map)) return;
     delete map[account];
+    this.writeAll(map);
+  }
+  private writeAll(map: Partial<Record<ManagedSecretName, string>>): void {
+    fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
     fs.writeFileSync(this.filePath, JSON.stringify(map, null, 2), { encoding: "utf8", mode: 0o600 });
     fs.chmodSync(this.filePath, 0o600);
   }
-
   private readAll(): Partial<Record<ManagedSecretName, string>> {
     if (!fs.existsSync(this.filePath)) return {};
     try {
-      const parsed = JSON.parse(fs.readFileSync(this.filePath, "utf8"));
-      return parsed && typeof parsed === "object" ? (parsed as Partial<Record<ManagedSecretName, string>>) : {};
-    } catch {
-      return {};
-    }
+      const p = JSON.parse(fs.readFileSync(this.filePath, "utf8"));
+      return p && typeof p === "object" ? (p as Partial<Record<ManagedSecretName, string>>) : {};
+    } catch { return {}; }
   }
 }
 

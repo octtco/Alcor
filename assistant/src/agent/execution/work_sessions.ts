@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
-import type { KernelGateway } from "../../kernel/gateway.ts";
+import { resolveEffectiveDataClass, type KernelGateway } from "../../kernel/gateway.ts";
 import type { SideEffectLedger, ToolHandler } from "../../kernel/tool_gateway.ts";
 import type { ModelInputMessage, SessionRecord, StoredDataClass, StructuredFactCard } from "../../types.ts";
 import { COMPANION_PROTOCOL_PREFIX, type AssistantRuntime } from "../core/turn_loop.ts";
@@ -56,6 +56,8 @@ export class RuntimeTaskExecutor implements TaskExecutor {
 export class WorkSessionManager {
   private readonly artifactsPath: string;
   private artifacts: ArtifactRecord[] = [];
+  private readonly running = new Map<string, { token: number; promise: Promise<void> }>();
+  private readonly runTokens = new Map<string, number>();
   private executor: TaskExecutor;
 
   constructor(
@@ -66,11 +68,34 @@ export class WorkSessionManager {
     this.artifactsPath = path.join(db.dataDir, "work_artifacts", "index.json");
     if (fs.existsSync(this.artifactsPath)) {
       try { const p = JSON.parse(fs.readFileSync(this.artifactsPath, "utf8")); if (Array.isArray(p)) this.artifacts = p; }
-      catch { this.artifacts = []; }
+      catch {
+        try { fs.copyFileSync(this.artifactsPath, `${this.artifactsPath}.corrupt.${Date.now()}`); } catch { /* best effort */ }
+        this.artifacts = [];
+      }
     }
   }
 
   public setTaskExecutor(executor: TaskExecutor): void { this.executor = executor; }
+  public async quiesce(timeoutMs = 5000): Promise<boolean> {
+    for (const id of this.running.keys()) { this.runTokens.set(id, (this.runTokens.get(id) ?? 0) + 1); this.executor.cancel?.(id); }
+    if (!this.running.size) return true;
+    return Promise.race([
+      Promise.allSettled(Array.from(this.running.values(), (e) => e.promise)).then(() => true),
+      new Promise<boolean>((r) => setTimeout(() => r(false), Math.max(100, timeoutMs))),
+    ]);
+  }
+  private startWorkPass(workSessionId: string, prompt: string): Promise<void> {
+    const cur = this.running.get(workSessionId), curToken = this.runTokens.get(workSessionId);
+    if (cur && cur.token === curToken) return cur.promise;
+    const token = (curToken ?? 0) + 1;
+    this.runTokens.set(workSessionId, token);
+    const prev = cur?.promise.catch(() => undefined) ?? Promise.resolve();
+    const promise = prev.then(() => this.runWorkPass(workSessionId, prompt, token)).finally(() => {
+      if (this.running.get(workSessionId)?.token === token) this.running.delete(workSessionId);
+    });
+    this.running.set(workSessionId, { token, promise });
+    return promise;
+  }
 
   private saveArtifacts(): void {
     const tmp = `${this.artifactsPath}.${randomUUID()}.tmp`;
@@ -120,7 +145,7 @@ export class WorkSessionManager {
       });
       this.runtime.emit({ type: "message.created", sessionId: params.parentSessionId, message: msg });
     }
-    return { workSession: locked, completion: this.runWorkPass(locked.id, `任务目标：${spec.goal}`) };
+    return { workSession: locked, completion: this.startWorkPass(locked.id, `任务目标：${spec.goal}`) };
   }
 
   public requestClarification(workSessionId: string, input: {
@@ -141,6 +166,7 @@ export class WorkSessionManager {
 
     spec.pendingClarification = { question: input.question.trim(), requestedAt: new Date().toISOString() };
     this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(spec));
+    this.runTokens.set(workSessionId, (this.runTokens.get(workSessionId) ?? 0) + 1);
     this.executor.cancel?.(workSessionId);
     this.db.updateSessionStatus(workSessionId, "paused");
     if (spec.parentSessionId) {
@@ -158,17 +184,19 @@ export class WorkSessionManager {
     const parent = this.db.getSession(parentSessionId);
     if (!parent || parent.kind !== "bot" || !userReply.trim()) return null;
     if (this.db.getState("restore_paused") === "true" || this.db.getState("pause_all_background") === "true") return null;
-    for (const w of this.db.listSessions("work").filter((s) => s.status === "paused")) {
-      const spec = parseTaskSpec(w.taskSpecJson);
-      if (spec.parentSessionId !== parentSessionId || !spec.pendingClarification) continue;
-      const question = spec.pendingClarification.question;
-      spec.pendingClarification = null;
-      spec.pendingUpdates.push({ text: `用户已回复澄清问题「${question}」：${userReply.trim()}`, createdAt: new Date().toISOString() });
-      this.db.updateSessionTaskSpec(w.id, JSON.stringify(spec));
-      this.controlWorkSession(w.id, "resume");
-      return { resumedWorkSessionId: w.id, title: w.title, question };
-    }
-    return null;
+    const waiting = this.db.listSessions("work").filter((s) => s.status === "paused")
+      .map((w) => ({ w, spec: parseTaskSpec(w.taskSpecJson) }))
+      .filter(({ spec }) => spec.parentSessionId === parentSessionId && Boolean(spec.pendingClarification));
+    if (!waiting.length) return null;
+    // Direct reply resumes a lone waiting worker; when multiple wait, require explicit title/id match to avoid misrouting.
+    const picked = waiting.length === 1 ? waiting[0]! : waiting.find(({ w }) => userReply.includes(w.id) || userReply.includes(w.title));
+    if (!picked) return null;
+    const { w, spec } = picked, question = spec.pendingClarification!.question;
+    spec.pendingClarification = null;
+    spec.pendingUpdates.push({ text: `用户已回复澄清问题「${question}」：${userReply.trim()}`, createdAt: new Date().toISOString() });
+    this.db.updateSessionTaskSpec(w.id, JSON.stringify(spec));
+    this.controlWorkSession(w.id, "resume");
+    return { resumedWorkSessionId: w.id, title: w.title, question };
   }
 
   public deliverApprovedToolOutput(workSessionId: string, toolName: string, outputText: string) {
@@ -196,16 +224,18 @@ export class WorkSessionManager {
 
     if (action === "update") {
       const spec = parseTaskSpec(session.taskSpecJson);
-      const dispatchNow = session.status === "active" && !this.runtime.isSessionActive(workSessionId) && Boolean(note?.trim());
+      const activeRun = this.running.get(workSessionId)?.token === this.runTokens.get(workSessionId);
+      const dispatchNow = session.status === "active" && !activeRun && Boolean(note?.trim());
       if (note?.trim() && !dispatchNow) spec.pendingUpdates.push({ text: note.trim(), createdAt: new Date().toISOString() });
       this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(spec));
-      if (dispatchNow) this.runWorkPass(workSessionId, `用户补充要求（下一安全边界生效）：${note!.trim()}`).catch(() => undefined);
+      if (dispatchNow) this.startWorkPass(workSessionId, `用户补充要求（下一安全边界生效）：${note!.trim()}`).catch(() => undefined);
       const updated = this.db.getSession(workSessionId)!;
       this.runtime.emit({ type: "work.updated", sessionId: workSessionId, status: updated.status });
       return { session: updated, disclosedSideEffects, effectTiming: "已即时记录补充要求，将在下一个安全执行边界生效。" };
     }
 
     if (action === "pause" || action === "cancel") {
+      this.runTokens.set(workSessionId, (this.runTokens.get(workSessionId) ?? 0) + 1);
       this.executor.cancel?.(workSessionId);
       const nextStatus = action === "pause" ? "paused" : "cancelled";
       this.db.updateSessionStatus(workSessionId, nextStatus);
@@ -225,10 +255,12 @@ export class WorkSessionManager {
     this.db.updateSessionStatus(workSessionId, "active");
     const updated = this.db.getSession(workSessionId)!;
     this.runtime.emit({ type: "work.updated", sessionId: workSessionId, status: "active" });
-    const spec = parseTaskSpec(updated.taskSpecJson);
-    const batch = spec.pendingUpdates.splice(0);
-    if (batch.length) this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(spec));
-    this.runWorkPass(workSessionId, batch.length ? `恢复执行事务，合并最新补充要求：${batch.map((u) => u.text).join("；")}` : `继续完成事务目标：${spec.goal}`).catch(() => undefined);
+    if (this.running.get(workSessionId)?.token !== this.runTokens.get(workSessionId)) {
+      const spec = parseTaskSpec(updated.taskSpecJson);
+      const batch = spec.pendingUpdates.splice(0);
+      if (batch.length) this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(spec));
+      this.startWorkPass(workSessionId, batch.length ? `恢复执行事务，合并最新补充要求：${batch.map((u) => u.text).join("；")}` : `继续完成事务目标：${spec.goal}`).catch(() => undefined);
+    }
     return { session: updated, disclosedSideEffects, effectTiming: "已恢复事务执行。" };
   }
 
@@ -240,10 +272,12 @@ export class WorkSessionManager {
     return { session, spec: parseTaskSpec(session.taskSpecJson), messages: this.db.listMessages(workSessionId), artifacts, executions, factCard: this.buildWorkFactCard(session, executions, artifacts) };
   }
 
-  private async runWorkPass(workSessionId: string, prompt: string): Promise<void> {
+  private async runWorkPass(workSessionId: string, prompt: string, token: number): Promise<void> {
+    if (this.runTokens.get(workSessionId) !== token) return;
     const current = this.db.getSession(workSessionId);
     if (!current || current.status !== "active") return;
     const result = await this.executor.execute({ workSession: current, prompt, dataClass: current.dataClass, allowRestrictedModelEgress: current.dataClass === "restricted" });
+    if (this.runTokens.get(workSessionId) !== token) return;
     const latest = this.db.getSession(workSessionId);
     if (!latest || latest.status === "paused" || latest.status === "cancelled") return;
 
@@ -252,17 +286,18 @@ export class WorkSessionManager {
     if (spec.pendingUpdates.length > 0 && !result.aborted && !result.error && !bgPaused) {
       const batch = spec.pendingUpdates.splice(0);
       this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(spec));
-      await this.runWorkPass(workSessionId, `请在安全边界上按用户补充要求修订结果：${batch.map((u) => u.text).join("；")}`);
+      await this.runWorkPass(workSessionId, `请在安全边界上按用户补充要求修订结果：${batch.map((u) => u.text).join("；")}`, token);
       return;
     }
 
+    const effectiveDataClass = resolveEffectiveDataClass([latest.dataClass, ...result.toolExecutions.map((e) => e.dataClass)]) as StoredDataClass;
     const savedArtifact = !result.aborted && !result.error && result.outputText.trim()
-      ? this.saveArtifact({ sessionId: workSessionId, title: `${latest.title} · 产出报告`, kind: "markdown", content: result.outputText, dataClass: latest.dataClass })
+      ? this.saveArtifact({ sessionId: workSessionId, title: `${latest.title} · 产出报告`, kind: "markdown", content: result.outputText, dataClass: effectiveDataClass })
       : null;
     const finalStatus = result.aborted || result.error || (bgPaused && spec.pendingUpdates.length > 0) ? "paused" : "completed";
     this.db.updateSessionStatus(workSessionId, finalStatus);
 
-    const updated = this.db.getSession(workSessionId)!;
+    const updated = { ...this.db.getSession(workSessionId)!, dataClass: effectiveDataClass };
     const allExecs = this.sideEffects.listExecutions(workSessionId, 100);
     const allArts = this.listArtifacts(workSessionId);
     const factCard = this.buildWorkFactCard(updated, allExecs, allArts);
@@ -272,7 +307,7 @@ export class WorkSessionManager {
       if (parent) {
         const digested = await this.digestForParent(parent, updated, spec, finalStatus, (savedArtifact?.content || result.outputText || "").trim(), savedArtifact, allExecs, result.error);
         const msg = this.db.insertMessage({
-          sessionId: spec.parentSessionId, role: "assistant", content: digested.text, status: "committed", dataClass: updated.dataClass,
+          sessionId: spec.parentSessionId, role: "assistant", content: digested.text, status: "committed", dataClass: effectiveDataClass,
           metadata: { factCard, workSessionCard: { workSessionId: updated.id, title: updated.title, status: finalStatus }, workerDigest: { workSessionId: updated.id, artifactId: savedArtifact?.id ?? null, digestedByCompanion: digested.digestedByCompanion } },
         });
         this.runtime.emit({ type: "message.created", sessionId: spec.parentSessionId, message: msg });
@@ -354,7 +389,7 @@ export class WorkSessionManager {
           if (action === "spawn") {
             const title = String(args.title ?? "").trim(), goal = String(args.goal ?? "").trim();
             if (!title || !goal) throw new Error("`title` and `goal` are required for action=spawn.");
-            const { workSession, completion } = this.spawnWorkSession({ parentSessionId: ctx.sessionId, title, goal, fromCompanionTool: true });
+            const { workSession, completion } = this.spawnWorkSession({ parentSessionId: ctx.sessionId, title, goal, dataClass: ctx.contextDataClass ?? "personal", fromCompanionTool: true });
             completion.catch(() => undefined);
             return { output: { workSessionId: workSession.id, title: workSession.title, status: workSession.status }, dataClass: "personal" };
           }

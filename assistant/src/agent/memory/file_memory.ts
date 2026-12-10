@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { detectInlineSecretPattern, resolveEffectiveDataClass } from "../../kernel/gateway.ts";
-import type { ToolHandler } from "../../kernel/tool_gateway.ts";
+import { classifyLocalSensitivity, type ToolHandler } from "../../kernel/tool_gateway.ts";
 import type { ChannelDataScope, SessionRecord, StoredDataClass } from "../../types.ts";
 import type {
   CorrectionRecord, MemoryAddInput, MemoryAddResult, MemoryKind, MemoryModule, MemoryRecallResult, MemoryRecord,
@@ -38,33 +38,38 @@ function durableWrite(filePath: string, content: string): void {
   fs.renameSync(tmp, filePath);
 }
 
+const escapeMemBody = (text: string) => text.replace(/<!--(\s*\/?mem\b)/g, "<!--\\$1");
+const unescapeMemBody = (text: string) => text.replace(/<!--\\(\s*\/?mem\b)/g, "<!--$1");
+
 function serializeMemories(records: readonly MemoryRecord[]): string {
   const lines = ["# Long-Term Memories", "", "<!-- FileMemory V1: Markdown source of truth; swappable via MemoryModule. -->", ""];
   for (const r of records) {
     const meta = JSON.stringify({ id: r.id, kind: r.kind, status: r.status, dataClass: r.dataClass, scope: r.scope, sourceRefs: r.sourceRefs, createdAt: r.createdAt, updatedAt: r.updatedAt });
-    lines.push(`## ${r.id} [${r.kind} | ${r.status} | ${r.dataClass}]`, `<!-- mem:${meta} -->`, r.content.trim(), "");
+    lines.push(`## ${r.id} [${r.kind} | ${r.status} | ${r.dataClass}]`, `<!-- mem:${meta} -->`, escapeMemBody(r.content.trim()), "<!-- /mem -->", "");
   }
   return lines.join("\n");
 }
 
+function toMemoryRecord(meta: Partial<MemoryRecord>, content: string): MemoryRecord | null {
+  if (!meta.id || !content) return null;
+  return {
+    id: String(meta.id), kind: (meta.kind as MemoryKind) ?? "fact", status: (meta.status as MemoryRecord["status"]) ?? "active",
+    dataClass: (meta.dataClass as StoredDataClass) ?? "personal", scope: typeof meta.scope === "string" ? meta.scope : null,
+    sourceRefs: Array.isArray(meta.sourceRefs) ? meta.sourceRefs.map(String) : [],
+    createdAt: String(meta.createdAt ?? new Date().toISOString()), updatedAt: String(meta.updatedAt ?? new Date().toISOString()), content,
+  };
+}
+
 function parseMemories(raw: string): MemoryRecord[] {
   const out: MemoryRecord[] = [];
-  for (const section of raw.split(/^##\s+/m).slice(1)) {
-    const m = /<!--\s*mem:(\{[\s\S]*?\})\s*-->/.exec(section);
-    if (!m?.[1]) continue;
+  const entries = raw.includes("<!-- /mem -->")
+    ? Array.from(raw.matchAll(/<!--\s*mem:(\{[^\n]*\})\s*-->\r?\n([\s\S]*?)\r?\n<!--\s*\/mem\s*-->/g), (m) => [m[1]!, unescapeMemBody(m[2]!).trim()] as const)
+    : raw.split(/^##\s+/m).slice(1).flatMap((sec) => { const m = /<!--\s*mem:(\{[\s\S]*?\})\s*-->/.exec(sec); return m?.[1] ? [[m[1], sec.slice(m.index + m[0].length).trim()] as const] : []; });
+  for (const [metaJson, content] of entries) {
     try {
-      const meta = JSON.parse(m[1]) as Partial<MemoryRecord>;
-      const content = section.slice(m.index + m[0].length).trim();
-      if (!meta.id || !content) continue;
-      out.push({
-        id: String(meta.id), kind: (meta.kind as MemoryKind) ?? "fact", status: (meta.status as MemoryRecord["status"]) ?? "active",
-        dataClass: (meta.dataClass as StoredDataClass) ?? "personal", scope: typeof meta.scope === "string" ? meta.scope : null,
-        sourceRefs: Array.isArray(meta.sourceRefs) ? meta.sourceRefs.map(String) : [],
-        createdAt: String(meta.createdAt ?? new Date().toISOString()), updatedAt: String(meta.updatedAt ?? new Date().toISOString()), content,
-      });
-    } catch {
-      // Skip malformed hand-edited blocks
-    }
+      const rec = toMemoryRecord(JSON.parse(metaJson) as Partial<MemoryRecord>, content);
+      if (rec) out.push(rec);
+    } catch { /* Skip malformed hand-edited blocks */ }
   }
   return out;
 }
@@ -150,34 +155,41 @@ export class FileMemory implements MemoryModule {
     const git = (args: string[]) => spawnSync("/usr/bin/git", ["-C", this.directory, "-c", "core.hooksPath=/dev/null", ...args], { env, stdio: "ignore", timeout: 4000 });
     if (!fs.existsSync(path.join(this.directory, ".git"))) git(["init", "-q"]);
     git(["add", "memories.md", "corrections.md"]);
-    git(["commit", "-q", "--allow-empty", "-m", message.slice(0, 120)]);
+    const res = git(["commit", "-q", "--allow-empty", "-m", message.slice(0, 120)]);
+    if (res.status !== 0 && res.error) console.warn(`[FileMemory] git snapshot failed: ${res.error.message}`);
   }
 
-  private matchesRevoked(content: string): CorrectionRecord | null {
+  private matchesRevoked(content: string, ignoreCorrectionId?: string): CorrectionRecord | null {
     const norm = normalizeText(content);
     if (!norm) return null;
-    return this.corrections.find((c) => { const r = normalizeText(c.rejectedClaim); return r.length >= 3 && (norm.includes(r) || r.includes(norm)); }) ?? null;
+    return this.corrections.find((c) => {
+      if (ignoreCorrectionId && c.id === ignoreCorrectionId) return false;
+      const r = normalizeText(c.rejectedClaim);
+      return r.length >= 3 && (norm.includes(r) || r.includes(norm));
+    }) ?? null;
   }
 
-  public add(input: MemoryAddInput): MemoryAddResult {
+  public add(input: MemoryAddInput, opts?: { skipPersist?: boolean; ignoreCorrectionId?: string }): MemoryAddResult {
     const content = input.content.trim();
     if (!content || content.length > 4000) return { memory: null, blockedReason: "Memory content must be 1–4000 characters." };
     if (detectInlineSecretPattern([content])) return { memory: null, blockedReason: "Inline secret detected; refused to persist into memory." };
     if (INJECTION_PATTERNS.some((re) => re.test(content))) return { memory: null, blockedReason: "Potential prompt injection detected; refused to persist." };
-    const revoked = this.matchesRevoked(content);
+    const revoked = this.matchesRevoked(content, opts?.ignoreCorrectionId);
     if (revoked) return { memory: null, blockedReason: `Blocked resurrection of revoked claim (${revoked.id}).` };
 
     const norm = normalizeText(content);
     const existing = this.memories.find((m) => m.status === "active" && normalizeText(m.content) === norm);
     if (existing) return { memory: existing };
 
+    const scan = classifyLocalSensitivity(content);
+    const dataClass: StoredDataClass = scan.level === "restricted" || input.dataClass === "restricted" ? "restricted" : (input.dataClass ?? "personal");
     const now = new Date().toISOString();
     const record: MemoryRecord = {
       id: `mem_${randomUUID().replace(/-/g, "").slice(0, 14)}`, kind: input.kind, content, scope: input.scope ?? null,
-      status: "active", dataClass: input.dataClass ?? "personal", sourceRefs: input.sourceRefs ?? [], createdAt: now, updatedAt: now,
+      status: "active", dataClass, sourceRefs: input.sourceRefs ?? [], createdAt: now, updatedAt: now,
     };
     this.memories.unshift(record);
-    this.persistAndCommit(`memory: add ${record.kind} ${record.id}`);
+    if (!opts?.skipPersist) this.persistAndCommit(`memory: add ${record.kind} ${record.id}`);
     return { memory: record };
   }
 
@@ -236,8 +248,10 @@ export class FileMemory implements MemoryModule {
     };
     this.corrections.unshift(correction);
     const replacement = correction.correctedTruth
-      ? this.add({ kind: target.kind, content: correction.correctedTruth, scope: target.scope, dataClass: target.dataClass, sourceRefs: [`correction:${correction.id}`] }).memory
-      : (this.persistAndCommit(`memory: correct ${target.id}`), null);
+      ? this.add({ kind: target.kind, content: correction.correctedTruth, scope: target.scope, dataClass: target.dataClass, sourceRefs: [`correction:${correction.id}`] }, { skipPersist: true, ignoreCorrectionId: correction.id }).memory
+      : null;
+    // Always persist corrected state even if replacement was deduped or rejected.
+    this.persistAndCommit(`memory: correct ${target.id}`);
     return { corrected: target, correction, replacement };
   }
 
@@ -257,7 +271,12 @@ export class FileMemory implements MemoryModule {
     this.memories = this.memories.filter((m) => m.id !== id);
     this.corrections = this.corrections.filter((c) => c.memoryId !== id);
     const purged = this.memories.length < before;
-    if (purged) this.persistAndCommit(`memory: privacy purge ${id}`);
+    if (purged) {
+      // Reset local Git object store so purged content is not retained in prior commits.
+      const gitDir = path.join(this.directory, ".git");
+      if (this.enableGitSnapshots && fs.existsSync(gitDir)) fs.rmSync(gitDir, { recursive: true, force: true });
+      this.persistAndCommit(`memory: privacy purge ${id}`);
+    }
     return { purged };
   }
 
@@ -284,7 +303,7 @@ export class FileMemory implements MemoryModule {
           defaultPermission: "auto_allow", sideEffect: true, cognitionWrite: true, egressTarget: "local", resultDataClass: "personal",
         },
         execute: async (args, ctx) => {
-          const res = this.add({ kind: (args.kind as MemoryKind) ?? "fact", content: String(args.content ?? ""), scope: typeof args.scope === "string" ? args.scope : null, sourceRefs: [`session:${ctx.sessionId}`] });
+          const res = this.add({ kind: (args.kind as MemoryKind) ?? "fact", content: String(args.content ?? ""), scope: typeof args.scope === "string" ? args.scope : null, dataClass: ctx.contextDataClass ?? "personal", sourceRefs: [`session:${ctx.sessionId}`] });
           if (!res.memory) throw new Error(res.blockedReason ?? "Failed to store memory.");
           return { output: { memory: res.memory }, dataClass: res.memory.dataClass };
         },
