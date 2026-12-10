@@ -6,11 +6,11 @@ import { MockModelProvider } from "../src/agent/providers/mock.ts";
 import { AssistantRuntime } from "../src/agent/runtime.ts";
 import { createPimTools, InMemoryPimBackend } from "../src/agent/tools/macos_pim.ts";
 import { createWorkspaceTools, ReversibleWorkspace } from "../src/agent/tools/workspace.ts";
-import { BudgetLedger } from "../src/kernel/budget.ts";
+import { BudgetLedger } from "../src/kernel/gateway.ts";
 import { KernelDatabase } from "../src/kernel/db.ts";
 import { KernelGateway } from "../src/kernel/gateway.ts";
-import { PermissionPolicyStore } from "../src/kernel/policy.ts";
-import { SideEffectLedger } from "../src/kernel/side_effects.ts";
+import { PermissionPolicyStore } from "../src/kernel/tool_gateway.ts";
+import { SideEffectLedger } from "../src/kernel/tool_gateway.ts";
 import { KernelToolGateway } from "../src/kernel/tool_gateway.ts";
 
 const MIGRATIONS_DIR = path.resolve(import.meta.dir, "../migrations");

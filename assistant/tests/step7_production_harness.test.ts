@@ -11,11 +11,11 @@ import { MockModelProvider } from "../src/agent/providers/mock.ts";
 import { OpenAIResponsesProvider, parseSseStream } from "../src/agent/providers/openai.ts";
 import { AssistantRuntime, type RuntimeOptions } from "../src/agent/runtime.ts";
 import { canRunToolInParallel, ToolRwLock } from "../src/agent/tool_rwlock.ts";
-import { BudgetLedger } from "../src/kernel/budget.ts";
+import { BudgetLedger } from "../src/kernel/gateway.ts";
 import { KernelDatabase } from "../src/kernel/db.ts";
 import { KernelGateway } from "../src/kernel/gateway.ts";
-import { PermissionPolicyStore } from "../src/kernel/policy.ts";
-import { SideEffectLedger } from "../src/kernel/side_effects.ts";
+import { PermissionPolicyStore } from "../src/kernel/tool_gateway.ts";
+import { SideEffectLedger } from "../src/kernel/tool_gateway.ts";
 import { KernelToolGateway } from "../src/kernel/tool_gateway.ts";
 import type { ModelConversationItem, ModelProvider, ModelProviderRequest, ModelStreamChunk, ModelToolCall, StoredDataClass, ToolDescriptor } from "../src/types.ts";
 

@@ -1,4 +1,4 @@
-import { IndeterminateSideEffectError } from "../../kernel/side_effects.ts";
+import { IndeterminateSideEffectError } from "../../kernel/tool_gateway.ts";
 import type { ToolHandler } from "../../kernel/tool_gateway.ts";
 
 export interface CalendarEventItem {

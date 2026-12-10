@@ -2,10 +2,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { BackupService } from "../src/kernel/backup.ts";
-import { BudgetLedger } from "../src/kernel/budget.ts";
+import { BackupService } from "../src/kernel/db.ts";
+import { BudgetLedger } from "../src/kernel/gateway.ts";
 import { KernelDatabase } from "../src/kernel/db.ts";
-import { runStartupRecovery } from "../src/kernel/recovery.ts";
+import { runStartupRecovery } from "../src/kernel/db.ts";
 
 const MIGRATIONS_DIR = path.resolve(import.meta.dir, "../migrations");
 const tempDirs: string[] = [];

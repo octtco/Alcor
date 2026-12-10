@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { BackupService } from "../../kernel/backup.ts";
-import { classifyLocalSensitivity } from "../../kernel/classifier.ts";
+import type { BackupService } from "../../kernel/db.ts";
+import { classifyLocalSensitivity } from "../../kernel/tool_gateway.ts";
 import type { CredentialBroker } from "../../kernel/cred_broker.ts";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import type { KernelGateway } from "../../kernel/gateway.ts";

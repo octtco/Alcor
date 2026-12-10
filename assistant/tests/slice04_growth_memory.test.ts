@@ -10,10 +10,10 @@ import { MockModelProvider } from "../src/agent/providers/mock.ts";
 import { AssistantRuntime } from "../src/agent/runtime.ts";
 import { WorkSessionManager } from "../src/agent/work_sessions.ts";
 import type { TaskExecutor } from "../src/agent/extensions/types.ts";
-import { BudgetLedger } from "../src/kernel/budget.ts";
+import { BudgetLedger } from "../src/kernel/gateway.ts";
 import { KernelDatabase } from "../src/kernel/db.ts";
 import { KernelGateway } from "../src/kernel/gateway.ts";
-import { SideEffectLedger } from "../src/kernel/side_effects.ts";
+import { SideEffectLedger } from "../src/kernel/tool_gateway.ts";
 
 const MIGRATIONS_DIR = path.resolve(import.meta.dir, "../migrations");
 const tempDirs: string[] = [];

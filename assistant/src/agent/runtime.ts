@@ -1,10 +1,10 @@
-import { BudgetExceededError } from "../kernel/budget.ts";
+import { BudgetExceededError } from "../kernel/gateway.ts";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { classifyLocalSensitivity } from "../kernel/classifier.ts";
+import { classifyLocalSensitivity } from "../kernel/tool_gateway.ts";
 import type { KernelDatabase, SessionCompaction } from "../kernel/db.ts";
-import { detectInlineSecretPattern, resolveEffectiveDataClass } from "../kernel/egress.ts";
+import { detectInlineSecretPattern, resolveEffectiveDataClass } from "../kernel/gateway.ts";
 import { EgressBlockedError, type KernelGateway } from "../kernel/gateway.ts";
 import type { KernelToolGateway } from "../kernel/tool_gateway.ts";
 import type {

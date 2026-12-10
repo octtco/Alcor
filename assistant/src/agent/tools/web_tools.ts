@@ -1,4 +1,4 @@
-import { assertSafeExternalUrl, type SsrfCheckOptions } from "../../kernel/ssrf.ts";
+import { assertSafeExternalUrl, type SsrfCheckOptions } from "../../kernel/tool_gateway.ts";
 import type { ToolHandler } from "../../kernel/tool_gateway.ts";
 
 export interface WebToolsOptions {

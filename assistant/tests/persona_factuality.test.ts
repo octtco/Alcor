@@ -6,10 +6,10 @@ import { IdentityStore, NEUTRAL_WORK_SESSION_INSTRUCTIONS } from "../src/agent/i
 import { MockModelProvider } from "../src/agent/providers/mock.ts";
 import { AssistantRuntime, COMPANION_PROTOCOL_PREFIX } from "../src/agent/runtime.ts";
 import { WorkSessionManager } from "../src/agent/work_sessions.ts";
-import { BudgetLedger } from "../src/kernel/budget.ts";
+import { BudgetLedger } from "../src/kernel/gateway.ts";
 import { KernelDatabase } from "../src/kernel/db.ts";
 import { KernelGateway } from "../src/kernel/gateway.ts";
-import { SideEffectLedger } from "../src/kernel/side_effects.ts";
+import { SideEffectLedger } from "../src/kernel/tool_gateway.ts";
 import type { ModelProvider, ModelProviderRequest } from "../src/types.ts";
 
 const MIGRATIONS_DIR = path.resolve(import.meta.dir, "../migrations");

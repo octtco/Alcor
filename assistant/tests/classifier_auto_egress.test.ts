@@ -6,11 +6,11 @@ import { MockModelProvider } from "../src/agent/providers/mock.ts";
 import { InMemoryPimBackend } from "../src/agent/tools/macos_pim.ts";
 import { createWebTools } from "../src/agent/tools/web_tools.ts";
 import { loadConfig } from "../src/config.ts";
-import { classifyLocalSensitivity, inspectOutboundSearchArg } from "../src/kernel/classifier.ts";
+import { classifyLocalSensitivity, inspectOutboundSearchArg } from "../src/kernel/tool_gateway.ts";
 import { LocalFileSecretStore } from "../src/kernel/cred_broker.ts";
 import { KernelDatabase } from "../src/kernel/db.ts";
-import { PermissionPolicyStore } from "../src/kernel/policy.ts";
-import { SideEffectLedger } from "../src/kernel/side_effects.ts";
+import { PermissionPolicyStore } from "../src/kernel/tool_gateway.ts";
+import { SideEffectLedger } from "../src/kernel/tool_gateway.ts";
 import { KernelToolGateway } from "../src/kernel/tool_gateway.ts";
 import { type BootstrappedAssistant, bootstrapAssistant } from "../src/main.ts";
 

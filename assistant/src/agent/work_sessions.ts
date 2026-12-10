@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { KernelDatabase } from "../kernel/db.ts";
 import type { KernelGateway } from "../kernel/gateway.ts";
-import type { SideEffectLedger } from "../kernel/side_effects.ts";
+import type { SideEffectLedger } from "../kernel/tool_gateway.ts";
 import type { ToolHandler } from "../kernel/tool_gateway.ts";
 import type { ModelInputMessage, SessionRecord, StoredDataClass, StructuredFactCard } from "../types.ts";
 import type { TaskExecutionRequest, TaskExecutionResult, TaskExecutor } from "./extensions/types.ts";

@@ -8,7 +8,7 @@ import { AssistantRuntime } from "../src/agent/runtime.ts";
 import { OpenAIChatCompletionsProvider } from "../src/agent/providers/chat_completions.ts";
 import { MockModelProvider } from "../src/agent/providers/mock.ts";
 import { OpenAIResponsesProvider } from "../src/agent/providers/openai.ts";
-import { BudgetExceededError, BudgetLedger } from "../src/kernel/budget.ts";
+import { BudgetExceededError, BudgetLedger } from "../src/kernel/gateway.ts";
 import { CredentialBroker, type ManagedSecretName, type SecretStoreBackend } from "../src/kernel/cred_broker.ts";
 import { KernelDatabase } from "../src/kernel/db.ts";
 import { EgressBlockedError, KernelGateway, minimizeWorkerContext } from "../src/kernel/gateway.ts";

@@ -1,6 +1,6 @@
 import type { KernelDatabase } from "../kernel/db.ts";
 import type { KernelGateway, SlotConfig } from "../kernel/gateway.ts";
-import type { BudgetLedger } from "../kernel/budget.ts";
+import type { BudgetLedger } from "../kernel/gateway.ts";
 import { CredentialBroker, type ManagedSecretName, type ProviderSecretName } from "../kernel/cred_broker.ts";
 import { AnthropicMessagesProvider } from "./providers/anthropic.ts";
 import { OpenAIChatCompletionsProvider } from "./providers/chat_completions.ts";

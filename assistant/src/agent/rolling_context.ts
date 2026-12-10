@@ -1,6 +1,6 @@
 import type { ModelConversationItem, ModelInputMessage, ModelStreamRequest, StoredDataClass } from "../types.ts";
 import type { KernelDatabase, SessionCompaction } from "../kernel/db.ts";
-import { detectInlineSecretPattern, resolveEffectiveDataClass } from "../kernel/egress.ts";
+import { detectInlineSecretPattern, resolveEffectiveDataClass } from "../kernel/gateway.ts";
 import type { KernelGateway } from "../kernel/gateway.ts";
 import {
   buildCompactionPrompt, buildDeterministicFallbackSummary, COMPACTION_PREFIX, COMPACTION_SUFFIX,

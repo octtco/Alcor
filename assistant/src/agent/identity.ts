@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { KernelDatabase } from "../kernel/db.ts";
-import type { SideEffectLedger } from "../kernel/side_effects.ts";
+import type { SideEffectLedger } from "../kernel/tool_gateway.ts";
 import type { ToolHandler } from "../kernel/tool_gateway.ts";
 import { DEFAULT_BOT_ID, type IdentityRevisionRecord, type SessionKind } from "../types.ts";
 import type { MemoryModule } from "./extensions/types.ts";

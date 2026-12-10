@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { detectInlineSecretPattern, resolveEffectiveDataClass } from "../../kernel/egress.ts";
+import { detectInlineSecretPattern, resolveEffectiveDataClass } from "../../kernel/gateway.ts";
 import type { ToolHandler } from "../../kernel/tool_gateway.ts";
 import type { ChannelDataScope, SessionRecord, StoredDataClass } from "../../types.ts";
 import type {

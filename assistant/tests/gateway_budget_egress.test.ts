@@ -4,9 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { MockModelProvider } from "../src/agent/providers/mock.ts";
 import { OpenAIResponsesProvider } from "../src/agent/providers/openai.ts";
-import { BudgetExceededError, BudgetLedger } from "../src/kernel/budget.ts";
+import { BudgetExceededError, BudgetLedger } from "../src/kernel/gateway.ts";
 import { KernelDatabase } from "../src/kernel/db.ts";
-import { evaluateEgressPolicy } from "../src/kernel/egress.ts";
+import { evaluateEgressPolicy } from "../src/kernel/gateway.ts";
 import { EgressBlockedError, KernelGateway } from "../src/kernel/gateway.ts";
 import type { ModelStreamChunk } from "../src/types.ts";
 

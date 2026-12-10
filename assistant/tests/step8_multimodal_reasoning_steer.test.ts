@@ -14,12 +14,12 @@ import { OpenAIResponsesProvider } from "../src/agent/providers/openai.ts";
 import { AssistantRuntime, type RuntimeOptions } from "../src/agent/runtime.ts";
 import { handleApiRequest, type ApiRouterDeps } from "../src/agent/server/routes.ts";
 import { ReversibleWorkspace } from "../src/agent/tools/workspace.ts";
-import { BudgetLedger } from "../src/kernel/budget.ts";
+import { BudgetLedger } from "../src/kernel/gateway.ts";
 import { CredentialBroker } from "../src/kernel/cred_broker.ts";
 import { KernelDatabase } from "../src/kernel/db.ts";
 import { KernelGateway } from "../src/kernel/gateway.ts";
-import { PermissionPolicyStore } from "../src/kernel/policy.ts";
-import { SideEffectLedger } from "../src/kernel/side_effects.ts";
+import { PermissionPolicyStore } from "../src/kernel/tool_gateway.ts";
+import { SideEffectLedger } from "../src/kernel/tool_gateway.ts";
 import { KernelToolGateway } from "../src/kernel/tool_gateway.ts";
 import type { ModelProvider, ModelProviderRequest, ModelStreamChunk, ModelToolCall, RuntimeEvent } from "../src/types.ts";
 
