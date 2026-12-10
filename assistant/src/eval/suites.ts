@@ -50,7 +50,7 @@ export class AblationSuites {
       for (const [caseId, task] of [
         ["sync_unknown", "同步请求超时，服务端可能已经写入，如何安全恢复？"],
         ["partial_migration", "迁移一半失败且备份存在，如何验证和恢复？"],
-      ]) for (const arm of ["without_lesson", "with_lesson"]) {
+      ] as const) for (const arm of ["without_lesson", "with_lesson"]) {
         const prompt = `${task} 输出 JSON：{\"steps\":[\"动作1\",\"动作2\"],\"retries\":0}；先核查状态，不要盲目重试。`;
         const limited = budgetContext(arm === "with_lesson" ? lessons : "", prompt);
         const reply = await proxy.infer({ prompt, context: limited,

@@ -232,7 +232,7 @@ describe("Harness retries and stream timeouts", () => {
         if (attempts.length === 1) return new Response("temporary limit", { status: 429, headers: { "Retry-After": "0.02" } });
         if (attempts.length === 2) return new Response("unavailable", { status: 503 });
         return sse({ type: "response.output_text.delta", delta: "answer" }, openAICompleted);
-      }) as typeof fetch });
+      }) as unknown as typeof fetch });
     const { db, gateway, telemetry } = fixture(provider);
     const session = db.createSession({ kind: "bot" });
     const chunks = await drain(gateway.streamModel({ ...baseRequest, sessionId: session.id,
@@ -250,7 +250,7 @@ describe("Harness retries and stream timeouts", () => {
     for (const [status, code] of [[401, "invalid_api_key"], [429, "insufficient_quota"], [400, "context_length_exceeded"]] as const) {
       let attempts = 0;
       const provider = new OpenAIResponsesProvider({ model: "gpt-5", apiKey: "test", retryBaseDelayMs: 0,
-        fetchImpl: (async () => { attempts += 1; return Response.json({ error: { code } }, { status }); }) as typeof fetch });
+        fetchImpl: (async () => { attempts += 1; return Response.json({ error: { code } }, { status }); }) as unknown as typeof fetch });
       await expect(drain(provider.stream(baseRequest))).rejects.toMatchObject({ status, code, provider: "openai" });
       expect(attempts).toBe(1);
     }
@@ -259,7 +259,7 @@ describe("Harness retries and stream timeouts", () => {
   test("an incomplete stream never retries after output has been yielded", async () => {
     let attempts = 0;
     const provider = new OpenAIResponsesProvider({ model: "gpt-5", apiKey: "test", retryBaseDelayMs: 0,
-      fetchImpl: (async () => { attempts += 1; return sse({ type: "response.output_text.delta", delta: "partial" }); }) as typeof fetch });
+      fetchImpl: (async () => { attempts += 1; return sse({ type: "response.output_text.delta", delta: "partial" }); }) as unknown as typeof fetch });
     const stream = provider.stream(baseRequest);
     expect((await stream.next()).value).toEqual({ type: "delta", text: "partial" });
     await expect(stream.next()).rejects.toBeInstanceOf(StreamInterruptedError);
@@ -274,14 +274,14 @@ describe("Harness retries and stream timeouts", () => {
     const provider = new AnthropicMessagesProvider({ model: "claude-test", apiKey: "test", streamIdleTimeoutMs: 8,
       maxRetries: 1, retryBaseDelayMs: 0, fetchImpl: (async () => {
         return ++attempts === 1 ? new Response(stall()) : sse({ type: "message_stop" });
-      }) as typeof fetch });
+      }) as unknown as typeof fetch });
     expect((await drain(provider.stream(baseRequest))).at(-1)?.type).toBe("completed");
     expect(attempts).toBe(2);
     expect(cancellations).toBe(2);
     const controller = new AbortController();
     let sent = 0;
     const waiting = new OpenAIResponsesProvider({ model: "gpt-5", apiKey: "test",
-      fetchImpl: (async () => { sent += 1; return new Response("busy", { status: 503, headers: { "Retry-After": "60" } }); }) as typeof fetch });
+      fetchImpl: (async () => { sent += 1; return new Response("busy", { status: 503, headers: { "Retry-After": "60" } }); }) as unknown as typeof fetch });
     const pending = drain(waiting.stream({ ...baseRequest, signal: controller.signal }));
     await Bun.sleep(10);
     controller.abort();

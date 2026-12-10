@@ -95,8 +95,10 @@ export class CodingTools {
           const space = this.space(ctx.sessionId);
           if (space?.accessMode === "read_only" || space?.sandboxMode === "read_only") throw new Error("Space is read-only.");
           const file = this.resolve(ctx.sessionId, String(args.path));
-          let content = args.content;
-          if (typeof content !== "string") {
+          let content: string;
+          if (typeof args.content === "string") {
+            content = args.content;
+          } else {
             if (typeof args.oldText !== "string" || !args.oldText || typeof args.newText !== "string")
               throw new Error("content or oldText/newText required.");
             const existing = fs.readFileSync(file, "utf8");

@@ -407,7 +407,7 @@ test("binds inline elevation to the exact arguments and continues chat after app
   const execution = result.toolExecutions[0]!;
   expect(execution).toMatchObject({ permissionMode: "single_approval", status: "awaiting_approval", result: null });
   const descriptor = app.toolGateway.getDescriptor("host_read_file")!;
-  expect(() => app.toolGateway.policy.setRule(descriptor, { mode: "auto_allow" })).toThrow();
+  expect(() => app.toolGateway.policy.setRule(descriptor, { mode: "auto_allow", enabled: true })).toThrow();
   const [approval] = app.db.getMessage(result.assistantMessage.id)!.metadata.inlineApprovals!;
   expect(approval).toMatchObject({ status: "pending", toolExecutionId: execution.id,
     bindingHash: computeApprovalBindingHash("host_read_file", args), details: { args } });

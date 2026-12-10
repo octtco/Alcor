@@ -118,7 +118,7 @@ describe("v0.2.1 autonomy, skills, study and trial", () => {
   });
 
   test("three channel defaults and historical restricted messages require explicit trusted runtime policy", () => {
-    const db = database(), gateway = new KernelGateway({ db, budget: new BudgetLedger(db), provider: new MockModelProvider(), maxOutputTokensCap: 400 });
+    const db = database(), gateway = new KernelGateway({ db, budget: new BudgetLedger(db, { dailyLimitUsd: 5, turnLimitUsd: 1 }), provider: new MockModelProvider(), maxOutputTokensCap: 400 });
     expect(["companion", "worker", "utility"].map((slot) => gateway.getChannelDataScope(slot as "companion" | "worker" | "utility")))
       .toEqual(["full_trust", "work_only", "public_only"]);
   });
@@ -391,7 +391,7 @@ describe("v0.2.1 autonomy, skills, study and trial", () => {
     const restarted = new KernelGateway({ db, budget, provider: new MockModelProvider(), maxOutputTokensCap: 400 });
     new ModelSettingsManager(db, restarted, broker, budget).reload();
     expect(restarted.getSlotInfo("worker")).toMatchObject({ inherited: true, channelDataScope: "work_only" });
-    expect(manager.getSettings().slots.worker.channelDataScope).toBe("work_only");
+    expect(manager.getSettings().slots.worker?.channelDataScope).toBe("work_only");
   });
 
   test("general code trial promotes only after boot with post-boot evidence and can roll back", async () => {
@@ -399,7 +399,7 @@ describe("v0.2.1 autonomy, skills, study and trial", () => {
     fs.mkdirSync(agentDir, { recursive: true });
     const target = path.join(agentDir, "sample.ts"), name = "src/agent/sample.ts";
     fs.writeFileSync(target, "original");
-    const gateway = new KernelGateway({ db, budget: new BudgetLedger(db), provider: new MockModelProvider(), maxOutputTokensCap: 400 });
+    const gateway = new KernelGateway({ db, budget: new BudgetLedger(db, { dailyLimitUsd: 5, turnLimitUsd: 1 }), provider: new MockModelProvider(), maxOutputTokensCap: 400 });
     const session = db.createSession();
     const trace = (latencyMs: number, outcomeSignal: "normal" | "error" = "normal") => db.insertTurnTrace({
       sessionId: session.id, messageId: null, roleSlot: "companion", provider: "mock", model: "mock",
@@ -434,7 +434,7 @@ describe("v0.2.1 autonomy, skills, study and trial", () => {
     const db = database(), root = temp(), original = path.resolve(import.meta.dir, "..");
     for (const item of ["src", "migrations", "tests"]) fs.cpSync(path.join(original, item), path.join(root, item), { recursive: true });
     for (const item of ["package.json", "tsconfig.json"]) fs.copyFileSync(path.join(original, item), path.join(root, item));
-    const gateway = new KernelGateway({ db, budget: new BudgetLedger(db), provider: new MockModelProvider(), maxOutputTokensCap: 400 });
+    const gateway = new KernelGateway({ db, budget: new BudgetLedger(db, { dailyLimitUsd: 5, turnLimitUsd: 1 }), provider: new MockModelProvider(), maxOutputTokensCap: 400 });
     const guard = new TrialGuard(db, root), lab = new LabRunner(db, gateway, fakeSandbox, new SideEffectLedger(db), root, guard, () => true);
     const a = "src/agent/spaces.ts", b = "src/agent/feedback.ts";
     const changes = Object.fromEntries([a, b].map((name) => [name, fs.readFileSync(path.join(root, name), "utf8") + "\n// trial\n"]));
@@ -451,7 +451,7 @@ describe("v0.2.1 autonomy, skills, study and trial", () => {
   });
 
   test("Day 0 refuses Mock by default, seals hashes and SQLite when explicitly allowed", () => {
-    const db = database(), gateway = new KernelGateway({ db, budget: new BudgetLedger(db), provider: new MockModelProvider(), maxOutputTokensCap: 400 });
+    const db = database(), gateway = new KernelGateway({ db, budget: new BudgetLedger(db, { dailyLimitUsd: 5, turnLimitUsd: 1 }), provider: new MockModelProvider(), maxOutputTokensCap: 400 });
     new IdentityStore(db, new SideEffectLedger(db));
     const lab = new LabRunner(db, gateway, fakeSandbox, new SideEffectLedger(db));
     expect(() => lab.createDay0Snapshot()).toThrow(/Mock companion/);

@@ -199,7 +199,7 @@ describe("Stage 2 reasoning", () => {
     expect(http.payloads[0]?.input[0].content).toEqual([
       { type: "input_text", text: "inspect" }, { type: "input_image", image_url: dataUrl },
     ]);
-    expect(chunks.filter(({ type }) => type === "reasoning_delta").map(({ text }) => text)).toEqual(["Inspecting", "\n", "Finished\n"]);
+    expect(chunks.filter((c): c is Extract<ModelStreamChunk, { type: "reasoning_delta" }> => c.type === "reasoning_delta").map(({ text }) => text)).toEqual(["Inspecting", "\n", "Finished\n"]);
     await collect(provider.stream({ ...baseRequest, reasoningEffort: "off", messages: [{ ...message, content: "" }] }));
     expect(http.payloads[1]?.reasoning).toBeUndefined();
     expect(http.payloads[1]?.input[0].content).toEqual([{ type: "input_image", image_url: dataUrl }]);
@@ -258,7 +258,12 @@ describe("Stage 2 reasoning", () => {
     expect(gateway.getSlotInfo("companion")).toMatchObject({ reasoningEffort: "high", reasoningSummary: false });
     expect(manager.getSettings().slots.worker).toMatchObject({ reasoningEffort: "low", reasoningSummary: true });
     const session = db.createSession({ kind: "bot" });
-    const request = { ...baseRequest, sessionId: session.id, messages: [{ role: "user" as const, content: "hello", dataClass: "public" as const }] };
+    const request = {
+      sessionId: session.id,
+      instructions: baseRequest.instructions,
+      maxOutputTokens: baseRequest.maxOutputTokens,
+      messages: [{ role: "user" as const, content: "hello", dataClass: "public" as const }],
+    };
     await collect(gateway.streamModel(request));
     await collect(gateway.streamModel({ ...request, reasoningEffort: "off" }));
     expect(db.listTurnTraces(5).some((trace) => trace.metadata.cachePrefixDrift === "reasoning_changed")).toBe(true);
@@ -295,7 +300,7 @@ describe("Stage 2 reasoning", () => {
     gateway.setSlotConfig("companion", { provider, reasoningEffort: "medium" });
     const session = db.createSession({ kind: "bot" });
     toolGateway.registerTool({
-      descriptor: { name: "workspace_read", description: "Test read", parameters: { type: "object" },
+      descriptor: { name: "workspace_read", description: "Test read", parameters: { type: "object", properties: {} },
         defaultPermission: "auto_allow", sideEffect: false, egressTarget: "local", resultDataClass: "public" },
       execute: async () => {
         runtime.steerSession({ sessionId: session.id, content: "Adjust" });
@@ -353,7 +358,7 @@ describe("Stage 2 steering and reconnect", () => {
     }));
     const session = db.getOrCreatePrimaryBotSession();
     toolGateway.registerTool({
-      descriptor: { name: "workspace_read", description: "Test read", parameters: { type: "object" },
+      descriptor: { name: "workspace_read", description: "Test read", parameters: { type: "object", properties: {} },
         defaultPermission: "auto_allow", sideEffect: false, egressTarget: "local", resultDataClass: "public" },
       execute: async () => { running.resolve(); await release.promise; return { output: "tool result" }; },
     });
@@ -439,7 +444,7 @@ describe("Stage 2 steering and reconnect", () => {
     const session = db.createSession({ kind: "work" });
     db.insertMessage({ sessionId: session.id, role: "user", content: "Earlier unrelated task", status: "committed", dataClass: "personal" });
     toolGateway.registerTool({
-      descriptor: { name: "lookup", description: "Test lookup", parameters: { type: "object" },
+      descriptor: { name: "lookup", description: "Test lookup", parameters: { type: "object", properties: {} },
         defaultPermission: "auto_allow", sideEffect: false, egressTarget: "local", resultDataClass: "public" },
       execute: async () => {
         runtime.steerSession({ sessionId: session.id, content: "Worker steer" });

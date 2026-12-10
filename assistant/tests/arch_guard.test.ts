@@ -1,0 +1,248 @@
+import { describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import path from "node:path";
+
+const assistantDir = path.resolve(import.meta.dir, "..");
+const repoRoot = path.resolve(assistantDir, "..");
+const srcDir = path.join(assistantDir, "src");
+const kernelDir = path.join(srcDir, "kernel");
+
+function walkTs(dir: string): string[] {
+  if (!fs.existsSync(dir)) return [];
+  const result: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) result.push(...walkTs(full));
+    else if (entry.isFile() && entry.name.endsWith(".ts")) result.push(full);
+  }
+  return result.sort();
+}
+
+function extractImportSpecifiers(source: string): string[] {
+  const specs: string[] = [];
+  const re = /(?:^|\n)\s*(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']/g;
+  for (const match of source.matchAll(re)) {
+    if (match[1]) specs.push(match[1]);
+  }
+  return specs;
+}
+
+function extractBraceBlock(source: string, startIndex: number): string {
+  const open = source.indexOf("{", startIndex);
+  if (open === -1) throw new Error(`Missing opening brace after index ${startIndex}`);
+  let depth = 0;
+  for (let i = open; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) return source.slice(open + 1, i);
+    }
+  }
+  throw new Error(`Unclosed brace block starting at ${open}`);
+}
+
+function parseTsInterfaceFields(source: string, interfaceName: string): Set<string> {
+  const re = new RegExp(`export\\s+interface\\s+${interfaceName}\\b`);
+  const match = re.exec(source);
+  if (!match) throw new Error(`TS interface ${interfaceName} not found`);
+  const block = extractBraceBlock(source, match.index);
+  const fields = new Set<string>();
+  let depth = 0;
+  for (const rawLine of block.split("\n")) {
+    const line = rawLine.trim();
+    if (depth === 0) {
+      const prop = /^([A-Za-z_][A-Za-z0-9_]*)\??\s*:/.exec(line);
+      if (prop?.[1]) fields.add(prop[1]);
+    }
+    for (const ch of line) {
+      if (ch === "{") depth += 1;
+      else if (ch === "}") depth -= 1;
+    }
+  }
+  return fields;
+}
+
+function parseSwiftStructFields(source: string, structName: string): { all: Set<string>; required: Set<string> } {
+  const re = new RegExp(`public\\s+struct\\s+${structName}\\b`);
+  const match = re.exec(source);
+  if (!match) throw new Error(`Swift struct ${structName} not found`);
+  const block = extractBraceBlock(source, match.index);
+  const all = new Set<string>();
+  const required = new Set<string>();
+  let depth = 0;
+  for (const rawLine of block.split("\n")) {
+    const line = rawLine.trim();
+    if (depth === 0) {
+      // Match stored properties only (`public let/var name: Type`), skipping computed `{ ... }` properties.
+      const prop = /^public\s+(?:let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^{=]+)$/.exec(line);
+      if (prop?.[1] && prop[2]) {
+        const name = prop[1];
+        const typeStr = prop[2].trim();
+        all.add(name);
+        if (!typeStr.endsWith("?")) required.add(name);
+      }
+    }
+    for (const ch of line) {
+      if (ch === "{") depth += 1;
+      else if (ch === "}") depth -= 1;
+    }
+  }
+  return { all, required };
+}
+
+function parseTsRuntimeEventTypes(source: string): Set<string> {
+  const marker = source.indexOf("export type RuntimeEvent =");
+  if (marker === -1) throw new Error("RuntimeEvent union not found in types.ts");
+  const slice = source.slice(marker);
+  const types = new Set<string>();
+  for (const match of slice.matchAll(/type:\s*"([a-z0-9_.]+)"/g)) {
+    if (match[1]) types.add(match[1]);
+  }
+  return types;
+}
+
+function parseSwiftWsEventTypes(source: string): Set<string> {
+  const types = new Set<string>();
+  for (const match of source.matchAll(/case\s+"([a-z0-9_.]+)"\s*:/g)) {
+    if (match[1]) types.add(match[1]);
+  }
+  return types;
+}
+
+describe("Architecture Guard (kernel <- agent & TS <-> Swift contract)", () => {
+  test("kernel files never import from agent, eval, or main", () => {
+    const kernelFiles = walkTs(kernelDir);
+    expect(kernelFiles.length).toBeGreaterThan(0);
+
+    for (const file of kernelFiles) {
+      const rel = path.relative(srcDir, file);
+      const specs = extractImportSpecifiers(fs.readFileSync(file, "utf8"));
+      for (const spec of specs) {
+        if (!spec.startsWith(".")) continue;
+        const resolved = path.resolve(path.dirname(file), spec);
+        const relTarget = path.relative(srcDir, resolved);
+        const isInsideKernel = relTarget.startsWith(`kernel${path.sep}`);
+        const isSharedTypes = relTarget === "types.ts";
+        expect({ file: rel, spec, ok: isInsideKernel || isSharedTypes }).toEqual({ file: rel, spec, ok: true });
+      }
+    }
+  });
+
+  test("backend src has zero third-party npm runtime imports", () => {
+    const srcFiles = walkTs(srcDir);
+    expect(srcFiles.length).toBeGreaterThan(0);
+
+    const forbidden: string[] = [];
+    for (const file of srcFiles) {
+      const rel = path.relative(srcDir, file);
+      for (const spec of extractImportSpecifiers(fs.readFileSync(file, "utf8"))) {
+        const isBuiltinOrRelative =
+          spec.startsWith("./") || spec.startsWith("../") || spec.startsWith("node:") || spec.startsWith("bun:") || spec === "bun";
+        if (!isBuiltinOrRelative) forbidden.push(`${rel} -> ${spec}`);
+      }
+    }
+    expect(forbidden).toEqual([]);
+  });
+
+  test("core TS interfaces stay wire-compatible with Swift BackendModels DTOs", () => {
+    const tsTypes = fs.readFileSync(path.join(srcDir, "types.ts"), "utf8");
+    const swiftModels = fs.readFileSync(path.join(repoRoot, "apps", "CompanionKit", "Core", "BackendModels.swift"), "utf8");
+
+    const contractPairs: Array<{ ts: string; swift: string; coreFields: string[] }> = [
+      {
+        ts: "SessionRecord",
+        swift: "SessionDTO",
+        coreFields: ["id", "kind", "title", "status", "channel", "dataClass", "isPrimary", "createdAt", "updatedAt"],
+      },
+      {
+        ts: "MessageRecord",
+        swift: "MessageDTO",
+        coreFields: ["id", "sessionId", "role", "content", "status", "dataClass", "metadata", "createdAt", "updatedAt"],
+      },
+      {
+        ts: "MessageImageAttachment",
+        swift: "MessageImageAttachmentDTO",
+        coreFields: ["workspacePath", "basename", "mimeType", "sizeBytes"],
+      },
+      {
+        ts: "ActiveLiveToolState",
+        swift: "ActiveLiveToolDTO",
+        coreFields: ["callId", "toolName", "summary", "status", "detail", "approval"],
+      },
+      {
+        ts: "ActiveTurnSnapshot",
+        swift: "ActiveTurnSnapshotDTO",
+        coreFields: ["messageId", "tools", "reasoningSummary", "pendingSteerCount"],
+      },
+      {
+        ts: "SideChatRecord",
+        swift: "SideChatDTO",
+        coreFields: ["sessionId", "parentSessionId", "anchorMessageId", "topic", "status", "distilledSummary", "createdAt", "updatedAt"],
+      },
+      {
+        ts: "ApprovalRequestRecord",
+        swift: "ApprovalDTO",
+        coreFields: ["id", "kind", "sessionId", "toolExecutionId", "title", "summary", "details", "status", "createdAt"],
+      },
+    ];
+
+    for (const pair of contractPairs) {
+      const tsFields = parseTsInterfaceFields(tsTypes, pair.ts);
+      const swift = parseSwiftStructFields(swiftModels, pair.swift);
+
+      // Every required (non-optional) Swift DTO field MUST exist on the TS contract, or JSONDecoder will fail at runtime.
+      for (const reqField of swift.required) {
+        expect({ pair: `${pair.ts}<->${pair.swift}`, field: reqField, presentInTs: tsFields.has(reqField) }).toEqual({
+          pair: `${pair.ts}<->${pair.swift}`,
+          field: reqField,
+          presentInTs: true,
+        });
+      }
+
+      // Every golden-core shared field MUST exist in both TS and Swift models.
+      for (const field of pair.coreFields) {
+        expect({ pair: `${pair.ts}<->${pair.swift}`, field, inTs: tsFields.has(field), inSwift: swift.all.has(field) }).toEqual({
+          pair: `${pair.ts}<->${pair.swift}`,
+          field,
+          inTs: true,
+          inSwift: true,
+        });
+      }
+    }
+  });
+
+  test("core WebSocket RuntimeEvent types match Swift AssistantAPI event cases", () => {
+    const tsTypes = fs.readFileSync(path.join(srcDir, "types.ts"), "utf8");
+    const swiftApi = fs.readFileSync(path.join(repoRoot, "apps", "CompanionKit", "Core", "AssistantAPI.swift"), "utf8");
+
+    const tsEvents = parseTsRuntimeEventTypes(tsTypes);
+    const swiftEvents = parseSwiftWsEventTypes(swiftApi);
+
+    const coreEvents = [
+      "message.created",
+      "message.delta",
+      "message.reasoning_delta",
+      "message.completed",
+      "message.interrupted",
+      "message.error",
+      "turn.steered",
+      "turn.steer_applied",
+      "tool.started",
+      "tool.completed",
+      "side_chat.updated",
+      "identity.updated",
+      "inbox.updated",
+      "work.updated",
+      "system.status",
+    ];
+
+    for (const eventName of coreEvents) {
+      expect({ eventName, inTs: tsEvents.has(eventName), inSwift: swiftEvents.has(eventName) }).toEqual({
+        eventName,
+        inTs: true,
+        inSwift: true,
+      });
+    }
+  });
+});

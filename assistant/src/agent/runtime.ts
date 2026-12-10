@@ -693,7 +693,10 @@ export class AssistantRuntime {
       try {
         const space = this.spaces.getSpace(session.spaceId, session.botId);
         if (space && (!telegram || space.dataClass !== "restricted")) {
-          const checklistLines = space.checklist.slice(0, 20).map((item) => `- [${item.done ? "x" : " "}] ${item.label}`);
+          const checklistLines = space.checklist.slice(0, 20).map((item) => {
+            const entry = item as { done?: unknown; label?: unknown };
+            return `- [${entry.done ? "x" : " "}] ${String(entry.label ?? "")}`;
+          });
           const statusEntries = Object.entries(space.statusFields ?? {}).slice(0, 12).map(([k, v]) => `- ${k}: ${v}`);
           const parts = [
             `[SPACE CONTEXT — ${space.title} (${space.id})]`,
@@ -1068,7 +1071,7 @@ In isolated_copy mode, sandbox_propose_diff submits changes for host-side review
           const descriptor = this.toolGateway?.getDescriptor(resolvedName) ?? null;
           const permission = descriptor && this.toolGateway?.policy.resolveEffectivePermission(descriptor).mode;
           // Scoped handlers can escalate to single approval when invoked.
-          const admission = permission !== "scoped" && canRunToolInParallel(resolvedName, descriptor, permission ?? undefined)
+          const admission: ToolAdmission = permission !== "scoped" && canRunToolInParallel(resolvedName, descriptor, permission ?? undefined)
             ? "parallel" : "exclusive";
           const run = async (): Promise<ToolBatchResult | null> => {
             if (controller.signal.aborted || batchFailure.failed) return null;

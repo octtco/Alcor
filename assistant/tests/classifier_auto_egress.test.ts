@@ -54,11 +54,11 @@ describe("Zero-overhead local sensitivity classifier & automatic search egress",
     const dataDir = makeTempDir("pa-auto-search-");
     const db = new KernelDatabase({ dataDir, migrationsDir: MIGRATIONS_DIR });
     const toolGw = new KernelToolGateway(db, new PermissionPolicyStore(db), new SideEffectLedger(db));
-    const fakeFetch: typeof fetch = (async () =>
+    const fakeFetch = (async () =>
       new Response('<a class="result__a" href="https://bun.sh">Bun Docs</a>', {
         status: 200,
         headers: { "Content-Type": "text/html" },
-      })) as typeof fetch;
+      })) as unknown as typeof fetch;
 
     for (const t of createWebTools({
       fetchImpl: fakeFetch,

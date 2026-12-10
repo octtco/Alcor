@@ -258,7 +258,7 @@ describe("Fast Path event router", () => {
     app.db.setState("pause_all_background", "true");
     const paused = app.fastPath.ingestTrigger({ ...usageData, content: "Wait for resume" }).event;
     expect(paused).toMatchObject({ route: "slow_path_router", matchedRuleId: rule.id, reason: expect.stringContaining("Global background pause") });
-    expect(app.wakeQueue.list()[0]?.id).toBe(paused.wakeEventId);
+    expect(app.wakeQueue.list()[0]?.id).toBe(paused.wakeEventId ?? undefined);
     expect(app.fastPath.listSubscriptions()).toMatchObject([{ status: "active", eventCount: 0 }]);
     expect(requests).toEqual([]);
 

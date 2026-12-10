@@ -254,7 +254,7 @@ export class SandboxWorkspaceManager {
         .filter(Boolean).map((entry) => {
           const tab = entry.indexOf("\t");
           const [mode, hash] = entry.slice(0, tab).split(" ");
-          return [entry.slice(tab + 1), { mode, hash: hash! }] as const;
+          return [entry.slice(tab + 1), { mode: mode ?? "", hash: hash! }] as const;
         }));
       for (const file of changedFiles) {
         const entry = staged.get(file);

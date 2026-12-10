@@ -57,7 +57,7 @@ export function estimateOpenAICostUsd(
 
 function readSseChunk(reader: ReadableStreamDefaultReader<Uint8Array>, signal: AbortSignal | undefined, idleMs: number) {
   signal?.throwIfAborted();
-  return new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
+  return new Promise<Awaited<ReturnType<typeof reader.read>>>((resolve, reject) => {
     const onAbort = () => fail(signal?.reason);
     const timer = idleMs > 0 ? setTimeout(() => fail(new StreamIdleTimeoutError(idleMs)), idleMs) : undefined;
     const cleanup = () => {

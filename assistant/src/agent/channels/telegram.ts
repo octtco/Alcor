@@ -76,9 +76,9 @@ export class TelegramAdapter {
     if (this.unsubscribeWorkEvents || this.allowedSet.size === 0) return;
     this.unsubscribeWorkEvents = this.runtime.subscribe((event) => {
       if (event.type !== "work.updated") return;
-      const ws = this.db.getSession(event.workSessionId);
+      const ws = this.db.getSession(event.sessionId);
       if (!ws || ws.kind !== "work") return;
-      if (ws.status !== "completed" && ws.status !== "paused" && ws.status !== "failed") return;
+      if (ws.status !== "completed" && ws.status !== "paused" && ws.status !== "cancelled") return;
       if (this.lastNotifiedWorkStatus.get(ws.id) === ws.status) return;
       this.lastNotifiedWorkStatus.set(ws.id, ws.status);
       const text = this.formatSafeTaskNotification({

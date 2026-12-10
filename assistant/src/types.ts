@@ -261,6 +261,7 @@ export interface MessageRecord {
     images?: MessageImageAttachment[];
     reasoningSummary?: string;
     steered?: boolean;
+    factCard?: StructuredFactCard;
   };
   createdAt: string;
   updatedAt: string;

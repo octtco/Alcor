@@ -34,7 +34,7 @@ async function drain(stream: AsyncGenerator<ModelStreamChunk, void, unknown>): P
 function fakeSse(frames: Array<Record<string, unknown> | "[DONE]">): typeof fetch {
   return (async () => new Response(frames.map((frame) => `data: ${frame === "[DONE]" ? frame : JSON.stringify(frame)}\n\n`).join(""), {
     headers: { "Content-Type": "text/event-stream" },
-  })) as typeof fetch;
+  })) as unknown as typeof fetch;
 }
 
 describe("Step 0: v0.2 kernel, providers and Seatbelt", () => {
@@ -89,13 +89,13 @@ describe("Step 0: v0.2 kernel, providers and Seatbelt", () => {
   test("research reservations atomically obey both caps and report independent cache rates", async () => {
     const db = new KernelDatabase({ dataDir: tempDir(), migrationsDir });
     const budget = new BudgetLedger(db, { dailyLimitUsd: 0.25, turnLimitUsd: 0.2, researchDailyLimitUsd: 0.12 });
-    const [a, b] = await Promise.allSettled([0, 1].map(() => Promise.resolve().then(() => budget.reserve({
+    const settled = await Promise.allSettled([0, 1].map(() => Promise.resolve().then(() => budget.reserve({
       sessionId: null, provider: "mock", model: "m", reserveUsd: 0.08, pool: "background_research", roleSlot: "worker",
     }))));
-    expect([a, b].filter((result) => result.status === "fulfilled")).toHaveLength(1);
-    const rejected = [a, b].find((result): result is PromiseRejectedResult => result.status === "rejected");
+    expect(settled.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    const rejected = settled.find((result): result is PromiseRejectedResult => result.status === "rejected");
     expect(rejected?.reason).toBeInstanceOf(BudgetExceededError);
-    const first = [a, b].find((result) => result.status === "fulfilled") as PromiseFulfilledResult<ReturnType<typeof budget.reserve>>;
+    const first = settled.find((result) => result.status === "fulfilled") as PromiseFulfilledResult<ReturnType<typeof budget.reserve>>;
     budget.settle(first.value.id, { inputTokens: 100, cachedTokens: 40, outputTokens: 20, estimatedCostUsd: 0.08 });
     const fg = budget.reserve({ sessionId: null, provider: "mock", model: "m", reserveUsd: 0.1 });
     budget.settle(fg.id, { inputTokens: 100, cachedTokens: 20, outputTokens: 20, estimatedCostUsd: 0.1 });
@@ -309,7 +309,7 @@ describe("Step 0: v0.2 kernel, providers and Seatbelt", () => {
     expect(result.assistantMessage.dataClass).toBe("restricted");
     const trace = db.listTurnTraces(1, session.id)[0]!;
     expect(trace.identityHashes["SOUL.md"]).toMatch(/^[a-f0-9]{64}$/);
-    expect(trace.recalledMemoryIds).toContain(stored.memory?.id);
+    expect(trace.recalledMemoryIds).toContain(stored.memory!.id);
     expect(trace.queryPreview).toBeNull();
     expect(trace.dataClass).toBe("restricted");
     db.close();

@@ -44,7 +44,12 @@ export function updateEvolution(db: KernelDatabase, id: string, fields: Partial<
     liveEvalSummary: "live_eval_summary_json", complexityDelta: "complexity_delta_json", verdict: "verdict",
     decision: "decision", approvalId: "approval_id", cooldownUntil: "cooldown_until", notes: "notes" };
   const entries = Object.entries(fields);
-  if (entries.length) db.raw.query(`UPDATE evolution_ledger SET ${entries.map(([key]) => `${mapping[key]} = ?`).join(", ")} WHERE id = ?`)
-    .run(...entries.map(([key, value]) => key.endsWith("Summary") || key === "complexityDelta" ? JSON.stringify(value) : value), id);
+  if (entries.length) {
+    const bindings: Array<string | null> = entries.map(([key, value]) =>
+      key.endsWith("Summary") || key === "complexityDelta" ? JSON.stringify(value) : (value as string | null)
+    );
+    db.raw.query(`UPDATE evolution_ledger SET ${entries.map(([key]) => `${mapping[key]} = ?`).join(", ")} WHERE id = ?`)
+      .run(...bindings, id);
+  }
   return getEvolution(db, id)!;
 }

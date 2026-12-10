@@ -33,7 +33,9 @@ export class LaunchdManager {
       throw new Error("Existing plist differs; refusing overwrite.");
     fs.mkdirSync(path.dirname(this.plistPath), { recursive: true });
     fs.writeFileSync(this.plistPath, this.previewPlist(), { mode: 0o600 });
-    const res = spawnSync("launchctl", ["bootstrap", `gui/${process.getuid()}`, this.plistPath], { encoding: "utf8" });
+    const uid = process.getuid?.();
+    if (uid === undefined) throw new Error("UID unavailable on this platform.");
+    const res = spawnSync("launchctl", ["bootstrap", `gui/${uid}`, this.plistPath], { encoding: "utf8" });
     if (res.status !== 0 && !/already bootstrapped/i.test(res.stderr ?? "")) throw new Error(`launchctl bootstrap: ${res.stderr}`);
     return this.status();
   }
@@ -41,7 +43,9 @@ export class LaunchdManager {
     if (process.platform !== "darwin") throw new Error("launchd is macOS-only.");
     if (fs.existsSync(this.plistPath)) {
       if (!this.validatePlist(fs.readFileSync(this.plistPath, "utf8"))) throw new Error("Unrecognized plist; refusing removal.");
-      const result = spawnSync("launchctl", ["bootout", `gui/${process.getuid()}`, this.plistPath], { encoding: "utf8" });
+      const uid = process.getuid?.();
+      if (uid === undefined) throw new Error("UID unavailable on this platform.");
+      const result = spawnSync("launchctl", ["bootout", `gui/${uid}`, this.plistPath], { encoding: "utf8" });
       if (result.status !== 0 && this.status().loaded) throw new Error(`launchctl bootout: ${result.stderr}`);
       fs.unlinkSync(this.plistPath);
     }

@@ -44,8 +44,11 @@ export function buildEvaluationDatasets(db: KernelDatabase | null, cutoffAt: str
   const epochs = { dev: "2020-01-01T00:00:00.000Z", frozen_regression: "2021-01-01T00:00:00.000Z",
     held_out: "2022-01-01T00:00:00.000Z" };
   const splitNames = ["dev", "frozen_regression", "held_out"] as const;
-  const splits = Object.fromEntries(splitNames.map((name) => [name, { documents: [], cases: [], cutoffAt }])) as
-    Record<typeof splitNames[number], DatasetSplit>;
+  const splits: Record<typeof splitNames[number], DatasetSplit> = {
+    dev: { documents: [], cases: [], cutoffAt },
+    frozen_regression: { documents: [], cases: [], cutoffAt },
+    held_out: { documents: [], cases: [], cutoffAt },
+  };
   for (const item of benchmark) {
     const stamp = epochs[item.split];
     if (time(stamp) > time(cutoffAt)) continue;
@@ -89,7 +92,7 @@ export function buildEvaluationDatasets(db: KernelDatabase | null, cutoffAt: str
       if (!Number.isFinite(time(limit))) throw new Error("Invalid cutoffAt");
       for (const split of splitNames) {
         for (const doc of this[split].documents) {
-          if (doc.dataClass === "restricted" || !Number.isFinite(time(doc.createdAt)) ||
+          if ((doc.dataClass as string) === "restricted" || !Number.isFinite(time(doc.createdAt)) ||
             !Number.isFinite(time(doc.updatedAt)) || time(doc.createdAt) > time(limit) || time(doc.updatedAt) > time(limit))
             throw new Error(`Dataset leakage: ${split}/${doc.id}`);
         }

@@ -79,7 +79,9 @@ export function buildCompactionPrompt(items: readonly ModelConversationItem[], p
 
 export function buildDeterministicFallbackSummary(items: readonly ModelConversationItem[], previousSummary?: string): string {
   const clip = (value: string, length: number) => value.length > length ? value.slice(0, length) + "…" : value;
-  const requests = items.filter((item) => item.type === "message" && item.role === "user");
+  const requests = items.filter(
+    (item): item is Extract<ModelConversationItem, { type: "message" }> => item.type === "message" && item.role === "user",
+  );
   const recent = items.slice(-8).map((item) => {
     if (item.type === "function_call") return "- Called " + item.name + " (" + item.callId + "): " + clip(item.argumentsJson, 160);
     if (item.type === "function_call_output") return "- Tool result (" + item.callId + "): " + clip(item.output, 200);

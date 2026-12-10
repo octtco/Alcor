@@ -106,7 +106,7 @@ describe("Step 2: physically isolated research lab", () => {
     const unavailable: SandboxRunner = { backendKind: "seatbelt", getProbeResult: () => null, probe: async () => ({ passed: false, nestedSandboxBlocked: true,
       checks: {} as any }), run: async () => { throw new Error("must not run"); } };
     const deps = { labRunner: new LabRunner(db, gateway, unavailable, ledger),
-      ablationSuites: new AblationSuites(db, gateway, memory, identity) } as ApiRouterDeps;
+      ablationSuites: new AblationSuites(db, gateway, memory, identity) } as unknown as ApiRouterDeps;
     const get = await handleLabRoutes(new Request("http://localhost/api/lab/overview"),
       new URL("http://localhost/api/lab/overview"), deps);
     expect(get?.status).toBe(200);
@@ -180,7 +180,7 @@ describe("Step 2: physically isolated research lab", () => {
     const promoted = lab.promoteExperiment(result.experiment.id);
     expect(promoted.decision).toBe("promoted");
     expect(fs.readFileSync(target, "utf8")).toContain("memory_cjk_terms");
-    expect(lab.rollbackExperiment(result.experiment.id).decision).toBe("rolled_back");
+    expect(lab.rollbackExperiment(result.experiment.id)?.decision).toBe("rolled_back");
     expect(fs.readFileSync(target, "utf8")).toBe(baseline);
     db.close();
   });
