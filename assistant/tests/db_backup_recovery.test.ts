@@ -24,12 +24,12 @@ afterEach(() => {
 });
 
 describe("KernelDatabase, incremental migrations, hot backup & safe restore", () => {
-  test("Slice 01 creates only required core tables and runs pre-migration backup on schema upgrade", () => {
+  test("Core migration creates exact 6 tables and runs pre-migration backup on schema upgrade", () => {
     const dataDir = makeTempDir("pa-mig-data-");
     const customMigDir = makeTempDir("pa-mig-sql-");
     fs.copyFileSync(
-      path.join(MIGRATIONS_DIR, "001_slice01_core.sql"),
-      path.join(customMigDir, "001_slice01_core.sql")
+      path.join(MIGRATIONS_DIR, "001_core.sql"),
+      path.join(customMigDir, "001_core.sql")
     );
 
     const db1 = new KernelDatabase({ dataDir, migrationsDir: customMigDir });
@@ -41,13 +41,12 @@ describe("KernelDatabase, incremental migrations, hot backup & safe restore", ()
       .map((r) => r.name);
 
     expect(tables).toEqual([
-      "audit_events",
+      "approvals_executions",
       "budget_ledger",
       "messages",
-      "persona_versions",
-      "schema_migrations",
       "sessions",
-      "system_state",
+      "side_chats",
+      "turn_traces",
     ]);
     expect(db1.getAppliedMigrations().map((m) => m.version)).toEqual([1]);
     db1.close();

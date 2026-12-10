@@ -105,7 +105,7 @@ describe("Identity Factuality Regression & Companion/Worker Split", () => {
     const budget = new BudgetLedger(db, { dailyLimitUsd: 5, turnLimitUsd: 1 });
     const gateway = new KernelGateway({ db, budget, provider, maxOutputTokensCap: 512 });
     const runtime = new AssistantRuntime({ db, gateway, identityStore: identity });
-    const workMgr = new WorkSessionManager(db, ledger, runtime, gateway, undefined, identity);
+    const workMgr = new WorkSessionManager(db, ledger, runtime, gateway, identity);
 
     const botSession = db.createSession({ kind: "bot", title: "主对话" });
     const { completion } = workMgr.spawnWorkSession({

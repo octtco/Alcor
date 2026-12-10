@@ -54,7 +54,7 @@ export function verifyBackupFile(backupPath: string): BackupVerificationResult {
       .all();
     const tables = tableRows.map((r) => r.name);
 
-    const hasCoreTables = tables.includes("schema_migrations") && tables.includes("sessions");
+    const hasCoreTables = tables.includes("sessions") && tables.includes("messages");
     const ok = integrity === "ok" && hasCoreTables;
     return {
       ok,
@@ -236,16 +236,9 @@ export class BackupService {
         .query("UPDATE budget_ledger SET status = 'stale_recovered', settled_at = ? WHERE status = 'reserved'")
         .run(now).changes;
 
-      const hasToolExec = this.db.raw
-        .query<{ name: string }, []>(
-          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'tool_executions'"
-        )
-        .get();
-      if (hasToolExec) {
-        this.db.raw
-          .query("UPDATE tool_executions SET status = 'unknown', error_text = 'Restored from backup while pending', updated_at = ? WHERE status = 'pending'")
-          .run(now);
-      }
+      this.db.raw
+        .query("UPDATE approvals_executions SET status = 'unknown', error_text = 'Restored from backup while pending', updated_at = ? WHERE record_kind = 'execution' AND status = 'pending'")
+        .run(now);
 
       const reasonText = `已于 ${now} 从备份 ${path.basename(resolvedBackup)} 恢复；为防重复触发历史外部操作，所有未完成后台事务与外部调度已默认暂停，请核实状态后手动恢复。`;
       this.db.setState("restore_paused", "true");

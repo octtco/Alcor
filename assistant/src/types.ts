@@ -1,16 +1,5 @@
 export const DEFAULT_BOT_ID = "primary";
 
-export interface BotRecord {
-  id: string;
-  name: string;
-  bio: string;
-  colorKey: string;
-  status: "active" | "archived";
-  isDefault: boolean;
-  createdAt: string;
-  updatedAt: string;
-}
-
 export type DataClass = "public" | "personal" | "restricted" | "secret";
 export type StoredDataClass = "public" | "personal" | "restricted";
 export type EgressTarget = "local" | "openai_model" | "search_mcp" | "telegram";
@@ -35,9 +24,6 @@ export type TelemetryTaskKind =
 export type ChannelDataScope = "full_trust" | "work_only" | "public_only";
 export type BudgetPool = "foreground" | "background_research";
 export type TurnOutcomeSignal = "normal" | "retried" | "aborted" | "user_corrected" | "tool_failed" | "error";
-export type WakeKind = "event_driven" | "free_wake" | "proactive_check" | "consolidation" | "research_cycle";
-export type WakeDecision = "silent" | "note_recorded" | "style_updated" | "soul_proposed" | "moment_posted" | "chat_outreach" | "lab_started" | "skipped_paused" | "skipped_quiet_hours" | "skipped_backoff" | "skipped_budget" | "skipped_cap";
-export type MemorySubject = "user" | "agent";
 
 export interface IdentityRevisionRecord {
   id: string;
@@ -194,19 +180,6 @@ export interface TurnTraceRecord {
   latencyMs: number;
   outcomeSignal: TurnOutcomeSignal;
   metadata: Record<string, unknown>;
-  createdAt: string;
-}
-
-export interface WakeTraceRecord {
-  id: string;
-  wakeKind: WakeKind;
-  decision: WakeDecision;
-  channelTopic: string | null;
-  backoffLevel: number;
-  seedRefs: string[];
-  reason: string | null;
-  outputRef: string | null;
-  costUsd: number;
   createdAt: string;
 }
 

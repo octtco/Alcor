@@ -1,6 +1,7 @@
 import path from "node:path";
+import type { ContextContributor, LifecycleHooks, MemoryModule, TaskExecutor } from "./agent/extensions/types.ts";
 import { IdentityStore } from "./agent/identity.ts";
-import { MemoryStore } from "./agent/memory.ts";
+import { FileMemory } from "./agent/memory/file_memory.ts";
 import { ModelSettingsManager } from "./agent/model_settings.ts";
 import { MockModelProvider } from "./agent/providers/mock.ts";
 import { OpenAIResponsesProvider } from "./agent/providers/openai.ts";
@@ -35,7 +36,7 @@ export interface BootstrappedAssistant<Server = RunningAssistantServer> {
   toolGateway: KernelToolGateway;
   workspace: ReversibleWorkspace;
   pimBackend: PimBackend;
-  memoryStore: MemoryStore;
+  memoryStore: MemoryModule;
   identity: IdentityStore;
   modelSettings: ModelSettingsManager;
   sideChats: SideChatManager;
@@ -69,6 +70,10 @@ export interface BootstrapOverrides {
   env?: Record<string, string | undefined>;
   pimBackend?: PimBackend;
   secretStore?: SecretStoreBackend;
+  memoryModule?: MemoryModule;
+  taskExecutor?: TaskExecutor;
+  contextContributors?: ContextContributor[];
+  lifecycleHooks?: LifecycleHooks;
   disableBackgroundTimers?: boolean;
   disableHttpServer?: boolean;
 }
@@ -159,11 +164,17 @@ export function bootstrapAssistant(
     toolGateway.registerTool(t);
   }
 
-  const memoryStore = new MemoryStore(db);
+  const memoryStore: MemoryModule =
+    overrides.memoryModule ?? new FileMemory({ memoryDir: path.join(config.dataDir, "memory") });
   for (const t of memoryStore.createTools()) toolGateway.registerTool(t);
-  toolGateway.registerAlias("memory_record", "memory_write", (args) => ({ ...args, action: "record" }));
+  toolGateway.registerAlias("memory_record", "memory_write", (args) => ({ ...args }));
   const identity = new IdentityStore(db, sideEffectLedger, memoryStore);
   for (const t of identity.createTools()) toolGateway.registerTool(t);
+
+  const memoryContributor: ContextContributor = {
+    name: memoryStore.name,
+    contribute: ({ session, userQuery, scope }) => memoryStore.recall({ session, userQuery, scope }),
+  };
 
   const runtime = new AssistantRuntime({
     db,
@@ -179,16 +190,11 @@ export function bootstrapAssistant(
     getBudgetSummary: () => budgetLedger.getSummary(),
     maxConcurrentSessions: config.maxConcurrentSessions,
     maxOutputTokens: config.maxOutputTokens,
-    contextAugmenter: ({ session, userQuery, scope }) => {
-      const mem = memoryStore.buildContextAugmentationWithRefs({ session, userQuery, scope });
-      return mem?.text ? mem : null;
-    },
-    onTurnCompleted: ({ session, userMessage, assistantMessage, toolExecutions }) => {
-      memoryStore.learnFromCompletedTurn({ session, userMessage, assistantMessage, toolExecutions });
-    },
+    contextContributors: [memoryContributor, ...(overrides.contextContributors ?? [])],
+    lifecycleHooks: overrides.lifecycleHooks,
   });
 
-  const workSessions = new WorkSessionManager(db, sideEffectLedger, runtime, gateway, undefined, identity);
+  const workSessions = new WorkSessionManager(db, sideEffectLedger, runtime, gateway, identity, overrides.taskExecutor);
   for (const t of workSessions.createTools()) toolGateway.registerTool(t);
   toolGateway.registerAlias("work_session_spawn", "work_session", (args) => ({ ...args, action: "spawn" }));
   toolGateway.registerAlias("work_session_control", "work_session", (args) => ({ ...args }));

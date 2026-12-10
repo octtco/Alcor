@@ -8,7 +8,7 @@ import type { KernelToolGateway } from "../../kernel/tool_gateway.ts";
 import type { RecoveryReport, SessionKind, StoredDataClass } from "../../types.ts";
 import type { IdentityStore } from "../identity.ts";
 import { readWorkspaceImage, saveUploadedImage } from "../image_attachments.ts";
-import type { MemoryStore } from "../memory.ts";
+import type { MemoryModule } from "../extensions/types.ts";
 import type { ModelSettingsManager } from "../model_settings.ts";
 import type { AssistantRuntime } from "../runtime.ts";
 import type { SideChatManager } from "../side_chats.ts";
@@ -44,7 +44,7 @@ export interface ApiRouterDeps {
   toolGateway: KernelToolGateway;
   runtime: AssistantRuntime;
   workSessions: WorkSessionManager;
-  memoryStore: MemoryStore;
+  memoryStore: MemoryModule;
   identity: IdentityStore;
   modelSettings: ModelSettingsManager;
   sideChats: SideChatManager;

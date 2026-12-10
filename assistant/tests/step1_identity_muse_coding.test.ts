@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { IdentityStore } from "../src/agent/identity.ts";
-import { MemoryStore } from "../src/agent/memory.ts";
+import { FileMemory } from "../src/agent/memory/file_memory.ts";
 import { MockModelProvider } from "../src/agent/providers/mock.ts";
 import { AssistantRuntime } from "../src/agent/runtime.ts";
 import { SideChatManager } from "../src/agent/side_chats.ts";
@@ -28,7 +28,7 @@ function setup() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-step1-")); dirs.push(dir);
   const db = new KernelDatabase({ dataDir: dir, migrationsDir });
   const primary = db.getOrCreatePrimaryBotSession();
-  const memory = new MemoryStore(db), ledger = new SideEffectLedger(db);
+  const memory = new FileMemory({ memoryDir: path.join(dir, "memory"), enableGitSnapshots: false }), ledger = new SideEffectLedger(db);
   const tools = new KernelToolGateway(db, new PermissionPolicyStore(db), ledger);
   const identity = new IdentityStore(db, ledger, memory);
   const gateway = new KernelGateway({ db, budget: new BudgetLedger(db, { dailyLimitUsd: 5,
@@ -58,10 +58,10 @@ describe("Step 1 identity, Muse and coding", () => {
     expect(rolled.version).toBe(3);
 
     identity.update("USER.md", "# 用户画像\n- 喜欢每天喝咖啡\n", "user_ui");
-    const entry = memory.addMemory({ kind: "preference", content: "喜欢每天喝咖啡" }).memory!;
+    const entry = memory.add({ kind: "preference", content: "喜欢每天喝咖啡" }).memory!;
     fs.writeFileSync(path.join(dir, "identity", "USER.md"), "# 用户画像\n");
     identity.syncExternalEdits();
-    expect(memory.getMemory(entry.id)?.status).toBe("rejected");
+    expect(memory.list().find((m) => m.id === entry.id)?.status).toBe("corrected");
     expect(memory.listCorrections().some((c) => c.rejectedClaim === "喜欢每天喝咖啡")).toBe(true);
     expect(() => identity.update("USER.md", "# 用户画像\n- 喜欢每天喝咖啡\n", "agent_auto")).toThrow(/resurrection/);
     db.close();
@@ -116,7 +116,7 @@ describe("Step 1 identity, Muse and coding", () => {
     const result = sides.distillSideChat(side.sessionId, { summary: "明确的结论", toMemory: true });
     expect(result.status).toBe("distilled");
     expect(db.listMessages(primary.id).at(-1)?.metadata.sideChatDistillation).toBeTruthy();
-    expect(memory.listMemories({ status: "active" }).some((m) => m.content === "明确的结论")).toBe(true);
+    expect(memory.list({ status: "active" }).some((m) => m.content === "明确的结论")).toBe(true);
     db.close();
   });
 

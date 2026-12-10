@@ -134,48 +134,11 @@ export class PermissionPolicyStore {
   constructor(private readonly db: KernelDatabase) {}
 
   public getRule(toolName: string): PermissionRuleRecord | null {
-    const row = this.db.raw
-      .query<{ tool_name: string; mode: PermissionMode; scope_json: string; enabled: number; updated_at: string }, [string]>(
-        "SELECT tool_name, mode, scope_json, enabled, updated_at FROM permission_rules WHERE tool_name = ?"
-      )
-      .get(toolName);
-    if (!row) return null;
-    let scope: Record<string, unknown> = {};
-    try {
-      scope = JSON.parse(row.scope_json) as Record<string, unknown>;
-    } catch {
-      scope = {};
-    }
-    return {
-      toolName: row.tool_name,
-      mode: row.mode,
-      scope,
-      enabled: row.enabled === 1,
-      updatedAt: row.updated_at,
-    };
+    return this.db.getPermissionRule(toolName);
   }
 
   public listRules(): PermissionRuleRecord[] {
-    const rows = this.db.raw
-      .query<{ tool_name: string; mode: PermissionMode; scope_json: string; enabled: number; updated_at: string }, []>(
-        "SELECT tool_name, mode, scope_json, enabled, updated_at FROM permission_rules ORDER BY tool_name ASC"
-      )
-      .all();
-    return rows.map((r) => {
-      let scope: Record<string, unknown> = {};
-      try {
-        scope = JSON.parse(r.scope_json) as Record<string, unknown>;
-      } catch {
-        scope = {};
-      }
-      return {
-        toolName: r.tool_name,
-        mode: r.mode,
-        scope,
-        enabled: r.enabled === 1,
-        updatedAt: r.updated_at,
-      };
-    });
+    return this.db.listPermissionRules();
   }
 
   public setRule(
@@ -185,19 +148,14 @@ export class PermissionPolicyStore {
     if (descriptor.forbidAutoAllow && (params.mode === "auto_allow" || params.mode === "scoped")) {
       throw new Error(`Tool '${descriptor.name}' forbids auto_allow/scoped mode for safety.`);
     }
-    const now = new Date().toISOString();
-    const scope = params.scope ?? {};
-    this.db.raw
-      .query(
-        `INSERT INTO permission_rules (tool_name, mode, scope_json, enabled, updated_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(tool_name) DO UPDATE SET
-           mode = excluded.mode,
-           scope_json = excluded.scope_json,
-           enabled = excluded.enabled,
-           updated_at = excluded.updated_at`
-      )
-      .run(descriptor.name, params.mode, JSON.stringify(scope), params.enabled ? 1 : 0, now);
+    const rule: PermissionRuleRecord = {
+      toolName: descriptor.name,
+      mode: params.mode,
+      scope: params.scope ?? {},
+      enabled: params.enabled,
+      updatedAt: new Date().toISOString(),
+    };
+    this.db.upsertPermissionRule(rule);
 
     this.db.appendAuditEvent({
       eventType: "policy.rule_updated",
@@ -206,7 +164,7 @@ export class PermissionPolicyStore {
       payload: { toolName: descriptor.name, mode: params.mode, enabled: params.enabled },
     });
 
-    return this.getRule(descriptor.name)!;
+    return rule;
   }
 
   public resolveEffectivePermission(descriptor: ToolDescriptor): {

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { AnthropicMessagesProvider } from "../src/agent/providers/anthropic.ts";
-import { MemoryStore } from "../src/agent/memory.ts";
+import { FileMemory } from "../src/agent/memory/file_memory.ts";
 import { AssistantRuntime } from "../src/agent/runtime.ts";
 import { OpenAIChatCompletionsProvider } from "../src/agent/providers/chat_completions.ts";
 import { MockModelProvider } from "../src/agent/providers/mock.ts";
@@ -36,29 +36,12 @@ function fakeSse(frames: Array<Record<string, unknown> | "[DONE]">): typeof fetc
 }
 
 describe("Step 0: v0.2 kernel, providers and Seatbelt", () => {
-  test("006 incrementally migrates legacy rows; trace and primary-session repositories are typed", () => {
+  test("Core 6-table schema, primary-session and turn-trace repositories are typed", () => {
     const dir = tempDir();
-    const oldMigrations = path.join(dir, "old");
-    fs.mkdirSync(oldMigrations);
-    for (const file of fs.readdirSync(migrationsDir).filter((name) => /^00[1-5]_/.test(name))) {
-      fs.copyFileSync(path.join(migrationsDir, file), path.join(oldMigrations, file));
-    }
     const dataDir = path.join(dir, "data");
-    const oldDb = new KernelDatabase({ dataDir, migrationsDir: oldMigrations });
-    expect(oldDb.getAppliedMigrations().at(-1)?.version).toBe(5);
-    const oldSession = { id: "sess_before_006" };
-    oldDb.raw.query(`INSERT INTO sessions (id,kind,title,status,created_at,updated_at)
-      VALUES (?, 'bot','Legacy','active',datetime('now'),datetime('now'))`).run(oldSession.id);
-    oldDb.raw.query("INSERT INTO memories (id, kind, content, created_at, updated_at) VALUES ('m1', 'fact', 'old', ?, ?)")
-      .run(new Date().toISOString(), new Date().toISOString());
-    oldDb.raw.query("INSERT INTO budget_ledger (id, provider, model, status, reserved_usd, created_at) VALUES ('b1', 'mock', 'old', 'released', 0, ?)")
-      .run(new Date().toISOString());
-    oldDb.close();
     const db = new KernelDatabase({ dataDir, migrationsDir });
-    expect(db.getAppliedMigrations().map((migration) => migration.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
-    expect(db.raw.query<{ subject: string }, []>("SELECT subject FROM memories WHERE id = 'm1'").get()?.subject).toBe("user");
-    expect(db.raw.query<{ pool: string; role_slot: string }, []>("SELECT pool, role_slot FROM budget_ledger WHERE id = 'b1'").get())
-      .toMatchObject({ pool: "foreground", role_slot: "companion" });
+    expect(db.getAppliedMigrations().map((migration) => migration.version)).toEqual([1]);
+    const oldSession = db.createSession({ kind: "bot", title: "Legacy" });
     expect(db.getOrCreatePrimaryBotSession().id).toBe(oldSession.id);
     expect(db.getOrCreatePrimaryBotSession().isPrimary).toBe(true);
     const side = db.createSession({ channel: "web_sidechat" });
@@ -74,13 +57,8 @@ describe("Step 0: v0.2 kernel, providers and Seatbelt", () => {
     });
     db.updateTurnTraceSignal(trace.id, "user_corrected");
     expect(db.listTurnTraces(1, oldSession.id)[0]).toMatchObject({ outcomeSignal: "user_corrected", recalledMemoryIds: ["m1"] });
-    db.insertWakeTrace({ wakeKind: "free_wake", decision: "silent", channelTopic: null, backoffLevel: 0,
-      seedRefs: ["m1"], reason: "sleep", outputRef: null, costUsd: 0 });
-    expect(db.listWakeTraces(1)[0]?.seedRefs).toEqual(["m1"]);
-    const tables = db.raw.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table'").all().map((row) => row.name);
-    for (const name of ["identity_revisions", "spaces", "side_chats", "moments", "turn_traces", "wake_traces", "evolution_ledger"]) {
-      expect(tables).toContain(name);
-    }
+    const tables = db.getTableNames();
+    expect(tables).toEqual(["approvals_executions", "budget_ledger", "messages", "sessions", "side_chats", "turn_traces"]);
     db.close();
   });
 
@@ -295,13 +273,12 @@ describe("Step 0: v0.2 kernel, providers and Seatbelt", () => {
     fs.writeFileSync(path.join(identityDir, "SOUL.md"), "stable identity");
     const db = new KernelDatabase({ dataDir, migrationsDir });
     const session = db.createSession({ kind: "bot", dataClass: "personal" });
-    const memory = new MemoryStore(db);
-    const stored = memory.addMemory({ kind: "preference", content: "prefers concise replies",
-      confirmation: "confirmed", dataClass: "restricted" });
+    const memory = new FileMemory({ memoryDir: path.join(dataDir, "memory"), enableGitSnapshots: false });
+    const stored = memory.add({ kind: "preference", content: "prefers concise replies", dataClass: "restricted" });
     const gateway = new KernelGateway({ db, budget: new BudgetLedger(db, { dailyLimitUsd: 5, turnLimitUsd: 1 }),
       provider: new MockModelProvider({ chunkDelayMs: 0 }), maxOutputTokensCap: 128 });
     const runtime = new AssistantRuntime({ db, gateway,
-      contextAugmenter: (params) => memory.buildContextAugmentationWithRefs(params) });
+      contextAugmenter: (params) => memory.recall({ ...params, scope: "full_trust" }) });
     const result = await runtime.sendMessage({ sessionId: session.id, content: "Hi",
       allowRestrictedModelEgress: true }).completion;
     expect(result.assistantMessage.dataClass).toBe("restricted");

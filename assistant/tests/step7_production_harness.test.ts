@@ -301,27 +301,13 @@ describe("Harness rolling compaction", () => {
     expect(estimateTokens({ signature: "opaque".repeat(5000), encrypted_content: "encrypted", thought_signature: "ignored" })).toBe(0);
   });
 
-  test("migration 011 keeps the previous telemetry and cascades checkpoints when a session is deleted", () => {
+  test("session compaction checkpoints persist on sessions and disappear when a session is deleted", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "pa-migrate-stage7-"));
     cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
-    const dataDir = path.join(root, "db");
-    const migrationsDir = path.join(root, "migrations");
-    const source = path.resolve(import.meta.dir, "../migrations");
-    fs.mkdirSync(migrationsDir);
-    const migration = "011_harness_compaction.sql";
-    for (const file of fs.readdirSync(source).filter((name) => Number(name.split("_")[0]) < 11)) {
-      fs.copyFileSync(path.join(source, file), path.join(migrationsDir, file));
-    }
-    const old = new KernelDatabase({ dataDir, migrationsDir });
-    const session = { id: "sess_before_011" };
-    old.raw.query(`INSERT INTO sessions (id, kind, title, status, created_at, updated_at)
-      VALUES (?, 'bot', 'Before migration', 'active', datetime('now'), datetime('now'))`).run(session.id);
-    const message = addMessage(old, session.id, "user", "Before migration");
-    old.close();
-    fs.copyFileSync(path.join(source, migration), path.join(migrationsDir, migration));
-    const db = new KernelDatabase({ dataDir, migrationsDir });
+    const db = new KernelDatabase({ dataDir: path.join(root, "db"), migrationsDir: path.resolve(import.meta.dir, "../migrations") });
     cleanups.push(() => db.close());
-    expect(db.getAppliedMigrations().at(-1)?.version).toBe(11);
+    const session = db.createSession({ kind: "bot", title: "Compaction test" });
+    const message = addMessage(db, session.id, "user", "Before compaction");
     db.upsertSessionCompaction({ sessionId: session.id, cutoffMessageId: message.id,
       summaryText: "Checkpoint", dataClass: "public", tokensBefore: 25, tokensAfter: 3 });
     expect(db.getSessionCompaction(session.id)?.summaryText).toBe("Checkpoint");

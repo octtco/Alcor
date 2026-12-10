@@ -40,6 +40,7 @@ import { estimateTokens, isContextOverflowError, resolveContextWindow } from "./
 import { checkpointItem, compactConversation, modelMessagesFromItems, type CompactionEvent } from "./rolling_context.ts";
 import { canRunToolInParallel, ToolRwLock } from "./tool_rwlock.ts";
 import { isImageInputRejectionError, materializeWireImages, readWorkspaceImage } from "./image_attachments.ts";
+import type { ContextContributor, LifecycleHooks } from "./extensions/types.ts";
 
 export interface RuntimeOptions {
   db: KernelDatabase;
@@ -62,6 +63,8 @@ export interface RuntimeOptions {
   trustedConversationEgress?: boolean;
   onForegroundActivity?: (completed: boolean, session: SessionRecord) => void;
   onTurnFailed?: (sessionId: string) => void;
+  contextContributors?: ContextContributor[];
+  lifecycleHooks?: LifecycleHooks;
   contextAugmenter?: (params: {
     session: SessionRecord;
     userQuery: string;
@@ -270,6 +273,8 @@ export class AssistantRuntime {
   private readonly contextWindowTokens?: number;
   private readonly compactionReserveTokens: number;
   private readonly compactionKeepRecentTokens: number;
+  private readonly contextContributors: ContextContributor[];
+  private readonly lifecycleHooks?: LifecycleHooks;
   private readonly contextAugmenter?: RuntimeOptions["contextAugmenter"];
   private readonly onTurnCompleted?: RuntimeOptions["onTurnCompleted"];
   private readonly resolveTaskKind?: (session: SessionRecord) => TelemetryTaskKind;
@@ -298,6 +303,8 @@ export class AssistantRuntime {
     this.contextWindowTokens = options.contextWindowTokens;
     this.compactionReserveTokens = Math.max(0, options.compactionReserveTokens ?? 16_384);
     this.compactionKeepRecentTokens = Math.max(0, options.compactionKeepRecentTokens ?? 20_000);
+    this.contextContributors = options.contextContributors ?? [];
+    this.lifecycleHooks = options.lifecycleHooks;
     this.contextAugmenter = options.contextAugmenter;
     this.onTurnCompleted = options.onTurnCompleted;
     this.resolveTaskKind = options.resolveTaskKind;
@@ -383,7 +390,6 @@ export class AssistantRuntime {
       throw new Error(`Session not found: ${input.sessionId}`);
     }
 
-    this.db.assertActiveBot(session.botId);
     if (session.kind === "work" && this.db.getState("restore_paused") === "true") {
       throw new Error("Background work sessions are paused after database restore; verify state and resume first.");
     }
@@ -592,11 +598,11 @@ export class AssistantRuntime {
     const effectiveMaxSteps = session.kind === "work" ? this.maxWorkerToolSteps : this.maxToolSteps;
     const baseProtocol = session.kind === "work" ? NEUTRAL_WORK_SESSION_INSTRUCTIONS : COMPANION_PROTOCOL_PREFIX;
     let instructions = this.identityStore
-      ? this.identityStore.compileSystemInstructions(baseProtocol, session.kind, session.botId)
+      ? this.identityStore.compileSystemInstructions(baseProtocol, session.kind)
       : baseProtocol;
     if (scope === "work_only" || scope === "public_only")
       instructions = instructions.replace(/(?:^|\n)\[USER\.md\][\s\S]*?(?=\n\[|$)/, "");
-    const identityHashes = this.identityStore?.getHashes(session.botId) ?? this.readIdentityHashes();
+    const identityHashes = this.identityStore?.getHashes() ?? this.readIdentityHashes();
     let recalledMemoryIds: string[] = [];
     const contextDataClasses: StoredDataClass[] = [];
     const turnDynamicContext: string[] = [];
@@ -647,13 +653,27 @@ export class AssistantRuntime {
       }
     }
 
-    // Optional decoupled memory/task_lesson augmentation (never alters security policy)
-    if (this.contextAugmenter && scope !== "public_only") {
-      const extra = this.contextAugmenter({ session, userQuery: userMessage.content, scope });
-      if (extra?.text) {
-        turnDynamicContext.push(extra.text);
-        recalledMemoryIds = extra.recalledMemoryIds;
-        contextDataClasses.push(extra.dataClass);
+    // Dynamic context contributors (ContextContributor extension slot)
+    if (scope !== "public_only") {
+      for (const contributor of this.contextContributors) {
+        try {
+          const extra = contributor.contribute({ session, userQuery: userMessage.content, scope });
+          if (extra?.text) {
+            turnDynamicContext.push(extra.text);
+            if (extra.recalledMemoryIds?.length) recalledMemoryIds.push(...extra.recalledMemoryIds);
+            contextDataClasses.push(extra.dataClass);
+          }
+        } catch {
+          // Context contributor failure never blocks turn execution.
+        }
+      }
+      if (this.contextAugmenter) {
+        const extra = this.contextAugmenter({ session, userQuery: userMessage.content, scope });
+        if (extra?.text) {
+          turnDynamicContext.push(extra.text);
+          recalledMemoryIds.push(...extra.recalledMemoryIds);
+          contextDataClasses.push(extra.dataClass);
+        }
       }
     }
 
@@ -1060,14 +1080,17 @@ export class AssistantRuntime {
         usage: aggregateUsage,
       });
 
+      const completedEvent = { session, userMessage, assistantMessage, toolExecutions: executedTools };
+      if (this.lifecycleHooks?.onTurnCompleted) {
+        try {
+          this.lifecycleHooks.onTurnCompleted(completedEvent);
+        } catch {
+          // Post-turn hooks must never fail the committed turn
+        }
+      }
       if (this.onTurnCompleted) {
         try {
-          this.onTurnCompleted({
-            session,
-            userMessage,
-            assistantMessage,
-            toolExecutions: executedTools,
-          });
+          this.onTurnCompleted(completedEvent);
         } catch {
           // Post-turn hooks must never fail the committed turn
         }

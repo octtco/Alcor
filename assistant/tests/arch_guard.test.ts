@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { KernelDatabase } from "../src/kernel/db.ts";
 
 const assistantDir = path.resolve(import.meta.dir, "..");
 const repoRoot = path.resolve(assistantDir, "..");
@@ -243,6 +245,29 @@ describe("Architecture Guard (kernel <- agent & TS <-> Swift contract)", () => {
         inTs: true,
         inSwift: true,
       });
+    }
+  });
+
+  test("SQLite core schema contains at most 6 runtime tables (exact core set)", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-arch-db-"));
+    try {
+      const db = new KernelDatabase({
+        dataDir: tmpDir,
+        migrationsDir: path.join(assistantDir, "migrations"),
+      });
+      const tables = db.getTableNames();
+      db.close();
+      expect(tables.length).toBeLessThanOrEqual(6);
+      expect(tables).toEqual([
+        "approvals_executions",
+        "budget_ledger",
+        "messages",
+        "sessions",
+        "side_chats",
+        "turn_traces",
+      ]);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

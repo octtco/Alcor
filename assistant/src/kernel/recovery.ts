@@ -57,24 +57,17 @@ export function runStartupRecovery(db: KernelDatabase): RecoveryReport {
       });
     }
 
-    // Slice 02+: Any pending external tool execution at crash time enters `unknown` (never blind retry)
-    const hasToolExec = db.raw
-      .query<{ name: string }, []>(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'tool_executions'"
-      )
-      .get();
-    if (hasToolExec) {
-      const pendingTools = db.raw
-        .query("UPDATE tool_executions SET status = 'unknown', error_text = 'Process restarted while pending', updated_at = ? WHERE status = 'pending'")
-        .run(now).changes;
-      if (pendingTools > 0) {
-        db.appendAuditEvent({
-          eventType: "recovery.pending_tools_marked_unknown",
-          actor: "kernel",
-          dataClass: "public",
-          payload: { count: pendingTools },
-        });
-      }
+    // Any pending external tool execution at crash time enters `unknown` (never blind retry)
+    const pendingTools = db.raw
+      .query("UPDATE approvals_executions SET status = 'unknown', error_text = 'Process restarted while pending', updated_at = ? WHERE record_kind = 'execution' AND status = 'pending'")
+      .run(now).changes;
+    if (pendingTools > 0) {
+      db.appendAuditEvent({
+        eventType: "recovery.pending_tools_marked_unknown",
+        actor: "kernel",
+        dataClass: "public",
+        payload: { count: pendingTools },
+      });
     }
   });
 

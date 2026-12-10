@@ -1,6 +1,6 @@
 import { EgressBlockedError } from "../../kernel/gateway.ts";
 import type { PermissionMode, StoredDataClass } from "../../types.ts";
-import type { MemoryKind } from "../memory.ts";
+import type { MemoryKind } from "../extensions/types.ts";
 import { errorResponse, jsonResponse, readJsonBody } from "./http_helpers.ts";
 import type { ApiRouterDeps } from "./routes_core.ts";
 
@@ -180,13 +180,13 @@ export async function handleCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     return jsonResponse({ rule, tools: deps.toolGateway.listDescriptors(true) });
   }
 
-  // --- Memories ---
+  // --- Memories (MemoryModule) ---
   if (method === "GET" && pathname === "/api/memories") {
     const q = url.searchParams.get("q");
     const kind = url.searchParams.get("kind") as MemoryKind | null;
     const memories = q
-      ? deps.memoryStore.searchMemories(q, { kinds: kind ? [kind] : undefined, maxDataClass: "restricted", limit: 30 })
-      : deps.memoryStore.listMemories({ kind: kind ?? undefined, status: "active" });
+      ? deps.memoryStore.search(q, { kinds: kind ? [kind] : undefined, maxDataClass: "restricted", limit: 30 })
+      : deps.memoryStore.list({ kind: kind ?? undefined, status: "active" });
     return jsonResponse({
       memories,
       corrections: deps.memoryStore.listCorrections(),
@@ -198,14 +198,12 @@ export async function handleCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       kind?: MemoryKind;
       content?: string;
       scope?: string;
-      confirmation?: "inferred" | "confirmed";
       dataClass?: string;
     }>(req);
-    const res = deps.memoryStore.addMemory({
+    const res = deps.memoryStore.add({
       kind: body.kind ?? "preference",
       content: String(body.content ?? ""),
       scope: body.scope ?? null,
-      confirmation: body.confirmation ?? "confirmed",
       dataClass: parseDataClass(body.dataClass),
     });
     return jsonResponse(res, res.memory ? 201 : 200);
@@ -215,13 +213,13 @@ export async function handleCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   if (method === "POST" && memCorrectMatch) {
     const id = decodeURIComponent(memCorrectMatch[1]!);
     const body = await readJsonBody<{ correctedTruth?: string }>(req).catch(() => ({ correctedTruth: undefined }));
-    return jsonResponse(deps.memoryStore.correctMemory(id, { correctedTruth: body.correctedTruth }));
+    return jsonResponse(deps.memoryStore.correct(id, { correctedTruth: body.correctedTruth }));
   }
 
   const memPurgeMatch = /^\/api\/memories\/([^/]+)\/privacy-purge$/.exec(pathname);
   if (method === "DELETE" && memPurgeMatch) {
     const id = decodeURIComponent(memPurgeMatch[1]!);
-    return jsonResponse(deps.memoryStore.privacyPurgeMemory(id));
+    return jsonResponse(deps.memoryStore.purge(id));
   }
 
   return null;
