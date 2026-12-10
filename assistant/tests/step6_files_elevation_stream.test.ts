@@ -36,7 +36,7 @@ function setup() {
     },
   };
   const app = bootstrapAssistant({ ...loadConfig([], {}), dataDir: path.join(root, "data"),
-    migrationsDir: path.resolve(import.meta.dir, "../migrations"), webDir: root,
+    migrationsDir: path.resolve(import.meta.dir, "../migrations"),
     host: "127.0.0.1", port: 0, providerMode: "mock" }, {
     provider, sandboxRoot: path.join(root, "sandbox"), disableBackgroundTimers: true,
     env: { ASSISTANT_PIM_BACKEND: "memory" },

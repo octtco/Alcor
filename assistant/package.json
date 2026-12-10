@@ -6,27 +6,11 @@
   "scripts": {
     "start": "bun run src/main.ts",
     "dev": "bun --watch src/main.ts",
-    "build:web": "bun build web-src/main.tsx --outdir web --entry-naming app.[ext] --asset-naming assets/[name]-[hash].[ext] --target browser --minify",
     "test": "NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1 bun test",
     "typecheck": "bun run scripts/verify.ts --only=typecheck",
     "lint": "bun run scripts/verify.ts --only=lint",
     "verify": "bun run scripts/verify.ts",
     "backup": "bun run src/main.ts --backup-only",
     "eval": "NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1 bun run src/eval/cli.ts"
-  },
-  "dependencies": {
-    "@astryxdesign/core": "^0.7.18",
-    "@astryxdesign/theme-matcha": "^0.7.18",
-    "@astryxdesign/theme-neutral": "^0.7.18",
-    "@astryxdesign/theme-stone": "^0.7.18",
-    "@stylexjs/stylex": "^0.19.2",
-    "lucide-react": "^1.87.0",
-    "react": "^19.3.1",
-    "react-dom": "^19.3.1"
-  },
-  "devDependencies": {
-    "@astryxdesign/cli": "^0.7.18",
-    "@types/react": "^19.3.3",
-    "@types/react-dom": "^19.3.0"
   }
 }

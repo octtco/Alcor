@@ -38,7 +38,6 @@ function setup(extraEnv: Record<string, string | undefined> = {}, withHttp = fal
     ...loadConfig([], {}),
     dataDir: path.join(root, "data", "assistant"),
     migrationsDir: path.resolve(import.meta.dir, "../migrations"),
-    webDir: root,
     host: "127.0.0.1",
     port: 0,
     providerMode: "mock" as const,

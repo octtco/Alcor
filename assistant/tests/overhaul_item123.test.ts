@@ -38,7 +38,6 @@ function setupApp(replyFn?: (req: ModelProviderRequest) => string) {
       ...loadConfig([], {}),
       dataDir: path.join(root, "data"),
       migrationsDir: MIGRATIONS_DIR,
-      webDir: root,
       host: "127.0.0.1",
       port: 0,
       providerMode: "mock",

@@ -5,7 +5,6 @@ export type ProviderMode = "auto" | "openai" | "mock";
 export interface AssistantConfig {
   dataDir: string;
   migrationsDir: string;
-  webDir: string;
   host: string;
   port: number;
   providerMode: ProviderMode;
@@ -87,7 +86,6 @@ export function loadConfig(argv: string[] = process.argv.slice(2), env: Record<s
   return {
     dataDir,
     migrationsDir: path.join(assistantRoot, "migrations"),
-    webDir: path.join(assistantRoot, "web"),
     host,
     port,
     providerMode,

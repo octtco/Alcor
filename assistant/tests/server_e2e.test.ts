@@ -27,7 +27,7 @@ afterEach(() => {
 });
 
 describe("End-to-end HTTP + WebSocket Slice 01 acceptance", () => {
-  test("Streams chat over WebSocket, updates persona, creates & verifies backup, and serves Web Console", async () => {
+  test("Streams chat over WebSocket, updates persona, creates & verifies backup, and rejects removed Web Console root", async () => {
     const dataDir = makeTempDir("pa-e2e-");
     const config = loadConfig(["--data-dir", dataDir, "--port", "0", "--provider", "mock"], {});
     const app = bootstrapAssistant(config, {
@@ -41,10 +41,9 @@ describe("End-to-end HTTP + WebSocket Slice 01 acceptance", () => {
     const baseUrl = app.server.url;
     const wsUrl = `${baseUrl.replace(/^http/, "ws")}/ws`;
 
-    // 1. Serves responsive Web Console HTML cleanly
-    const htmlRes = await fetch(`${baseUrl}/`);
-    expect(htmlRes.status).toBe(200);
-    expect(await htmlRes.text()).toContain("Personal Agent");
+    // 1. Removed Web Console root returns 404 (API + WS only for native CompanionKit)
+    const rootRes = await fetch(`${baseUrl}/`);
+    expect(rootRes.status).toBe(404);
 
     // 2. Status endpoint reports honest provider & migrations
     const statusRes = await fetch(`${baseUrl}/api/status`);

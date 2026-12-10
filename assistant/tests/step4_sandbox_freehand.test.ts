@@ -50,7 +50,7 @@ function git(repo: string, ...args: string[]) {
 
 function boot(root: string, provider?: ModelProvider) {
   const app = bootstrapAssistant({ ...loadConfig([], {}), dataDir: path.join(root, "data"), migrationsDir,
-    webDir: root, port: 0, host: "127.0.0.1", providerMode: "mock" }, {
+    port: 0, host: "127.0.0.1", providerMode: "mock" }, {
     sandboxRoot: path.join(root, "sandbox"), disableBackgroundTimers: true, env: { ASSISTANT_PIM_BACKEND: "memory" },
     secretStore: { kind: "local_file", get: () => null, set: () => {}, delete: () => {} }, provider,
   });

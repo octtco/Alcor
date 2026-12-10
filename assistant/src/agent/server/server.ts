@@ -1,5 +1,3 @@
-import fs from "node:fs";
-import path from "node:path";
 import type { Server, ServerWebSocket } from "bun";
 import { type ApiRouterDeps, handleApiRequest } from "./routes.ts";
 import { resolveBotId, eventBotId } from "./bot_scope.ts";
@@ -8,7 +6,6 @@ import type { TrialGuard } from "../../kernel/trial_guard.ts";
 export interface AssistantServerOptions {
   host: string;
   port: number;
-  webDir: string;
   deps: ApiRouterDeps;
   trialGuard?: TrialGuard;
   apiToken?: string;
@@ -19,16 +16,6 @@ export interface RunningAssistantServer {
   url: string;
   stop: () => void;
 }
-
-const MIME_TYPES: Record<string, string> = {
-  ".html": "text/html; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".js": "application/javascript; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".ico": "image/x-icon",
-};
 
 export function isAllowedLocalOrigin(req: Request): boolean {
   const origin = req.headers.get("Origin");
@@ -44,36 +31,6 @@ function isAuthorizedByApiToken(req: Request, url: URL, expectedToken?: string):
   if (auth.startsWith("Bearer ") && auth.slice(7).trim() === token) return true;
   if (url.searchParams.get("token")?.trim() === token) return true;
   return false;
-}
-
-function serveStaticFile(webDir: string, pathname: string): Response {
-  const safeRelative = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
-  const resolvedRoot = path.resolve(webDir);
-  const candidate = path.resolve(resolvedRoot, safeRelative);
-
-  // Prevent directory traversal outside `webDir`
-  if (candidate !== resolvedRoot && !candidate.startsWith(`${resolvedRoot}${path.sep}`)) {
-    return new Response("Forbidden", { status: 403 });
-  }
-
-  let filePath = candidate;
-  if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
-    // Fallback to index.html for SPA paths without file extensions
-    if (!path.extname(safeRelative)) {
-      filePath = path.join(resolvedRoot, "index.html");
-    } else {
-      return new Response("Not Found", { status: 404 });
-    }
-  }
-
-  const ext = path.extname(filePath).toLowerCase();
-  const contentType = MIME_TYPES[ext] ?? "application/octet-stream";
-  return new Response(Bun.file(filePath), {
-    headers: {
-      "Content-Type": contentType,
-      "Cache-Control": ext === ".html" ? "no-cache" : "no-store",
-    },
-  });
 }
 
 /**
@@ -126,7 +83,7 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
         return handleApiRequest(req, url, options.deps);
       }
 
-      return serveStaticFile(options.webDir, url.pathname);
+      return new Response("Not Found", { status: 404 });
     },
     websocket: {
       open(ws) {

@@ -618,7 +618,7 @@ export function bootstrapAssistant(
     startedAt,
   };
   const server = overrides.disableHttpServer ? null : createAssistantServer({
-    host: config.host, port: config.port, webDir: config.webDir, deps: apiDeps, trialGuard,
+    host: config.host, port: config.port, deps: apiDeps, trialGuard,
     apiToken: env.ASSISTANT_API_TOKEN?.trim() || undefined,
   });
   if (server) serverUrl = server.url;
