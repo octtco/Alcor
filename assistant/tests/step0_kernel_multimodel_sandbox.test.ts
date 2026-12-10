@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { AnthropicMessagesProvider } from "../src/agent/providers/anthropic.ts";
 import { FileMemory } from "../src/agent/memory/file_memory.ts";
-import { AssistantRuntime } from "../src/agent/runtime.ts";
+import { AssistantRuntime } from "../src/agent/core/turn_loop.ts";
 import { OpenAIChatCompletionsProvider } from "../src/agent/providers/chat_completions.ts";
 import { MockModelProvider } from "../src/agent/providers/mock.ts";
 import { OpenAIResponsesProvider } from "../src/agent/providers/openai.ts";

@@ -1,25 +1,384 @@
-import { errorResponse } from "./http_helpers.ts";
-import { handleCapabilityRoutes } from "./routes_capabilities.ts";
-import { type ApiRouterDeps, handleCoreRoutes } from "./routes_core.ts";
-import { handleMuseRoutes } from "./routes_muse.ts";
+import { randomUUID } from "node:crypto";
+import type { CredentialBroker, ManagedSecretName } from "../../kernel/cred_broker.ts";
+import type { BackupService, KernelDatabase } from "../../kernel/db.ts";
+import { EgressBlockedError, type KernelGateway } from "../../kernel/gateway.ts";
+import { classifyLocalSensitivity, type KernelToolGateway } from "../../kernel/tool_gateway.ts";
+import type { PermissionMode, RecoveryReport, SessionKind, StoredDataClass } from "../../types.ts";
+import { readWorkspaceImage, saveUploadedImage } from "../core/context_builder.ts";
+import type { AssistantRuntime } from "../core/turn_loop.ts";
+import type { SideChatManager } from "../execution/side_chats.ts";
+import type { WorkSessionManager } from "../execution/work_sessions.ts";
+import type { MemoryKind, MemoryModule } from "../extensions/types.ts";
+import type { DocKey, IdentityStore } from "../identity/identity_store.ts";
+import type { ModelSettings, ModelSettingsManager } from "../providers/model_settings.ts";
+import type { ReversibleWorkspace } from "../tools/workspace.ts";
 
-export type { ApiRouterDeps };
+const MAX_UPLOAD_TEXT_BYTES = 1_048_576;
+
+export interface ConnectionSettingsSnapshot {
+  storeKind: "keychain" | "local_file";
+  provider: { name: string; model: string; isMock: boolean };
+  openai: { present: boolean; source: string; maskedPreview: string | null; model: string; baseUrl: string };
+}
+export interface ConnectionSettingsUpdate { openaiApiKey?: string; openaiModel?: string; openaiBaseUrl?: string; }
+
+export interface ApiRouterDeps {
+  db: KernelDatabase; backupService: BackupService; credBroker: CredentialBroker; gateway: KernelGateway;
+  toolGateway: KernelToolGateway; runtime: AssistantRuntime; workSessions: WorkSessionManager;
+  memoryStore: MemoryModule; identity: IdentityStore; modelSettings: ModelSettingsManager; sideChats: SideChatManager;
+  workspace?: ReversibleWorkspace;
+  getConnectionSettings: () => ConnectionSettingsSnapshot;
+  updateConnectionSettings: (update: ConnectionSettingsUpdate) => ConnectionSettingsSnapshot;
+  clearConnectionSecret: (key: "OPENAI_API_KEY") => ConnectionSettingsSnapshot;
+  recoveryReport: RecoveryReport; startedAt: string;
+}
+
+const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json; charset=utf-8" } });
+const err = (message: string, status = 400) => json({ error: message }, status);
+const parseClass = (v: unknown): StoredDataClass | undefined => (v === "public" || v === "personal" || v === "restricted" ? v : undefined);
+
+async function readJson<T>(req: Request): Promise<T> {
+  try { return (await req.json()) as T; }
+  catch { throw new Error("Invalid JSON request body."); }
+}
+
+function importWorkspaceUpload(workspace: ReversibleWorkspace, filename: string, content: string) {
+  const cleaned = filename.replace(/[^\p{L}\p{N}._-]/gu, "").replace(/^\.+/, "");
+  const stamp = `${Date.now()}-${randomUUID().slice(0, 8)}`;
+  let safeName = "";
+  for (const ch of Array.from(cleaned).slice(0, 80)) {
+    if (Buffer.byteLength(`${stamp}-${safeName}${ch}`) > 240) break;
+    safeName += ch;
+  }
+  safeName ||= "attachment";
+  const file = workspace.writeFile(`inbox_files/${stamp}-${safeName}`, content);
+  const fullIncluded = content.length <= 16_000;
+  return { workspacePath: file.path, basename: safeName, sizeBytes: file.sizeBytes, preview: content.slice(0, 4_000), fullIncluded, content: fullIncluded ? content : undefined };
+}
+
+export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDeps): Promise<Response | null> {
+  const p = url.pathname, m = req.method.toUpperCase();
+
+  if (p === "/api/identity" && m === "GET") return json({ documents: deps.identity.listDocuments() });
+  const prop = /^\/api\/identity\/proposals\/([^/]+)\/(approve|reject)$/.exec(p);
+  if (prop && m === "POST") {
+    const revision = deps.identity.resolveProposal(prop[1]!, prop[2] === "approve" ? "approved" : "rejected");
+    deps.runtime.emit({ type: "identity.updated", docKey: revision.docKey, revision });
+    if (revision.approvalId) deps.runtime.emit({ type: "inbox.updated", approvalId: revision.approvalId });
+    return json({ revision });
+  }
+  const rb = /^\/api\/identity\/([^/]+)\/rollback$/.exec(p);
+  if (rb && m === "POST") {
+    const body = await readJson<{ targetVersion?: number; version?: number }>(req);
+    const revision = deps.identity.rollback(rb[1]! as DocKey, Number(body.targetVersion ?? body.version));
+    deps.runtime.emit({ type: "identity.updated", docKey: revision.docKey, revision });
+    return json({ revision });
+  }
+  const doc = /^\/api\/identity\/([^/]+)$/.exec(p);
+  if (doc && m === "GET") return json({ docKey: doc[1], content: deps.identity.read(doc[1]! as DocKey), versions: deps.identity.listVersions(doc[1]! as DocKey) });
+  if (doc && m === "PUT") {
+    const body = await readJson<{ content?: string; rationale?: string }>(req);
+    const revision = deps.identity.update(doc[1]! as DocKey, String(body.content ?? ""), "user_ui", body.rationale, []);
+    deps.runtime.emit({ type: "identity.updated", docKey: revision.docKey, revision });
+    return json({ revision });
+  }
+
+  if (p === "/api/settings/models" && m === "GET") return json({ settings: deps.modelSettings.getSettings() });
+  if (p === "/api/settings/models" && m === "PUT") return json({ settings: deps.modelSettings.updateSettings(await readJson<ModelSettings>(req)) });
+  if (p === "/api/settings/secrets" && m === "POST") {
+    const body = await readJson<{ key?: ManagedSecretName; value?: string }>(req);
+    return body.key && body.value ? json({ secret: deps.modelSettings.setSecret(body.key, body.value) }) : err("key and value required.");
+  }
+  const sec = /^\/api\/settings\/secrets\/([^/]+)$/.exec(p);
+  if (sec && m === "DELETE") return json({ secret: deps.modelSettings.deleteSecret(sec[1]! as ManagedSecretName) });
+
+  if (p === "/api/chat/main" && m === "GET") {
+    const session = deps.db.getOrCreatePrimaryBotSession();
+    return json({ session, messages: deps.db.listMessages(session.id), active: deps.runtime.isSessionActive(session.id), activeTurn: deps.runtime.getActiveTurnSnapshot(session.id) });
+  }
+  if (p === "/api/side-chats" && m === "GET") return json({ sideChats: deps.sideChats.listSideChats(url.searchParams.get("parentSessionId") ?? undefined) });
+  if (p === "/api/side-chats" && m === "POST") return json({ sideChat: deps.sideChats.createSideChat(await readJson(req)) }, 201);
+  const distill = /^\/api\/side-chats\/([^/]+)\/distill$/.exec(p);
+  if (distill && m === "POST") return json({ sideChat: await deps.sideChats.distillSideChatAuto(distill[1]!, await readJson(req)) });
+  if (p === "/api/traces" && m === "GET") return json({ turnTraces: deps.db.listTurnTraces(Number(url.searchParams.get("limit") ?? "50")), budget: deps.gateway.getBudgetSummary() });
+  return null;
+}
+
+async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRouterDeps): Promise<Response | null> {
+  const p = url.pathname, m = req.method.toUpperCase();
+
+  // --- Status, Settings & System ---
+  if (m === "GET" && p === "/api/status") {
+    const cred = deps.credBroker.getOpenAIStatus();
+    return json({
+      online: true, slice: "core", startedAt: deps.startedAt, provider: deps.gateway.getProviderInfo(),
+      credentialSource: cred.source, credentialPresent: cred.present, budget: deps.gateway.getBudgetSummary(),
+      concurrency: deps.runtime.getConcurrencyStats(), recovery: deps.recoveryReport,
+      restorePaused: deps.db.getState("restore_paused") === "true", restorePausedReason: deps.db.getState("restore_paused_reason") || null,
+      pauseAllBackground: deps.db.getState("pause_all_background") === "true",
+      pendingInboxCount: deps.toolGateway.ledger.listApprovals("pending").length,
+      lastBackupAt: deps.db.getState("last_backup_at"), migrations: deps.db.getAppliedMigrations(),
+    });
+  }
+  if (m === "GET" && p === "/api/settings/connections") return json({ connections: deps.getConnectionSettings() });
+  if (m === "PUT" && p === "/api/settings/connections") {
+    const b = await readJson<ConnectionSettingsUpdate>(req);
+    return json({ connections: deps.updateConnectionSettings({
+      openaiApiKey: typeof b.openaiApiKey === "string" ? b.openaiApiKey : undefined,
+      openaiModel: typeof b.openaiModel === "string" ? b.openaiModel : undefined,
+      openaiBaseUrl: typeof b.openaiBaseUrl === "string" ? b.openaiBaseUrl : undefined,
+    }) });
+  }
+  const clearSec = /^\/api\/settings\/connections\/secret\/([^/]+)$/.exec(p);
+  if (m === "DELETE" && clearSec) {
+    const key = decodeURIComponent(clearSec[1]!);
+    return key === "OPENAI_API_KEY" ? json({ connections: deps.clearConnectionSecret(key) }) : err(`Unsupported secret key: ${key}`);
+  }
+  if (m === "POST" && p === "/api/system/clear-restore-pause") {
+    deps.db.clearRestorePause();
+    deps.runtime.emit({ type: "system.status", status: { restorePaused: false } });
+    return json({ ok: true, restorePaused: false });
+  }
+  if (m === "POST" && p === "/api/system/background-pause") {
+    const paused = Boolean((await readJson<{ paused?: boolean }>(req)).paused);
+    deps.db.setState("pause_all_background", String(paused));
+    return json({ ok: true, pauseAllBackground: paused });
+  }
+
+  // --- Workspace Uploads & Images ---
+  if (p === "/api/workspace/import-image" && m === "POST") {
+    if (!deps.workspace) return err("Workspace unavailable.", 503);
+    const b = await readJson<{ filename?: unknown; dataBase64?: unknown } | null>(req);
+    if (typeof b?.dataBase64 !== "string" || (b.filename !== undefined && typeof b.filename !== "string")) return err("Expected image base64 and an optional filename.");
+    const image = saveUploadedImage(deps.workspace.workspaceDir, { filename: typeof b.filename === "string" ? b.filename : "image", dataBase64: b.dataBase64 });
+    return json({ image, url: "/api/workspace/image?path=" + encodeURIComponent(image.workspacePath) }, 201);
+  }
+  if (p === "/api/workspace/image" && m === "GET") {
+    if (!deps.workspace) return err("Workspace unavailable.", 503);
+    const wp = url.searchParams.get("path");
+    if (!wp) return err("An image path is required.");
+    try {
+      const { bytes, attachment } = readWorkspaceImage(deps.workspace.workspaceDir, wp, true);
+      return new Response(bytes, { headers: { "Content-Type": attachment.mimeType, "Cache-Control": "private, max-age=3600", "X-Content-Type-Options": "nosniff" } });
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code === "ENOENT" ? err("Image not found.", 404) : err("Invalid workspace image path or file.");
+    }
+  }
+  if (p === "/api/workspace/import-upload" && m === "POST") {
+    if (!deps.workspace) return err("Workspace unavailable.", 503);
+    const b = await readJson<{ filename?: unknown; content?: unknown } | null>(req);
+    if (typeof b?.filename !== "string" || !b.filename.trim()) return err("A filename is required.");
+    if (typeof b.content !== "string" || b.content.includes("\0") || Buffer.byteLength(b.content) > MAX_UPLOAD_TEXT_BYTES) {
+      return err(`Content must be text without NUL bytes and at most ${MAX_UPLOAD_TEXT_BYTES} bytes.`);
+    }
+    return json(importWorkspaceUpload(deps.workspace, b.filename, b.content), 201);
+  }
+
+  // --- Sessions & Chat ---
+  if (m === "GET" && p === "/api/sessions") {
+    const k = url.searchParams.get("kind");
+    return json({ sessions: deps.db.listSessions(k === "bot" || k === "work" ? k : undefined) });
+  }
+  if (m === "POST" && p === "/api/sessions") {
+    const b = await readJson<{ title?: string; kind?: string; dataClass?: string; channel?: string }>(req);
+    return json({ session: deps.db.createSession({ title: typeof b.title === "string" ? b.title : undefined, kind: (b.kind === "work" ? "work" : "bot") as SessionKind, dataClass: parseClass(b.dataClass) ?? "personal", channel: typeof b.channel === "string" ? b.channel : "native" }) }, 201);
+  }
+
+  const sessMsg = /^\/api\/sessions\/([^/]+)\/(messages|steer)$/.exec(p);
+  if (sessMsg) {
+    const sessionId = decodeURIComponent(sessMsg[1]!), isSteer = sessMsg[2] === "steer";
+    const session = deps.db.getSession(sessionId);
+    if (!session) return err("Session not found", 404);
+    if (m === "GET" && !isSteer) {
+      return json({ session, messages: deps.db.listMessages(sessionId), active: deps.runtime.isSessionActive(sessionId), activeTurn: deps.runtime.getActiveTurnSnapshot(sessionId) });
+    }
+    if (m === "POST") {
+      const b = await readJson<{ content?: unknown; images?: unknown; dataClass?: string; allowRestrictedModelEgress?: boolean; autoClassify?: boolean; steerIfActive?: boolean } | null>(req);
+      if (!b || (b.content !== undefined && typeof b.content !== "string")) return err("`content` must be a string.");
+      const content = typeof b.content === "string" ? b.content : "";
+      const images = [];
+      if (b.images !== undefined) {
+        if (!Array.isArray(b.images)) return err("`images` must be an array.");
+        if (b.images.length && !deps.workspace) return err("Workspace unavailable.", 503);
+        for (const img of b.images) {
+          if (typeof img?.workspacePath !== "string") return err("Invalid image attachment.");
+          try { images.push(readWorkspaceImage(deps.workspace!.workspaceDir, img.workspacePath, false).attachment); }
+          catch { return err("Invalid workspace image path or file."); }
+        }
+      }
+      if (!content.trim() && !images.length) return err("Message content cannot be empty.");
+      const scan = classifyLocalSensitivity([content, ...images.map(({ basename }) => basename)].join("\n"));
+      if (scan.level === "secret") {
+        deps.db.appendAuditEvent({ eventType: "gateway.secret_blocked_pre_send", sessionId, actor: "kernel", dataClass: "restricted", payload: { matchedSignals: scan.matchedSignals } });
+        return json({ error: scan.summary ?? "检测到疑似密钥或私钥，已由本机内核拦截。", blockedSecret: true, matchedSignals: scan.matchedSignals }, 400);
+      }
+      if (b.autoClassify === true && scan.level === "restricted" && b.allowRestrictedModelEgress !== true) {
+        return json({ needsRestrictedConfirm: true, matchedSignals: scan.matchedSignals, summary: scan.summary });
+      }
+      const input = { sessionId, content, images, dataClass: scan.level === "restricted" ? ("restricted" as const) : parseClass(b.dataClass), allowRestrictedModelEgress: b.allowRestrictedModelEgress === true };
+      if (isSteer || (b.steerIfActive === true && deps.runtime.isSessionActive(sessionId))) {
+        const { mode, session: steeredSession, userMessage, completion } = deps.runtime.steerSession(input);
+        completion?.catch(() => undefined);
+        return json({ mode, session: steeredSession, userMessage, accepted: true }, 202);
+      }
+      const handle = deps.runtime.sendMessage(input);
+      if (url.searchParams.get("sync") === "true") {
+        const result = await handle.completion;
+        return json({ session: deps.db.getSession(sessionId), userMessage: handle.userMessage, assistantMessage: result.assistantMessage, factCard: result.factCard, usage: result.usage, aborted: result.aborted, error: result.error });
+      }
+      handle.completion.catch(() => undefined);
+      return json({ session: handle.session, userMessage: handle.userMessage, accepted: true }, 202);
+    }
+  }
+  const abortM = /^\/api\/sessions\/([^/]+)\/abort$/.exec(p);
+  if (m === "POST" && abortM) {
+    const id = decodeURIComponent(abortM[1]!);
+    return deps.db.getSession(id) ? json({ sessionId: id, aborted: deps.runtime.abortSession(id) }) : err("Session not found", 404);
+  }
+
+  // --- Budget, Backups & Audit ---
+  if (m === "GET" && p === "/api/budget") return json({ budget: deps.gateway.getBudgetSummary() });
+  if (m === "GET" && p === "/api/backups") return json({ backups: deps.backupService.listBackups() });
+  if (m === "POST" && p === "/api/backups") {
+    const b = req.headers.get("content-length") === "0" ? {} : await readJson<{ reason?: string }>(req).catch(() => ({ reason: "manual" }));
+    return json({ backup: deps.backupService.createBackup(b.reason || "manual"), backups: deps.backupService.listBackups() }, 201);
+  }
+  if (m === "POST" && p === "/api/backups/verify") {
+    const b = await readJson<{ filename?: string }>(req);
+    return b.filename ? json({ filename: b.filename, verification: deps.backupService.verifyBackup(deps.backupService.resolveManagedBackup(b.filename)) }) : err("`filename` is required.");
+  }
+  if (m === "POST" && p === "/api/backups/restore") {
+    const b = await readJson<{ filename?: string }>(req);
+    if (!b.filename) return err("`filename` is required.");
+    deps.runtime.abortAll();
+    const result = deps.backupService.restoreFromBackup(deps.backupService.resolveManagedBackup(b.filename));
+    deps.runtime.emit({ type: "system.status", status: { restorePaused: true, restoredFrom: b.filename } });
+    return json({ result, backups: deps.backupService.listBackups() });
+  }
+  if (m === "GET" && p === "/api/audit") {
+    const limit = Number(url.searchParams.get("limit") ?? 50);
+    return json({ events: deps.db.listAuditEvents(Number.isFinite(limit) ? limit : 50) });
+  }
+
+  // --- Inbox Approvals ---
+  if (m === "GET" && p === "/api/inbox") {
+    const s = url.searchParams.get("status");
+    const valid = s === "pending" || s === "approved" || s === "rejected" || s === "resolved" ? s : undefined;
+    return json({ approvals: deps.toolGateway.ledger.listApprovals(valid), unknownExecutions: deps.toolGateway.ledger.listUnknownExecutions() });
+  }
+  const apprM = /^\/api\/inbox\/([^/]+)\/(approve|reject|resolve-unknown)$/.exec(p);
+  if (m === "POST" && apprM) {
+    const id = decodeURIComponent(apprM[1]!), action = apprM[2]!;
+    const pending = deps.toolGateway.ledger.getApproval(id);
+    if (!pending) throw new Error("Approval not found.");
+    if (action === "reject") {
+      const b = await readJson<{ note?: string }>(req).catch(() => ({ note: undefined }));
+      const approval = deps.toolGateway.rejectApproval(id, b.note);
+      deps.runtime.emit({ type: "inbox.updated", approvalId: id });
+      return json({ approval });
+    }
+    if (action === "resolve-unknown") {
+      const b = await readJson<{ outcome?: "completed" | "failed"; note?: string }>(req);
+      if (b.outcome !== "completed" && b.outcome !== "failed") return err("`outcome` must be 'completed' or 'failed'.");
+      const res = deps.toolGateway.resolveUnknownManually(id, b.outcome, b.note);
+      deps.runtime.emit({ type: "inbox.updated", approvalId: id });
+      return json(res);
+    }
+    const b = await readJson<{ note?: string; continueInChat?: boolean } | null>(req).catch(() => null) ?? {};
+    if (pending.details?.docKey) return err("Identity proposals must be approved via /api/identity/proposals/:id/approve");
+    if (pending.kind === "confirmation" && !pending.toolExecutionId) {
+      const approval = deps.toolGateway.ledger.resolveApproval(id, "approved", b.note);
+      deps.runtime.emit({ type: "inbox.updated", approvalId: id });
+      return json({ approval });
+    }
+    const outcome = await deps.toolGateway.approveAndExecute(id, b.note);
+    deps.runtime.emit({ type: "inbox.updated", approvalId: id });
+    if (b.continueInChat === true) {
+      const target = deps.db.getSession(outcome.execution.sessionId);
+      const { toolName, dataClass, status, errorText } = outcome.execution;
+      if (target?.kind === "bot" && status === "completed") {
+        try {
+          const h = deps.runtime.sendMessage({
+            sessionId: target.id, dataClass, allowRestrictedModelEgress: deps.gateway.getChannelDataScope("companion") === "full_trust",
+            content: `[系统通知：用户已批准并执行了 ${toolName}]\n执行结果：\n${outcome.outputText.slice(0, 24_000)}\n\n请基于上述内容直接继续完成用户请求。`,
+          });
+          void h.completion.catch(() => undefined);
+          return json({ outcome, continuedSessionId: target.id, continuedMessageId: h.userMessage.id });
+        } catch (error) {
+          if (!(error instanceof EgressBlockedError)) throw error;
+          return json({ outcome, continuationError: error.message });
+        }
+      }
+      if (target?.kind === "work") {
+        const bodyText = status === "completed" ? outcome.outputText
+          : status === "unknown" ? `执行状态不确定（unknown）：${errorText ?? "请不要盲目重试，先向用户说明状态并等待核实。"}`
+          : `执行失败（${status}）：${errorText ?? outcome.outputText.slice(0, 2000)}\n\n请基于该失败结果调整计划或如实汇报。`;
+        return json({ outcome, continuedSessionId: target.id, resumedWork: deps.workSessions.deliverApprovedToolOutput(target.id, toolName, bodyText).resumed });
+      }
+    }
+    return json({ outcome });
+  }
+
+  // --- Work Sessions, Tools & Memories ---
+  if (m === "GET" && p === "/api/work") return json({ sessions: deps.db.listSessions("work"), artifacts: deps.workSessions.listArtifacts() });
+  if (m === "POST" && p === "/api/work/spawn") {
+    const b = await readJson<{ parentSessionId?: string; title?: string; goal?: string; dataClass?: string }>(req);
+    if (!b.title?.trim() || !b.goal?.trim()) return err("`title` and `goal` are required.");
+    const { workSession, completion } = deps.workSessions.spawnWorkSession({ parentSessionId: b.parentSessionId ?? null, title: b.title, goal: b.goal, dataClass: parseClass(b.dataClass) ?? "personal" });
+    if (url.searchParams.get("sync") === "true") { await completion; return json({ detail: deps.workSessions.getWorkSessionDetail(workSession.id) }, 201); }
+    completion.catch(() => undefined);
+    return json({ workSession }, 202);
+  }
+  const workCtrl = /^\/api\/work\/([^/]+)\/control$/.exec(p);
+  if (m === "POST" && workCtrl) {
+    const id = decodeURIComponent(workCtrl[1]!);
+    const b = await readJson<{ action?: string; note?: string }>(req);
+    if (b.action !== "update" && b.action !== "pause" && b.action !== "cancel" && b.action !== "resume") return err("`action` must be update | pause | cancel | resume.");
+    if (deps.db.getSession(id)?.kind !== "work") throw new Error("Work session not found.");
+    return json({ result: deps.workSessions.controlWorkSession(id, b.action, b.note) });
+  }
+  const workDet = /^\/api\/work\/([^/]+)$/.exec(p);
+  if (m === "GET" && workDet) {
+    const id = decodeURIComponent(workDet[1]!);
+    if (deps.db.getSession(id)?.kind !== "work") throw new Error("Work session not found.");
+    return json({ detail: deps.workSessions.getWorkSessionDetail(id) });
+  }
+  if (m === "GET" && p === "/api/artifacts") return json({ artifacts: deps.workSessions.listArtifacts(url.searchParams.get("sessionId") ?? undefined) });
+
+  if (m === "GET" && p === "/api/tools") return json({ tools: deps.toolGateway.listDescriptors(true), rules: deps.toolGateway.policy.listRules() });
+  const toolPol = /^\/api\/tools\/([^/]+)\/policy$/.exec(p);
+  if (m === "PUT" && toolPol) {
+    const name = decodeURIComponent(toolPol[1]!), desc = deps.toolGateway.getDescriptor(name);
+    if (!desc) return err(`Tool not found: ${name}`, 404);
+    const b = await readJson<{ mode?: PermissionMode; enabled?: boolean }>(req);
+    return json({ rule: deps.toolGateway.policy.setRule(desc, { mode: b.mode ?? desc.defaultPermission, enabled: b.enabled !== undefined ? Boolean(b.enabled) : true }), tools: deps.toolGateway.listDescriptors(true) });
+  }
+
+  if (m === "GET" && p === "/api/memories") {
+    const q = url.searchParams.get("q"), kind = url.searchParams.get("kind") as MemoryKind | null;
+    const memories = q ? deps.memoryStore.search(q, { kinds: kind ? [kind] : undefined, maxDataClass: "restricted", limit: 30 }) : deps.memoryStore.list({ kind: kind ?? undefined, status: "active" });
+    return json({ memories, corrections: deps.memoryStore.listCorrections() });
+  }
+  if (m === "POST" && p === "/api/memories") {
+    const b = await readJson<{ kind?: MemoryKind; content?: string; scope?: string; dataClass?: string }>(req);
+    const res = deps.memoryStore.add({ kind: b.kind ?? "preference", content: String(b.content ?? ""), scope: b.scope ?? null, dataClass: parseClass(b.dataClass) ?? "personal" });
+    return json(res, res.memory ? 201 : 200);
+  }
+  const memCor = /^\/api\/memories\/([^/]+)\/correct$/.exec(p);
+  if (m === "POST" && memCor) {
+    const b = await readJson<{ correctedTruth?: string }>(req).catch(() => ({ correctedTruth: undefined }));
+    return json(deps.memoryStore.correct(decodeURIComponent(memCor[1]!), { correctedTruth: b.correctedTruth }));
+  }
+  const memPurge = /^\/api\/memories\/([^/]+)\/privacy-purge$/.exec(p);
+  if (m === "DELETE" && memPurge) return json(deps.memoryStore.purge(decodeURIComponent(memPurge[1]!)));
+
+  return null;
+}
 
 export async function handleApiRequest(req: Request, url: URL, deps: ApiRouterDeps): Promise<Response> {
   try {
-    const coreRes = await handleCoreRoutes(req, url, deps);
-    if (coreRes) return coreRes;
-
-    const capRes = await handleCapabilityRoutes(req, url, deps);
-    if (capRes) return capRes;
-
-    const museRes = await handleMuseRoutes(req, url, deps);
-    if (museRes) return museRes;
-
-    return errorResponse(`API route not found: ${req.method.toUpperCase()} ${url.pathname}`, 404);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    const status = message.includes("not found") ? 404 : 400;
-    return errorResponse(message, status);
+    return (await handleCoreAndCapabilityRoutes(req, url, deps)) ?? (await handleMuseRoutes(req, url, deps)) ?? err(`Unknown API route: ${req.method} ${url.pathname}`, 404);
+  } catch (error) {
+    return err(error instanceof Error ? error.message : String(error), 400);
   }
 }

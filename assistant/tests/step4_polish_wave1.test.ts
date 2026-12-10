@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { loadConfig } from "../src/config.ts";
+import { loadConfig } from "../src/main.ts";
 import { bootstrapAssistant } from "../src/main.ts";
 import type { ModelProvider, ModelProviderRequest, ModelToolCall } from "../src/types.ts";
 

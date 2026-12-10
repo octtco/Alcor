@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { MockModelProvider } from "../src/agent/providers/mock.ts";
 import { InMemoryPimBackend } from "../src/agent/tools/macos_pim.ts";
-import { loadConfig } from "../src/config.ts";
+import { loadConfig } from "../src/main.ts";
 import { LocalFileSecretStore } from "../src/kernel/cred_broker.ts";
 import { type BootstrappedAssistant, bootstrapAssistant } from "../src/main.ts";
 

@@ -4,14 +4,14 @@ import os from "node:os";
 import path from "node:path";
 import {
   detectImageMime, materializeWireImages, MAX_IMAGE_UPLOAD_BYTES, resolveSafeWorkspaceImagePath, saveUploadedImage,
-} from "../src/agent/image_attachments.ts";
-import { ModelSettingsManager } from "../src/agent/model_settings.ts";
+} from "../src/agent/core/context_builder.ts";
+import { ModelSettingsManager } from "../src/agent/providers/model_settings.ts";
 import { AnthropicMessagesProvider } from "../src/agent/providers/anthropic.ts";
 import { OpenAIChatCompletionsProvider } from "../src/agent/providers/chat_completions.ts";
 import { ProviderHttpError, StreamInterruptedError } from "../src/agent/providers/http_retry.ts";
 import { MockModelProvider } from "../src/agent/providers/mock.ts";
 import { OpenAIResponsesProvider } from "../src/agent/providers/openai.ts";
-import { AssistantRuntime, type RuntimeOptions } from "../src/agent/runtime.ts";
+import { AssistantRuntime, type RuntimeOptions } from "../src/agent/core/turn_loop.ts";
 import { handleApiRequest, type ApiRouterDeps } from "../src/agent/server/routes.ts";
 import { ReversibleWorkspace } from "../src/agent/tools/workspace.ts";
 import { BudgetLedger } from "../src/kernel/gateway.ts";

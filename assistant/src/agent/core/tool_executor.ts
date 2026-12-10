@@ -1,0 +1,207 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { KernelDatabase } from "../../kernel/db.ts";
+import { BudgetExceededError, detectInlineSecretPattern, EgressBlockedError, resolveEffectiveDataClass } from "../../kernel/gateway.ts";
+import type { KernelToolGateway } from "../../kernel/tool_gateway.ts";
+import type {
+  ApprovalRequestRecord, BudgetSummary, ChannelDataScope, ModelConversationItem, ModelToolCall, ModelUsage,
+  PersistedToolTraceEntry, RuntimeEvent, SessionRecord, StoredDataClass, StructuredFactCard, ToolDescriptor, ToolExecutionRecord,
+} from "../../types.ts";
+import { PRIVATE_SCOPE_TOOLS, toolAllowedInSession, traceArguments } from "./context_builder.ts";
+import { parseToolArguments, reserveToolCallId } from "./rolling_context.ts";
+
+const TOOL_OUTPUT_SPILL_THRESHOLD_CHARS = 10_000;
+
+// --- FIFO Reader-Writer Lock for Parallel Safe Tools ---
+
+interface Waiter { shared: boolean; admit: () => void; }
+
+export class ToolRwLock {
+  private readonly queue: Waiter[] = [];
+  private readers = 0;
+  private writer = false;
+
+  public runShared<T>(fn: () => Promise<T>): Promise<T> { return this.run(true, fn); }
+  public runExclusive<T>(fn: () => Promise<T>): Promise<T> { return this.run(false, fn); }
+
+  private async run<T>(shared: boolean, fn: () => Promise<T>): Promise<T> {
+    await new Promise<void>((admit) => { this.queue.push({ shared, admit }); this.drain(); });
+    try { return await fn(); } finally {
+      if (shared) this.readers -= 1; else this.writer = false;
+      this.drain();
+    }
+  }
+
+  private drain(): void {
+    while (!this.writer && this.queue.length) {
+      const next = this.queue[0]!;
+      if (!next.shared && this.readers > 0) return;
+      this.queue.shift();
+      if (next.shared) this.readers += 1; else this.writer = true;
+      next.admit();
+    }
+  }
+}
+
+export function canRunToolInParallel(toolName: string, descriptor: ToolDescriptor | null, effectiveMode?: string): boolean {
+  return descriptor !== null && descriptor.sideEffect === false && !descriptor.cognitionWrite
+    && toolName !== "tool_search" && toolName !== "host_read_file"
+    && effectiveMode !== "single_approval" && descriptor.defaultPermission !== "single_approval";
+}
+
+// --- Fact Cards, Tool Summaries & Disk Spill ---
+
+export function formatHonestError(err: unknown): string {
+  if (err instanceof EgressBlockedError) return `数据出站拦截：${err.message}`;
+  if (err instanceof BudgetExceededError) return `预算上限拦截：${err.message}`;
+  return err instanceof Error ? err.message : String(err);
+}
+
+export function summarizeToolStart(toolName: string, args: Record<string, unknown>): string {
+  const f = (k: string) => (typeof args[k] === "string" ? args[k] : "");
+  switch (toolName) {
+    case "web_search": return `搜索网页：${f("query").slice(0, 60)}`;
+    case "web_fetch": return `抓取网页：${f("url").slice(0, 70)}`;
+    case "memory_search": return `检索记忆：${f("query").slice(0, 60)}`;
+    case "memory_write": return `写入长期记忆(${f("kind")})`;
+    case "workspace_read":
+    case "workspace_write": return `${toolName === "workspace_read" ? "读取" : "写入"}工作区：${f("path")}`;
+    case "work_session": return f("action") === "spawn" ? `派发后台任务：${f("title").slice(0, 60)}` : `管理后台任务(${f("action") || "control"})：${f("workSessionId").slice(0, 24)}`;
+    default: return toolName;
+  }
+}
+
+const toolTracePreview = (text: string, limit: number) => (detectInlineSecretPattern([text]) ? "[redacted secret]" : text.slice(0, limit));
+
+export function spillLargeToolOutput(dataDir: string, callId: string, toolName: string, rawOutput: string): string {
+  if (rawOutput.length <= TOOL_OUTPUT_SPILL_THRESHOLD_CHARS || toolName === "sandbox_bash" || detectInlineSecretPattern([rawOutput])) return rawOutput;
+  try {
+    const dir = path.join(dataDir, "tool_spills");
+    fs.mkdirSync(dir, { recursive: true });
+    const safeId = callId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48) || "spill";
+    const filePath = path.join(dir, `${Date.now()}_${safeId}.txt`);
+    fs.writeFileSync(filePath, rawOutput, { encoding: "utf8", mode: 0o600 });
+    return `${rawOutput.slice(0, 4_000)}\n\n[... 已省略中间 ${rawOutput.length - 5_200} 字符；完整输出（共 ${rawOutput.length} 字符）已无损落盘至 ${filePath} ...]\n\n${rawOutput.slice(-1_200)}`;
+  } catch {
+    return rawOutput;
+  }
+}
+
+export function buildToolFactCard(executions: readonly ToolExecutionRecord[]): StructuredFactCard | undefined {
+  if (executions.length === 0) return undefined;
+  let succeededCount = 0, failedCount = 0, pendingCount = 0, unknownCount = 0;
+  const items = executions.map((ex) => {
+    if (ex.status === "completed") succeededCount += 1;
+    else if (ex.status === "awaiting_approval" || ex.status === "pending" || ex.status === "planned" || ex.status === "approved") pendingCount += 1;
+    else if (ex.status === "unknown") unknownCount += 1;
+    else failedCount += 1;
+    return { label: ex.toolName, status: ex.status, detail: ex.errorText ?? undefined, sideEffect: ex.sideEffect };
+  });
+  const status: StructuredFactCard["status"] = unknownCount > 0 ? "unknown"
+    : pendingCount > 0 ? "awaiting_approval" : failedCount > 0 && succeededCount > 0 ? "partial" : failedCount > 0 ? "failed" : "completed";
+  return { kind: "tool_batch", title: `工具执行事实摘要（共 ${executions.length} 项）`, status, succeededCount, failedCount, pendingCount, unknownCount, items };
+}
+
+// --- Batch Tool Dispatch ---
+
+type ToolCallItem = Extract<ModelConversationItem, { type: "function_call" }>;
+type ToolOutputItem = Extract<ModelConversationItem, { type: "function_call_output" }>;
+type ToolAdmission = "parallel" | "exclusive";
+
+interface ToolBatchResult {
+  admission: ToolAdmission; call: ToolCallItem; output?: ToolOutputItem;
+  trace?: PersistedToolTraceEntry; execution?: ToolExecutionRecord; approval?: ApprovalRequestRecord;
+}
+
+export async function executeToolBatch(params: {
+  db: KernelDatabase; toolGateway: KernelToolGateway; rwLock: ToolRwLock; session: SessionRecord;
+  assistantMessageId: string; userDataClass: StoredDataClass; contextDataClasses: readonly StoredDataClass[];
+  responseDataClass: StoredDataClass; scope: ChannelDataScope; pendingCalls: readonly ModelToolCall[];
+  usedCallIds: Set<string>; stepIndex: number; effectiveMaxSteps: number; startedAt: number;
+  aggregateUsage: ModelUsage; getBudgetSummary?: () => BudgetSummary; signal: AbortSignal;
+  emit: (event: RuntimeEvent) => void; items: ModelConversationItem[];
+  executedTools: ToolExecutionRecord[]; turnApprovals: ApprovalRequestRecord[]; turnToolTrace: PersistedToolTraceEntry[];
+}): Promise<void> {
+  const { db, toolGateway, rwLock, session, assistantMessageId, scope, responseDataClass, signal, emit } = params;
+  const initialCount = params.executedTools.length;
+  const batchFailure: { error?: unknown; failed: boolean } = { failed: false };
+
+  const results = await Promise.all(params.pendingCalls.map((call) => {
+    const callId = reserveToolCallId(call.callId, params.usedCallIds);
+    const resolvedName = toolGateway.resolveToolName(call.name);
+    const descriptor = toolGateway.getDescriptor(resolvedName);
+    const permission = descriptor && toolGateway.policy.resolveEffectivePermission(descriptor).mode;
+    const admission: ToolAdmission = permission !== "scoped" && canRunToolInParallel(resolvedName, descriptor, permission ?? undefined) ? "parallel" : "exclusive";
+
+    const run = async (): Promise<ToolBatchResult | null> => {
+      if (signal.aborted || batchFailure.failed) return null;
+      const parsedArgs = parseToolArguments(call.argumentsJson) ?? {};
+      const argumentsJson = JSON.stringify(parsedArgs);
+      const traceVendorExtra = call.vendorExtra && !detectInlineSecretPattern([JSON.stringify(call.vendorExtra)]) ? call.vendorExtra : undefined;
+      const callItem: ToolCallItem = { ...call, type: "function_call", callId, argumentsJson, dataClass: responseDataClass };
+      const res: ToolBatchResult = { call: callItem, admission };
+      const activity = { sessionId: session.id, messageId: assistantMessageId, callId: call.callId, toolName: call.name };
+      const traceCall = { callId: call.callId, toolName: call.name, argsPreview: toolTracePreview(argumentsJson, 240), argumentsJson: traceArguments(argumentsJson), vendorExtra: traceVendorExtra, admission };
+      const setOutput = (output: string) => { res.output = { type: "function_call_output", callId, output, dataClass: callItem.dataClass }; };
+
+      try {
+        const scopeBlocked = scope === "public_only" && (PRIVATE_SCOPE_TOOLS.has(call.name) || PRIVATE_SCOPE_TOOLS.has(resolvedName));
+        if (scopeBlocked || !toolAllowedInSession(resolvedName, session.kind)) {
+          setOutput(scopeBlocked ? "Tool unavailable in public-only scope." : "Tool unavailable in this session.");
+          return res;
+        }
+        emit({ type: "tool.started", ...activity, summary: summarizeToolStart(call.name, parsedArgs) });
+        const outcome = await toolGateway.invoke(call.name, parsedArgs, {
+          sessionId: session.id, messageId: assistantMessageId, channel: session.channel,
+          contextDataClasses: [params.userDataClass, ...params.contextDataClasses], channelDataScope: scope,
+        });
+        const ex = outcome.execution;
+        res.execution = ex;
+        res.approval = outcome.approval;
+        const traceClass = resolveEffectiveDataClass([responseDataClass, ex.dataClass]) as StoredDataClass;
+        res.trace = {
+          ...traceCall, status: ex.status, dataClass: traceClass, outputPreview: toolTracePreview(outcome.outputText, 1_500),
+          errorText: ex.errorText ? toolTracePreview(ex.errorText, 400) : undefined, approvalId: outcome.approval?.id,
+        };
+        emit({ type: "tool.completed", ...activity, status: ex.status, detail: ex.errorText ?? outcome.approval?.title, approval: outcome.approval });
+        const hide = scope === "public_only" && traceClass !== "public";
+        if (!hide) callItem.dataClass = traceClass;
+        setOutput(hide ? "Tool result unavailable in public-only scope." : spillLargeToolOutput(db.dataDir, callId, resolvedName, outcome.outputText));
+        return res;
+      } catch (error) {
+        if (!batchFailure.failed) Object.assign(batchFailure, { error, failed: true });
+        const detail = formatHonestError(error);
+        res.trace = { ...traceCall, status: "failed", dataClass: responseDataClass, errorText: toolTracePreview(detail, 400) };
+        emit({ type: "tool.completed", ...activity, status: "failed", detail });
+        return res;
+      }
+    };
+    return admission === "parallel" ? rwLock.runShared(run) : rwLock.runExclusive(run);
+  }));
+
+  const stepCalls: ToolCallItem[] = [], stepOutputs: ToolOutputItem[] = [];
+  const admissions: Array<{ toolName: string; admission: ToolAdmission }> = [];
+  for (const r of results) {
+    if (!r) continue;
+    stepCalls.push(r.call);
+    if (r.output) stepOutputs.push(r.output);
+    if (r.trace) params.turnToolTrace.push(r.trace);
+    if (r.execution) params.executedTools.push(r.execution);
+    if (r.approval) { params.turnApprovals.push(r.approval); emit({ type: "inbox.updated", approvalId: r.approval.id, botId: session.botId }); }
+    admissions.push({ toolName: r.call.name, admission: r.admission });
+    db.appendAuditEvent({ eventType: "tool.admitted", sessionId: session.id, actor: "agent", dataClass: "public", payload: { messageId: assistantMessageId, stepIndex: params.stepIndex, toolName: r.call.name, admission: r.admission } });
+  }
+  db.mergeTurnTraceStepMetadata(assistantMessageId, params.stepIndex, { toolAdmissions: admissions });
+  if (batchFailure.failed) throw batchFailure.error;
+  signal.throwIfAborted();
+
+  params.items.push(...stepCalls, ...stepOutputs);
+  const last = params.items.at(-1);
+  if (params.executedTools.length > initialCount && last?.type === "function_call_output") {
+    const { inputTokens, cachedTokens, outputTokens, estimatedCostUsd } = params.aggregateUsage;
+    const cachedPct = inputTokens ? Math.round(100 * cachedTokens / inputTokens) : 0;
+    const budget = params.getBudgetSummary?.();
+    const budgetPart = budget ? ` | daily left $${budget.remainingUsd.toFixed(2)}` : "";
+    last.output += `\n[meter] step ${params.stepIndex}/${params.effectiveMaxSteps} | in ${inputTokens} (cached ${cachedPct}%) out ${outputTokens} | cost $${estimatedCostUsd.toFixed(4)}${budgetPart} | ${((Date.now() - params.startedAt) / 1000).toFixed(1)}s`;
+  }
+}

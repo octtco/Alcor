@@ -1,26 +1,16 @@
 import type { ModelProvider, ModelProviderRequest, ModelStreamChunk, ModelToolCall, ModelUsage, SupportedImageMime } from "../../types.ts";
-import { createToolCallIdMap, parseToolArguments } from "../conversation_items.ts";
+import { createToolCallIdMap, parseToolArguments } from "../core/rolling_context.ts";
+import { providerStreamError, readProviderHttpError, retryOptions, StreamInterruptedError, streamWithRetry, type ProviderRetryOptions } from "./http_retry.ts";
 import { parseSseStream } from "./openai.ts";
 
-import {
-  providerStreamError, readProviderHttpError, retryOptions, StreamInterruptedError, streamWithRetry, type ProviderRetryOptions,
-} from "./http_retry.ts";
-
 export interface AnthropicMessagesOptions extends ProviderRetryOptions {
-  apiKey: string;
-  model: string;
-  baseUrl?: string;
-  fetchImpl?: typeof fetch;
+  apiKey: string; model: string; baseUrl?: string; fetchImpl?: typeof fetch;
   pricing?: { inputPerMillion: number; cachedInputPerMillion: number; outputPerMillion: number };
 }
 
-function object(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
-
+const obj = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
 const EPHEMERAL = { type: "ephemeral" } as const;
 type ThinkingBlock = NonNullable<NonNullable<ModelToolCall["providerContext"]>["anthropicThinking"]>[number];
-
 type Block = (
   | { type: "text"; text: string }
   | { type: "image"; source: { type: "base64"; media_type: SupportedImageMime; data: string } }
@@ -29,23 +19,17 @@ type Block = (
   | { type: "tool_result"; tool_use_id: string; content: string }
 ) & { cache_control?: typeof EPHEMERAL };
 
-function sendable(block: Block): boolean {
-  if (block.type === "text") return block.text.length > 0;
-  if (block.type === "thinking") return Boolean(block.signature);
-  return true;
-}
+const sendable = (b: Block) => (b.type === "text" ? b.text.length > 0 : b.type === "thinking" ? Boolean(b.signature) : true);
 
 export class AnthropicMessagesProvider implements ModelProvider {
   public readonly name = "anthropic";
   public readonly model: string;
   public readonly isMock = false;
-  private readonly apiKey: string;
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
   private readonly pricing: NonNullable<AnthropicMessagesOptions["pricing"]>;
 
   constructor(private readonly options: AnthropicMessagesOptions) {
-    this.apiKey = options.apiKey;
     this.model = options.model;
     this.baseUrl = (options.baseUrl ?? "https://api.anthropic.com").replace(/\/+$/, "");
     this.fetchImpl = options.fetchImpl ?? fetch;
@@ -61,42 +45,36 @@ export class AnthropicMessagesProvider implements ModelProvider {
     const callId = createToolCallIdMap();
     const append = (role: "user" | "assistant", block: Block) => {
       if (!sendable(block)) return;
-      const previous = messages.at(-1);
-      if (previous?.role === role) previous.content.push(block);
+      const prev = messages.at(-1);
+      if (prev?.role === role) prev.content.push(block);
       else messages.push({ role, content: [block] });
     };
-    const appendMessage = ({ role, content, images }: ModelProviderRequest["messages"][number]) => {
+    const appendMsg = ({ role, content, images }: ModelProviderRequest["messages"][number]) => {
       append(role, { type: "text", text: content });
-      for (const { mimeType, dataBase64 } of images ?? []) {
-        append(role, { type: "image", source: { type: "base64", media_type: mimeType, data: dataBase64 } });
-      }
+      for (const { mimeType, dataBase64 } of images ?? []) append(role, { type: "image", source: { type: "base64", media_type: mimeType, data: dataBase64 } });
     };
     if (request.items?.length) {
       for (const item of request.items) {
-        if (item.type === "message") appendMessage(item);
+        if (item.type === "message") appendMsg(item);
         else if (item.type === "function_call") {
           if (request.reasoningEffort !== "off" && !request.omitReasoningParameters) {
             for (const block of item.providerContext?.anthropicThinking ?? []) append("assistant", block);
           }
-          append("assistant", {
-            type: "tool_use", id: callId(item.callId), name: item.name, input: parseToolArguments(item.argumentsJson) ?? {},
-          });
-        }
-        else append("user", { type: "tool_result", tool_use_id: callId(item.callId), content: item.output });
+          append("assistant", { type: "tool_use", id: callId(item.callId), name: item.name, input: parseToolArguments(item.argumentsJson) ?? {} });
+        } else append("user", { type: "tool_result", tool_use_id: callId(item.callId), content: item.output });
       }
-    } else for (const message of request.messages) appendMessage(message);
-    const cacheableBlocks = messages.flatMap((message) => message.content)
-      .filter((block) => block.type !== "thinking" && block.type !== "redacted_thinking");
-    for (const block of cacheableBlocks.slice(-2)) block.cache_control = EPHEMERAL;
-    const payload: Record<string, unknown> = {
-      model: this.model, messages, max_tokens: request.maxOutputTokens, stream: true,
-    };
+    } else for (const m of request.messages) appendMsg(m);
+
+    for (const block of messages.flatMap((m) => m.content).filter((b) => b.type !== "thinking" && b.type !== "redacted_thinking").slice(-2)) {
+      block.cache_control = EPHEMERAL;
+    }
+
+    const payload: Record<string, unknown> = { model: this.model, messages, max_tokens: request.maxOutputTokens, stream: true };
     const effort = request.reasoningEffort;
     if (effort && !request.omitReasoningParameters) {
       const fixedBudget = /^claude-(?:3|opus-4-[015]|sonnet-4-[05]|haiku-4-5)/i.test(this.model);
-      if (effort === "off") {
-        if (!fixedBudget) payload.thinking = { type: "disabled" };
-      } else if (fixedBudget) {
+      if (effort === "off") { if (!fixedBudget) payload.thinking = { type: "disabled" }; }
+      else if (fixedBudget) {
         const budget = { low: 2048, medium: 6144, high: 12288 }[effort];
         payload.max_tokens = Math.max(request.maxOutputTokens, budget + 1024);
         payload.thinking = { type: "enabled", budget_tokens: budget };
@@ -106,110 +84,72 @@ export class AnthropicMessagesProvider implements ModelProvider {
       }
     }
     if (request.instructions) payload.system = [{ type: "text", text: request.instructions, cache_control: EPHEMERAL }];
-    const tools = request.tools;
-    if (tools?.length) {
-      payload.tools = tools.map((tool, index) => ({
-        name: tool.name, description: tool.description, input_schema: tool.parameters,
-        ...(index === tools.length - 1 ? { cache_control: EPHEMERAL } : {}),
-      }));
+    if (request.tools?.length) {
+      payload.tools = request.tools.map((t, i) => ({ name: t.name, description: t.description, input_schema: t.parameters, ...(i === request.tools!.length - 1 ? { cache_control: EPHEMERAL } : {}) }));
       if (request.parallelToolCalls === false) payload.tool_choice = { type: "auto", disable_parallel_tool_use: true };
     }
-    const response = await this.fetchImpl(`${this.baseUrl}/v1/messages`, {
-      method: "POST", headers: { "x-api-key": this.apiKey, "anthropic-version": "2023-06-01", "Content-Type": "application/json" },
-      body: JSON.stringify(payload), signal: request.signal,
-    });
-    if (!response.ok) throw await readProviderHttpError(this.name, response);
-    if (!response.body) throw new StreamInterruptedError("Anthropic Messages returned an empty stream.");
 
-    const toolBlocks = new Map<number, ModelToolCall>();
-    const initialToolInput = new Map<number, string>();
-    const thinkingBlocks = new Map<number, ThinkingBlock>();
-    const pendingThinking: ThinkingBlock[] = [];
-    const calls: ModelToolCall[] = [];
-    let text = "";
-    let responseId: string | undefined;
-    let inputTokens = 0;
-    let cachedTokens = 0;
-    let outputTokens = 0;
-    let sawMessageStop = false;
-    for await (const frame of parseSseStream(response.body, request.signal, this.options.streamIdleTimeoutMs)) {
+    const res = await this.fetchImpl(`${this.baseUrl}/v1/messages`, {
+      method: "POST", body: JSON.stringify(payload), signal: request.signal,
+      headers: { "x-api-key": this.options.apiKey, "anthropic-version": "2023-06-01", "Content-Type": "application/json" },
+    });
+    if (!res.ok) throw await readProviderHttpError(this.name, res);
+    if (!res.body) throw new StreamInterruptedError("Anthropic Messages returned an empty stream.");
+
+    const toolBlocks = new Map<number, ModelToolCall>(), initialToolInput = new Map<number, string>();
+    const thinkingBlocks = new Map<number, ThinkingBlock>(), pendingThinking: ThinkingBlock[] = [], calls: ModelToolCall[] = [];
+    let text = "", responseId: string | undefined, inputTokens = 0, cachedTokens = 0, outputTokens = 0, sawMessageStop = false;
+
+    for await (const frame of parseSseStream(res.body, request.signal, this.options.streamIdleTimeoutMs)) {
       let event: Record<string, unknown>;
-      try {
-        event = object(JSON.parse(frame.data) as unknown);
-      } catch {
-        continue;
-      }
+      try { event = obj(JSON.parse(frame.data)); } catch { continue; }
       const kind = typeof event.type === "string" ? event.type : frame.event;
       if (kind === "error") throw providerStreamError(this.name, event.error);
       if (kind === "message_start") {
-        const message = object(event.message);
-        if (typeof message.id === "string") responseId = message.id;
-        const usage = object(message.usage);
-        cachedTokens = Number(usage.cache_read_input_tokens ?? 0);
-        inputTokens = Number(usage.input_tokens ?? 0) + cachedTokens + Number(usage.cache_creation_input_tokens ?? 0);
-        outputTokens = Number(usage.output_tokens ?? 0);
+        const msg = obj(event.message), u = obj(msg.usage);
+        if (typeof msg.id === "string") responseId = msg.id;
+        cachedTokens = Number(u.cache_read_input_tokens ?? 0);
+        inputTokens = Number(u.input_tokens ?? 0) + cachedTokens + Number(u.cache_creation_input_tokens ?? 0);
+        outputTokens = Number(u.output_tokens ?? 0);
       } else if (kind === "content_block_start") {
-        const block = object(event.content_block);
-        const index = Number(event.index);
-        if (block.type === "thinking" && Number.isInteger(index)) {
-          thinkingBlocks.set(index, { type: "thinking", thinking: String(block.thinking ?? ""), signature: "" });
-        } else if (block.type === "redacted_thinking" && typeof block.data === "string" && Number.isInteger(index)) {
-          thinkingBlocks.set(index, { type: "redacted_thinking", data: block.data });
+        const block = obj(event.content_block), idx = Number(event.index);
+        if (block.type === "thinking" && Number.isInteger(idx)) thinkingBlocks.set(idx, { type: "thinking", thinking: String(block.thinking ?? ""), signature: "" });
+        else if (block.type === "redacted_thinking" && typeof block.data === "string" && Number.isInteger(idx)) thinkingBlocks.set(idx, { type: "redacted_thinking", data: block.data });
+        if (block.type === "tool_use" && Number.isInteger(idx)) {
+          toolBlocks.set(idx, { callId: String(block.id ?? ""), name: String(block.name ?? ""), argumentsJson: "" });
+          initialToolInput.set(idx, JSON.stringify(obj(block.input)));
         }
-        if (block.type === "tool_use" && Number.isInteger(index)) {
-          toolBlocks.set(index, { callId: String(block.id ?? ""), name: String(block.name ?? ""), argumentsJson: "" });
-          initialToolInput.set(index, JSON.stringify(object(block.input)));
-        }
-        if (block.type === "text" && typeof block.text === "string" && block.text) {
-          text += block.text;
-          yield { type: "delta", text: block.text };
-        }
+        if (block.type === "text" && typeof block.text === "string" && block.text) { text += block.text; yield { type: "delta", text: block.text }; }
       } else if (kind === "content_block_delta") {
-        const delta = object(event.delta);
-        if (delta.type === "text_delta" && typeof delta.text === "string") {
-          text += delta.text;
-          yield { type: "delta", text: delta.text };
-        } else if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
-          const block = thinkingBlocks.get(Number(event.index));
-          if (block?.type === "thinking") block.thinking += delta.thinking;
-          if (request.reasoningSummary !== false) yield { type: "reasoning_delta", text: delta.thinking };
-        } else if (delta.type === "signature_delta" && typeof delta.signature === "string") {
-          const block = thinkingBlocks.get(Number(event.index));
-          if (block?.type === "thinking") block.signature = delta.signature;
-        } else if (delta.type === "input_json_delta") {
-          const call = toolBlocks.get(Number(event.index));
-          if (call && typeof delta.partial_json === "string") call.argumentsJson += delta.partial_json;
+        const d = obj(event.delta), idx = Number(event.index);
+        if (d.type === "text_delta" && typeof d.text === "string") { text += d.text; yield { type: "delta", text: d.text }; }
+        else if (d.type === "thinking_delta" && typeof d.thinking === "string") {
+          const b = thinkingBlocks.get(idx); if (b?.type === "thinking") b.thinking += d.thinking;
+          if (request.reasoningSummary !== false) yield { type: "reasoning_delta", text: d.thinking };
+        } else if (d.type === "signature_delta" && typeof d.signature === "string") {
+          const b = thinkingBlocks.get(idx); if (b?.type === "thinking") b.signature = d.signature;
+        } else if (d.type === "input_json_delta") {
+          const c = toolBlocks.get(idx); if (c && typeof d.partial_json === "string") c.argumentsJson += d.partial_json;
         }
       } else if (kind === "content_block_stop") {
-        const index = Number(event.index);
-        const thinking = thinkingBlocks.get(index);
-        if (thinking) {
-          if (sendable(thinking)) pendingThinking.push(thinking);
-          thinkingBlocks.delete(index);
-        }
-        const call = toolBlocks.get(index);
+        const idx = Number(event.index), thinking = thinkingBlocks.get(idx);
+        if (thinking) { if (sendable(thinking)) pendingThinking.push(thinking); thinkingBlocks.delete(idx); }
+        const call = toolBlocks.get(idx);
         if (call) {
-          call.argumentsJson ||= initialToolInput.get(index) ?? "{}";
+          call.argumentsJson ||= initialToolInput.get(idx) ?? "{}";
           if (pendingThinking.length) call.providerContext = { anthropicThinking: pendingThinking.splice(0) };
-          calls.push(call);
-          yield { type: "tool_call", call };
-          toolBlocks.delete(index);
-          initialToolInput.delete(index);
+          calls.push(call); yield { type: "tool_call", call };
+          toolBlocks.delete(idx); initialToolInput.delete(idx);
         }
       } else if (kind === "message_delta") {
-        const usage = object(event.usage);
-        if (usage.output_tokens !== undefined) outputTokens = Number(usage.output_tokens);
-      } else if (kind === "message_stop") {
-        sawMessageStop = true;
-        break;
-      }
+        const u = obj(event.usage); if (u.output_tokens !== undefined) outputTokens = Number(u.output_tokens);
+      } else if (kind === "message_stop") { sawMessageStop = true; break; }
     }
     if (request.signal?.aborted) throw new DOMException("Stream aborted", "AbortError");
     if (!sawMessageStop) throw new StreamInterruptedError("Anthropic stream ended prematurely before message_stop.");
     const usage: ModelUsage = {
       inputTokens, cachedTokens, outputTokens,
-      estimatedCostUsd: Number((((inputTokens - cachedTokens) * this.pricing.inputPerMillion +
-        cachedTokens * this.pricing.cachedInputPerMillion + outputTokens * this.pricing.outputPerMillion) / 1_000_000).toFixed(6)),
+      estimatedCostUsd: Number((((inputTokens - cachedTokens) * this.pricing.inputPerMillion + cachedTokens * this.pricing.cachedInputPerMillion + outputTokens * this.pricing.outputPerMillion) / 1_000_000).toFixed(6)),
     };
     yield { type: "completed", text, toolCalls: calls.length ? calls : undefined, usage, responseId };
   }

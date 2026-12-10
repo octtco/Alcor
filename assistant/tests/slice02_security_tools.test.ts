@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { MockModelProvider } from "../src/agent/providers/mock.ts";
-import { AssistantRuntime } from "../src/agent/runtime.ts";
+import { AssistantRuntime } from "../src/agent/core/turn_loop.ts";
 import { createPimTools, InMemoryPimBackend } from "../src/agent/tools/macos_pim.ts";
 import { createWorkspaceTools, ReversibleWorkspace } from "../src/agent/tools/workspace.ts";
 import { BudgetLedger } from "../src/kernel/gateway.ts";

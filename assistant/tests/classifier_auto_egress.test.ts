@@ -5,7 +5,7 @@ import path from "node:path";
 import { MockModelProvider } from "../src/agent/providers/mock.ts";
 import { InMemoryPimBackend } from "../src/agent/tools/macos_pim.ts";
 import { createWebTools } from "../src/agent/tools/web_tools.ts";
-import { loadConfig } from "../src/config.ts";
+import { loadConfig } from "../src/main.ts";
 import { classifyLocalSensitivity, inspectOutboundSearchArg } from "../src/kernel/tool_gateway.ts";
 import { LocalFileSecretStore } from "../src/kernel/cred_broker.ts";
 import { KernelDatabase } from "../src/kernel/db.ts";

@@ -1,0 +1,315 @@
+import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import type { KernelDatabase } from "../../kernel/db.ts";
+import { detectInlineSecretPattern } from "../../kernel/gateway.ts";
+import type { KernelToolGateway } from "../../kernel/tool_gateway.ts";
+import type {
+  ChannelDataScope, MessageImageAttachment, MessageRecord, ModelConversationItem, ModelInputMessage,
+  SessionRecord, StoredDataClass, SupportedImageMime, WireImagePart,
+} from "../../types.ts";
+import type { ContextContributor } from "../extensions/types.ts";
+import { COMPANION_GROUNDING_PROTOCOL, NEUTRAL_WORK_SESSION_INSTRUCTIONS, type IdentityStore } from "../identity/identity_store.ts";
+import { parseToolArguments, reserveToolCallId } from "./rolling_context.ts";
+
+// --- Image Attachment Storage & Validation ---
+
+export const MAX_IMAGE_UPLOAD_BYTES = 8 * 1024 * 1024;
+const IMAGE_DIR = "inbox_images";
+const IMAGE_EXT: Record<SupportedImageMime, string> = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" };
+const IMAGE_SIGS = [
+  ["image/png", Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])],
+  ["image/jpeg", Buffer.from([0xff, 0xd8, 0xff])],
+  ["image/gif", Buffer.from("GIF87a")],
+  ["image/gif", Buffer.from("GIF89a")],
+] as const;
+
+export function detectImageMime(bytes: Uint8Array): SupportedImageMime | null {
+  for (const [mime, sig] of IMAGE_SIGS) if (sig.every((b, i) => b === bytes[i])) return mime;
+  if (bytes.length >= 12 && Buffer.from(bytes.subarray(0, 4)).toString("latin1") === "RIFF"
+    && Buffer.from(bytes.subarray(8, 12)).toString("latin1") === "WEBP") return "image/webp";
+  return null;
+}
+
+function imageDirectory(workspaceDir: string, create = false): string {
+  const root = path.join(fs.realpathSync(workspaceDir), IMAGE_DIR);
+  if (create) {
+    try { fs.mkdirSync(root, { mode: 0o700 }); }
+    catch (err) { if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err; }
+  }
+  if (!fs.lstatSync(root).isDirectory() || fs.realpathSync(root) !== root) throw new Error("Unsafe workspace image directory.");
+  return root;
+}
+
+export function saveUploadedImage(workspaceDir: string, input: { filename: string; dataBase64: string }): MessageImageAttachment {
+  const encoded = input.dataBase64.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, "").trim();
+  if (!encoded || encoded.length > 4 * Math.ceil(MAX_IMAGE_UPLOAD_BYTES / 3)) throw new Error("Image upload must be between 1 byte and 8 MB.");
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) throw new Error("Invalid image base64.");
+  const bytes = Buffer.from(encoded, "base64");
+  if (!bytes.length || bytes.length > MAX_IMAGE_UPLOAD_BYTES) throw new Error("Image upload must be between 1 byte and 8 MB.");
+  const canonical = bytes.toString("base64");
+  if (encoded !== canonical && encoded !== canonical.replace(/=+$/, "")) throw new Error("Invalid image base64.");
+  const mimeType = detectImageMime(bytes);
+  if (!mimeType) throw new Error("Unsupported image signature.");
+  const stem = path.parse(path.posix.basename(input.filename.replaceAll("\\", "/"))).name
+    .replace(/[^\p{L}\p{N}._-]/gu, "").replace(/\.{2,}/g, ".").replace(/^\.+/, "");
+  const safeName = Array.from(stem).slice(0, 60).reduce((n, c) => (Buffer.byteLength(n + c) <= 180 ? n + c : n), "") || "image";
+  const basename = `${safeName}.${IMAGE_EXT[mimeType]}`;
+  const filename = `${Date.now()}-${randomUUID().slice(0, 8)}-${basename}`;
+  fs.writeFileSync(path.join(imageDirectory(workspaceDir, true), filename), bytes, { flag: "wx", mode: 0o600 });
+  return { workspacePath: `${IMAGE_DIR}/${filename}`, basename, mimeType, sizeBytes: bytes.length };
+}
+
+export function readWorkspaceImage(workspaceDir: string, workspacePath: string, withBytes: boolean) {
+  if (!workspacePath.startsWith(`${IMAGE_DIR}/`) || /\.\.|[\\\0]/.test(workspacePath)) throw new Error("Invalid workspace image path.");
+  const root = imageDirectory(workspaceDir);
+  let candidate = root;
+  for (const seg of workspacePath.slice(IMAGE_DIR.length + 1).split("/")) {
+    if (!seg || seg === ".") throw new Error("Invalid workspace image path.");
+    candidate = path.join(candidate, seg);
+    if (fs.lstatSync(candidate).isSymbolicLink()) throw new Error("Workspace image symlinks are not allowed.");
+  }
+  const resolved = fs.realpathSync(candidate);
+  if (resolved !== candidate || !resolved.startsWith(root + path.sep)) throw new Error("Unsafe workspace image path.");
+  // O_NOFOLLOW prevents TOCTOU symlink swaps between realpath and open.
+  const fd = fs.openSync(resolved, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size < 1 || stat.size > MAX_IMAGE_UPLOAD_BYTES) throw new Error("Invalid workspace image file.");
+    const bytes = Buffer.alloc(withBytes ? stat.size : Math.min(stat.size, 12));
+    let len = 0;
+    while (len < bytes.length) {
+      const n = fs.readSync(fd, bytes, len, bytes.length - len, len);
+      if (!n) throw new Error("Incomplete workspace image file.");
+      len += n;
+    }
+    const mimeType = detectImageMime(bytes);
+    if (!mimeType) throw new Error("Unsupported image signature.");
+    const basename = path.basename(resolved).replace(/^\d+-[0-9a-f]{8}-/, "");
+    return { resolved, attachment: { workspacePath, basename, mimeType, sizeBytes: stat.size } satisfies MessageImageAttachment, bytes };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function resolveSafeWorkspaceImagePath(workspaceDir: string, workspacePath: string): string {
+  return readWorkspaceImage(workspaceDir, workspacePath, false).resolved;
+}
+
+export function materializeWireImages(workspaceDir: string, attachments: readonly MessageImageAttachment[]): WireImagePart[] {
+  return attachments.flatMap(({ workspacePath }) => {
+    try {
+      const { attachment, bytes } = readWorkspaceImage(workspaceDir, workspacePath, true);
+      return [{ mimeType: attachment.mimeType, basename: attachment.basename, dataBase64: bytes.toString("base64") }];
+    } catch {
+      return [];
+    }
+  });
+}
+
+export function isImageInputRejectionError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const { status, body, message } = err as { status?: number; body?: string; message?: string };
+  return (status === 400 || status === 422) && /\b(?:image|vision|multimodal|input_image|image_url)\b/i.test([body, message].join("\n"));
+}
+
+// --- Turn Prompt, History, Tool-Clear Watermark & Dynamic Context Builder ---
+
+const RECENT_TOOL_TRACE_MESSAGES = 4;
+const PROMPT_CACHE_WARM_WINDOW_MS = 5 * 60_000;
+const TOOL_CLEAR_HOT_THRESHOLD_CHARS = 40_000;
+const EXCLUDE_CLEAR_TOOLS = new Set(["memory_search"]);
+export const PRIVATE_SCOPE_TOOLS = new Set(["memory_search", "memory_save_raw"]);
+const COMPANION_ONLY_TOOLS = new Set(["identity_write", "memory_save_raw"]);
+export type ContextMessage = MessageRecord & { role: ModelInputMessage["role"] };
+
+export function toolAllowedInSession(name: string, kind: SessionRecord["kind"]): boolean {
+  return kind === "bot" ? name !== "work_request_clarification" : !COMPANION_ONLY_TOOLS.has(name);
+}
+
+export function deriveSafeTitle(content: string, sessionId: string, isRestricted: boolean): string {
+  if (isRestricted) return `受限会话 #${sessionId.slice(-4)}`;
+  const firstLine = content.split(/\r?\n/)[0]?.trim() ?? "";
+  if (!firstLine) return "新对话";
+  const chars = Array.from(firstLine);
+  return chars.length > 26 ? `${chars.slice(0, 26).join("")}…` : firstLine;
+}
+
+export function traceArguments(raw: string): string {
+  if (detectInlineSecretPattern([raw])) return '{"_redacted":true}';
+  return raw.length <= 4_000 && parseToolArguments(raw) ? raw : JSON.stringify({ _truncated: true, preview: raw.slice(0, 240) });
+}
+
+export function readFallbackIdentityHashes(dataDir: string): Record<string, string> {
+  const hashes: Record<string, string> = {};
+  const dir = path.join(dataDir, "identity");
+  for (const name of ["SOUL.md", "STYLE.md", "USER.md", "AGENTS.md"]) {
+    try {
+      const f = path.join(dir, name);
+      if (fs.lstatSync(f).isFile()) hashes[name] = createHash("sha256").update(fs.readFileSync(f)).digest("hex");
+    } catch { /* Identity files may not exist in bare kernel unit tests. */ }
+  }
+  return hashes;
+}
+
+export function buildStaticInstructions(params: {
+  identityStore?: IdentityStore; dataDir: string; sessionKind: SessionRecord["kind"]; scope: ChannelDataScope;
+}): { instructions: string; identityHashes: Record<string, string> } {
+  const baseProtocol = params.sessionKind === "work" ? NEUTRAL_WORK_SESSION_INSTRUCTIONS : COMPANION_GROUNDING_PROTOCOL;
+  let instructions = params.identityStore ? params.identityStore.compileSystemInstructions(baseProtocol, params.sessionKind) : baseProtocol;
+  if (params.scope !== "full_trust") instructions = instructions.replace(/(?:^|\n)\[USER\.md\][\s\S]*?(?=\n\[|$)/, "");
+  return { instructions, identityHashes: params.identityStore?.getHashes() ?? readFallbackIdentityHashes(params.dataDir) };
+}
+
+export function collectDynamicTurnContext(params: {
+  db: KernelDatabase; session: SessionRecord; userMessage: MessageRecord; scope: ChannelDataScope;
+  onBeforeBotTurn?: (session: SessionRecord, userContent: string) => string | null;
+  buildLiveWorkMap?: (session: SessionRecord) => string | null;
+  contextContributors: readonly ContextContributor[];
+  contextAugmenter?: (p: { session: SessionRecord; userQuery: string; scope: ChannelDataScope }) => { text: string; recalledMemoryIds: string[]; dataClass: StoredDataClass } | null;
+}): { blocks: string[]; recalledMemoryIds: string[]; dataClasses: StoredDataClass[] } {
+  const blocks: string[] = [], recalledMemoryIds: string[] = [], dataClasses: StoredDataClass[] = [];
+  const { db, session, userMessage, scope } = params;
+
+  if (session.kind === "bot" && params.onBeforeBotTurn) {
+    try {
+      const notice = params.onBeforeBotTurn(session, userMessage.content);
+      if (notice) { blocks.push(notice); dataClasses.push("personal"); }
+    } catch { /* Pre-turn hook never blocks a turn. */ }
+  }
+
+  if (session.kind === "bot" && session.channel === "web_sidechat" && scope !== "public_only") {
+    try {
+      const side = db.raw.query<{ parent_session_id: string; anchor_message_id: string | null; topic: string }, [string]>(
+        "SELECT parent_session_id, anchor_message_id, topic FROM side_chats WHERE session_id = ?"
+      ).get(session.id);
+      if (side) {
+        const lines = [`旁聊主题：${side.topic}`];
+        let anchorClass: StoredDataClass = "personal";
+        if (side.anchor_message_id) {
+          const parentMsgs = db.listMessages(side.parent_session_id).filter((m) => m.status === "committed");
+          const idx = parentMsgs.findIndex((m) => m.id === side.anchor_message_id);
+          if (idx >= 0) {
+            for (const m of parentMsgs.slice(Math.max(0, idx - 1), Math.min(parentMsgs.length, idx + 2))) {
+              if (m.dataClass === "restricted") anchorClass = "restricted";
+              lines.push(`${m.id === side.anchor_message_id ? "[锚定消息]" : "[邻近上文]"} ${m.role === "user" ? "用户" : "助手"}：${m.content.slice(0, 1200)}`);
+            }
+          }
+        }
+        blocks.push(`[SIDE CHAT ANCHOR]\n${lines.join("\n")}\n[/SIDE CHAT ANCHOR]`);
+        dataClasses.push(anchorClass);
+      }
+    } catch { /* Side chat lookup never blocks turn. */ }
+  }
+
+  if (session.kind === "bot" && scope !== "public_only") {
+    const map = params.buildLiveWorkMap?.(session);
+    if (map) { blocks.push(map); dataClasses.push("personal"); }
+  }
+
+  if (scope !== "public_only") {
+    for (const c of params.contextContributors) {
+      try {
+        const extra = c.contribute({ session, userQuery: userMessage.content, scope });
+        if (extra?.text) {
+          blocks.push(extra.text);
+          if (extra.recalledMemoryIds?.length) recalledMemoryIds.push(...extra.recalledMemoryIds);
+          dataClasses.push(extra.dataClass);
+        }
+      } catch { /* Context contributor failure never blocks turn execution. */ }
+    }
+    if (params.contextAugmenter) {
+      const extra = params.contextAugmenter({ session, userQuery: userMessage.content, scope });
+      if (extra?.text) { blocks.push(extra.text); recalledMemoryIds.push(...extra.recalledMemoryIds); dataClasses.push(extra.dataClass); }
+    }
+  }
+  return { blocks, recalledMemoryIds, dataClasses };
+}
+
+export function selectContextHistory(
+  all: MessageRecord[], upToMessageId: string, scope: ChannelDataScope, afterIndex: number, maxMessages: number
+): ContextMessage[] {
+  const cutoff = all.findIndex((m) => m.id === upToMessageId);
+  const limit = scope === "work_only" ? 1 : maxMessages;
+  const ctx: ContextMessage[] = [];
+  for (let i = cutoff < 0 ? all.length - 1 : cutoff; i > afterIndex && ctx.length < limit; i -= 1) {
+    const m = all[i]!;
+    if (m.role !== "user" && m.role !== "assistant") continue;
+    const interrupted = m.status === "interrupted" && (m.content.trim().length > 0 || (m.role === "assistant" && Boolean(m.metadata.toolTrace?.length)));
+    if (m.status !== "committed" && !interrupted) continue;
+    ctx.push({ ...m, role: m.role });
+  }
+  return ctx.reverse().filter((m) => scope !== "public_only" || m.dataClass === "public");
+}
+
+export function buildConversationItems(params: {
+  db: KernelDatabase; toolGateway?: KernelToolGateway; session: SessionRecord; history: ContextMessage[];
+  scope: ChannelDataScope; availableTools: ReadonlySet<string>; itemMessageIds: Map<ModelConversationItem, string>;
+}): ModelConversationItem[] {
+  const { db, toolGateway, session, history, scope, availableTools, itemMessageIds } = params;
+  const traces = history.map((msg) => msg.role === "assistant"
+    ? (msg.metadata.toolTrace ?? []).filter((e) => {
+        const resolved = toolGateway?.resolveToolName(e.toolName) ?? e.toolName;
+        return (availableTools.has(e.toolName) || availableTools.has(resolved)) && (scope !== "public_only" || (e.dataClass ?? msg.dataClass) === "public");
+      })
+    : []);
+
+  // Monotonic Prompt-Cache-safe tool output clearing watermark: only advance when cache is cold (>5m) or savings >= ~10k tokens.
+  const traceMsgIndices = traces.flatMap((t, i) => (t.length ? [i] : []));
+  let cutoffIdx = session.toolClearCutoffMessageId ? history.findIndex((m) => m.id === session.toolClearCutoffMessageId) : -1;
+  const eligibleIdx = traceMsgIndices.length > RECENT_TOOL_TRACE_MESSAGES ? traceMsgIndices[traceMsgIndices.length - RECENT_TOOL_TRACE_MESSAGES - 1]! : -1;
+  if (eligibleIdx > cutoffIdx) {
+    const lastMs = session.lastModelCallAt ? Date.parse(session.lastModelCallAt) : NaN;
+    const cold = !Number.isFinite(lastMs) || (Date.now() - lastMs) > PROMPT_CACHE_WARM_WINDOW_MS;
+    let clearableChars = 0;
+    for (let i = cutoffIdx + 1; i <= eligibleIdx; i += 1) {
+      for (const e of traces[i]!) {
+        const res = toolGateway?.resolveToolName(e.toolName) ?? e.toolName;
+        if (!EXCLUDE_CLEAR_TOOLS.has(e.toolName) && !EXCLUDE_CLEAR_TOOLS.has(res)) clearableChars += (e.outputPreview || e.errorText || "").length;
+      }
+    }
+    if ((cold && clearableChars > 0) || clearableChars >= TOOL_CLEAR_HOT_THRESHOLD_CHARS) {
+      cutoffIdx = eligibleIdx;
+      db.updateSessionToolClearState(session.id, { cutoffMessageId: history[cutoffIdx]!.id });
+    }
+  }
+
+  const usedCallIds = new Set<string>(), items: ModelConversationItem[] = [];
+  for (const [msgIdx, msg] of history.entries()) {
+    const start = items.length, pastWatermark = msgIdx <= cutoffIdx;
+    for (const [callIdx, e] of traces[msgIdx]!.entries()) {
+      const callId = reserveToolCallId(`hist_${msg.id}_${callIdx}_${e.callId}`, usedCallIds);
+      const dataClass = e.dataClass ?? msg.dataClass;
+      const res = toolGateway?.resolveToolName(e.toolName) ?? e.toolName;
+      const clear = pastWatermark && !EXCLUDE_CLEAR_TOOLS.has(e.toolName) && !EXCLUDE_CLEAR_TOOLS.has(res);
+      const output = clear
+        ? `[tool output cleared; status=${e.status}${e.errorText ? `; error=${e.errorText.slice(0, 200)}` : ""}]`
+        : (e.outputPreview || e.errorText || `[tool status=${e.status}]`).slice(0, 1_500);
+      items.push(
+        { type: "function_call", callId, name: e.toolName, argumentsJson: traceArguments(e.argumentsJson ?? e.argsPreview), vendorExtra: e.vendorExtra, dataClass },
+        { type: "function_call_output", callId, output, dataClass },
+      );
+    }
+    if (msg.content !== "") items.push({ type: "message", role: msg.role, content: msg.content, dataClass: msg.dataClass });
+    for (let i = start; i < items.length; i += 1) itemMessageIds.set(items[i]!, msg.id);
+  }
+  return items;
+}
+
+export function prepareWireItems(params: {
+  workspaceDir: string; items: readonly ModelConversationItem[]; itemMessageIds: ReadonlyMap<ModelConversationItem, string>;
+  imageAttachments: ReadonlyMap<string, MessageImageAttachment[]>; imagesDisabled: boolean;
+}): ModelConversationItem[] {
+  const imageItems = params.items.filter((i) => i.type === "message" && params.imageAttachments.has(params.itemMessageIds.get(i)!));
+  const recent = new Set(imageItems.slice(-3));
+  return params.items.map((item): ModelConversationItem => {
+    if (item.type !== "message") return item;
+    const attachments = params.imageAttachments.get(params.itemMessageIds.get(item)!);
+    if (!attachments?.length) return item;
+    const names = attachments.map(({ basename }) => basename).join(", ");
+    if (!recent.has(item)) return { ...item, content: `${item.content}\n[历史图片已省略: ${names}]` };
+    if (params.imagesDisabled) return { ...item, content: `${item.content}\n[当前模型不支持图片输入，已移除附带图片: ${names}]` };
+    const images = materializeWireImages(params.workspaceDir, attachments);
+    return images.length ? { ...item, images } : { ...item, content: `${item.content}\n[图片文件不可用: ${names}]` };
+  });
+}

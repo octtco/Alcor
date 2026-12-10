@@ -2,9 +2,9 @@ import { afterEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { currentTurnToolOutputs } from "../src/agent/conversation_items.ts";
+import { currentTurnToolOutputs } from "../src/agent/core/rolling_context.ts";
 import { createWebTools } from "../src/agent/tools/web_tools.ts";
-import { loadConfig } from "../src/config.ts";
+import { loadConfig } from "../src/main.ts";
 import { bootstrapAssistant } from "../src/main.ts";
 import type { ModelProvider, ModelProviderRequest, ModelToolCall, RuntimeEvent } from "../src/types.ts";
 

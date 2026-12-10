@@ -1,0 +1,477 @@
+import path from "node:path";
+import type { KernelDatabase } from "../../kernel/db.ts";
+import { BudgetExceededError, EgressBlockedError, resolveEffectiveDataClass, type KernelGateway } from "../../kernel/gateway.ts";
+import { classifyLocalSensitivity, type KernelToolGateway } from "../../kernel/tool_gateway.ts";
+import type {
+  ActiveTurnSnapshot, ApprovalRequestRecord, BudgetSummary, ChannelDataScope, MessageImageAttachment, MessageRecord,
+  ModelConversationItem, ModelStreamRequest, ModelToolCall, ModelUsage, PersistedToolTraceEntry, RuntimeEvent,
+  SessionRecord, StoredDataClass, StructuredFactCard, TelemetryTaskKind, ToolExecutionRecord,
+} from "../../types.ts";
+import type { ContextContributor, LifecycleHooks } from "../extensions/types.ts";
+import { COMPANION_GROUNDING_PROTOCOL, type IdentityStore } from "../identity/identity_store.ts";
+import {
+  buildConversationItems, buildStaticInstructions, collectDynamicTurnContext, deriveSafeTitle,
+  isImageInputRejectionError, prepareWireItems, PRIVATE_SCOPE_TOOLS, readWorkspaceImage, selectContextHistory, toolAllowedInSession,
+} from "./context_builder.ts";
+import {
+  checkpointItem, compactConversation, estimateTokens, isContextOverflowError, modelMessagesFromItems,
+  resolveContextWindow, withTurnContext, type CompactionEvent,
+} from "./rolling_context.ts";
+import { buildToolFactCard, executeToolBatch, formatHonestError, ToolRwLock } from "./tool_executor.ts";
+
+export { buildToolFactCard } from "./tool_executor.ts";
+export const COMPANION_PROTOCOL_PREFIX = COMPANION_GROUNDING_PROTOCOL;
+
+// --- Per-Session Serialization + Foreground-Reserved Concurrency Controller ---
+
+export type ConcurrencyPriority = "foreground" | "background";
+export interface ConcurrencyStats {
+  maxConcurrent: number; maxBackground: number; activeForeground: number; activeBackground: number;
+  activeTotal: number; queuedForeground: number; queuedBackground: number;
+}
+
+/** Strict per-session FIFO + bounded cross-session concurrency reserving >=1 dedicated foreground slot. */
+export class SessionConcurrencyController {
+  private readonly maxConcurrent: number;
+  private readonly maxBackground: number;
+  private activeForeground = 0;
+  private activeBackground = 0;
+  private readonly sessionQueues = new Map<string, Promise<unknown>>();
+  private readonly fgWaiters: Array<() => void> = [];
+  private readonly bgWaiters: Array<() => void> = [];
+
+  constructor(maxConcurrent = 3) {
+    this.maxConcurrent = Math.max(2, Math.floor(maxConcurrent));
+    this.maxBackground = Math.max(1, this.maxConcurrent - 1);
+  }
+
+  public getStats(): ConcurrencyStats {
+    return {
+      maxConcurrent: this.maxConcurrent, maxBackground: this.maxBackground,
+      activeForeground: this.activeForeground, activeBackground: this.activeBackground,
+      activeTotal: this.activeForeground + this.activeBackground,
+      queuedForeground: this.fgWaiters.length, queuedBackground: this.bgWaiters.length,
+    };
+  }
+
+  public async waitForSessionIdle(sessionId: string): Promise<void> {
+    let tail: Promise<unknown> | undefined;
+    while ((tail = this.sessionQueues.get(sessionId))) await tail.catch(() => undefined);
+  }
+
+  public runInSession<T>(sessionId: string, priority: ConcurrencyPriority, fn: () => Promise<T>): Promise<T> {
+    const prev = this.sessionQueues.get(sessionId) ?? Promise.resolve();
+    const task = prev.catch(() => undefined).then(async () => {
+      await this.acquire(priority);
+      try { return await fn(); } finally { this.release(priority); }
+    });
+    const tail = task.finally(() => { if (this.sessionQueues.get(sessionId) === tail) this.sessionQueues.delete(sessionId); });
+    this.sessionQueues.set(sessionId, tail);
+    return task;
+  }
+
+  private canAcquire(p: ConcurrencyPriority): boolean {
+    return this.activeForeground + this.activeBackground < this.maxConcurrent && (p === "foreground" || this.activeBackground < this.maxBackground);
+  }
+
+  private acquire(p: ConcurrencyPriority): Promise<void> {
+    if (this.canAcquire(p)) { if (p === "foreground") this.activeForeground += 1; else this.activeBackground += 1; return Promise.resolve(); }
+    return new Promise<void>((resolve) => (p === "foreground" ? this.fgWaiters : this.bgWaiters).push(resolve));
+  }
+
+  private release(p: ConcurrencyPriority): void {
+    if (p === "foreground") this.activeForeground = Math.max(0, this.activeForeground - 1);
+    else this.activeBackground = Math.max(0, this.activeBackground - 1);
+    if (this.fgWaiters.length && this.canAcquire("foreground")) { this.activeForeground += 1; this.fgWaiters.shift()!(); }
+    else if (this.bgWaiters.length && this.canAcquire("background")) { this.activeBackground += 1; this.bgWaiters.shift()!(); }
+  }
+}
+
+// --- Core Assistant Runtime Turn Loop ---
+
+export interface RuntimeOptions {
+  db: KernelDatabase; gateway: KernelGateway; identityStore?: IdentityStore; toolGateway?: KernelToolGateway;
+  buildLiveWorkMap?: (session: SessionRecord) => string | null;
+  onBeforeBotTurn?: (session: SessionRecord, userContent: string) => string | null;
+  workspaceDir?: string; getBudgetSummary?: () => BudgetSummary;
+  maxConcurrentSessions?: number; maxOutputTokens?: number; maxContextMessages?: number;
+  maxToolSteps?: number; maxWorkerToolSteps?: number; contextWindowTokens?: number;
+  compactionReserveTokens?: number; compactionKeepRecentTokens?: number;
+  contextContributors?: ContextContributor[]; lifecycleHooks?: LifecycleHooks;
+  contextAugmenter?: (p: { session: SessionRecord; userQuery: string; scope: ChannelDataScope }) => { text: string; recalledMemoryIds: string[]; dataClass: StoredDataClass } | null;
+  onTurnCompleted?: (p: { session: SessionRecord; userMessage: MessageRecord; assistantMessage: MessageRecord; toolExecutions: ToolExecutionRecord[] }) => void;
+}
+
+export interface SendMessageInput {
+  sessionId: string; content: string; images?: MessageImageAttachment[];
+  dataClass?: StoredDataClass; allowRestrictedModelEgress?: boolean;
+}
+export interface TurnHandle { session: SessionRecord; userMessage: MessageRecord; completion: Promise<TurnResult>; }
+export interface TurnResult {
+  assistantMessage: MessageRecord; toolExecutions: ToolExecutionRecord[]; factCard?: StructuredFactCard;
+  usage?: ModelUsage; aborted: boolean; error?: string;
+}
+type SteerHandle = ({ mode: "started" } & TurnHandle) | { mode: "steered"; session: SessionRecord; userMessage: MessageRecord; completion?: never };
+interface PendingSteer { message: MessageRecord; images: MessageImageAttachment[]; allowRestrictedModelEgress?: boolean; }
+type EventListener = (event: RuntimeEvent) => void;
+
+const STREAM_FLUSH_INTERVAL_MS = 150;
+function isReasoningRejection(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const { status, body, message } = err as { status?: number; body?: string; message?: string };
+  return status === 400 && /reasoning|thinking|effort|unknown parameter/i.test([body, message].join("\n"));
+}
+
+export class AssistantRuntime {
+  private readonly db: KernelDatabase;
+  private readonly gateway: KernelGateway;
+  private readonly workspaceDir: string;
+  private readonly concurrency: SessionConcurrencyController;
+  private readonly activeControllers = new Map<string, AbortController>();
+  private readonly pendingSteers = new Map<string, PendingSteer[]>();
+  private readonly activeSnapshots = new Map<string, ActiveTurnSnapshot>();
+  private readonly listeners = new Set<EventListener>();
+
+  constructor(private readonly opts: RuntimeOptions) {
+    this.db = opts.db;
+    this.gateway = opts.gateway;
+    this.workspaceDir = opts.workspaceDir ?? path.join(opts.db.dataDir, "workspace");
+    this.concurrency = new SessionConcurrencyController(opts.maxConcurrentSessions ?? 3);
+  }
+
+  public subscribe(listener: EventListener): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+
+  public emit(event: RuntimeEvent): void {
+    if (event.type === "tool.started" || event.type === "tool.completed") {
+      const snap = this.activeSnapshots.get(event.sessionId);
+      if (snap?.messageId === event.messageId) {
+        if (event.type === "tool.started") snap.tools.push({ callId: event.callId, toolName: event.toolName, summary: event.summary, status: "running" });
+        else {
+          const tool = snap.tools.findLast((e) => e.callId === event.callId && e.status === "running");
+          if (tool) Object.assign(tool, { status: event.status, detail: event.detail, approval: event.approval });
+          else snap.tools.push({ callId: event.callId, toolName: event.toolName, summary: event.toolName, status: event.status, detail: event.detail, approval: event.approval });
+        }
+      }
+    }
+    for (const listener of this.listeners) {
+      try { listener(event); } catch { /* Subscriber errors never crash runtime. */ }
+    }
+  }
+
+  public getConcurrencyStats(): ConcurrencyStats { return this.concurrency.getStats(); }
+  public isSessionActive(sessionId: string): boolean { return this.activeControllers.has(sessionId); }
+  public getActiveTurnSnapshot(sessionId: string): ActiveTurnSnapshot | null {
+    const s = this.activeSnapshots.get(sessionId);
+    return s ? structuredClone(s) : null;
+  }
+  public waitForSessionIdle(sessionId: string): Promise<void> { return this.concurrency.waitForSessionIdle(sessionId); }
+
+  public abortSession(sessionId: string): boolean {
+    const c = this.activeControllers.get(sessionId);
+    if (!c) return false;
+    c.abort();
+    return true;
+  }
+
+  public abortAll(): void {
+    for (const c of this.activeControllers.values()) c.abort();
+    this.activeControllers.clear(); this.activeSnapshots.clear(); this.pendingSteers.clear();
+  }
+
+  private prepareMessage(input: SendMessageInput) {
+    const images = (input.images ?? []).map(({ workspacePath }) => readWorkspaceImage(this.workspaceDir, workspacePath, false).attachment);
+    const trimmed = input.content.trim() || (images.length ? "请查看我发送的图片。" : "");
+    if (!trimmed) throw new Error("Message content cannot be empty.");
+    const session = this.db.getSession(input.sessionId);
+    if (!session) throw new Error(`Session not found: ${input.sessionId}`);
+    if (session.kind === "work" && this.db.getState("restore_paused") === "true") {
+      throw new Error("Background work sessions are paused after database restore; verify state and resume first.");
+    }
+    if (session.kind === "work" && this.db.getState("pause_all_background") === "true") {
+      throw new Error("Global background pause switch is active; resume background execution in settings first.");
+    }
+    const scan = classifyLocalSensitivity([trimmed, ...images.map(({ basename }) => basename)].join("\n"));
+    if (scan.level === "secret") throw new EgressBlockedError("Message contains sensitive secret patterns and was rejected before storage.", "secret");
+    const dataClass: StoredDataClass = input.dataClass === "restricted" || scan.level === "restricted" ? "restricted" : (input.dataClass ?? session.dataClass);
+    return { session, images, content: trimmed, dataClass };
+  }
+
+  public steerSession(input: SendMessageInput): SteerHandle {
+    if (!this.isSessionActive(input.sessionId)) return { mode: "started", ...this.sendMessage(input) };
+    const { session, images, content, dataClass } = this.prepareMessage(input);
+    const userMessage = this.db.insertMessage({
+      sessionId: session.id, role: "user", content, status: "committed", dataClass,
+      metadata: { steered: true, ...(images.length ? { images } : {}) },
+    });
+    const queue = this.pendingSteers.get(session.id) ?? [];
+    queue.push({ message: userMessage, images, allowRestrictedModelEgress: input.allowRestrictedModelEgress });
+    this.pendingSteers.set(session.id, queue);
+    const snap = this.activeSnapshots.get(session.id);
+    if (snap) snap.pendingSteerCount = queue.length;
+    this.emit({ type: "message.created", sessionId: session.id, message: userMessage });
+    this.emit({ type: "turn.steered", sessionId: session.id, message: userMessage });
+    return { mode: "steered", session, userMessage };
+  }
+
+  public sendMessage(input: SendMessageInput): TurnHandle {
+    const { session, images, content, dataClass } = this.prepareMessage(input);
+    if (session.title === "新对话" && this.db.listMessages(session.id).length === 0) {
+      const nextTitle = deriveSafeTitle(content, session.id, dataClass === "restricted" || session.dataClass === "restricted");
+      this.db.updateSessionTitle(session.id, nextTitle);
+      session.title = nextTitle;
+    }
+    const userMessage = this.db.insertMessage({
+      sessionId: session.id, role: "user", content, status: "committed", dataClass,
+      metadata: images.length ? { images } : undefined,
+    });
+    this.emit({ type: "message.created", sessionId: session.id, message: userMessage });
+    return { session, userMessage, completion: this.queueTurn(session, userMessage, input.allowRestrictedModelEgress) };
+  }
+
+  private queueTurn(session: SessionRecord, userMessage: MessageRecord, allowRestrictedModelEgress?: boolean): Promise<TurnResult> {
+    return this.concurrency
+      .runInSession(session.id, session.kind === "bot" ? "foreground" : "background", () => this.executeTurn(session, userMessage, allowRestrictedModelEgress))
+      .catch((error) => { this.opts.toolGateway?.clearTurn(session.id); throw error; });
+  }
+
+  private async executeTurn(session: SessionRecord, userMessage: MessageRecord, initialRestrictedOptIn?: boolean): Promise<TurnResult> {
+    const startedAt = Date.now(), { opts } = this;
+    const taskKind: TelemetryTaskKind = session.kind === "work" ? "work_session" : session.channel === "web_sidechat" ? "side_chat" : "main_chat";
+    const roleSlot = session.kind === "work" ? "worker" : "companion";
+    const scope = this.gateway.getChannelDataScope(roleSlot);
+    const maxOutputTokens = opts.maxOutputTokens ?? 2048;
+    const maxContextMessages = opts.maxContextMessages ?? 200;
+    const compactionReserveTokens = Math.max(0, opts.compactionReserveTokens ?? 16_384);
+    const compactionKeepRecentTokens = Math.max(0, opts.compactionKeepRecentTokens ?? 20_000);
+    const effectiveMaxSteps = Math.max(1, session.kind === "work" ? (opts.maxWorkerToolSteps ?? opts.maxToolSteps ?? 36) : (opts.maxToolSteps ?? 12));
+
+    const { instructions, identityHashes } = buildStaticInstructions({ identityStore: opts.identityStore, dataDir: this.db.dataDir, sessionKind: session.kind, scope });
+    const dynamic = collectDynamicTurnContext({
+      db: this.db, session, userMessage, scope, onBeforeBotTurn: opts.onBeforeBotTurn,
+      buildLiveWorkMap: opts.buildLiveWorkMap, contextContributors: opts.contextContributors ?? [], contextAugmenter: opts.contextAugmenter,
+    });
+    const contextDataClasses = dynamic.dataClasses;
+
+    const enabledTools = (opts.toolGateway?.listDescriptors(false) ?? [])
+      .filter((t) => toolAllowedInSession(t.name, session.kind) && (scope !== "public_only" || !PRIVATE_SCOPE_TOOLS.has(t.name)));
+    const replayableTools = new Set(enabledTools.filter((t) => t.effectiveMode !== "deny").map((t) => t.name));
+
+    const allMessages = this.db.listMessages(session.id);
+    const canCompact = this.gateway.retainsModelHistory(session.id, roleSlot);
+    const storedCp = canCompact ? this.db.getSessionCompaction(session.id) : null;
+    const curIdx = allMessages.findIndex(({ id }) => id === userMessage.id);
+    const cpIdx = storedCp ? allMessages.findIndex(({ id }) => id === storedCp.cutoffMessageId) : -1;
+    let checkpoint = storedCp && cpIdx >= 0 && cpIdx < curIdx && (scope !== "public_only" || storedCp.dataClass === "public") ? storedCp : null;
+    const includedStart = checkpoint ? cpIdx : -1;
+
+    const history = selectContextHistory(allMessages, userMessage.id, scope, includedStart, maxContextMessages);
+    const itemMessageIds = new Map<ModelConversationItem, string>();
+    const items = buildConversationItems({ db: this.db, toolGateway: opts.toolGateway, session, history, scope, availableTools: replayableTools, itemMessageIds });
+    const imageAttachments = new Map(history.filter((m) => m.role === "user" && m.metadata.images?.length).map((m) => [m.id, m.metadata.images!]));
+    const currentItem = items.find((i) => itemMessageIds.get(i) === userMessage.id);
+    if (currentItem?.type === "message") {
+      currentItem.content = withTurnContext(currentItem.content, dynamic.blocks.join("\n\n"));
+      currentItem.dataClass = resolveEffectiveDataClass([currentItem.dataClass, ...contextDataClasses]);
+    }
+    if (checkpoint) items.unshift(checkpointItem(checkpoint.summaryText, checkpoint.dataClass));
+    const usedCallIds = new Set(items.filter((i) => i.type === "function_call").map((i) => i.callId));
+
+    let responseDataClass: StoredDataClass = resolveEffectiveDataClass([userMessage.dataClass, ...contextDataClasses]) as StoredDataClass;
+    const providerInfo = this.gateway.getSessionProviderInfo(session.id, roleSlot);
+    const contextWindow = opts.contextWindowTokens ?? resolveContextWindow(providerInfo.model);
+
+    let assistantMessage = this.db.insertMessage({
+      sessionId: session.id, role: "assistant", content: "", status: "streaming", dataClass: responseDataClass,
+      metadata: { provider: providerInfo.name, model: providerInfo.model, isMock: providerInfo.isMock, taskKind },
+    });
+    const controller = new AbortController();
+    const snapshot: ActiveTurnSnapshot = { messageId: assistantMessage.id, tools: [], reasoningSummary: "", pendingSteerCount: 0 };
+    this.activeControllers.set(session.id, controller);
+    this.activeSnapshots.set(session.id, snapshot);
+    this.emit({ type: "message.created", sessionId: session.id, message: assistantMessage });
+
+    const executedTools: ToolExecutionRecord[] = [], turnApprovals: ApprovalRequestRecord[] = [], turnToolTrace: PersistedToolTraceEntry[] = [];
+    const aggregateUsage: ModelUsage = { inputTokens: 0, cachedTokens: 0, outputTokens: 0, estimatedCostUsd: 0 };
+    const rwLock = new ToolRwLock();
+    let accumulated = "", reasoningAccumulated = "", lastResponseId: string | null = null, lastFlushAt = Date.now();
+    let imagesDisabled = false, reasoningDisabled = false, hasRestrictedSteers = false;
+    let allowRestrictedModelEgress = initialRestrictedOptIn;
+    let compaction: CompactionEvent | undefined;
+    const restrictsOriginal = responseDataClass === "restricted" || items.some((i) => i.dataClass === "restricted");
+    const reasoningSummary = (): string | undefined => {
+      const t = reasoningAccumulated.trim();
+      return classifyLocalSensitivity(t).level === "secret" ? "[redacted secret]" : t.slice(0, 6_000) || undefined;
+    };
+
+    const drainSteers = (stepText?: string): boolean => {
+      const queue = this.pendingSteers.get(session.id);
+      if (!queue?.length) return false;
+      this.pendingSteers.delete(session.id);
+      snapshot.pendingSteerCount = 0;
+      if (stepText) items.push({ type: "message", role: "assistant", content: stepText, dataClass: responseDataClass });
+      const steerMessageIds = queue.map(({ message, images, allowRestrictedModelEgress: allowed }) => {
+        const item: ModelConversationItem = { type: "message", role: "user", content: message.content, dataClass: message.dataClass };
+        items.push(item); itemMessageIds.set(item, message.id);
+        if (images.length) imageAttachments.set(message.id, images);
+        contextDataClasses.push(message.dataClass);
+        responseDataClass = resolveEffectiveDataClass([responseDataClass, message.dataClass]) as StoredDataClass;
+        if (message.dataClass === "restricted") {
+          const already = restrictsOriginal || hasRestrictedSteers || items.some((e) => e !== item && e.dataClass === "restricted");
+          allowRestrictedModelEgress = allowed === true && (!already || allowRestrictedModelEgress === true);
+          hasRestrictedSteers = true;
+        }
+        return message.id;
+      });
+      assistantMessage = this.db.updateMessage(assistantMessage.id, { dataClass: responseDataClass });
+      this.emit({ type: "turn.steer_applied", sessionId: session.id, messageId: assistantMessage.id, steerMessageIds });
+      return true;
+    };
+
+    const compact = async (request: ModelStreamRequest, trigger: CompactionEvent["trigger"], keepRecentTokens: number) => {
+      if (!canCompact && session.kind !== "work") return false;
+      const result = await compactConversation({
+        db: this.db, gateway: this.gateway, items, itemMessageIds, currentUserId: userMessage.id, request, checkpoint, keepRecentTokens, trigger,
+        canPersist: (cutoffId) => {
+          if (storedCp && includedStart < 0) return false;
+          if (scope !== "public_only") return true;
+          const cutoff = allMessages.findIndex(({ id }) => id === cutoffId);
+          return allMessages.slice(includedStart + 1, cutoff + 1).every((m) => m.dataClass === "public" && (m.metadata.toolTrace ?? []).every((e) => (e.dataClass ?? m.dataClass) === "public"));
+        },
+      });
+      if (!result) return false;
+      checkpoint = result.checkpoint; compaction = result.event;
+      return true;
+    };
+
+    try {
+      for (let step = 0; step < effectiveMaxSteps; step += 1) {
+        if (controller.signal.aborted) throw new DOMException("Turn aborted", "AbortError");
+        let stepText = "", pendingCalls: ModelToolCall[] = [];
+        const request: ModelStreamRequest = {
+          sessionId: session.id, messageId: assistantMessage.id, identityHashes, roleSlot, taskKind, stepIndex: step + 1,
+          recalledMemoryIds: dynamic.recalledMemoryIds, contextDataClasses, instructions, messages: [], queryPreview: userMessage.content,
+          items, tools: enabledTools.length > 0 ? enabledTools : undefined, maxOutputTokens, allowRestrictedModelEgress,
+          metadata: {},
+          signal: controller.signal,
+        };
+        const est = estimateTokens(instructions) + estimateTokens(enabledTools) + estimateTokens(items);
+        if (est > contextWindow - compactionReserveTokens) {
+          await compact(request, "threshold", Math.min(compactionKeepRecentTokens, Math.max(0, contextWindow - compactionReserveTokens - estimateTokens(instructions) - estimateTokens(enabledTools))));
+        }
+
+        let emittedOutput = false, compactedOverflow = false;
+        for (;;) {
+          const wireItems = prepareWireItems({ workspaceDir: this.workspaceDir, items, itemMessageIds, imageAttachments, imagesDisabled });
+          request.items = wireItems;
+          const turnStart = currentItem ? items.indexOf(currentItem) : -1;
+          request.currentTurnItemStart = turnStart >= 0 ? turnStart : undefined;
+          request.messages = modelMessagesFromItems(wireItems);
+          if (reasoningDisabled) { request.reasoningEffort = "off"; request.reasoningSummary = false; request.omitReasoningParameters = true; }
+          request.metadata = { ...request.metadata, compaction };
+          try {
+            for await (const chunk of this.gateway.streamModel(request)) {
+              emittedOutput ||= chunk.type === "tool_call" || chunk.type === "completed" || Boolean(chunk.text);
+              if (chunk.type === "reasoning_delta") {
+                if (!chunk.text) continue;
+                const prev = snapshot.reasoningSummary;
+                reasoningAccumulated += chunk.text;
+                snapshot.reasoningSummary = reasoningSummary() ?? "";
+                if (snapshot.reasoningSummary !== "[redacted secret]" || prev !== snapshot.reasoningSummary) {
+                  this.emit({ type: "message.reasoning_delta", sessionId: session.id, messageId: assistantMessage.id, delta: snapshot.reasoningSummary === "[redacted secret]" ? snapshot.reasoningSummary : chunk.text });
+                }
+              } else if (chunk.type === "delta") {
+                stepText += chunk.text; accumulated += chunk.text;
+                this.emit({ type: "message.delta", sessionId: session.id, messageId: assistantMessage.id, delta: chunk.text });
+                const now = Date.now();
+                if (now - lastFlushAt >= STREAM_FLUSH_INTERVAL_MS) { assistantMessage = this.db.updateMessage(assistantMessage.id, { content: accumulated }); lastFlushAt = now; }
+              } else if (chunk.type === "completed") {
+                if (!stepText && chunk.text) { stepText = chunk.text; accumulated += chunk.text; }
+                if (chunk.toolCalls?.length) pendingCalls = chunk.toolCalls;
+                aggregateUsage.inputTokens += chunk.usage.inputTokens;
+                aggregateUsage.cachedTokens += chunk.usage.cachedTokens;
+                aggregateUsage.outputTokens += chunk.usage.outputTokens;
+                aggregateUsage.estimatedCostUsd = Number((aggregateUsage.estimatedCostUsd + chunk.usage.estimatedCostUsd).toFixed(6));
+                if (chunk.responseId) lastResponseId = chunk.responseId;
+              }
+            }
+            controller.signal.throwIfAborted();
+            break;
+          } catch (error) {
+            if (emittedOutput || controller.signal.aborted) throw error;
+            if (!imagesDisabled && request.messages.some((m) => m.images?.length) && isImageInputRejectionError(error)) {
+              imagesDisabled = true;
+              this.db.appendAuditEvent({ eventType: "runtime.images_stripped_fallback", sessionId: session.id, actor: "agent", dataClass: responseDataClass, payload: { messageId: assistantMessage.id, stepIndex: step + 1 } });
+              continue;
+            }
+            if (!reasoningDisabled && providerInfo.reasoningEffort !== undefined && isReasoningRejection(error)) {
+              reasoningDisabled = true;
+              this.db.appendAuditEvent({ eventType: "runtime.reasoning_effort_fallback", sessionId: session.id, actor: "agent", dataClass: responseDataClass, payload: { messageId: assistantMessage.id, stepIndex: step + 1 } });
+              continue;
+            }
+            if (compactedOverflow || !isContextOverflowError(error) || !await compact(request, "overflow", Math.max(512, Math.floor(compactionKeepRecentTokens / 2)))) throw error;
+            compactedOverflow = true;
+          }
+        }
+
+        if (pendingCalls.length === 0 || !opts.toolGateway) {
+          if (step + 1 < effectiveMaxSteps && drainSteers(stepText)) continue;
+          break;
+        }
+        await executeToolBatch({
+          db: this.db, toolGateway: opts.toolGateway, rwLock, session, assistantMessageId: assistantMessage.id,
+          userDataClass: userMessage.dataClass, contextDataClasses, responseDataClass, scope, pendingCalls, usedCallIds,
+          stepIndex: step + 1, effectiveMaxSteps, startedAt, aggregateUsage, getBudgetSummary: opts.getBudgetSummary,
+          signal: controller.signal, emit: (e) => this.emit(e), items, executedTools, turnApprovals, turnToolTrace,
+        });
+        if (step + 1 < effectiveMaxSteps) drainSteers();
+      }
+
+      this.db.updateSessionToolClearState(session.id, { lastModelCallAt: new Date().toISOString() });
+      const factCard = buildToolFactCard(executedTools);
+      assistantMessage = this.db.updateMessage(assistantMessage.id, {
+        content: accumulated || (factCard ? (factCard.pendingCount > 0 ? "有需要你确认的操作，批完我马上接着处理。" : factCard.failedCount > 0 ? `刚才有 ${factCard.failedCount} 步工具执行失败了，你可以看下报错详情，或者告诉我怎么调整。` : "这几步操作已经跑完了。") : ""),
+        status: "committed",
+        metadata: { usage: aggregateUsage, responseId: lastResponseId, factCard: factCard ?? null, toolExecutionIds: executedTools.map((e) => e.id), inlineApprovals: turnApprovals, toolTrace: turnToolTrace.length ? turnToolTrace : undefined, reasoningSummary: reasoningSummary(), taskKind },
+      });
+      this.emit({ type: "message.completed", sessionId: session.id, message: assistantMessage, usage: aggregateUsage });
+
+      const completedEvent = { session, userMessage, assistantMessage, toolExecutions: executedTools };
+      for (const hook of [opts.lifecycleHooks?.onTurnCompleted, opts.onTurnCompleted]) {
+        if (hook) { try { hook(completedEvent); } catch { /* Post-turn hook never fails committed turn. */ } }
+      }
+      return { assistantMessage, toolExecutions: executedTools, factCard, usage: aggregateUsage, aborted: false };
+    } catch (err) {
+      const isAbort = controller.signal.aborted || (err instanceof Error && err.name === "AbortError");
+      const factCard = buildToolFactCard(executedTools);
+      if (isAbort) {
+        assistantMessage = this.db.updateMessage(assistantMessage.id, {
+          content: accumulated, status: "interrupted",
+          metadata: { interruptedReason: "user_aborted", partialChars: accumulated.length, inlineApprovals: turnApprovals, toolTrace: turnToolTrace.length ? turnToolTrace : undefined, reasoningSummary: reasoningSummary(), factCard: factCard ?? null, taskKind },
+        });
+        this.emit({ type: "message.interrupted", sessionId: session.id, message: assistantMessage, reason: "user_aborted" });
+        return { assistantMessage, toolExecutions: executedTools, factCard, aborted: true };
+      }
+      const errorText = formatHonestError(err);
+      assistantMessage = this.db.updateMessage(assistantMessage.id, {
+        content: accumulated ? `${accumulated}\n\n[错误] ${errorText}` : `[错误] ${errorText}`, status: "error",
+        metadata: { systemError: true, partialContent: accumulated || null, errorCode: err instanceof EgressBlockedError || err instanceof BudgetExceededError ? err.code : "MODEL_ERROR", errorMessage: errorText, inlineApprovals: turnApprovals, toolTrace: turnToolTrace.length ? turnToolTrace : undefined, reasoningSummary: reasoningSummary(), factCard: factCard ?? null, taskKind },
+      });
+      this.emit({ type: "message.error", sessionId: session.id, message: assistantMessage, error: errorText });
+      return { assistantMessage, toolExecutions: executedTools, factCard, aborted: false, error: errorText };
+    } finally {
+      opts.toolGateway?.clearTurn(session.id, assistantMessage.id);
+      if (assistantMessage.status !== "committed") opts.toolGateway?.clearTurn(session.id);
+      if (this.activeControllers.get(session.id) === controller) {
+        this.activeControllers.delete(session.id); this.activeSnapshots.delete(session.id);
+        const lateSteers = this.pendingSteers.get(session.id);
+        this.pendingSteers.delete(session.id);
+        if (assistantMessage.status === "committed" && !controller.signal.aborted && lateSteers) {
+          for (const { message, allowRestrictedModelEgress: allowed } of lateSteers) this.queueTurn(session, message, allowed).catch(() => undefined);
+        }
+      }
+    }
+  }
+}

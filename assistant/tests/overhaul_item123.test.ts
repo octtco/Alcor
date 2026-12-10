@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createWebTools } from "../src/agent/tools/web_tools.ts";
-import { loadConfig } from "../src/config.ts";
+import { loadConfig } from "../src/main.ts";
 import { KernelDatabase } from "../src/kernel/db.ts";
 import { PermissionPolicyStore } from "../src/kernel/tool_gateway.ts";
 import { SideEffectLedger } from "../src/kernel/tool_gateway.ts";

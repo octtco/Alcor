@@ -3,7 +3,6 @@ export const DEFAULT_BOT_ID = "primary";
 export type DataClass = "public" | "personal" | "restricted" | "secret";
 export type StoredDataClass = "public" | "personal" | "restricted";
 export type EgressTarget = "local" | "openai_model" | "search_mcp" | "telegram";
-
 export type SessionKind = "bot" | "work";
 export type SessionStatus = "active" | "paused" | "completed" | "cancelled";
 export type MessageRole = "user" | "assistant" | "system";
@@ -11,38 +10,24 @@ export type MessageStatus = "streaming" | "committed" | "interrupted" | "error";
 export type AuditActor = "kernel" | "agent" | "user" | "system";
 export type BudgetStatus = "reserved" | "settled" | "released" | "stale_recovered";
 export type ModelRoleSlot = "companion" | "worker" | "utility";
-export type TelemetryTaskKind =
-  | "main_chat"
-  | "side_chat"
-  | "work_session"
-  | "work_fast_path"
-  | "moment_wake"
-  | "web_distill"
-  | "eval_lab"
-  | "routine"
-  | "other";
+export type TelemetryTaskKind = "main_chat" | "side_chat" | "work_session" | "web_distill" | "other";
 export type ChannelDataScope = "full_trust" | "work_only" | "public_only";
 export type BudgetPool = "foreground" | "background_research";
 export type TurnOutcomeSignal = "normal" | "retried" | "aborted" | "user_corrected" | "tool_failed" | "error";
+export type SupportedImageMime = "image/png" | "image/jpeg" | "image/gif" | "image/webp";
+export type ReasoningEffort = "off" | "low" | "medium" | "high";
+export type PermissionMode = "auto_allow" | "scoped" | "single_approval" | "deny";
+export type ToolExecutionStatus = "planned" | "awaiting_approval" | "approved" | "pending" | "completed" | "failed" | "unknown" | "rejected";
 
 export interface IdentityRevisionRecord {
-  id: string;
-  botId: string;
-  docKey: "SOUL.md" | "STYLE.md" | "USER.md" | "AGENTS.md";
-  version: number;
-  snapshotFilename: string;
-  contentHash: string;
-  parentHash: string | null;
-  diffText: string;
+  id: string; botId: string; docKey: "SOUL.md" | "STYLE.md" | "USER.md" | "AGENTS.md"; version: number;
+  snapshotFilename: string; contentHash: string; parentHash: string | null; diffText: string;
   actor: "system_seed" | "user_editor" | "user_ui" | "agent_auto" | "agent_proposal" | "rollback";
-  rationale: string | null;
-  triggerRefs: string[];
-  status: "active" | "superseded" | "pending_approval" | "rejected";
-  approvalId: string | null;
-  createdAt: string;
-  resolvedAt: string | null;
+  rationale: string | null; triggerRefs: string[]; status: "active" | "superseded" | "pending_approval" | "rejected";
+  approvalId: string | null; createdAt: string; resolvedAt: string | null;
 }
 
+// The 7 interfaces below keep one property per line for `arch_guard.test.ts` TS <-> Swift DTO checks.
 export interface SideChatRecord {
   sessionId: string;
   parentSessionId: string;
@@ -77,18 +62,11 @@ export interface SessionRecord {
   updatedAt: string;
 }
 
-export interface PersistedToolTraceEntry {
-  callId: string;
-  toolName: string;
-  argsPreview: string;
-  argumentsJson?: string;
-  status: string;
-  outputPreview?: string;
-  errorText?: string;
-  approvalId?: string;
-  dataClass?: StoredDataClass;
-  vendorExtra?: Record<string, unknown>;
-  admission?: "parallel" | "exclusive";
+export interface MessageImageAttachment {
+  workspacePath: string;
+  basename: string;
+  mimeType: SupportedImageMime;
+  sizeBytes: number;
 }
 
 export interface MessageRecord {
@@ -110,282 +88,6 @@ export interface MessageRecord {
   updatedAt: string;
 }
 
-export interface AuditEventRecord {
-  id: number;
-  eventType: string;
-  sessionId: string | null;
-  actor: AuditActor;
-  dataClass: StoredDataClass;
-  payload: Record<string, unknown>;
-  createdAt: string;
-}
-
-export interface BudgetLedgerRecord {
-  id: string;
-  sessionId: string | null;
-  provider: string;
-  model: string;
-  status: BudgetStatus;
-  pool: BudgetPool;
-  roleSlot: ModelRoleSlot;
-  reservedUsd: number;
-  actualUsd: number;
-  inputTokens: number;
-  cachedTokens: number;
-  outputTokens: number;
-  createdAt: string;
-  settledAt: string | null;
-}
-
-export interface BudgetPoolSummary {
-  dailyLimitUsd: number;
-  settledUsd: number;
-  reservedUsd: number;
-  remainingUsd: number;
-  totalInputTokens: number;
-  totalCachedTokens: number;
-  totalOutputTokens: number;
-  promptCacheHitRate: number;
-}
-
-export interface BudgetSummary {
-  dayUtc: string;
-  dailyLimitUsd: number;
-  turnLimitUsd: number;
-  settledUsd: number;
-  reservedUsd: number;
-  remainingUsd: number;
-  totalInputTokens: number;
-  totalCachedTokens: number;
-  totalOutputTokens: number;
-  promptCacheHitRate: number;
-  researchPool: BudgetPoolSummary;
-}
-
-export interface TurnTraceRecord {
-  id: string;
-  sessionId: string | null;
-  messageId: string | null;
-  roleSlot: ModelRoleSlot;
-  provider: string;
-  model: string;
-  identityHashes: Record<string, string>;
-  recalledMemoryIds: string[];
-  queryPreview: string | null;
-  dataClass: StoredDataClass;
-  inputTokens: number;
-  cachedTokens: number;
-  outputTokens: number;
-  costUsd: number;
-  latencyMs: number;
-  outcomeSignal: TurnOutcomeSignal;
-  metadata: Record<string, unknown>;
-  createdAt: string;
-}
-
-export interface BackupInfo {
-  filename: string;
-  path: string;
-  sizeBytes: number;
-  createdAt: string;
-  reason: string;
-}
-
-export interface BackupVerificationResult {
-  ok: boolean;
-  integrity: string;
-  tables: string[];
-  error?: string;
-}
-
-export interface RecoveryReport {
-  interruptedMessagesRecovered: number;
-  staleBudgetReservationsRecovered: number;
-  restorePaused: boolean;
-  restorePausedReason: string | null;
-}
-
-export type SupportedImageMime = "image/png" | "image/jpeg" | "image/gif" | "image/webp";
-export type ReasoningEffort = "off" | "low" | "medium" | "high";
-
-export interface MessageImageAttachment {
-  workspacePath: string;
-  basename: string;
-  mimeType: SupportedImageMime;
-  sizeBytes: number;
-}
-
-export interface WireImagePart {
-  mimeType: SupportedImageMime;
-  dataBase64: string;
-  basename?: string;
-}
-
-export interface ModelInputMessage {
-  role: "user" | "assistant";
-  content: string;
-  dataClass: DataClass;
-  images?: WireImagePart[];
-}
-
-export interface ToolSchemaProperty {
-  type: "string" | "number" | "integer" | "boolean" | "array" | "object";
-  description?: string;
-  enum?: readonly (string | number | boolean)[];
-  minLength?: number;
-  maxLength?: number;
-  minimum?: number;
-  maximum?: number;
-  items?: ToolSchemaProperty;
-  properties?: ToolJsonSchema["properties"];
-  required?: ToolJsonSchema["required"];
-  additionalProperties?: boolean;
-}
-
-export interface ToolJsonSchema {
-  type: "object";
-  properties: Record<string, ToolSchemaProperty>;
-  required?: readonly string[];
-  additionalProperties?: boolean;
-}
-
-export type PermissionMode = "auto_allow" | "scoped" | "single_approval" | "deny";
-export type ToolExecutionStatus =
-  | "planned"
-  | "awaiting_approval"
-  | "approved"
-  | "pending"
-  | "completed"
-  | "failed"
-  | "unknown"
-  | "rejected";
-
-export interface ToolDescriptor {
-  name: string;
-  description: string;
-  parameters: ToolJsonSchema;
-  defaultPermission: PermissionMode;
-  sideEffect: boolean;
-  egressTarget: EgressTarget;
-  resultDataClass: StoredDataClass;
-  untrustedOutput?: boolean;
-  cognitionWrite?: boolean;
-  disabledByDefault?: boolean;
-  forbidAutoAllow?: boolean;
-  nonSandboxWarning?: string;
-}
-
-export interface ModelToolCall {
-  callId: string;
-  name: string;
-  argumentsJson: string;
-  vendorExtra?: Record<string, unknown>;
-  // Turn-local vendor state needed to send the matching tool result.
-  providerContext?: {
-    openAIReasoning?: Record<string, unknown>[];
-    anthropicThinking?: Array<{ type: "thinking"; thinking: string; signature: string } |
-      { type: "redacted_thinking"; data: string }>;
-    deepseekReasoning?: string;
-  };
-}
-
-export interface ModelToolOutput {
-  callId: string;
-  output: string;
-}
-
-export type ModelConversationItem =
-  | ({ type: "message" } & ModelInputMessage)
-  | ({ type: "function_call"; dataClass: DataClass } & ModelToolCall)
-  | { type: "function_call_output"; callId: string; output: string; dataClass: DataClass };
-
-export interface ModelUsage {
-  inputTokens: number;
-  cachedTokens: number;
-  outputTokens: number;
-  estimatedCostUsd: number;
-}
-
-export interface ModelStreamRequest {
-  sessionId: string;
-  parallelToolCalls?: boolean;
-  reasoningEffort?: ReasoningEffort;
-  reasoningSummary?: boolean;
-  omitReasoningParameters?: boolean;
-  messageId?: string;
-  roleSlot?: ModelRoleSlot;
-  pool?: BudgetPool;
-  taskKind?: TelemetryTaskKind;
-  traceId?: string;
-  stepIndex?: number;
-  identityHashes?: Record<string, string>;
-  recalledMemoryIds?: string[];
-  contextDataClasses?: DataClass[];
-  queryPreview?: string;
-  instructions: string;
-  messages: ModelInputMessage[];
-  items?: ModelConversationItem[];
-  currentTurnItemStart?: number;
-  tools?: ToolDescriptor[];
-  maxOutputTokens: number;
-  allowRestrictedModelEgress?: boolean;
-  estimatedReserveUsd?: number;
-  signal?: AbortSignal;
-  metadata?: Record<string, unknown>;
-}
-
-export type ModelStreamChunk =
-  | { type: "delta"; text: string }
-  | { type: "reasoning_delta"; text: string }
-  | { type: "tool_call"; call: ModelToolCall }
-  | { type: "completed"; text: string; toolCalls?: ModelToolCall[]; usage: ModelUsage; responseId?: string };
-
-export interface ModelProviderRequest {
-  sessionId?: string;
-  promptCacheKey?: string;
-  parallelToolCalls?: boolean;
-  currentTurnItemStart?: number;
-  reasoningEffort?: ReasoningEffort;
-  reasoningSummary?: boolean;
-  omitReasoningParameters?: boolean;
-  onRetry?: () => void;
-  instructions: string;
-  messages: Array<Omit<ModelInputMessage, "dataClass">>;
-  items?: Array<
-    | ({ type: "message" } & Omit<ModelInputMessage, "dataClass">)
-    | ({ type: "function_call" } & ModelToolCall)
-    | { type: "function_call_output"; callId: string; output: string }
-  >;
-  tools?: ToolDescriptor[];
-  maxOutputTokens: number;
-  signal?: AbortSignal;
-}
-
-export interface ModelProvider {
-  readonly name: string;
-  readonly model: string;
-  readonly isMock: boolean;
-  stream(request: ModelProviderRequest): AsyncGenerator<ModelStreamChunk, void, unknown>;
-}
-
-export interface ToolExecutionRecord {
-  id: string;
-  sessionId: string;
-  messageId: string | null;
-  toolName: string;
-  args: Record<string, unknown>;
-  argsHash: string;
-  idempotencyKey: string | null;
-  permissionMode: PermissionMode;
-  status: ToolExecutionStatus;
-  sideEffect: boolean;
-  dataClass: StoredDataClass;
-  result: unknown;
-  errorText: string | null;
-  createdAt: string;
-  updatedAt: string;
-}
-
 export interface ApprovalRequestRecord {
   id: string;
   kind: "tool_approval" | "unknown_side_effect" | "confirmation";
@@ -399,23 +101,6 @@ export interface ApprovalRequestRecord {
   decisionNote: string | null;
   createdAt: string;
   resolvedAt: string | null;
-}
-
-export interface StructuredFactCard {
-  kind: "tool_batch" | "work_session" | "daily_brief";
-  title: string;
-  status: "completed" | "partial" | "failed" | "awaiting_approval" | "unknown" | "running" | "paused" | "cancelled";
-  succeededCount: number;
-  failedCount: number;
-  pendingCount: number;
-  unknownCount: number;
-  items: Array<{
-    label: string;
-    status: string;
-    detail?: string;
-    sideEffect?: boolean;
-  }>;
-  artifacts?: Array<{ id: string; title: string; kind: string }>;
 }
 
 export interface ActiveLiveToolState {
@@ -434,55 +119,142 @@ export interface ActiveTurnSnapshot {
   pendingSteerCount: number;
 }
 
+export interface PersistedToolTraceEntry {
+  callId: string; toolName: string; argsPreview: string; argumentsJson?: string; status: string;
+  outputPreview?: string; errorText?: string; approvalId?: string; dataClass?: StoredDataClass;
+  vendorExtra?: Record<string, unknown>; admission?: "parallel" | "exclusive";
+}
+
+export interface AuditEventRecord {
+  id: number; eventType: string; sessionId: string | null; actor: AuditActor;
+  dataClass: StoredDataClass; payload: Record<string, unknown>; createdAt: string;
+}
+
+export interface BudgetLedgerRecord {
+  id: string; sessionId: string | null; provider: string; model: string; status: BudgetStatus; pool: BudgetPool;
+  roleSlot: ModelRoleSlot; reservedUsd: number; actualUsd: number; inputTokens: number; cachedTokens: number;
+  outputTokens: number; createdAt: string; settledAt: string | null;
+}
+
+export interface BudgetPoolSummary {
+  dailyLimitUsd: number; settledUsd: number; reservedUsd: number; remainingUsd: number;
+  totalInputTokens: number; totalCachedTokens: number; totalOutputTokens: number; promptCacheHitRate: number;
+}
+
+export interface BudgetSummary {
+  dayUtc: string; dailyLimitUsd: number; turnLimitUsd: number; settledUsd: number; reservedUsd: number; remainingUsd: number;
+  totalInputTokens: number; totalCachedTokens: number; totalOutputTokens: number; promptCacheHitRate: number;
+  researchPool: BudgetPoolSummary;
+}
+
+export interface TurnTraceRecord {
+  id: string; sessionId: string | null; messageId: string | null; roleSlot: ModelRoleSlot; provider: string; model: string;
+  identityHashes: Record<string, string>; recalledMemoryIds: string[]; queryPreview: string | null; dataClass: StoredDataClass;
+  inputTokens: number; cachedTokens: number; outputTokens: number; costUsd: number; latencyMs: number;
+  outcomeSignal: TurnOutcomeSignal; metadata: Record<string, unknown>; createdAt: string;
+}
+
+export interface BackupInfo { filename: string; path: string; sizeBytes: number; createdAt: string; reason: string; }
+export interface BackupVerificationResult { ok: boolean; integrity: string; tables: string[]; error?: string; }
+export interface RecoveryReport {
+  interruptedMessagesRecovered: number; staleBudgetReservationsRecovered: number;
+  restorePaused: boolean; restorePausedReason: string | null;
+}
+
+export interface WireImagePart { mimeType: SupportedImageMime; dataBase64: string; basename?: string; }
+export interface ModelInputMessage { role: "user" | "assistant"; content: string; dataClass: DataClass; images?: WireImagePart[]; }
+
+export interface ToolSchemaProperty {
+  type: "string" | "number" | "integer" | "boolean" | "array" | "object";
+  description?: string; enum?: readonly (string | number | boolean)[];
+  minLength?: number; maxLength?: number; minimum?: number; maximum?: number;
+  items?: ToolSchemaProperty; properties?: ToolJsonSchema["properties"];
+  required?: ToolJsonSchema["required"]; additionalProperties?: boolean;
+}
+export interface ToolJsonSchema {
+  type: "object"; properties: Record<string, ToolSchemaProperty>;
+  required?: readonly string[]; additionalProperties?: boolean;
+}
+
+export interface ToolDescriptor {
+  name: string; description: string; parameters: ToolJsonSchema; defaultPermission: PermissionMode;
+  sideEffect: boolean; egressTarget: EgressTarget; resultDataClass: StoredDataClass;
+  untrustedOutput?: boolean; cognitionWrite?: boolean; disabledByDefault?: boolean;
+  forbidAutoAllow?: boolean; nonSandboxWarning?: string;
+}
+
+export interface ModelToolCall {
+  callId: string; name: string; argumentsJson: string; vendorExtra?: Record<string, unknown>;
+  providerContext?: {
+    openAIReasoning?: Record<string, unknown>[];
+    anthropicThinking?: Array<{ type: "thinking"; thinking: string; signature: string } | { type: "redacted_thinking"; data: string }>;
+    deepseekReasoning?: string;
+  };
+}
+export type ModelConversationItem =
+  | ({ type: "message" } & ModelInputMessage)
+  | ({ type: "function_call"; dataClass: DataClass } & ModelToolCall)
+  | { type: "function_call_output"; callId: string; output: string; dataClass: DataClass };
+
+export interface ModelUsage { inputTokens: number; cachedTokens: number; outputTokens: number; estimatedCostUsd: number; }
+
+export interface ModelStreamRequest {
+  sessionId: string; parallelToolCalls?: boolean; reasoningEffort?: ReasoningEffort; reasoningSummary?: boolean;
+  omitReasoningParameters?: boolean; messageId?: string; roleSlot?: ModelRoleSlot; pool?: BudgetPool;
+  taskKind?: TelemetryTaskKind; traceId?: string; stepIndex?: number; identityHashes?: Record<string, string>;
+  recalledMemoryIds?: string[]; contextDataClasses?: DataClass[]; queryPreview?: string; instructions: string;
+  messages: ModelInputMessage[]; items?: ModelConversationItem[]; currentTurnItemStart?: number;
+  tools?: ToolDescriptor[]; maxOutputTokens: number; allowRestrictedModelEgress?: boolean;
+  estimatedReserveUsd?: number; signal?: AbortSignal; metadata?: Record<string, unknown>;
+}
+
+export type ModelStreamChunk =
+  | { type: "delta"; text: string }
+  | { type: "reasoning_delta"; text: string }
+  | { type: "tool_call"; call: ModelToolCall }
+  | { type: "completed"; text: string; toolCalls?: ModelToolCall[]; usage: ModelUsage; responseId?: string };
+
+export interface ModelProviderRequest {
+  sessionId?: string; promptCacheKey?: string; parallelToolCalls?: boolean; currentTurnItemStart?: number;
+  reasoningEffort?: ReasoningEffort; reasoningSummary?: boolean; omitReasoningParameters?: boolean; onRetry?: () => void;
+  instructions: string; messages: Array<Omit<ModelInputMessage, "dataClass">>;
+  items?: Array<({ type: "message" } & Omit<ModelInputMessage, "dataClass">) | ({ type: "function_call" } & ModelToolCall) | { type: "function_call_output"; callId: string; output: string }>;
+  tools?: ToolDescriptor[]; maxOutputTokens: number; signal?: AbortSignal;
+}
+
+export interface ModelProvider {
+  readonly name: string; readonly model: string; readonly isMock: boolean;
+  stream(request: ModelProviderRequest): AsyncGenerator<ModelStreamChunk, void, unknown>;
+}
+
+export interface ToolExecutionRecord {
+  id: string; sessionId: string; messageId: string | null; toolName: string; args: Record<string, unknown>;
+  argsHash: string; idempotencyKey: string | null; permissionMode: PermissionMode; status: ToolExecutionStatus;
+  sideEffect: boolean; dataClass: StoredDataClass; result: unknown; errorText: string | null;
+  createdAt: string; updatedAt: string;
+}
+
+export interface StructuredFactCard {
+  kind: "tool_batch" | "work_session" | "daily_brief"; title: string;
+  status: "completed" | "partial" | "failed" | "awaiting_approval" | "unknown" | "running" | "paused" | "cancelled";
+  succeededCount: number; failedCount: number; pendingCount: number; unknownCount: number;
+  items: Array<{ label: string; status: string; detail?: string; sideEffect?: boolean }>;
+  artifacts?: Array<{ id: string; title: string; kind: string }>;
+}
+
 export type RuntimeEvent =
+  | { type: "message.created"; sessionId: string; message: MessageRecord }
+  | { type: "message.delta"; sessionId: string; messageId: string; delta: string }
   | { type: "message.reasoning_delta"; sessionId: string; messageId: string; delta: string }
+  | { type: "message.completed"; sessionId: string; message: MessageRecord; usage?: ModelUsage }
+  | { type: "message.interrupted"; sessionId: string; message: MessageRecord; reason: string }
+  | { type: "message.error"; sessionId: string; message: MessageRecord; error: string }
   | { type: "turn.steered"; sessionId: string; message: MessageRecord }
   | { type: "turn.steer_applied"; sessionId: string; messageId: string; steerMessageIds: string[] }
   | { type: "tool.started"; sessionId: string; messageId: string; callId: string; toolName: string; summary: string }
   | { type: "tool.completed"; sessionId: string; messageId: string; callId: string; toolName: string; status: string; detail?: string; approval?: ApprovalRequestRecord }
   | { type: "identity.updated"; botId?: string; docKey: IdentityRevisionRecord["docKey"]; revision: IdentityRevisionRecord }
   | { type: "side_chat.updated"; sideChat: SideChatRecord }
-  | {
-      type: "message.created";
-      sessionId: string;
-      message: MessageRecord;
-    }
-  | {
-      type: "message.delta";
-      sessionId: string;
-      messageId: string;
-      delta: string;
-    }
-  | {
-      type: "message.completed";
-      sessionId: string;
-      message: MessageRecord;
-      usage?: ModelUsage;
-    }
-  | {
-      type: "message.interrupted";
-      sessionId: string;
-      message: MessageRecord;
-      reason: string;
-    }
-  | {
-      type: "message.error";
-      sessionId: string;
-      message: MessageRecord;
-      error: string;
-    }
-  | {
-      type: "inbox.updated";
-      botId?: string;
-      approvalId: string;
-    }
-  | {
-      type: "work.updated";
-      sessionId: string;
-      status: SessionStatus;
-      factCard?: StructuredFactCard;
-    }
-  | {
-      type: "system.status";
-      status: Record<string, unknown>;
-    };
+  | { type: "inbox.updated"; botId?: string; approvalId: string }
+  | { type: "work.updated"; sessionId: string; status: SessionStatus; factCard?: StructuredFactCard }
+  | { type: "system.status"; status: Record<string, unknown> };
