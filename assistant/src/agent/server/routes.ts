@@ -318,7 +318,11 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
         }
       }
       if (target?.kind === "work") {
-        return json({ outcome, continuedSessionId: target.id, resumedWork: deps.workSessions.deliverApprovedToolOutput(target.id, toolName, `${bodyText}\n\n请基于该结果调整计划或如实汇报。`).resumed });
+        try {
+          return json({ outcome, continuedSessionId: target.id, resumedWork: deps.workSessions.deliverApprovedToolOutput(target.id, toolName, `${bodyText}\n\n请基于该结果调整计划或如实汇报。`).resumed });
+        } catch (error) {
+          return json({ outcome, continuedSessionId: target.id, resumedWork: false, continuationError: error instanceof Error ? error.message : String(error) });
+        }
       }
     }
     return json({ outcome });

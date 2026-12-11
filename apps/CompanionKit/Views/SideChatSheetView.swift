@@ -12,6 +12,7 @@ public struct SideChatSheetView: View {
     @State private var distillDraft = ""
     @State private var distillToMemory = true
     @State private var isFileImporterPresented = false
+    @State private var expandedContinuationIds: Set<String> = []
     #if os(iOS)
     @State private var isPhotoPickerPresented = false
     @State private var selectedPhotoItem: PhotosPickerItem?
@@ -166,12 +167,33 @@ public struct SideChatSheetView: View {
     @ViewBuilder
     private func sideMessageRow(_ msg: MessageDTO) -> some View {
         if msg.isSystemContinuation {
-            HStack(spacing: 6) {
-                Image(systemName: "checkmark.shield").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(store.accent.color)
-                Text(isZh ? "已批准 \(msg.systemContinuationToolName ?? "受控操作") 并继续" : "Approved \(msg.systemContinuationToolName ?? "action")")
-                    .font(.system(size: 11, weight: .medium)).foregroundStyle(ChromaticPalette.fgSecondary)
+            let st = msg.systemContinuationStatus, expanded = expandedContinuationIds.contains(msg.id)
+            let icon = st == "failed" ? "exclamationmark.triangle" : (st == "unknown" ? "questionmark.circle" : "checkmark.shield")
+            let tool = msg.systemContinuationToolName ?? (isZh ? "受控操作" : "action")
+            let label = st == "failed" ? (isZh ? "已批准 \(tool)，执行失败" : "Approved \(tool), failed")
+                : (st == "unknown" ? (isZh ? "已批准 \(tool)，结果未知待核实" : "Approved \(tool), outcome unknown")
+                : (isZh ? "已批准 \(tool) 并继续" : "Approved \(tool)"))
+            VStack(alignment: .leading, spacing: 6) {
+                Button {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+                        if expanded { expandedContinuationIds.remove(msg.id) } else { expandedContinuationIds.insert(msg.id) }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: icon).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(st == "failed" ? ChromaticPalette.diffDelFg : store.accent.color)
+                        Text(label).font(.system(size: 11, weight: .medium)).foregroundStyle(ChromaticPalette.fgSecondary)
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(ChromaticPalette.fgMuted)
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 5).porcelainSurface(.tactile, radius: 999, accent: store.accent)
+                }
+                .buttonStyle(.plain)
+                if expanded {
+                    Text(String(msg.content.prefix(1200))).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(ChromaticPalette.fgSecondary)
+                        .textSelection(.enabled).padding(9).frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: ChromaticPalette.radiusInner, style: .continuous).fill(ChromaticPalette.bgCanvas)
+                            .overlay(RoundedRectangle(cornerRadius: ChromaticPalette.radiusInner, style: .continuous).strokeBorder(ChromaticPalette.hairline, lineWidth: 1)))
+                }
             }
-            .padding(.horizontal, 10).padding(.vertical, 5).porcelainSurface(.tactile, radius: 999, accent: store.accent)
         } else if msg.isUser {
             let parsed = msg.parsedUserAttachments, imgs = msg.attachedImages
             VStack(alignment: .trailing, spacing: 4) {

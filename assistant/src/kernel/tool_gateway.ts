@@ -456,8 +456,16 @@ export class KernelToolGateway {
     if (handler?.verify) {
       try {
         const v = await handler.verify(exec.args, exec.idempotencyKey ?? exec.id);
-        if (v.outcome === "completed") return { execution: this.ledger.transitionExecution(exec.id, "completed", { result: v.result ?? { verified: true, detail: v.detail }, errorText: null }) };
-        if (v.outcome === "failed") return { execution: this.ledger.transitionExecution(exec.id, "failed", { errorText: `Auto-verified not applied: ${v.detail}` }) };
+        if (v.outcome === "completed" || v.outcome === "failed") {
+          const next = this.db.raw.transaction(() => {
+            const updated = v.outcome === "completed"
+              ? this.ledger.transitionExecution(exec.id, "completed", { result: v.result ?? { verified: true, detail: v.detail }, errorText: null })
+              : this.ledger.transitionExecution(exec.id, "failed", { errorText: `Auto-verified not applied: ${v.detail}` });
+            for (const a of this.ledger.listApprovals("pending")) if (a.toolExecutionId === exec.id && a.kind === "unknown_side_effect") this.ledger.resolveApproval(a.id, "resolved", `Auto-verified: ${v.outcome}`);
+            return updated;
+          }).immediate();
+          return { execution: next };
+        }
       } catch { /* Verifier unavailable -> escalate to Inbox */ }
     }
     const existing = this.ledger.listApprovals("pending").find((a) => a.toolExecutionId === exec.id && a.kind === "unknown_side_effect");

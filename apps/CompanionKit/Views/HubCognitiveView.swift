@@ -3,6 +3,7 @@ import SwiftUI
 struct HubCognitiveView: View {
     @ObservedObject var store: CompanionStore
     @State private var editorContent: String = ""
+    @State private var loadedSavedContent: String = ""
     @State private var expandedMemoryIds: Set<String> = []
 
     private var isZh: Bool { store.language == .zh }
@@ -17,9 +18,12 @@ struct HubCognitiveView: View {
             }
             VStack(alignment: .leading, spacing: 16) { identityEditorCard; memoriesCard }
         }
-        .onAppear { editorContent = savedContent }
-        .onChange(of: store.selectedIdentityDocKey) { _, _ in editorContent = savedContent }
-        .onChange(of: store.identityDocs) { _, _ in if !isDirty { editorContent = savedContent } }
+        .onAppear { editorContent = savedContent; loadedSavedContent = savedContent }
+        .onChange(of: store.selectedIdentityDocKey) { _, _ in editorContent = savedContent; loadedSavedContent = savedContent }
+        .onChange(of: store.identityDocs) { _, _ in
+            if editorContent == loadedSavedContent { editorContent = savedContent }
+            loadedSavedContent = savedContent
+        }
     }
 
     private var identityEditorCard: some View {

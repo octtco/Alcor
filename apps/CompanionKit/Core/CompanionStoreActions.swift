@@ -185,7 +185,7 @@ public extension CompanionStore {
         isHubOpen = true
         Task {
             if let work = try? await api.listWorkSessions(baseURL: serverURL) { workSessions = work.sessions; workArtifacts = work.artifacts ?? [] }
-            if let list = try? await api.listInbox(baseURL: serverURL) { approvals = list }
+            await refreshInbox()
         }
     }
 
@@ -197,19 +197,24 @@ public extension CompanionStore {
         guard !busyApprovalIds.contains(approval.id) else { return }
         busyApprovalIds.insert(approval.id)
         defer { busyApprovalIds.remove(approval.id) }
+        let preFinishSeq = approval.sessionId.map { turnFinishSeqBySession[$0] ?? 0 } ?? 0
         do {
             let res = try await api.resolveApproval(baseURL: serverURL, approval: approval, approve: approve, continueInChat: continueInChat)
-            let nextStatus = approve ? "approved" : "rejected"
+            let execStatus = res?.outcome?.execution?.status
+            let execError = res?.outcome?.execution?.errorText?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let nextStatus = !approve ? "rejected"
+                : (execStatus == "failed" || execStatus == "rejected" ? "approved_failed"
+                   : (execStatus == "unknown" ? "approved_unknown" : "approved"))
+            inboxRefreshSeq &+= 1
             resolvedApprovalStatusById[approval.id] = nextStatus
             if let i = approvals.firstIndex(where: { $0.id == approval.id }) { approvals[i].status = nextStatus }
 
-            if let sid = res?.continuedSessionId {
+            if let sid = res?.continuedSessionId, res?.continuationError == nil, res?.resumedWork != false,
+               (turnFinishSeqBySession[sid] ?? 0) == preFinishSeq {
                 if sid == mainSession?.id { isSendingMain = true }
                 if sid == activeSideChat?.sessionId { isSendingSide = true }
             }
 
-            let execStatus = res?.outcome?.execution?.status
-            let execError = res?.outcome?.execution?.errorText?.trimmingCharacters(in: .whitespacesAndNewlines)
             if approve, execStatus == "failed" || execStatus == "rejected" {
                 let detail = (execError?.isEmpty == false ? execError! : (language == .zh ? "工具执行未成功" : "Tool execution failed"))
                 showToast(language == .zh ? "执行失败：\(detail)" : "Execution failed: \(detail)")
@@ -219,13 +224,13 @@ public extension CompanionStore {
             } else if approve, execStatus == "unknown" {
                 let detail = (execError?.isEmpty == false ? execError! : (language == .zh ? "执行超时或状态未知，请在待处理中核实外部结果" : "Execution timed out; verify external outcome in Inbox"))
                 showToast(language == .zh ? "执行超时/状态未知：\(detail)" : "Outcome unknown: \(detail)")
-                if let list = try? await api.listInbox(baseURL: serverURL) { approvals = list }
-            } else if res?.continuedSessionId != nil {
-                showToast(language == .zh ? "已批准执行，正在继续回复…" : "Approved, continuing…")
+                await refreshInbox()
             } else if let contErr = res?.continuationError, !contErr.isEmpty {
                 showToast(contErr)
+            } else if res?.continuedSessionId != nil {
+                showToast(language == .zh ? "已批准执行，正在继续回复…" : "Approved, continuing…")
             } else {
-                showToast(approve ? (language == .zh ? "已批准并生效" : "Approved") : (language == .zh ? "已拒绝并归档" : "Rejected"))
+                showToast(approve ? (language == .zh ? "已批准" : "Approved") : (language == .zh ? "已拒绝并归档" : "Rejected"))
             }
         } catch { showToast(error.localizedDescription) }
     }
@@ -236,10 +241,11 @@ public extension CompanionStore {
         defer { busyApprovalIds.remove(approval.id) }
         do {
             try await api.resolveUnknownApproval(baseURL: serverURL, approvalId: approval.id, outcome: outcome)
+            inboxRefreshSeq &+= 1
             resolvedApprovalStatusById[approval.id] = "resolved"
             if let i = approvals.firstIndex(where: { $0.id == approval.id }) { approvals[i].status = "resolved" }
             showToast(outcome == "completed" ? (language == .zh ? "已标记为已生效" : "Marked as applied") : (language == .zh ? "已标记为未生效" : "Marked as not applied"))
-            if let list = try? await api.listInbox(baseURL: serverURL) { approvals = list }
+            await refreshInbox()
         } catch { showToast(error.localizedDescription) }
     }
 
@@ -247,7 +253,7 @@ public extension CompanionStore {
         do {
             try await api.controlWorkSession(baseURL: serverURL, id: id, action: action)
             if let work = try? await api.listWorkSessions(baseURL: serverURL) { workSessions = work.sessions; workArtifacts = work.artifacts ?? [] }
-            if let list = try? await api.listInbox(baseURL: serverURL) { approvals = list }
+            await refreshInbox()
         } catch { showToast(error.localizedDescription) }
     }
 

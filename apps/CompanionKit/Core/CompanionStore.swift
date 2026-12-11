@@ -91,6 +91,8 @@ public final class CompanionStore: ObservableObject {
     private var reconnectTask: Task<Void, Never>?
     private var scopeGeneration: Int = 0
     private var reconnectAttempt: Int = 0
+    var inboxRefreshSeq: Int = 0
+    var turnFinishSeqBySession: [String: Int] = [:]
 
     public init() {
         let savedURL = UserDefaults.standard.string(forKey: "pa.beta.serverURL")
@@ -120,6 +122,8 @@ public final class CompanionStore: ObservableObject {
             async let statusReq = api.getStatus(baseURL: serverURL)
             async let mainReq = api.getMainChat(baseURL: serverURL)
             async let sideReq = api.listSideChats(baseURL: serverURL)
+            inboxRefreshSeq &+= 1
+            let inboxSeq = inboxRefreshSeq
             async let inboxReq = api.listInbox(baseURL: serverURL)
             async let workReq = api.listWorkSessions(baseURL: serverURL)
             async let idReq = api.listIdentity(baseURL: serverURL)
@@ -137,7 +141,7 @@ public final class CompanionStore: ObservableObject {
             sideChats = (try? await sideReq) ?? []
             if let cur = activeSideChatId, !sideChats.contains(where: { $0.sessionId == cur }) { activeSideChatId = nil }
             if activeSideChatId == nil { activeSideChatId = sideChats.first?.sessionId }
-            approvals = (try? await inboxReq) ?? []
+            if let list = try? await inboxReq, inboxSeq == inboxRefreshSeq { approvals = applyLocalApprovalOutcomes(list) }
             if let work = try? await workReq { workSessions = work.sessions; workArtifacts = work.artifacts ?? [] }
             identityDocs = (try? await idReq) ?? []
             memories = (try? await memReq) ?? []
@@ -272,7 +276,7 @@ public final class CompanionStore: ObservableObject {
                 }
             }
         case .inboxUpdated:
-            Task { if let list = try? await api.listInbox(baseURL: serverURL) { approvals = list } }
+            Task { await self.refreshInbox() }
         case .workUpdated:
             Task {
                 if let work = try? await api.listWorkSessions(baseURL: serverURL) {
@@ -290,8 +294,26 @@ public final class CompanionStore: ObservableObject {
         liveReasoningByMessage.removeValue(forKey: message.id)
         liveApprovalsByMessage.removeValue(forKey: message.id)
         pendingSteerCountBySession[sessionId] = 0
+        turnFinishSeqBySession[sessionId, default: 0] &+= 1
         if sessionId == mainSession?.id { isSendingMain = false }
         if sessionId == activeSideChat?.sessionId { isSendingSide = false }
+    }
+
+    func refreshInbox() async {
+        inboxRefreshSeq &+= 1
+        let seq = inboxRefreshSeq
+        guard let list = try? await api.listInbox(baseURL: serverURL), seq == inboxRefreshSeq else { return }
+        approvals = applyLocalApprovalOutcomes(list)
+    }
+
+    func applyLocalApprovalOutcomes(_ list: [ApprovalDTO]) -> [ApprovalDTO] {
+        list.map { item in
+            var copy = item
+            if let local = resolvedApprovalStatusById[item.id] {
+                if item.status == "pending" || (item.status == "approved" && local.hasPrefix("approved_")) { copy.status = local }
+            }
+            return copy
+        }
     }
 
     // MARK: - Live Trace, Reasoning & Inline Approval View Models
@@ -342,8 +364,13 @@ public final class CompanionStore: ObservableObject {
         var merged: [ApprovalDTO] = [], seen: Set<String> = []
         for candidate in (message.inlineApprovals + (liveApprovalsByMessage[message.id] ?? [])) where seen.insert(candidate.id).inserted {
             var resolved = candidate
-            if let liveMatch = approvals.first(where: { $0.id == candidate.id }) { resolved.status = liveMatch.status }
-            else if let local = resolvedApprovalStatusById[candidate.id] { resolved.status = local }
+            if let liveMatch = approvals.first(where: { $0.id == candidate.id }) {
+                if let local = resolvedApprovalStatusById[candidate.id], liveMatch.status == "pending" || (liveMatch.status == "approved" && local.hasPrefix("approved_")) {
+                    resolved.status = local
+                } else {
+                    resolved.status = liveMatch.status
+                }
+            } else if let local = resolvedApprovalStatusById[candidate.id] { resolved.status = local }
             else if resolved.status == "pending" && connectionState.isConnected && message.status != "streaming" && liveApprovalsByMessage[message.id] == nil {
                 resolved.status = "resolved"
             }

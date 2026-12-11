@@ -67,7 +67,8 @@ public struct InlineApprovalCard: View {
                 if approval.status == "pending" {
                     actionButtons.opacity(isBusy ? 0.72 : 1.0)
                 } else {
-                    Text(resolvedLabel).font(.system(size: 12, weight: .medium)).foregroundStyle(ChromaticPalette.fgMuted)
+                    Text(resolvedLabel).font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(approval.status == "approved_failed" ? ChromaticPalette.diffDelFg : (approval.status == "approved_unknown" ? accent.color : ChromaticPalette.fgMuted))
                 }
             }
         }
@@ -111,7 +112,9 @@ public struct InlineApprovalCard: View {
 
     private var resolvedLabel: String {
         switch approval.status {
-        case "approved": return isZh ? "已批准并生效" : "Approved"
+        case "approved": return isZh ? "已批准" : "Approved"
+        case "approved_failed": return isZh ? "已批准 · 执行失败" : "Approved · Failed"
+        case "approved_unknown": return isZh ? "已批准 · 结果未知待核实" : "Approved · Unknown"
         case "resolved": return isZh ? "已核实归档" : "Resolved"
         case "expired": return isZh ? "已过期归档" : "Expired"
         default: return isZh ? "已拒绝并归档" : "Rejected"

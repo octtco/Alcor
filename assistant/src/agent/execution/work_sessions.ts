@@ -182,7 +182,7 @@ export class WorkSessionManager {
 
   public tryResumePendingClarification(parentSessionId: string, userReply: string) {
     const parent = this.db.getSession(parentSessionId);
-    if (!parent || parent.kind !== "bot" || !userReply.trim()) return null;
+    if (!parent || parent.kind !== "bot" || !userReply.trim() || userReply.trimStart().startsWith("[系统通知：")) return null;
     if (this.db.getState("restore_paused") === "true" || this.db.getState("pause_all_background") === "true") return null;
     const waiting = this.db.listSessions("work").filter((s) => s.status === "paused")
       .map((w) => ({ w, spec: parseTaskSpec(w.taskSpecJson) }))
@@ -217,6 +217,7 @@ export class WorkSessionManager {
   public controlWorkSession(workSessionId: string, action: "update" | "pause" | "cancel" | "resume", note?: string) {
     const session = this.db.getSession(workSessionId);
     if (!session || session.kind !== "work") throw new Error(`Work session not found: ${workSessionId}`);
+    if (session.status === "cancelled" && action !== "cancel") throw new Error("已取消的事务不可再变更状态。");
     this.db.appendAuditEvent({ eventType: `work.control_${action}`, sessionId: workSessionId, actor: "user", dataClass: session.dataClass, payload: { note: note ?? null } });
     const disclosedSideEffects = this.sideEffects.listExecutions(workSessionId, 100)
       .filter((e) => e.sideEffect && (e.status === "completed" || e.status === "unknown" || e.status === "pending"))
@@ -304,24 +305,21 @@ export class WorkSessionManager {
     const savedArtifact = !result.aborted && !result.error && result.outputText.trim()
       ? this.saveArtifact({ sessionId: workSessionId, title: `${latest.title} · 产出报告`, kind: "markdown", content: result.outputText, dataClass: effectiveDataClass })
       : null;
-    const finalStatus = result.aborted || result.error || (bgPaused && spec.pendingUpdates.length > 0) ? "paused" : "completed";
-    this.db.updateSessionStatus(workSessionId, finalStatus);
-
-    const updated = { ...this.db.getSession(workSessionId)!, dataClass: effectiveDataClass };
-    const allExecs = this.sideEffects.listExecutions(workSessionId, 100);
-    const allArts = this.listArtifacts(workSessionId);
+    const hasPendingApproval = this.sideEffects.listApprovals("pending").some((a) => a.sessionId === workSessionId && a.kind !== "unknown_side_effect");
+    const finalStatus: SessionRecord["status"] = result.aborted || result.error || hasPendingApproval || (bgPaused && spec.pendingUpdates.length > 0) ? "paused" : "completed";
+    const updated = { ...latest, status: finalStatus, dataClass: effectiveDataClass };
+    const allExecs = this.sideEffects.listExecutions(workSessionId, 100), allArts = this.listArtifacts(workSessionId);
     const factCard = this.buildWorkFactCard(updated, allExecs, allArts);
-
-    if (spec.parentSessionId) {
-      const parent = this.db.getSession(spec.parentSessionId);
-      if (parent) {
-        const digested = await this.digestForParent(parent, updated, spec, finalStatus, (savedArtifact?.content || result.outputText || "").trim(), savedArtifact, allExecs, result.error);
-        const msg = this.db.insertMessage({
-          sessionId: spec.parentSessionId, role: "assistant", content: digested.text, status: "committed", dataClass: effectiveDataClass,
-          metadata: { factCard, workSessionCard: { workSessionId: updated.id, title: updated.title, status: finalStatus }, workerDigest: { workSessionId: updated.id, artifactId: savedArtifact?.id ?? null, digestedByCompanion: digested.digestedByCompanion } },
-        });
-        this.runtime.emit({ type: "message.created", sessionId: spec.parentSessionId, message: msg });
-      }
+    const parent = spec.parentSessionId ? this.db.getSession(spec.parentSessionId) : null;
+    const digested = parent ? await this.digestForParent(parent, updated, spec, finalStatus, (savedArtifact?.content || result.outputText || "").trim(), savedArtifact, allExecs, result.error) : null;
+    if (this.runTokens.get(workSessionId) !== token || this.db.getSession(workSessionId)?.status === "cancelled") return;
+    this.db.updateSessionStatus(workSessionId, finalStatus);
+    if (parent && digested) {
+      const msg = this.db.insertMessage({
+        sessionId: parent.id, role: "assistant", content: digested.text, status: "committed", dataClass: effectiveDataClass,
+        metadata: { factCard, workSessionCard: { workSessionId: updated.id, title: updated.title, status: finalStatus }, workerDigest: { workSessionId: updated.id, artifactId: savedArtifact?.id ?? null, digestedByCompanion: digested.digestedByCompanion } },
+      });
+      this.runtime.emit({ type: "message.created", sessionId: parent.id, message: msg });
     }
     this.runtime.emit({ type: "work.updated", sessionId: workSessionId, status: finalStatus, factCard });
   }
@@ -360,17 +358,13 @@ export class WorkSessionManager {
         if (chunk.type === "completed") generated = chunk.text || generated;
       }
       if (generated.trim()) return { text: generated.trim(), digestedByCompanion: true };
-    } catch {
-      // Fallback cleanly to deterministic output summary
-    }
+    } catch { /* Fallback cleanly to deterministic output summary */ }
     return { text: fallback, digestedByCompanion: false };
   }
 
   private buildWorkFactCard(session: SessionRecord, execs: ReturnType<SideEffectLedger["listExecutions"]>, artifacts: ArtifactRecord[]): StructuredFactCard {
-    const succeededCount = execs.filter((e) => e.status === "completed").length;
-    const failedCount = execs.filter((e) => e.status === "failed" || e.status === "rejected").length;
-    const pendingCount = execs.filter((e) => e.status === "awaiting_approval" || e.status === "pending").length;
-    const unknownCount = execs.filter((e) => e.status === "unknown").length;
+    const succeededCount = execs.filter((e) => e.status === "completed").length, failedCount = execs.filter((e) => e.status === "failed" || e.status === "rejected").length;
+    const pendingCount = execs.filter((e) => e.status === "awaiting_approval" || e.status === "pending").length, unknownCount = execs.filter((e) => e.status === "unknown").length;
     const status: StructuredFactCard["status"] = session.status === "cancelled" ? "cancelled"
       : session.status === "paused" ? "paused" : unknownCount > 0 ? "unknown" : pendingCount > 0 ? "awaiting_approval"
       : failedCount > 0 && succeededCount > 0 ? "partial" : failedCount > 0 ? "failed"

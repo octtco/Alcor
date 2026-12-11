@@ -8,7 +8,7 @@ import type { TaskExecutor } from "../src/agent/extensions/types.ts";
 import { FileMemory } from "../src/agent/memory/file_memory.ts";
 import { InMemoryPimBackend } from "../src/agent/tools/macos_pim.ts";
 import { BackupService, KernelDatabase } from "../src/kernel/db.ts";
-import { KernelToolGateway, PermissionPolicyStore, SideEffectLedger } from "../src/kernel/tool_gateway.ts";
+import { IndeterminateSideEffectError, KernelToolGateway, PermissionPolicyStore, SideEffectLedger } from "../src/kernel/tool_gateway.ts";
 import { bootstrapAssistant, loadConfig } from "../src/main.ts";
 import type { ModelProvider, PermissionMode } from "../src/types.ts";
 
@@ -419,5 +419,114 @@ describe("Wave 2 ChatGPT Review Regressions (P0 / P1 / P2)", () => {
     await app.runtime.waitForSessionIdle(primary.id);
     const msgs = app.db.listMessages(primary.id);
     expect(msgs.some((m) => m.id === body.continuedMessageId && m.content.includes("执行失败（failed）") && m.content.includes("Calendar write permission denied"))).toBe(true);
+  });
+
+  test("Wave 3 Codex review fixes: P1-1..P1-5 & P2-4 state-machine and race invariants", async () => {
+    const dir = makeTempDir("pa-w3-codex-fixes-");
+    const app = bootstrapAssistant(
+      { ...loadConfig([], {}), dataDir: dir, migrationsDir: MIGRATIONS_DIR, port: 0, providerMode: "mock" },
+      { pimBackend: new InMemoryPimBackend(), disableBackgroundTimers: true }
+    );
+    cleanups.push(() => app.shutdown());
+    const primary = app.db.getOrCreatePrimaryBotSession();
+
+    // P1-1: System approval continuation notice must NOT hijack an unrelated worker waiting for clarification
+    const waitW = app.db.createSession({ kind: "work", title: "Clarify Worker", channel: "work", taskSpecJson: JSON.stringify({ goal: "g", parentSessionId: primary.id, pendingUpdates: [], clarificationCount: 0 }) });
+    app.workSessions.requestClarification(waitW.id, { question: "确认发布目录？", objective: false, reversible: false });
+    expect(app.db.getSession(waitW.id)?.status).toBe("paused");
+    expect(app.workSessions.tryResumePendingClarification(primary.id, "[系统通知：用户已批准并尝试执行 tool（状态：failed）]\n失败")).toBeNull();
+    expect(app.db.getSession(waitW.id)?.status).toBe("paused");
+
+    // P1-2: Worker finishing pass while a tool_approval is pending must remain 'paused' (not 'completed')
+    app.workSessions.setTaskExecutor({
+      name: "approval_wait_exec",
+      async execute(req) {
+        await app.toolGateway.invoke(
+          "calendar_create_event",
+          { calendarName: "Work", title: "Pending Approval", startIso: "2026-12-13T10:00:00Z", endIso: "2026-12-13T11:00:00Z" },
+          { sessionId: req.workSession.id, channel: "work", contextDataClasses: ["personal"] }
+        );
+        return { outputText: "已提交日程审批，等待你批准。", toolExecutions: [], aborted: false };
+      },
+    });
+    const wWait = app.workSessions.spawnWorkSession({ parentSessionId: primary.id, title: "Pending Cal", goal: "create cal", fromCompanionTool: true });
+    await wWait.completion;
+    expect(app.db.getSession(wWait.workSession.id)?.status).toBe("paused");
+
+    // P1-3: Global background pause during Work approval returns 200 with real execution outcome + continuationError (never 400)
+    const pendingWorkApp = app.toolGateway.ledger.listApprovals("pending").find((a) => a.sessionId === wWait.workSession.id)!;
+    expect(pendingWorkApp).toBeDefined();
+    app.db.setState("pause_all_background", "true");
+    const pausedRes = await fetch(`${app.server.url}/api/inbox/${pendingWorkApp.id}/approve`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ continueInChat: true }),
+    });
+    expect(pausedRes.status).toBe(200);
+    const pausedJson = (await pausedRes.json()) as { outcome: { execution: { status: string } }; resumedWork: boolean; continuationError?: string };
+    expect(pausedJson.outcome.execution.status).toBe("completed");
+    expect(pausedJson.resumedWork).toBe(false);
+    expect(pausedJson.continuationError).toContain("全局后台暂停");
+    app.db.setState("pause_all_background", "false");
+
+    // P1-5: Cancelled WorkSession is terminal (late pause/resume/update rejected; repeat cancel idempotent)
+    app.workSessions.controlWorkSession(wWait.workSession.id, "cancel");
+    expect(app.db.getSession(wWait.workSession.id)?.status).toBe("cancelled");
+    expect(() => app.workSessions.controlWorkSession(wWait.workSession.id, "pause")).toThrow(/已取消/);
+    expect(() => app.workSessions.controlWorkSession(wWait.workSession.id, "resume")).toThrow(/已取消/);
+    expect(() => app.workSessions.controlWorkSession(wWait.workSession.id, "update", "late")).toThrow(/已取消/);
+    expect(app.workSessions.controlWorkSession(wWait.workSession.id, "cancel").session.status).toBe("cancelled");
+
+    // P1-4: Startup auto-verification resolves linked pending unknown_side_effect approval atomically
+    let allowVerify = false;
+    app.toolGateway.registerTool({
+      descriptor: {
+        name: "flaky_ext_tool", description: "Times out then auto-verifies",
+        parameters: { type: "object", properties: { k: { type: "string" } }, required: ["k"], additionalProperties: false },
+        defaultPermission: "auto_allow", sideEffect: true, egressTarget: "local", resultDataClass: "personal",
+      },
+      async execute() { throw new IndeterminateSideEffectError("RPC timeout"); },
+      async verify() {
+        if (!allowVerify) return { outcome: "unknown", detail: "still down" };
+        return { outcome: "completed", detail: "confirmed applied" };
+      },
+    });
+    const unk = await app.toolGateway.invoke("flaky_ext_tool", { k: "1" }, { sessionId: primary.id, channel: "native", contextDataClasses: ["personal"] });
+    expect(unk.execution.status).toBe("unknown");
+    expect(unk.approval?.kind).toBe("unknown_side_effect");
+    expect(unk.approval?.status).toBe("pending");
+    allowVerify = true;
+    const verified = await app.toolGateway.verifyUnknownExecution(unk.execution.id);
+    expect(verified.execution.status).toBe("completed");
+    expect(app.toolGateway.ledger.getApproval(unk.approval!.id)?.status).toBe("resolved");
+
+    // P2-4: Cancelling while digestForParent is awaiting does not leak late completion message or completed event
+    let releaseDigest!: () => void;
+    let enteredDigest!: () => void;
+    const digestGate = new Promise<void>((r) => { releaseDigest = r; });
+    const digestStarted = new Promise<void>((r) => { enteredDigest = r; });
+    const events: Array<{ type: string; status?: string }> = [];
+    const unsub = app.runtime.subscribe((ev) => {
+      if (ev.type === "work.updated") events.push({ type: ev.type, status: ev.status });
+    });
+    app.workSessions.setTaskExecutor({
+      name: "quick_done_exec",
+      async execute() { return { outputText: "done output", toolExecutions: [], aborted: false }; },
+    });
+    const origDigest = (app.workSessions as unknown as { digestForParent: (...a: unknown[]) => Promise<{ text: string; digestedByCompanion: boolean }> }).digestForParent;
+    (app.workSessions as unknown as { digestForParent: (...a: unknown[]) => Promise<{ text: string; digestedByCompanion: boolean }> }).digestForParent = async () => {
+      enteredDigest();
+      await digestGate;
+      return { text: "迟到的完成汇报", digestedByCompanion: false };
+    };
+    const beforeMsgCount = app.db.listMessages(primary.id).length;
+    const wRace = app.workSessions.spawnWorkSession({ parentSessionId: primary.id, title: "Digest Race", goal: "race", fromCompanionTool: true });
+    await digestStarted;
+    app.workSessions.controlWorkSession(wRace.workSession.id, "cancel");
+    releaseDigest();
+    await wRace.completion;
+    unsub();
+    (app.workSessions as unknown as { digestForParent: typeof origDigest }).digestForParent = origDigest;
+    expect(app.db.getSession(wRace.workSession.id)?.status).toBe("cancelled");
+    expect(events.some((e) => e.status === "completed")).toBe(false);
+    expect(app.db.listMessages(primary.id).length).toBe(beforeMsgCount);
   });
 });
