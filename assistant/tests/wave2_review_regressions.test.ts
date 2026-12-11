@@ -592,4 +592,83 @@ describe("Wave 2 ChatGPT Review Regressions (P0 / P1 / P2)", () => {
     expect(downgradedBlocked.assistantMessage.status).toBe("error");
     expect(downgradedBlocked.assistantMessage.metadata.errorCode).toBe("EGRESS_BLOCKED");
   });
+
+  test("History provenance tags, runtime_audit_inspect tool, and verify-before-claiming guardrail", async () => {
+    const dir = makeTempDir("pa-observability-");
+    const capturedRequests: Array<{ instructions: string; messages: Array<{ role: string; content: string }> }> = [];
+    const provider: ModelProvider = {
+      name: "obs-capture",
+      model: "obs-model",
+      isMock: true,
+      async *stream(req) {
+        capturedRequests.push({
+          instructions: req.instructions,
+          messages: req.messages.map((m) => ({ role: m.role, content: m.content })),
+        });
+        yield { type: "completed", text: "已核实日志。", usage: { inputTokens: 10, cachedTokens: 0, outputTokens: 5, estimatedCostUsd: 0 } };
+      },
+    };
+    const app = bootstrapAssistant(
+      { ...loadConfig([], {}), dataDir: dir, migrationsDir: MIGRATIONS_DIR, port: 0, providerMode: "mock" },
+      { provider, pimBackend: new InMemoryPimBackend(), disableBackgroundTimers: true, disableHttpServer: true }
+    );
+    cleanups.push(() => app.shutdown());
+    const primary = app.db.getOrCreatePrimaryBotSession();
+
+    // Insert a legacy-style routineBrief message with calendar permission error hidden in factCard
+    app.db.insertMessage({
+      sessionId: primary.id,
+      role: "assistant",
+      content: "早安，这是今天的精简简报：近期日程 0 项。",
+      status: "committed",
+      metadata: {
+        routineBrief: true,
+        factCard: {
+          kind: "daily_brief",
+          title: "每日简报 · 2026-12-09",
+          status: "completed",
+          items: [
+            { label: "近期日历日程", status: "0 项", detail: "（本机日历暂不可读或未授权）" },
+            { label: "进行中/暂停事务", status: "0 项", detail: "暂无" },
+          ],
+        },
+      },
+    });
+    app.db.insertMessage({ sessionId: primary.id, role: "assistant", content: "普通聊天回复", status: "committed" });
+
+    await app.runtime.sendMessage({ sessionId: primary.id, content: "刚才简报怎么回事" }).completion;
+    const lastReq = capturedRequests.at(-1)!;
+    // Grounding protocol requires verification before claiming counts and forbids disguising errors as 0 items
+    expect(lastReq.instructions).toContain("Verify before claiming");
+    expect(lastReq.instructions).toContain("runtime_audit_inspect");
+    expect(lastReq.instructions).toContain("'0 items'");
+    // Routine brief carries deterministic provenance tag + permission error detail; plain assistant turn stays unmodified
+    const briefMsg = lastReq.messages.find((m) => m.content.includes("早安，这是今天的精简简报"))!;
+    expect(briefMsg.content).toContain("[系统记录 · ");
+    expect(briefMsg.content).toContain("来源=历史定时简报(routineBrief)");
+    expect(briefMsg.content).toContain("本机日历暂不可读或未授权");
+    const plainMsg = lastReq.messages.find((m) => m.content === "普通聊天回复");
+    expect(plainMsg).toBeDefined();
+
+    // runtime_audit_inspect returns audit events, executions, approvals, and turnTraces read-only without approval
+    app.db.appendAuditEvent({ eventType: "test.trigger_check", sessionId: primary.id, actor: "kernel", dataClass: "public", payload: { reason: "scheduled" } });
+    const inspected = await app.toolGateway.invoke(
+      "runtime_audit_inspect",
+      { section: "summary", limit: 10 },
+      { sessionId: primary.id, channel: "native", contextDataClasses: ["personal"] }
+    );
+    expect(inspected.execution.status).toBe("completed");
+    const payload = inspected.execution.result as {
+      auditEvents: Array<{ eventType: string }>;
+      executions: unknown[];
+      approvals: unknown[];
+      turnTraces: unknown[];
+      systemFlags: { pauseAllBackground: boolean };
+    };
+    expect(payload.auditEvents.some((e) => e.eventType === "test.trigger_check")).toBe(true);
+    expect(Array.isArray(payload.executions)).toBe(true);
+    expect(Array.isArray(payload.approvals)).toBe(true);
+    expect(payload.turnTraces.length).toBeGreaterThanOrEqual(1);
+    expect(payload.systemFlags.pauseAllBackground).toBe(false);
+  });
 });

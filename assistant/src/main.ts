@@ -11,6 +11,7 @@ import { OpenAIResponsesProvider } from "./agent/providers/openai.ts";
 import type { ApiRouterDeps, ConnectionSettingsSnapshot, ConnectionSettingsUpdate } from "./agent/server/routes.ts";
 import { createAssistantServer, type RunningAssistantServer } from "./agent/server/server.ts";
 import { createPimTools, InMemoryPimBackend, MacOSPimBackend, type PimBackend } from "./agent/tools/macos_pim.ts";
+import { createRuntimeInspectTools } from "./agent/tools/runtime_inspect.ts";
 import { createWebTools } from "./agent/tools/web_tools.ts";
 import { createWorkspaceTools, ReversibleWorkspace } from "./agent/tools/workspace.ts";
 import { CredentialBroker, type ManagedSecretName, type SecretStoreBackend } from "./kernel/cred_broker.ts";
@@ -120,6 +121,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
 
   const pimBackend: PimBackend = overrides.pimBackend ?? (process.platform === "darwin" && env.ASSISTANT_PIM_BACKEND !== "memory" ? new MacOSPimBackend() : new InMemoryPimBackend());
   for (const t of createPimTools(pimBackend)) toolGateway.registerTool(t);
+  for (const t of createRuntimeInspectTools({ db, sideEffectLedger })) toolGateway.registerTool(t);
 
   for (const t of createWebTools({
     distillWithUtility: async (text, url) => {

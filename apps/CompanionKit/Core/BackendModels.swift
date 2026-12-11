@@ -536,6 +536,7 @@ public enum ToolDisplayHelper {
         case "calendar_create_event": return "创建日历日程"
         case "reminder_agent_inbox": return "管理提醒收件箱"
         case "identity_write": return "修订认知档案"
+        case "runtime_audit_inspect": return "查看运行与调度日志"
         default: return toolName
         }
     }

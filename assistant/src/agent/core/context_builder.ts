@@ -119,7 +119,7 @@ const RECENT_TOOL_TRACE_MESSAGES = 4;
 const PROMPT_CACHE_WARM_WINDOW_MS = 5 * 60_000;
 const TOOL_CLEAR_HOT_THRESHOLD_CHARS = 40_000;
 const EXCLUDE_CLEAR_TOOLS = new Set(["memory_search"]);
-export const PRIVATE_SCOPE_TOOLS = new Set(["memory_search", "memory_write", "memory_save_raw"]);
+export const PRIVATE_SCOPE_TOOLS = new Set(["memory_search", "memory_write", "memory_save_raw", "runtime_audit_inspect"]);
 const COMPANION_ONLY_TOOLS = new Set(["identity_write", "memory_save_raw"]);
 export type ContextMessage = MessageRecord & { role: ModelInputMessage["role"] };
 
@@ -242,6 +242,33 @@ export function selectContextHistory(
   return ctx.reverse().filter((m) => scope !== "public_only" || m.dataClass === "public");
 }
 
+function formatHistoryMessageContent(msg: ContextMessage): string {
+  const meta = msg.metadata;
+  const source =
+    meta.routineBrief === true ? "历史定时简报(routineBrief)"
+    : meta.workerDigest != null ? "后台事务汇报(workerDigest)"
+    : meta.sideChatDistillation != null ? "旁聊沉淀(sideChatDistillation)"
+    : meta.factCard != null ? "系统事实卡片(factCard)"
+    : null;
+  if (!source) return msg.content;
+
+  const ts = msg.createdAt ? `${msg.createdAt.slice(0, 16).replace("T", " ")} UTC` : "unknown-time";
+  const notes: string[] = [];
+  const card = meta.factCard as { title?: unknown; status?: unknown; items?: Array<{ label?: unknown; status?: unknown; detail?: unknown }> } | undefined;
+  if (card && typeof card === "object") {
+    if (typeof card.title === "string" && card.title.trim()) notes.push(`卡片=${card.title.trim()}`);
+    if (Array.isArray(card.items)) {
+      const itemNotes = card.items
+        .filter((it) => typeof it?.detail === "string" && it.detail.trim() && it.detail.trim() !== "暂无")
+        .slice(0, 4)
+        .map((it) => `${String(it.label ?? "项")}:${String(it.detail).trim()}`);
+      if (itemNotes.length) notes.push(`明细=${itemNotes.join("; ")}`);
+    }
+  }
+  const suffix = notes.length ? ` | ${notes.join(" | ")}` : "";
+  return `[系统记录 · ${ts} · 来源=${source}${suffix}]\n${msg.content}`;
+}
+
 export function buildConversationItems(params: {
   db: KernelDatabase; toolGateway?: KernelToolGateway; session: SessionRecord; history: ContextMessage[];
   scope: ChannelDataScope; availableTools: ReadonlySet<string>; itemMessageIds: Map<ModelConversationItem, string>;
@@ -290,7 +317,7 @@ export function buildConversationItems(params: {
         { type: "function_call_output", callId, output, dataClass },
       );
     }
-    if (msg.content !== "") items.push({ type: "message", role: msg.role, content: msg.content, dataClass: msg.dataClass });
+    if (msg.content !== "") items.push({ type: "message", role: msg.role, content: formatHistoryMessageContent(msg), dataClass: msg.dataClass });
     for (let i = start; i < items.length; i += 1) itemMessageIds.set(items[i]!, msg.id);
   }
   return items;
