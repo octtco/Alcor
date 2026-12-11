@@ -112,7 +112,7 @@ public struct CompanionHubView<CaptureSection: View>: View {
                     emptyCard(isZh ? "暂无后台事务" : "No work sessions yet", desc: isZh ? "多步骤执行或深度研究任务会由后台 Worker 独立运行。" : "Background worker tasks appear here.")
                 } else {
                     VStack(spacing: 0) {
-                        let visible = Array(store.workSessions.prefix(12))
+                        let visible = store.workSessions
                         ForEach(Array(visible.enumerated()), id: \.element.id) { idx, work in
                             HStack(spacing: 10) {
                                 Circle().fill(work.status == "active" ? store.accent.color : ChromaticPalette.fgMuted.opacity(0.45)).frame(width: 7, height: 7)

@@ -87,7 +87,7 @@ struct HubCognitiveView: View {
                 Text(isZh ? "尚未沉淀记忆事实。" : "No memories stored yet.").font(.system(size: 12)).foregroundStyle(ChromaticPalette.fgMuted).padding(.vertical, 6)
             } else {
                 VStack(alignment: .leading, spacing: 0) {
-                    let visible = Array(store.memories.prefix(12))
+                    let visible = store.memories
                     ForEach(Array(visible.enumerated()), id: \.element.id) { idx, mem in
                         let expanded = expandedMemoryIds.contains(mem.id)
                         VStack(alignment: .leading, spacing: 6) {

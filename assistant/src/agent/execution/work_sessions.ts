@@ -16,7 +16,7 @@ export interface ArtifactRecord {
 
 export interface WorkTaskSpec {
   goal: string; parentSessionId: string | null; pendingUpdates: Array<{ text: string; createdAt: string }>;
-  profile?: "general" | "coding"; clarificationCount?: number;
+  profile?: "general" | "coding"; clarificationCount?: number; allowRestrictedModelEgress?: boolean;
   pendingClarification?: { question: string; requestedAt: string } | null;
 }
 
@@ -27,13 +27,11 @@ function parseTaskSpec(raw: string | null): WorkTaskSpec {
     return {
       goal: typeof p.goal === "string" ? p.goal : "", parentSessionId: typeof p.parentSessionId === "string" ? p.parentSessionId : null,
       pendingUpdates: Array.isArray(p.pendingUpdates) ? p.pendingUpdates : [], profile: p.profile === "coding" ? "coding" : "general",
-      clarificationCount: p.clarificationCount ?? 0,
+      clarificationCount: p.clarificationCount ?? 0, allowRestrictedModelEgress: p.allowRestrictedModelEgress === true,
       pendingClarification: p.pendingClarification && typeof p.pendingClarification.question === "string"
         ? { question: p.pendingClarification.question, requestedAt: String(p.pendingClarification.requestedAt ?? "") } : null,
     };
-  } catch {
-    return { goal: "", parentSessionId: null, pendingUpdates: [] };
-  }
+  } catch { return { goal: "", parentSessionId: null, pendingUpdates: [] }; }
 }
 
 /** Default built-in TaskExecutor backed by AssistantRuntime (swappable with external Coding Agents). */
@@ -124,14 +122,14 @@ export class WorkSessionManager {
 
   public spawnWorkSession(params: {
     parentSessionId?: string | null; title: string; goal: string; dataClass?: StoredDataClass;
-    profile?: "general" | "coding"; fromCompanionTool?: boolean;
+    profile?: "general" | "coding"; fromCompanionTool?: boolean; allowRestrictedModelEgress?: boolean;
   }): { workSession: SessionRecord; completion: Promise<void> } {
     if (this.db.getState("restore_paused") === "true") throw new Error("数据库恢复暂停期间禁止新建后台事务，请先核实并解除暂停。");
     if (this.db.getState("pause_all_background") === "true") throw new Error("全局后台暂停开关已开启，暂不启动新的后台事务。");
 
     const dataClass: StoredDataClass = params.dataClass ?? "personal";
     const safeTitle = dataClass === "restricted" ? `受限事务 #${randomUUID().slice(0, 4)}` : params.title.trim().slice(0, 80);
-    const spec: WorkTaskSpec = { goal: params.goal.trim(), parentSessionId: params.parentSessionId ?? null, pendingUpdates: [], profile: params.profile ?? "general", clarificationCount: 0 };
+    const spec: WorkTaskSpec = { goal: params.goal.trim(), parentSessionId: params.parentSessionId ?? null, pendingUpdates: [], profile: params.profile ?? "general", clarificationCount: 0, allowRestrictedModelEgress: params.allowRestrictedModelEgress === true };
     const workSession = this.db.createSession({ kind: "work", title: safeTitle, channel: "work", dataClass, taskSpecJson: JSON.stringify(spec) });
     this.gateway?.pinWorkerSession(workSession.id);
     const locked = this.db.getSession(workSession.id) ?? workSession;
@@ -199,9 +197,11 @@ export class WorkSessionManager {
     return { resumedWorkSessionId: w.id, title: w.title, question };
   }
 
-  public deliverApprovedToolOutput(workSessionId: string, toolName: string, outputText: string) {
+  public deliverApprovedToolOutput(workSessionId: string, toolName: string, outputText: string, dataClass?: StoredDataClass) {
     const session = this.db.getSession(workSessionId);
     if (!session || session.kind !== "work" || session.status === "cancelled") return { resumed: false, status: session?.status ?? ("cancelled" as const) };
+    const nextClass = resolveEffectiveDataClass([session.dataClass, dataClass ?? "public"]) as StoredDataClass;
+    if (nextClass !== session.dataClass) this.db.updateSessionDataClass(workSessionId, nextClass);
     const prompt = `[系统通知：用户已批准并执行了工具 ${toolName}]\n执行结果：\n${outputText.slice(0, 24_000)}\n\n请基于上述内容继续完成当前事务目标。`;
     if (session.status === "paused" || session.status === "completed") {
       const spec = parseTaskSpec(session.taskSpecJson);
@@ -287,7 +287,8 @@ export class WorkSessionManager {
     if (this.runTokens.get(workSessionId) !== token) return;
     const current = this.db.getSession(workSessionId);
     if (!current || current.status !== "active") return;
-    const result = await this.executor.execute({ workSession: current, prompt, dataClass: current.dataClass, allowRestrictedModelEgress: current.dataClass === "restricted" });
+    const initSpec = parseTaskSpec(current.taskSpecJson);
+    const result = await this.executor.execute({ workSession: current, prompt, dataClass: current.dataClass, allowRestrictedModelEgress: initSpec.allowRestrictedModelEgress === true || this.gateway?.getChannelDataScope("worker") === "full_trust" });
     if (this.runTokens.get(workSessionId) !== token) return;
     const latest = this.db.getSession(workSessionId);
     if (!latest || latest.status === "paused" || latest.status === "cancelled") return;
@@ -302,6 +303,7 @@ export class WorkSessionManager {
     }
 
     const effectiveDataClass = resolveEffectiveDataClass([latest.dataClass, ...result.toolExecutions.map((e) => e.dataClass)]) as StoredDataClass;
+    if (effectiveDataClass !== latest.dataClass) this.db.updateSessionDataClass(workSessionId, effectiveDataClass);
     const savedArtifact = !result.aborted && !result.error && result.outputText.trim()
       ? this.saveArtifact({ sessionId: workSessionId, title: `${latest.title} · 产出报告`, kind: "markdown", content: result.outputText, dataClass: effectiveDataClass })
       : null;
@@ -351,7 +353,7 @@ export class WorkSessionManager {
       for await (const chunk of this.gateway.streamModel({
         sessionId: parent.id, roleSlot: "companion", taskKind: "main_chat", identityHashes: this.identity?.getHashes(),
         instructions, messages: [...recent, { role: "user", content: body, dataClass: work.dataClass }], maxOutputTokens: 1200,
-        queryPreview: `handoff:${work.title}`, allowRestrictedModelEgress: work.dataClass === "restricted",
+        queryPreview: `handoff:${work.title}`, allowRestrictedModelEgress: scope === "full_trust",
         metadata: { cacheLane: "digest", trustedConversation: true },
       })) {
         if (chunk.type === "delta") generated += chunk.text;

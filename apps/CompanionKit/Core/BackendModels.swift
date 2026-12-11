@@ -192,9 +192,12 @@ public struct MessageDTO: Codable, Identifiable, Equatable, Sendable {
         guard let arr = metadata?["toolTrace"]?.arrayValue, !arr.isEmpty else { return [] }
         let awaitCnt = arr.filter { $0.objectValue?["status"]?.stringValue == "awaiting_approval" }.count
         let failCnt = arr.filter { ["failed", "rejected"].contains($0.objectValue?["status"]?.stringValue ?? "") }.count
+        let unkCnt = arr.filter { $0.objectValue?["status"]?.stringValue == "unknown" }.count
         let doneCnt = arr.filter { $0.objectValue?["status"]?.stringValue == "completed" }.count
-        let st: TraceStepStatus = awaitCnt > 0 ? .awaitingApproval : (failCnt > 0 && doneCnt == 0 ? .failed : .completed)
-        let title = awaitCnt > 0 ? "已执行 \(arr.count) 步 · \(awaitCnt) 项待授权" : (failCnt > 0 ? "已执行 \(arr.count) 步 · \(failCnt) 项异常" : "已执行 \(arr.count) 步工具核查")
+        let st: TraceStepStatus = awaitCnt > 0 ? .awaitingApproval : (unkCnt > 0 ? .unknown : (failCnt > 0 && doneCnt == 0 ? .failed : .completed))
+        let title = awaitCnt > 0 ? "已执行 \(arr.count) 步 · \(awaitCnt) 项待授权"
+            : (unkCnt > 0 ? "已执行 \(arr.count) 步 · \(unkCnt) 项待核实"
+            : (failCnt > 0 ? "已执行 \(arr.count) 步 · \(failCnt) 项异常" : "已执行 \(arr.count) 步工具核查"))
         var steps = [TraceStepItem(id: "\(id)-trace-summary", title: title, subtitle: TraceStepStatus.summarySubtitle(status: st, count: arr.count), meta: "\(arr.count) 步", isSummary: true, status: st)]
         for (idx, item) in arr.enumerated() {
             let obj = item.objectValue ?? [:], rawStatus = obj["status"]?.stringValue ?? "completed"
@@ -361,6 +364,7 @@ public struct SendMessageResponseDTO: Codable, Sendable {
     public let error: String?
 }
 
+public struct AbortSessionResponseDTO: Codable, Sendable { public let aborted: Bool? }
 public struct SideChatsResponseDTO: Codable, Sendable { public let sideChats: [SideChatDTO] }
 public struct SideChatEnvelopeDTO: Codable, Sendable { public let sideChat: SideChatDTO }
 public struct InboxResponseDTO: Codable, Sendable { public let approvals: [ApprovalDTO] }
@@ -486,8 +490,8 @@ public enum TraceStepStatus: String, Equatable, Sendable {
         switch raw.lowercased() {
         case "running", "in_progress", "pending": return .running
         case "completed", "done", "succeeded": return .completed
-        case "awaiting_approval": return .awaitingApproval
-        case "failed", "error", "rejected", "cancelled": return .failed
+        case "awaiting_approval", "paused": return .awaitingApproval
+        case "failed", "error", "rejected", "cancelled", "partial": return .failed
         default: return .unknown
         }
     }
@@ -497,6 +501,8 @@ public enum TraceStepStatus: String, Equatable, Sendable {
         case "running", "in_progress": return "执行中"
         case "completed", "done", "succeeded": return "完成"
         case "awaiting_approval": return "待授权"
+        case "paused": return "已暂停"
+        case "partial": return "部分完成"
         case "failed", "error": return "失败"
         case "rejected": return "已拦截"
         case "unknown": return "待核实"
@@ -508,9 +514,9 @@ public enum TraceStepStatus: String, Equatable, Sendable {
         switch status {
         case .running: return "正在同步执行（已触发 \(count) 项）"
         case .completed: return "\(count) 项核查已完成"
-        case .awaitingApproval: return "包含待你授权的受控操作"
+        case .awaitingApproval: return "包含待你授权或暂停的受控操作"
         case .failed: return "部分步骤未能完成，已如实记录"
-        case .unknown: return "\(count) 项执行记录"
+        case .unknown: return "包含结果未知待核实的操作（共 \(count) 项）"
         }
     }
 }

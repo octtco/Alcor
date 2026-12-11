@@ -332,6 +332,9 @@ public struct SideChatSheetView: View {
         let content = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !content.isEmpty || !store.pendingSideAttachments.isEmpty || !store.pendingSideImages.isEmpty else { return }
         draftText = ""; ChromaticHaptics.light()
-        Task { await store.sendSideMessage(content) }
+        Task {
+            let ok = await store.sendSideMessage(content)
+            if !ok && draftText.isEmpty && !content.isEmpty { draftText = content }
+        }
     }
 }

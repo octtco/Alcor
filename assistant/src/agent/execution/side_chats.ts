@@ -102,7 +102,7 @@ export class SideChatManager {
             sessionId: parent.id, roleSlot: "companion", taskKind: "side_chat", identityHashes: this.identity?.getHashes(),
             instructions, messages: [{ role: "user", content: prompt, dataClass: parent.dataClass }], maxOutputTokens: 500,
             metadata: { cacheLane: "side_distill", trustedConversation: true }, queryPreview: `distill:${side.topic}`,
-            allowRestrictedModelEgress: parent.dataClass === "restricted",
+            allowRestrictedModelEgress: scope === "full_trust",
           })) {
             if (chunk.type === "delta") generated += chunk.text;
             if (chunk.type === "completed") generated = chunk.text || generated;

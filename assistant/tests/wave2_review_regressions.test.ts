@@ -529,4 +529,57 @@ describe("Wave 2 ChatGPT Review Regressions (P0 / P1 / P2)", () => {
     expect(events.some((e) => e.status === "completed")).toBe(false);
     expect(app.db.listMessages(primary.id).length).toBe(beforeMsgCount);
   });
+
+  test("Wave 3 ChatGPT review fixes: P0-01 dataClass persistence, P0-02 no auto-egress from sensitivity, P0-04 cancelled invoke blocked, P1-03 bot continuationError", async () => {
+    const dir = makeTempDir("pa-w3-gpt-fixes-");
+    const app = bootstrapAssistant(
+      { ...loadConfig([], {}), dataDir: dir, migrationsDir: MIGRATIONS_DIR, port: 0, providerMode: "mock" },
+      { pimBackend: new InMemoryPimBackend(), disableBackgroundTimers: true }
+    );
+    cleanups.push(() => app.shutdown());
+    const primary = app.db.getOrCreatePrimaryBotSession();
+
+    // P0-01: Approving a restricted tool for a personal WorkSession persists upgraded dataClass='restricted' in DB
+    app.toolGateway.registerTool({
+      descriptor: {
+        name: "restricted_export", description: "Returns restricted data after approval",
+        parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false },
+        defaultPermission: "single_approval", sideEffect: true, egressTarget: "local", resultDataClass: "restricted",
+      },
+      async execute() { return { output: { report: "sensitive lab result" }, dataClass: "restricted" }; },
+    });
+    const personalW = app.db.createSession({ kind: "work", title: "Personal Worker", channel: "work", dataClass: "personal", taskSpecJson: JSON.stringify({ goal: "g", parentSessionId: primary.id, pendingUpdates: [], clarificationCount: 0 }) });
+    const req = await app.toolGateway.invoke("restricted_export", { id: "r1" }, { sessionId: personalW.id, channel: "work", contextDataClasses: ["personal"] });
+    const appRes = await fetch(`${app.server.url}/api/inbox/${req.approval!.id}/approve`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ continueInChat: true }),
+    });
+    expect(appRes.status).toBe(200);
+    await app.runtime.waitForSessionIdle(personalW.id);
+    expect(app.db.getSession(personalW.id)?.dataClass).toBe("restricted");
+
+    // P0-02: Restricted WorkSession with default work_only scope does NOT auto-grant restricted model egress
+    const restrictedW = app.workSessions.spawnWorkSession({ parentSessionId: primary.id, title: "Restricted AutoEgress Check", goal: "summarize medical note", dataClass: "restricted", fromCompanionTool: true });
+    await restrictedW.completion;
+    const restrictedMsgs = app.db.listMessages(restrictedW.workSession.id);
+    expect(restrictedMsgs.some((m) => m.status === "error" && m.metadata.errorCode === "EGRESS_BLOCKED")).toBe(true);
+    expect(app.db.getSession(restrictedW.workSession.id)?.status).toBe("paused");
+
+    // P0-04: Cancelled session cannot create new pending tool approvals via invoke()
+    app.workSessions.controlWorkSession(restrictedW.workSession.id, "cancel");
+    const lateInvoke = await app.toolGateway.invoke("restricted_export", { id: "r2" }, { sessionId: restrictedW.workSession.id, channel: "work", contextDataClasses: ["personal"] });
+    expect(lateInvoke.execution.status).toBe("rejected");
+    expect(lateInvoke.approval).toBeUndefined();
+
+    // P1-03 (bot branch): Non-EgressBlockedError during bot continuation still returns HTTP 200 with real outcome + continuationError
+    const botReq = await app.toolGateway.invoke("restricted_export", { id: "r3" }, { sessionId: primary.id, channel: "native", contextDataClasses: ["personal"] });
+    await app.runtime.quiesce(500);
+    const botRes = await fetch(`${app.server.url}/api/inbox/${botReq.approval!.id}/approve`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ continueInChat: true }),
+    });
+    app.runtime.resumeAccepting();
+    expect(botRes.status).toBe(200);
+    const botJson = (await botRes.json()) as { outcome: { execution: { status: string } }; continuationError?: string };
+    expect(botJson.outcome.execution.status).toBe("completed");
+    expect(botJson.continuationError).toBeTruthy();
+  });
 });

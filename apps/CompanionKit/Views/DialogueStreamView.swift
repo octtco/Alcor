@@ -305,7 +305,10 @@ public struct DialogueStreamView: View {
         let content = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !content.isEmpty || !store.pendingMainAttachments.isEmpty || !store.pendingMainImages.isEmpty else { return }
         draftText = ""; ChromaticHaptics.light()
-        Task { await store.sendMainMessage(content) }
+        Task {
+            let ok = await store.sendMainMessage(content)
+            if !ok && draftText.isEmpty && !content.isEmpty { draftText = content }
+        }
     }
 }
 

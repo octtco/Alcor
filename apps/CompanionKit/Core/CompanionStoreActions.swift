@@ -40,7 +40,9 @@ public extension CompanionStore {
             let uploaded = try await api.importImage(baseURL: serverURL, filename: norm.filename, dataBase64: norm.data.base64EncodedString())
             WorkspaceImageCache.shared.store(data: norm.data, baseURL: serverURL, workspacePath: uploaded.workspacePath)
             if forSideChat {
-                if !pendingSideImages.contains(where: { $0.workspacePath == uploaded.workspacePath }) { pendingSideImages.append(uploaded) }
+                guard let sid = activeSideChat?.sessionId else { return }
+                var arr = pendingSideImagesBySession[sid] ?? []
+                if !arr.contains(where: { $0.workspacePath == uploaded.workspacePath }) { arr.append(uploaded); pendingSideImagesBySession[sid] = arr }
             } else if !pendingMainImages.contains(where: { $0.workspacePath == uploaded.workspacePath }) { pendingMainImages.append(uploaded) }
             showToast(language == .zh ? "已附带图片「\(uploaded.basename)」" : "Attached “\(uploaded.basename)”")
         } catch { showToast(error.localizedDescription) }
@@ -56,17 +58,21 @@ public extension CompanionStore {
     }
 
     func removePendingImage(_ wp: String, forSideChat: Bool = false) {
-        if forSideChat { pendingSideImages.removeAll { $0.workspacePath == wp } } else { pendingMainImages.removeAll { $0.workspacePath == wp } }
+        if forSideChat, let sid = activeSideChat?.sessionId { pendingSideImagesBySession[sid]?.removeAll { $0.workspacePath == wp } }
+        else if !forSideChat { pendingMainImages.removeAll { $0.workspacePath == wp } }
     }
 
     private func appendPendingAttachment(_ f: ImportedWorkspaceFileDTO, forSideChat: Bool) {
         if forSideChat {
-            if !pendingSideAttachments.contains(where: { $0.workspacePath == f.workspacePath }) { pendingSideAttachments.append(f) }
+            guard let sid = activeSideChat?.sessionId else { return }
+            var arr = pendingSideAttachmentsBySession[sid] ?? []
+            if !arr.contains(where: { $0.workspacePath == f.workspacePath }) { arr.append(f); pendingSideAttachmentsBySession[sid] = arr }
         } else if !pendingMainAttachments.contains(where: { $0.workspacePath == f.workspacePath }) { pendingMainAttachments.append(f) }
     }
 
     func removePendingAttachment(_ wp: String, forSideChat: Bool = false) {
-        if forSideChat { pendingSideAttachments.removeAll { $0.workspacePath == wp } } else { pendingMainAttachments.removeAll { $0.workspacePath == wp } }
+        if forSideChat, let sid = activeSideChat?.sessionId { pendingSideAttachmentsBySession[sid]?.removeAll { $0.workspacePath == wp } }
+        else if !forSideChat { pendingMainAttachments.removeAll { $0.workspacePath == wp } }
     }
 
     private func composeWithAttachments(_ raw: String, attachments: [ImportedWorkspaceFileDTO]) -> String {
@@ -83,25 +89,32 @@ public extension CompanionStore {
 
     // MARK: - Dialogue, Steering & Side Chats
 
-    func sendMainMessage(_ raw: String) async {
-        guard let sid = mainSession?.id else { showToast(language == .zh ? "未连接到本地服务" : "Not connected"); return }
-        await dispatchMessage(raw, sessionId: sid, isSide: false)
+    @discardableResult
+    func sendMainMessage(_ raw: String) async -> Bool {
+        guard let sid = mainSession?.id else { showToast(language == .zh ? "未连接到本地服务" : "Not connected"); return false }
+        return await dispatchMessage(raw, sessionId: sid, isSide: false)
     }
 
-    func sendSideMessage(_ raw: String) async {
-        guard let sid = activeSideChat?.sessionId else { return }
-        await dispatchMessage(raw, sessionId: sid, isSide: true)
+    @discardableResult
+    func sendSideMessage(_ raw: String) async -> Bool {
+        guard let sid = activeSideChat?.sessionId else { showToast(language == .zh ? "请先选择旁聊会话" : "No active side chat"); return false }
+        return await dispatchMessage(raw, sessionId: sid, isSide: true)
     }
 
-    private func dispatchMessage(_ raw: String, sessionId: String, isSide: Bool) async {
-        let attachments = isSide ? pendingSideAttachments : pendingMainAttachments
-        let images = isSide ? pendingSideImages : pendingMainImages
+    private func mergeRestored<T>(_ items: [T], into target: inout [T], key: (T) -> String) {
+        for item in items.reversed() where !target.contains(where: { key($0) == key(item) }) { target.insert(item, at: 0) }
+    }
+
+    private func dispatchMessage(_ raw: String, sessionId: String, isSide: Bool) async -> Bool {
+        let attachments = isSide ? (pendingSideAttachmentsBySession[sessionId] ?? []) : pendingMainAttachments
+        let images = isSide ? (pendingSideImagesBySession[sessionId] ?? []) : pendingMainImages
         let text = composeWithAttachments(raw, attachments: attachments)
-        guard !text.isEmpty || !images.isEmpty else { return }
-        if isSide { pendingSideAttachments = []; pendingSideImages = [] } else { pendingMainAttachments = []; pendingMainImages = [] }
+        guard !text.isEmpty || !images.isEmpty else { return false }
+        if isSide { pendingSideAttachmentsBySession[sessionId] = []; pendingSideImagesBySession[sessionId] = [] }
+        else { pendingMainAttachments = []; pendingMainImages = [] }
 
-        let active = isSide ? isSendingSide : isSendingMain
-        if !active { if isSide { isSendingSide = true } else { isSendingMain = true } }
+        let active = isSide ? sendingSideSessionIds.contains(sessionId) : isSendingMain
+        if !active { if isSide { setSendingSide(true, for: sessionId) } else { isSendingMain = true } }
         do {
             let res = active
                 ? try await api.steerSession(baseURL: serverURL, sessionId: sessionId, content: text, images: images)
@@ -109,12 +122,21 @@ public extension CompanionStore {
             if let userMsg = res.userMessage { upsertMessage(sessionId: sessionId, message: userMsg) }
             if active {
                 if res.mode == "steered" { showToast(language == .zh ? "已插话排队，当前步骤完成后立即切入" : "Steer queued for next step") }
-                else if isSide { isSendingSide = true } else { isSendingMain = true }
+                else if isSide { setSendingSide(true, for: sessionId) } else { isSendingMain = true }
             }
+            return true
         } catch {
-            if isSide { pendingSideAttachments = attachments; pendingSideImages = images; if !active { isSendingSide = false } }
-            else { pendingMainAttachments = attachments; pendingMainImages = images; if !active { isSendingMain = false } }
+            if isSide {
+                var a = pendingSideAttachmentsBySession[sessionId] ?? []; mergeRestored(attachments, into: &a, key: \.workspacePath); pendingSideAttachmentsBySession[sessionId] = a
+                var im = pendingSideImagesBySession[sessionId] ?? []; mergeRestored(images, into: &im, key: \.workspacePath); pendingSideImagesBySession[sessionId] = im
+                if !active { setSendingSide(false, for: sessionId) }
+            } else {
+                mergeRestored(attachments, into: &pendingMainAttachments, key: \.workspacePath)
+                mergeRestored(images, into: &pendingMainImages, key: \.workspacePath)
+                if !active { isSendingMain = false }
+            }
             appendLocalSystemError(sessionId: sessionId, detail: error.localizedDescription)
+            return false
         }
     }
 
@@ -128,14 +150,21 @@ public extension CompanionStore {
 
     func abortMainStream() async {
         guard let sid = mainSession?.id else { return }
-        try? await api.abortSession(baseURL: serverURL, sessionId: sid)
-        isSendingMain = false; pendingSteerCountBySession[sid] = 0
+        do {
+            let aborted = try await api.abortSession(baseURL: serverURL, sessionId: sid)
+            if !aborted, let main = try? await api.getMainChat(baseURL: serverURL) {
+                mainMessages = main.messages
+                applyActiveTurnSnapshot(sessionId: main.session.id, active: main.active, snapshot: main.activeTurn)
+            }
+        } catch { showToast(language == .zh ? "停止失败：\(error.localizedDescription)" : "Failed to stop: \(error.localizedDescription)") }
     }
 
     func abortSideStream() async {
         guard let sid = activeSideChat?.sessionId else { return }
-        try? await api.abortSession(baseURL: serverURL, sessionId: sid)
-        isSendingSide = false; pendingSteerCountBySession[sid] = 0
+        do {
+            let aborted = try await api.abortSession(baseURL: serverURL, sessionId: sid)
+            if !aborted { await loadSideChatMessages(sessionId: sid) }
+        } catch { showToast(language == .zh ? "停止失败：\(error.localizedDescription)" : "Failed to stop: \(error.localizedDescription)") }
     }
 
     func openSideChat(id: String? = nil, source: String = "pill") {
@@ -212,7 +241,7 @@ public extension CompanionStore {
             if let sid = res?.continuedSessionId, res?.continuationError == nil, res?.resumedWork != false,
                (turnFinishSeqBySession[sid] ?? 0) == preFinishSeq {
                 if sid == mainSession?.id { isSendingMain = true }
-                if sid == activeSideChat?.sessionId { isSendingSide = true }
+                else if sideChats.contains(where: { $0.sessionId == sid }) { setSendingSide(true, for: sid) }
             }
 
             if approve, execStatus == "failed" || execStatus == "rejected" {
@@ -232,7 +261,10 @@ public extension CompanionStore {
             } else {
                 showToast(approve ? (language == .zh ? "已批准" : "Approved") : (language == .zh ? "已拒绝并归档" : "Rejected"))
             }
-        } catch { showToast(error.localizedDescription) }
+        } catch {
+            await refreshInbox()
+            showToast(language == .zh ? "请求异常（\(error.localizedDescription)），已刷新待处理状态，请核实是否生效" : "Request error (\(error.localizedDescription)); refreshed Inbox, please verify outcome")
+        }
     }
 
     func resolveUnknownApproval(_ approval: ApprovalDTO, outcome: String) async {

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { CredentialBroker, ManagedSecretName } from "../../kernel/cred_broker.ts";
 import type { BackupService, KernelDatabase } from "../../kernel/db.ts";
-import { EgressBlockedError, type KernelGateway } from "../../kernel/gateway.ts";
+import type { KernelGateway } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity, type KernelToolGateway } from "../../kernel/tool_gateway.ts";
 import type { PermissionMode, RecoveryReport, SessionKind, StoredDataClass } from "../../types.ts";
 import { readWorkspaceImage, saveUploadedImage } from "../core/context_builder.ts";
@@ -312,17 +312,12 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
           });
           void h.completion.catch(() => undefined);
           return json({ outcome, continuedSessionId: target.id, continuedMessageId: h.userMessage.id });
-        } catch (error) {
-          if (!(error instanceof EgressBlockedError)) throw error;
-          return json({ outcome, continuationError: error.message });
-        }
+        } catch (error) { return json({ outcome, continuationError: error instanceof Error ? error.message : String(error) }); }
       }
       if (target?.kind === "work") {
         try {
-          return json({ outcome, continuedSessionId: target.id, resumedWork: deps.workSessions.deliverApprovedToolOutput(target.id, toolName, `${bodyText}\n\n请基于该结果调整计划或如实汇报。`).resumed });
-        } catch (error) {
-          return json({ outcome, continuedSessionId: target.id, resumedWork: false, continuationError: error instanceof Error ? error.message : String(error) });
-        }
+          return json({ outcome, continuedSessionId: target.id, resumedWork: deps.workSessions.deliverApprovedToolOutput(target.id, toolName, `${bodyText}\n\n请基于该结果调整计划或如实汇报。`, dataClass).resumed });
+        } catch (error) { return json({ outcome, continuedSessionId: target.id, resumedWork: false, continuationError: error instanceof Error ? error.message : String(error) }); }
       }
     }
     return json({ outcome });

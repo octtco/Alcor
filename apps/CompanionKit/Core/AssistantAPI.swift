@@ -20,8 +20,8 @@ public final class AssistantAPIClient: @unchecked Sendable {
 
     public init() {
         let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 20
-        cfg.timeoutIntervalForResource = 60
+        cfg.timeoutIntervalForRequest = 65
+        cfg.timeoutIntervalForResource = 90
         cfg.waitsForConnectivity = false
         // Bypass system proxy so localhost / LAN / Tailscale backend connects directly.
         cfg.connectionProxyDictionary = [:]
@@ -84,8 +84,9 @@ public final class AssistantAPIClient: @unchecked Sendable {
         return try await request(baseURL: baseURL, path: "/api/sessions/\(encodePath(sessionId))/steer", method: "POST", body: body)
     }
 
-    public func abortSession(baseURL: String, sessionId: String) async throws {
-        let _: JSONValue = try await request(baseURL: baseURL, path: "/api/sessions/\(encodePath(sessionId))/abort", method: "POST")
+    public func abortSession(baseURL: String, sessionId: String) async throws -> Bool {
+        let res: AbortSessionResponseDTO = try await request(baseURL: baseURL, path: "/api/sessions/\(encodePath(sessionId))/abort", method: "POST")
+        return res.aborted == true
     }
 
     // MARK: - Side Chats
@@ -114,7 +115,7 @@ public final class AssistantAPIClient: @unchecked Sendable {
     // MARK: - Approvals, Unknown Side Effects & Work Sessions
 
     public func listInbox(baseURL: String) async throws -> [ApprovalDTO] {
-        (try await request(baseURL: baseURL, path: "/api/inbox?status=pending") as InboxResponseDTO).approvals
+        (try await request(baseURL: baseURL, path: "/api/inbox") as InboxResponseDTO).approvals
     }
 
     public func resolveApproval(baseURL: String, approval: ApprovalDTO, approve: Bool, continueInChat: Bool = false) async throws -> ApproveInboxResponseDTO? {

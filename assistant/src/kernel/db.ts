@@ -411,6 +411,7 @@ export class KernelDatabase {
   }
   public updateSessionTitle(id: string, title: string): SessionRecord { this.db.query("UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?").run(title.slice(0, 80), nowIso(), id); return this.getSession(id)!; }
   public updateSessionStatus(id: string, status: SessionStatus): SessionRecord { this.db.query("UPDATE sessions SET status = ?, updated_at = ? WHERE id = ?").run(status, nowIso(), id); return this.getSession(id)!; }
+  public updateSessionDataClass(id: string, dataClass: StoredDataClass): SessionRecord { this.db.query("UPDATE sessions SET data_class = ?, updated_at = ? WHERE id = ?").run(dataClass, nowIso(), id); return this.getSession(id)!; }
   public updateSessionTaskSpec(id: string, taskSpecJson: string): SessionRecord { this.db.query("UPDATE sessions SET task_spec_json = ?, revision = revision + 1, updated_at = ? WHERE id = ?").run(taskSpecJson, nowIso(), id); return this.getSession(id)!; }
   public updateSessionLockMetadata(id: string, patch: { lockedSlot?: ModelRoleSlot | null; lockedProvider?: string | null; lockedModel?: string | null }): SessionRecord {
     const cur = this.getSession(id);

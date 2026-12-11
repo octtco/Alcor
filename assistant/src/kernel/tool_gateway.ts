@@ -396,6 +396,7 @@ export class KernelToolGateway {
     }
 
     const effectiveContextClass = toStoredDataClass(resolveEffectiveDataClass(egressClasses));
+    if (this.db.getSession(ctx.sessionId)?.status === "cancelled") return this.failEarly(ctx, effectiveName, effectiveArgs, argsHash, idempotencyKey, descriptor, "rejected", "Session has been cancelled.");
     if (effectiveMode === "single_approval") {
       const exec = this.ledger.createExecution({ sessionId: ctx.sessionId, messageId: ctx.messageId, toolName: effectiveName, args: effectiveArgs, argsHash, idempotencyKey, permissionMode: "single_approval", status: "awaiting_approval", sideEffect: descriptor.sideEffect, dataClass: toStoredDataClass(resolveEffectiveDataClass([descriptor.resultDataClass, effectiveContextClass])) });
       const approval = this.ledger.createApproval({

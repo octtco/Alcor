@@ -30,7 +30,12 @@ public final class TelemetryTracker {
 @MainActor
 public final class CompanionStore: ObservableObject {
     // MARK: - Persistent Preferences
-    @Published public var serverURL: String { didSet { UserDefaults.standard.set(serverURL, forKey: "pa.beta.serverURL") } }
+    @Published public var serverURL: String {
+        didSet {
+            UserDefaults.standard.set(serverURL, forKey: "pa.beta.serverURL")
+            if serverURL != oldValue { resolvedApprovalStatusById = [:]; hasLoadedInbox = false }
+        }
+    }
     @Published public var accent: ChromaticAccent { didSet { UserDefaults.standard.set(accent.rawValue, forKey: "pa.beta.accent") } }
     @Published public var language: AppLanguage { didSet { UserDefaults.standard.set(language.rawValue, forKey: "pa.beta.lang") } }
 
@@ -40,7 +45,7 @@ public final class CompanionStore: ObservableObject {
     @Published public var companionName: String = "汐"
     @Published public var companionBio: String = "诚实、克制、长期陪伴的个人助理"
     @Published public var isSendingMain = false
-    @Published public var isSendingSide = false
+    @Published public var sendingSideSessionIds: Set<String> = []
     @Published public var toastMessage: String?
     public let telemetry = TelemetryTracker()
 
@@ -72,9 +77,9 @@ public final class CompanionStore: ObservableObject {
     @Published public var resolvedApprovalStatusById: [String: String] = [:]
     @Published public var busyApprovalIds: Set<String> = []
     @Published public var pendingMainAttachments: [ImportedWorkspaceFileDTO] = []
-    @Published public var pendingSideAttachments: [ImportedWorkspaceFileDTO] = []
+    @Published public var pendingSideAttachmentsBySession: [String: [ImportedWorkspaceFileDTO]] = [:]
     @Published public var pendingMainImages: [MessageImageAttachmentDTO] = []
-    @Published public var pendingSideImages: [MessageImageAttachmentDTO] = []
+    @Published public var pendingSideImagesBySession: [String: [MessageImageAttachmentDTO]] = [:]
     @Published public var isImportingFile: Bool = false
 
     // MARK: - UI Navigation State
@@ -91,6 +96,7 @@ public final class CompanionStore: ObservableObject {
     private var reconnectTask: Task<Void, Never>?
     private var scopeGeneration: Int = 0
     private var reconnectAttempt: Int = 0
+    var hasLoadedInbox: Bool = false
     var inboxRefreshSeq: Int = 0
     var turnFinishSeqBySession: [String: Int] = [:]
 
@@ -109,50 +115,66 @@ public final class CompanionStore: ObservableObject {
         return sideChats.first
     }
     public var activeSideMessages: [MessageDTO] { activeSideChat.flatMap { sideMessagesBySession[$0.sessionId] } ?? [] }
+    public var isSendingSide: Bool { activeSideChat.map { sendingSideSessionIds.contains($0.sessionId) } ?? false }
+    public var pendingSideAttachments: [ImportedWorkspaceFileDTO] { activeSideChat.flatMap { pendingSideAttachmentsBySession[$0.sessionId] } ?? [] }
+    public var pendingSideImages: [MessageImageAttachmentDTO] { activeSideChat.flatMap { pendingSideImagesBySession[$0.sessionId] } ?? [] }
+
+    func setSendingSide(_ sending: Bool, for sessionId: String) {
+        if sending { sendingSideSessionIds.insert(sessionId) } else { sendingSideSessionIds.remove(sessionId) }
+    }
 
     // MARK: - Lifecycle & Sync
 
     public func bootstrapAndConnect() async {
         scopeGeneration &+= 1
-        let myGen = scopeGeneration
+        let myGen = scopeGeneration, base = serverURL
         reconnectTask?.cancel(); reconnectTask = nil
         connectionState = .connecting
         ws.disconnect()
         do {
-            async let statusReq = api.getStatus(baseURL: serverURL)
-            async let mainReq = api.getMainChat(baseURL: serverURL)
-            async let sideReq = api.listSideChats(baseURL: serverURL)
+            async let statusReq = api.getStatus(baseURL: base)
+            async let sideReq = api.listSideChats(baseURL: base)
             inboxRefreshSeq &+= 1
             let inboxSeq = inboxRefreshSeq
-            async let inboxReq = api.listInbox(baseURL: serverURL)
-            async let workReq = api.listWorkSessions(baseURL: serverURL)
-            async let idReq = api.listIdentity(baseURL: serverURL)
-            async let memReq = api.listMemories(baseURL: serverURL)
-            async let modelsReq = api.getModelSettings(baseURL: serverURL)
+            async let inboxReq = api.listInbox(baseURL: base)
+            async let workReq = api.listWorkSessions(baseURL: base)
+            async let idReq = api.listIdentity(baseURL: base)
+            async let memReq = api.listMemories(baseURL: base)
+            async let modelsReq = api.getModelSettings(baseURL: base)
 
             let st = try await statusReq
-            let main = try await mainReq
+            let loadedSides = (try? await sideReq) ?? []
+            let loadedInbox = try? await inboxReq
+            let loadedWork = try? await workReq
+            let loadedDocs = (try? await idReq) ?? []
+            let loadedMems = (try? await memReq) ?? []
+            let loadedModels = try? await modelsReq
+            // Fetch main chat snapshot last so the gap to WebSocket attach stays sub-millisecond on localhost.
+            let main = try await api.getMainChat(baseURL: base)
             guard myGen == scopeGeneration else { return }
 
             applyStatus(st)
             mainSession = main.session
             mainMessages = main.messages
             applyActiveTurnSnapshot(sessionId: main.session.id, active: main.active, snapshot: main.activeTurn)
-            sideChats = (try? await sideReq) ?? []
+            sideChats = loadedSides
             if let cur = activeSideChatId, !sideChats.contains(where: { $0.sessionId == cur }) { activeSideChatId = nil }
             if activeSideChatId == nil { activeSideChatId = sideChats.first?.sessionId }
-            if let list = try? await inboxReq, inboxSeq == inboxRefreshSeq { approvals = applyLocalApprovalOutcomes(list) }
-            if let work = try? await workReq { workSessions = work.sessions; workArtifacts = work.artifacts ?? [] }
-            identityDocs = (try? await idReq) ?? []
-            memories = (try? await memReq) ?? []
+            if let list = loadedInbox, inboxSeq == inboxRefreshSeq {
+                hasLoadedInbox = true
+                approvals = applyLocalApprovalOutcomes(list)
+            }
+            if let work = loadedWork { workSessions = work.sessions; workArtifacts = work.artifacts ?? [] }
+            identityDocs = loadedDocs
+            memories = loadedMems
             hydrateCompanionProfile(from: identityDocs)
-            if let models = try? await modelsReq { applyModelSettings(models, fallbackStatus: st) }
+            if let models = loadedModels { applyModelSettings(models, fallbackStatus: st) }
             else { primaryModelName = st.provider?.model ?? st.provider?.name ?? "mock" }
-            if let activeSideId = activeSideChat?.sessionId { await loadSideChatMessages(sessionId: activeSideId) }
 
             reconnectAttempt = 0
             connectionState = .connected
-            startWebSocket()
+            startWebSocket(generation: myGen, baseURL: base)
+            if let activeSideId = activeSideChat?.sessionId { await loadSideChatMessages(sessionId: activeSideId) }
         } catch {
             guard myGen == scopeGeneration else { return }
             connectionState = .offline(error.localizedDescription)
@@ -192,13 +214,19 @@ public final class CompanionStore: ObservableObject {
         }
     }
 
-    private func startWebSocket() {
+    private func startWebSocket(generation: Int, baseURL: String) {
         ws.connect(
-            baseURL: serverURL,
-            onEvent: { [weak self] event in Task { @MainActor in self?.handleStreamEvent(event) } },
+            baseURL: baseURL,
+            onEvent: { [weak self] event in
+                Task { @MainActor in
+                    guard let self, self.scopeGeneration == generation else { return }
+                    self.handleStreamEvent(event)
+                }
+            },
             onDisconnect: { [weak self] in
                 Task { @MainActor in
-                    guard let self, self.connectionState.isConnected else { return }
+                    guard let self, self.scopeGeneration == generation, self.connectionState.isConnected else { return }
+                    self.connectionState = .connecting
                     self.scheduleReconnect()
                 }
             }
@@ -245,7 +273,7 @@ public final class CompanionStore: ObservableObject {
             upsertMessage(sessionId: sid, message: msg)
             if msg.role == "assistant" && msg.status == "streaming" {
                 if sid == mainSession?.id { isSendingMain = true }
-                if sid == activeSideChat?.sessionId { isSendingSide = true }
+                else if isTrackedSide(sid) { setSendingSide(true, for: sid) }
             }
         case .messageDelta(let sid, let mid, let delta):
             appendDelta(sessionId: sid, messageId: mid, delta: delta)
@@ -253,7 +281,7 @@ public final class CompanionStore: ObservableObject {
             ensureStreamingPlaceholder(sessionId: sid, messageId: mid)
             liveReasoningByMessage[mid, default: ""] += delta
             if sid == mainSession?.id { isSendingMain = true }
-            if sid == activeSideChat?.sessionId { isSendingSide = true }
+            else if isTrackedSide(sid) { setSendingSide(true, for: sid) }
         case .turnSteered(let sid, let msg):
             upsertMessage(sessionId: sid, message: msg)
             pendingSteerCountBySession[sid, default: 0] += 1
@@ -296,13 +324,14 @@ public final class CompanionStore: ObservableObject {
         pendingSteerCountBySession[sessionId] = 0
         turnFinishSeqBySession[sessionId, default: 0] &+= 1
         if sessionId == mainSession?.id { isSendingMain = false }
-        if sessionId == activeSideChat?.sessionId { isSendingSide = false }
+        else { setSendingSide(false, for: sessionId) }
     }
 
     func refreshInbox() async {
         inboxRefreshSeq &+= 1
-        let seq = inboxRefreshSeq
-        guard let list = try? await api.listInbox(baseURL: serverURL), seq == inboxRefreshSeq else { return }
+        let seq = inboxRefreshSeq, gen = scopeGeneration, base = serverURL
+        guard let list = try? await api.listInbox(baseURL: base), seq == inboxRefreshSeq, gen == scopeGeneration else { return }
+        hasLoadedInbox = true
         approvals = applyLocalApprovalOutcomes(list)
     }
 
@@ -329,7 +358,7 @@ public final class CompanionStore: ObservableObject {
     func applyActiveTurnSnapshot(sessionId: String, active: Bool?, snapshot: ActiveTurnSnapshotDTO?) {
         let running = (active == true) || (snapshot != nil)
         if sessionId == mainSession?.id { isSendingMain = running }
-        if sessionId == activeSideChat?.sessionId { isSendingSide = running }
+        else if isTrackedSide(sessionId) { setSendingSide(running, for: sessionId) }
         guard let snapshot else {
             if !running { pendingSteerCountBySession[sessionId] = 0 }
             return
@@ -349,10 +378,12 @@ public final class CompanionStore: ObservableObject {
     public func effectiveTraceSteps(for message: MessageDTO) -> (steps: [TraceStepItem], isLive: Bool) {
         guard let live = liveActivitiesByMessage[message.id], !live.isEmpty else { return (message.traceSteps, false) }
         let running = live.filter { $0.stepStatus == .running }, awaitCnt = live.filter { $0.stepStatus == .awaitingApproval }.count
-        let failCnt = live.filter { $0.stepStatus == .failed }.count, isLive = !running.isEmpty || message.status == "streaming"
+        let failCnt = live.filter { $0.stepStatus == .failed }.count, unkCnt = live.filter { $0.stepStatus == .unknown }.count
+        let isLive = !running.isEmpty || message.status == "streaming"
         let (title, sub, st): (String, String, TraceStepStatus) =
             if let cur = running.last { (cur.summary, language == .zh ? "正在执行第 \(live.count) 步" : "Running step \(live.count)", .running) }
             else if awaitCnt > 0 { (language == .zh ? "已执行 \(live.count) 步 · 等待授权" : "\(live.count) steps · awaiting approval", language == .zh ? "请在下方确认后继续" : "Approve below", .awaitingApproval) }
+            else if unkCnt > 0 { (language == .zh ? "已执行 \(live.count) 步 · \(unkCnt) 项待核实" : "\(live.count) steps · \(unkCnt) unknown", language == .zh ? "请核实外部执行结果" : "Verify external outcome", .unknown) }
             else if failCnt > 0 { (language == .zh ? "已执行 \(live.count) 步 · \(failCnt) 项异常" : "\(live.count) steps · \(failCnt) failed", language == .zh ? "正在整理回复…" : "Composing…", .failed) }
             else { (language == .zh ? "已完成 \(live.count) 步工具调用" : "Completed \(live.count) steps", isLive ? (language == .zh ? "正在生成回复…" : "Synthesizing…") : (language == .zh ? "\(live.count) 项已完成" : "\(live.count) completed"), isLive ? .running : .completed) }
         var steps = [TraceStepItem(id: "\(message.id)-live-summary", title: title, subtitle: sub, meta: "\(live.count) 步", isSummary: true, status: st)]
@@ -371,7 +402,7 @@ public final class CompanionStore: ObservableObject {
                     resolved.status = liveMatch.status
                 }
             } else if let local = resolvedApprovalStatusById[candidate.id] { resolved.status = local }
-            else if resolved.status == "pending" && connectionState.isConnected && message.status != "streaming" && liveApprovalsByMessage[message.id] == nil {
+            else if resolved.status == "pending" && hasLoadedInbox && connectionState.isConnected && message.status != "streaming" && liveApprovalsByMessage[message.id] == nil {
                 resolved.status = "resolved"
             }
             merged.append(resolved)

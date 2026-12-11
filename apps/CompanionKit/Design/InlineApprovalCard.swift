@@ -83,8 +83,12 @@ public struct InlineApprovalCard: View {
     private var actionButtons: some View {
         HStack(spacing: 6) {
             if approval.isUnknownSideEffect {
-                pillButton(isZh ? "未生效" : "Not Applied", primary: false) { onResolveUnknown?("failed") }
-                pillButton(isZh ? "已生效" : "Applied", primary: true) { onResolveUnknown?("completed") }
+                if let onResolveUnknown {
+                    pillButton(isZh ? "未生效" : "Not Applied", primary: false) { onResolveUnknown("failed") }
+                    pillButton(isZh ? "已生效" : "Applied", primary: true) { onResolveUnknown("completed") }
+                } else {
+                    Text(isZh ? "请在桌面端待处理中核实" : "Verify in Inbox").font(.system(size: 11.5)).foregroundStyle(ChromaticPalette.fgMuted)
+                }
             } else {
                 pillButton(isZh ? "拒绝" : "Reject", primary: false, action: onReject)
                 if let onApproveAndContinue, approval.supportsContinueInChat {
