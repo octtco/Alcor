@@ -354,25 +354,9 @@ public struct RichMarkdownView: View {
     public let isZh: Bool
     public let isStreaming: Bool
     public let compact: Bool
-    public let telemetry: TelemetryTracker?
-    public let traceId: String?
 
-    public init(
-        content: String,
-        accent: ChromaticAccent,
-        isZh: Bool = true,
-        isStreaming: Bool = false,
-        compact: Bool = false,
-        telemetry: TelemetryTracker? = nil,
-        traceId: String? = nil
-    ) {
-        self.content = content
-        self.accent = accent
-        self.isZh = isZh
-        self.isStreaming = isStreaming
-        self.compact = compact
-        self.telemetry = telemetry
-        self.traceId = traceId
+    public init(content: String, accent: ChromaticAccent, isZh: Bool = true, isStreaming: Bool = false, compact: Bool = false) {
+        self.content = content; self.accent = accent; self.isZh = isZh; self.isStreaming = isStreaming; self.compact = compact
     }
 
     public var body: some View {
@@ -471,25 +455,10 @@ public struct RichMarkdownView: View {
             )
 
         case .codeBlock(_, let language, let code, _):
-            MarkdownCodeBlockView(
-                language: language,
-                code: code,
-                accent: accent,
-                isZh: isZh,
-                telemetry: telemetry,
-                traceId: traceId
-            )
+            MarkdownCodeBlockView(language: language, code: code, accent: accent, isZh: isZh)
 
         case .htmlBlock(_, let html, let isSVG, let isClosed):
-            HTMLArtifactCard(
-                rawHTML: html,
-                isSVG: isSVG,
-                accent: accent,
-                isZh: isZh,
-                isStreaming: isStreaming && !isClosed,
-                telemetry: telemetry,
-                traceId: traceId
-            )
+            HTMLArtifactCard(rawHTML: html, isSVG: isSVG, accent: accent, isZh: isZh, isStreaming: isStreaming && !isClosed)
 
         case .divider:
             Rectangle()
@@ -1147,8 +1116,6 @@ private struct MarkdownCodeBlockView: View {
     let code: String
     let accent: ChromaticAccent
     let isZh: Bool
-    let telemetry: TelemetryTracker?
-    let traceId: String?
 
     @State private var copied = false
 
@@ -1163,16 +1130,7 @@ private struct MarkdownCodeBlockView: View {
                     ChromaticHaptics.light()
                     NativeClipboard.copy(code)
                     copied = true
-                    telemetry?.track(
-                        "rich_content.code_copy",
-                        category: "ui_click",
-                        surface: "dialogue",
-                        target: language.isEmpty ? "code" : language,
-                        traceId: traceId
-                    )
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                        copied = false
-                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: copied ? "checkmark" : "doc.on.doc")

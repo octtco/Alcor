@@ -1,0 +1,344 @@
+import Foundation
+import SwiftUI
+
+public extension CompanionStore {
+    // MARK: - Attachments & Images
+
+    func importFileURL(_ url: URL, forSideChat: Bool = false) async {
+        isImportingFile = true
+        defer { isImportingFile = false }
+        let didAccess = url.startAccessingSecurityScopedResource()
+        defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let data = try Data(contentsOf: url)
+            let imageExts: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tiff", "tif", "bmp"]
+            if NativeImageCodec.isSupportedWireImage(data) || imageExts.contains(url.pathExtension.lowercased()) {
+                await importImageDataInternal(data, filename: url.lastPathComponent, forSideChat: forSideChat)
+                return
+            }
+            if data.count > 512_000 { showToast(language == .zh ? "文本文件超过 512 KB 上限" : "File exceeds 512 KB limit"); return }
+            guard let text = String(data: data, encoding: .utf8), !text.contains("\0") else {
+                showToast(language == .zh ? "仅支持图片或 UTF-8 文本/代码文件" : "Supports images or UTF-8 text files"); return
+            }
+            let imported = try await api.importUpload(baseURL: serverURL, filename: url.lastPathComponent, content: text)
+            appendPendingAttachment(imported, forSideChat: forSideChat)
+            showToast(language == .zh ? "已附带「\(imported.basename)」" : "Attached “\(imported.basename)”")
+        } catch { showToast(error.localizedDescription) }
+    }
+
+    func importImageData(_ data: Data, filename: String, forSideChat: Bool = false, source: String = "picker") async {
+        isImportingFile = true
+        defer { isImportingFile = false }
+        await importImageDataInternal(data, filename: filename, forSideChat: forSideChat)
+    }
+
+    private func importImageDataInternal(_ data: Data, filename: String, forSideChat: Bool) async {
+        guard let norm = NativeImageCodec.normalizeForUpload(data, filename: filename) else {
+            showToast(language == .zh ? "图片格式不受支持或超过 8 MB 限制" : "Unsupported image or > 8 MB"); return
+        }
+        do {
+            let uploaded = try await api.importImage(baseURL: serverURL, filename: norm.filename, dataBase64: norm.data.base64EncodedString())
+            WorkspaceImageCache.shared.store(data: norm.data, baseURL: serverURL, workspacePath: uploaded.workspacePath)
+            if forSideChat {
+                if !pendingSideImages.contains(where: { $0.workspacePath == uploaded.workspacePath }) { pendingSideImages.append(uploaded) }
+            } else if !pendingMainImages.contains(where: { $0.workspacePath == uploaded.workspacePath }) { pendingMainImages.append(uploaded) }
+            showToast(language == .zh ? "已附带图片「\(uploaded.basename)」" : "Attached “\(uploaded.basename)”")
+        } catch { showToast(error.localizedDescription) }
+    }
+
+    @discardableResult
+    func pasteClipboardImage(forSideChat: Bool = false) async -> Bool {
+        guard let pasted = NativeClipboard.readImageData() else {
+            showToast(language == .zh ? "剪贴板中暂无图片" : "No image on clipboard"); return false
+        }
+        await importImageData(pasted.data, filename: pasted.filename, forSideChat: forSideChat)
+        return true
+    }
+
+    func removePendingImage(_ wp: String, forSideChat: Bool = false) {
+        if forSideChat { pendingSideImages.removeAll { $0.workspacePath == wp } } else { pendingMainImages.removeAll { $0.workspacePath == wp } }
+    }
+
+    private func appendPendingAttachment(_ f: ImportedWorkspaceFileDTO, forSideChat: Bool) {
+        if forSideChat {
+            if !pendingSideAttachments.contains(where: { $0.workspacePath == f.workspacePath }) { pendingSideAttachments.append(f) }
+        } else if !pendingMainAttachments.contains(where: { $0.workspacePath == f.workspacePath }) { pendingMainAttachments.append(f) }
+    }
+
+    func removePendingAttachment(_ wp: String, forSideChat: Bool = false) {
+        if forSideChat { pendingSideAttachments.removeAll { $0.workspacePath == wp } } else { pendingMainAttachments.removeAll { $0.workspacePath == wp } }
+    }
+
+    private func composeWithAttachments(_ raw: String, attachments: [ImportedWorkspaceFileDTO]) -> String {
+        let prompt = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !attachments.isEmpty else { return prompt }
+        let lead = prompt.isEmpty ? (language == .zh ? "请阅读并结合我附带的文件回答。" : "Please read the attached file(s).") : prompt
+        let blocks = attachments.map { f in
+            let body = f.fullIncluded ? (f.content ?? f.preview) : f.preview
+            let note = f.fullIncluded ? "（完整文本）" : "（前段预览；完整阅读请用 workspace_read）"
+            return "[用户主动附带文件：\(f.basename)]\n工作区路径：\(f.workspacePath)\n大小：\(f.formattedSize) \(note)\n---\n\(body)\n---"
+        }
+        return ([lead] + blocks).joined(separator: "\n\n")
+    }
+
+    // MARK: - Dialogue, Steering & Side Chats
+
+    func sendMainMessage(_ raw: String) async {
+        guard let sid = mainSession?.id else { showToast(language == .zh ? "未连接到本地服务" : "Not connected"); return }
+        await dispatchMessage(raw, sessionId: sid, isSide: false)
+    }
+
+    func sendSideMessage(_ raw: String) async {
+        guard let sid = activeSideChat?.sessionId else { return }
+        await dispatchMessage(raw, sessionId: sid, isSide: true)
+    }
+
+    private func dispatchMessage(_ raw: String, sessionId: String, isSide: Bool) async {
+        let attachments = isSide ? pendingSideAttachments : pendingMainAttachments
+        let images = isSide ? pendingSideImages : pendingMainImages
+        let text = composeWithAttachments(raw, attachments: attachments)
+        guard !text.isEmpty || !images.isEmpty else { return }
+        if isSide { pendingSideAttachments = []; pendingSideImages = [] } else { pendingMainAttachments = []; pendingMainImages = [] }
+
+        let active = isSide ? isSendingSide : isSendingMain
+        if !active { if isSide { isSendingSide = true } else { isSendingMain = true } }
+        do {
+            let res = active
+                ? try await api.steerSession(baseURL: serverURL, sessionId: sessionId, content: text, images: images)
+                : try await api.sendMessage(baseURL: serverURL, sessionId: sessionId, content: text, images: images)
+            if let userMsg = res.userMessage { upsertMessage(sessionId: sessionId, message: userMsg) }
+            if active {
+                if res.mode == "steered" { showToast(language == .zh ? "已插话排队，当前步骤完成后立即切入" : "Steer queued for next step") }
+                else if isSide { isSendingSide = true } else { isSendingMain = true }
+            }
+        } catch {
+            if isSide { pendingSideAttachments = attachments; pendingSideImages = images; if !active { isSendingSide = false } }
+            else { pendingMainAttachments = attachments; pendingMainImages = images; if !active { isSendingMain = false } }
+            appendLocalSystemError(sessionId: sessionId, detail: error.localizedDescription)
+        }
+    }
+
+    func appendLocalSystemError(sessionId: String, detail: String) {
+        upsertMessage(sessionId: sessionId, message: MessageDTO(
+            id: "sys_err_\(UUID().uuidString)", sessionId: sessionId, role: "system", content: detail, status: "error", dataClass: "personal",
+            metadata: ["systemError": .bool(true), "errorCode": .string("CLIENT_ERROR"), "errorMessage": .string(detail)],
+            createdAt: ISO8601DateFormatter().string(from: Date()), updatedAt: nil
+        ))
+    }
+
+    func abortMainStream() async {
+        guard let sid = mainSession?.id else { return }
+        try? await api.abortSession(baseURL: serverURL, sessionId: sid)
+        isSendingMain = false; pendingSteerCountBySession[sid] = 0
+    }
+
+    func abortSideStream() async {
+        guard let sid = activeSideChat?.sessionId else { return }
+        try? await api.abortSession(baseURL: serverURL, sessionId: sid)
+        isSendingSide = false; pendingSteerCountBySession[sid] = 0
+    }
+
+    func openSideChat(id: String? = nil, source: String = "pill") {
+        if let id { activeSideChatId = id }
+        isSideChatOpen = true
+        if let targetId = activeSideChat?.sessionId { Task { await loadSideChatMessages(sessionId: targetId) } }
+    }
+
+    func selectSideChat(_ sessionId: String) {
+        activeSideChatId = sessionId; isDistillOpen = false
+        Task { await loadSideChatMessages(sessionId: sessionId) }
+    }
+
+    func loadSideChatMessages(sessionId: String) async {
+        if let res = try? await api.getSessionMessages(baseURL: serverURL, sessionId: sessionId) {
+            sideMessagesBySession[sessionId] = res.messages
+            applyActiveTurnSnapshot(sessionId: sessionId, active: res.active, snapshot: res.activeTurn)
+        }
+    }
+
+    func createSideChat(topic raw: String, anchorMessageId: String?) async {
+        let topic = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !topic.isEmpty else { return }
+        do {
+            let sc = try await api.createSideChat(baseURL: serverURL, parentSessionId: mainSession?.id, topic: topic, anchorMessageId: anchorMessageId)
+            if !sideChats.contains(where: { $0.sessionId == sc.sessionId }) { sideChats.insert(sc, at: 0) }
+            activeSideChatId = sc.sessionId; isHubOpen = false; isSideChatOpen = true; isDistillOpen = false
+            await loadSideChatMessages(sessionId: sc.sessionId)
+        } catch { showToast(error.localizedDescription) }
+    }
+
+    func distillActiveSideChat(summary raw: String, toMemory: Bool) async {
+        guard let sid = activeSideChat?.sessionId else { return }
+        do {
+            let updated = try await api.distillSideChat(baseURL: serverURL, sessionId: sid, summary: raw.trimmingCharacters(in: .whitespacesAndNewlines), toMemory: toMemory)
+            if let i = sideChats.firstIndex(where: { $0.sessionId == updated.sessionId }) { sideChats[i] = updated }
+            isDistillOpen = false
+            if toMemory, let mems = try? await api.listMemories(baseURL: serverURL) { memories = mems }
+            showToast(language == .zh ? "已将旁聊结论沉淀回主对话" : "Distilled back into main dialogue")
+        } catch { showToast(error.localizedDescription) }
+    }
+
+    // MARK: - Approvals, Unknown Side Effects & Work Control
+
+    func openHub(section: HubSection? = nil, source: String = "avatar") {
+        if let section { hubSection = section }
+        isHubOpen = true
+        Task {
+            if let work = try? await api.listWorkSessions(baseURL: serverURL) { workSessions = work.sessions; workArtifacts = work.artifacts ?? [] }
+            if let list = try? await api.listInbox(baseURL: serverURL) { approvals = list }
+        }
+    }
+
+    func presentNewSideChat(anchorMessageId: String?, anchorQuote: String?, source: String = "composer") {
+        activeModal = .newSideChat(anchorMessageId: anchorMessageId, anchorQuote: anchorQuote)
+    }
+
+    func resolveApproval(_ approval: ApprovalDTO, approve: Bool, continueInChat: Bool = false, surface: String = "dialogue") async {
+        guard !busyApprovalIds.contains(approval.id) else { return }
+        busyApprovalIds.insert(approval.id)
+        defer { busyApprovalIds.remove(approval.id) }
+        do {
+            let res = try await api.resolveApproval(baseURL: serverURL, approval: approval, approve: approve, continueInChat: continueInChat)
+            let nextStatus = approve ? "approved" : "rejected"
+            resolvedApprovalStatusById[approval.id] = nextStatus
+            if let i = approvals.firstIndex(where: { $0.id == approval.id }) { approvals[i].status = nextStatus }
+
+            if let sid = res?.continuedSessionId {
+                if sid == mainSession?.id { isSendingMain = true }
+                if sid == activeSideChat?.sessionId { isSendingSide = true }
+            }
+
+            let execStatus = res?.outcome?.execution?.status
+            let execError = res?.outcome?.execution?.errorText?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if approve, execStatus == "failed" || execStatus == "rejected" {
+                let detail = (execError?.isEmpty == false ? execError! : (language == .zh ? "工具执行未成功" : "Tool execution failed"))
+                showToast(language == .zh ? "执行失败：\(detail)" : "Execution failed: \(detail)")
+                if res?.continuedSessionId == nil, let sid = approval.sessionId {
+                    appendLocalSystemError(sessionId: sid, detail: language == .zh ? "已批准执行但工具失败：\(detail)" : "Approved execution failed: \(detail)")
+                }
+            } else if approve, execStatus == "unknown" {
+                let detail = (execError?.isEmpty == false ? execError! : (language == .zh ? "执行超时或状态未知，请在待处理中核实外部结果" : "Execution timed out; verify external outcome in Inbox"))
+                showToast(language == .zh ? "执行超时/状态未知：\(detail)" : "Outcome unknown: \(detail)")
+                if let list = try? await api.listInbox(baseURL: serverURL) { approvals = list }
+            } else if res?.continuedSessionId != nil {
+                showToast(language == .zh ? "已批准执行，正在继续回复…" : "Approved, continuing…")
+            } else if let contErr = res?.continuationError, !contErr.isEmpty {
+                showToast(contErr)
+            } else {
+                showToast(approve ? (language == .zh ? "已批准并生效" : "Approved") : (language == .zh ? "已拒绝并归档" : "Rejected"))
+            }
+        } catch { showToast(error.localizedDescription) }
+    }
+
+    func resolveUnknownApproval(_ approval: ApprovalDTO, outcome: String) async {
+        guard !busyApprovalIds.contains(approval.id) else { return }
+        busyApprovalIds.insert(approval.id)
+        defer { busyApprovalIds.remove(approval.id) }
+        do {
+            try await api.resolveUnknownApproval(baseURL: serverURL, approvalId: approval.id, outcome: outcome)
+            resolvedApprovalStatusById[approval.id] = "resolved"
+            if let i = approvals.firstIndex(where: { $0.id == approval.id }) { approvals[i].status = "resolved" }
+            showToast(outcome == "completed" ? (language == .zh ? "已标记为已生效" : "Marked as applied") : (language == .zh ? "已标记为未生效" : "Marked as not applied"))
+            if let list = try? await api.listInbox(baseURL: serverURL) { approvals = list }
+        } catch { showToast(error.localizedDescription) }
+    }
+
+    func controlWorkSession(_ id: String, action: String) async {
+        do {
+            try await api.controlWorkSession(baseURL: serverURL, id: id, action: action)
+            if let work = try? await api.listWorkSessions(baseURL: serverURL) { workSessions = work.sessions; workArtifacts = work.artifacts ?? [] }
+            if let list = try? await api.listInbox(baseURL: serverURL) { approvals = list }
+        } catch { showToast(error.localizedDescription) }
+    }
+
+    // MARK: - Identity, FileMemory & Model Settings
+
+    func saveIdentityDoc(docKey: String, content: String) async {
+        do {
+            try await api.updateIdentityDoc(baseURL: serverURL, docKey: docKey, content: content)
+            if let i = identityDocs.firstIndex(where: { $0.docKey == docKey }) { identityDocs[i].content = content }
+            if docKey == "SOUL.md" { hydrateCompanionProfile(from: identityDocs) }
+            showToast(language == .zh ? "已保存 \(docKey)" : "Saved \(docKey)")
+        } catch { showToast(error.localizedDescription) }
+    }
+
+    func correctMemory(_ id: String, correctedTruth: String? = nil) async {
+        do {
+            try await api.correctMemory(baseURL: serverURL, id: id, correctedTruth: correctedTruth)
+            if let mems = try? await api.listMemories(baseURL: serverURL) { memories = mems }
+            showToast(language == .zh ? "已纠正记忆并记入防复生清单" : "Memory corrected")
+        } catch { showToast(error.localizedDescription) }
+    }
+
+    func purgeMemory(_ id: String) async {
+        do {
+            try await api.purgeMemory(baseURL: serverURL, id: id)
+            memories.removeAll { $0.id == id }
+            showToast(language == .zh ? "已从记忆及快照历史中隐私清除" : "Memory purged")
+        } catch { showToast(error.localizedDescription) }
+    }
+
+    func setReasoningEffort(_ effort: String, forSlot slot: String = "companion") async {
+        let prev = slot == "worker" ? workerReasoningEffort : companionReasoningEffort
+        if slot == "worker" { workerReasoningEffort = effort } else { companionReasoningEffort = effort }
+        do {
+            let patch: [String: Any] = ["slotReasoning": [slot: ["reasoningEffort": effort, "reasoningSummary": effort != "off"] as [String: Any]] as [String: Any]]
+            if let updated = try await api.updateModelSettings(baseURL: serverURL, patch: patch) { applyModelSettings(updated, fallbackStatus: status) }
+        } catch {
+            if slot == "worker" { workerReasoningEffort = prev } else { companionReasoningEffort = prev }
+            showToast(error.localizedDescription)
+        }
+    }
+
+    func saveModelSlotConfig(slot: String, protocolName: String, vendor: String?, model: String, baseUrl: String, secretName: String, apiKey: String, inheritCompanion: Bool) async -> Bool {
+        do {
+            let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !inheritCompanion && protocolName != "mock" && !trimmedKey.isEmpty {
+                try await api.saveModelSecret(baseURL: serverURL, key: secretName, value: trimmedKey)
+            }
+            let patch: [String: Any]
+            if inheritCompanion && slot != "companion" { patch = [slot: NSNull()] }
+            else {
+                let existing = modelSlots[slot]
+                var cfg: [String: Any] = ["protocol": protocolName, "model": model.trimmingCharacters(in: .whitespacesAndNewlines), "secretName": secretName]
+                let cleanURL = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanURL.isEmpty { cfg["baseUrl"] = cleanURL }
+                if let vendor, !vendor.isEmpty, protocolName != "anthropic", protocolName != "mock" { cfg["vendor"] = vendor }
+                if let e = existing?.reasoningEffort { cfg["reasoningEffort"] = e }
+                if let s = existing?.reasoningSummary { cfg["reasoningSummary"] = s }
+                if let sc = existing?.channelDataScope { cfg["channelDataScope"] = sc }
+                if let ac = existing?.allowCrossProviderRestricted { cfg["allowCrossProviderRestricted"] = ac }
+                patch = [slot: cfg]
+            }
+            if let updated = try await api.updateModelSettings(baseURL: serverURL, patch: patch) { applyModelSettings(updated, fallbackStatus: status) }
+            if let st = try? await api.getStatus(baseURL: serverURL) { applyStatus(st) }
+            showToast(language == .zh ? "模型与凭证配置已生效" : "Model & credentials saved")
+            return true
+        } catch { showToast(error.localizedDescription); return false }
+    }
+
+    func clearModelSecret(key: String) async {
+        do {
+            try await api.deleteModelSecret(baseURL: serverURL, key: key)
+            if let updated = try? await api.getModelSettings(baseURL: serverURL) { applyModelSettings(updated, fallbackStatus: status) }
+            showToast(language == .zh ? "已清除钥匙串凭证 \(key)" : "Cleared secret \(key)")
+        } catch { showToast(error.localizedDescription) }
+    }
+
+    func toggleBackgroundPause() async {
+        let next = !backgroundPaused
+        backgroundPaused = next
+        do {
+            try await api.setBackgroundPause(baseURL: serverURL, paused: next)
+            if let work = try? await api.listWorkSessions(baseURL: serverURL) { workSessions = work.sessions; workArtifacts = work.artifacts ?? [] }
+        } catch { backgroundPaused = !next; showToast(error.localizedDescription) }
+    }
+
+    func clearRestorePause() async {
+        do {
+            try await api.clearRestorePause(baseURL: serverURL)
+            restorePaused = false; restorePausedReason = nil
+            showToast(language == .zh ? "已解除恢复暂停状态" : "Restore pause cleared")
+        } catch { showToast(error.localizedDescription) }
+    }
+}

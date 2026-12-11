@@ -1,0 +1,314 @@
+import SwiftUI
+
+struct HubSettingsView<CaptureSection: View>: View {
+    @ObservedObject var store: CompanionStore
+    @ViewBuilder let captureSection: () -> CaptureSection
+
+    @State private var serverDraft: String = ""
+    @State private var isModelConfigPresented: Bool = false
+    private var isZh: Bool { store.language == .zh }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            section(isZh ? "模型与连接" : "Model & Connection") {
+                row(isZh ? "模型与 API" : "Model & API", subtitle: endpointSummary) {
+                    HStack(spacing: 8) {
+                        Text(store.primaryModelName).font(.system(size: 12, design: .monospaced)).foregroundStyle(ChromaticPalette.fgSecondary).lineLimit(1)
+                        Button { ChromaticHaptics.light(); isModelConfigPresented = true } label: {
+                            Text(isZh ? "配置" : "Configure").font(.system(size: 11.5, weight: .medium)).foregroundStyle(ChromaticPalette.fgPrimary)
+                                .padding(.horizontal, 11).frame(height: 26).background(Capsule().fill(ChromaticPalette.bgWell))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                hairline
+                row(isZh ? "主对话思考深度" : "Companion Reasoning", subtitle: isZh ? "关闭可降低延迟，中/高档开启深度推理" : "Reasoning effort for main chat") {
+                    effortPicker(selection: store.companionReasoningEffort) { next in Task { await store.setReasoningEffort(next, forSlot: "companion") } }
+                }
+                hairline
+                row(isZh ? "后台 Worker 思考深度" : "Worker Reasoning", subtitle: isZh ? "用于多步骤后台任务推理" : "Reasoning effort for background workers") {
+                    effortPicker(selection: store.workerReasoningEffort) { next in Task { await store.setReasoningEffort(next, forSlot: "worker") } }
+                }
+                hairline
+                row(isZh ? "服务地址" : "Backend URL", subtitle: store.connectionState.isConnected ? (isZh ? "已连接" : "Connected") : (isZh ? "离线" : "Offline")) {
+                    HStack(spacing: 6) {
+                        TextField("http://127.0.0.1:3789", text: $serverDraft)
+                            .textFieldStyle(.plain).font(.system(size: 12, design: .monospaced)).foregroundStyle(ChromaticPalette.fgPrimary)
+                            .padding(.horizontal, 9).frame(width: 190, height: 28)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(ChromaticPalette.bgCanvas).overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(ChromaticPalette.hairline, lineWidth: 1)))
+                        Button {
+                            let clean = serverDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !clean.isEmpty else { return }
+                            store.serverURL = clean
+                            Task { await store.bootstrapAndConnect() }
+                        } label: {
+                            Text(isZh ? "连接" : "Connect").font(.system(size: 11.5, weight: .medium)).foregroundStyle(ChromaticPalette.fgOnAccent)
+                                .padding(.horizontal, 11).frame(height: 28).background(Capsule().fill(store.accent.color))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            section(isZh ? "外观与运行控制" : "Appearance & Safety") {
+                row(isZh ? "点缀色" : "Accent", subtitle: store.accent.displayNameZh) {
+                    HStack(spacing: 8) {
+                        ForEach(ChromaticAccent.allCases) { item in
+                            Button { ChromaticHaptics.soft(); store.accent = item } label: {
+                                Circle().fill(item.color).frame(width: 18, height: 18).padding(2)
+                                    .overlay(Circle().strokeBorder(store.accent == item ? ChromaticPalette.fgPrimary : .clear, lineWidth: 1.6))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                hairline
+                row(isZh ? "界面语言" : "Language", subtitle: nil) {
+                    segmented(store.language.rawValue, [("zh", "中文"), ("en", "EN")]) { next in
+                        if let lang = AppLanguage(rawValue: next) { store.language = lang }
+                    }
+                }
+                hairline
+                row(isZh ? "暂停所有后台事务" : "Pause Background Work", subtitle: isZh ? "开启后立即暂停运行中的 Worker 并阻止新任务启动" : "Immediately pauses active workers and blocks new spawns") {
+                    toggleSwitch(isOn: store.backgroundPaused) { Task { await store.toggleBackgroundPause() } }
+                }
+            }
+
+            captureSection()
+        }
+        .onAppear { serverDraft = store.serverURL }
+        .sheet(isPresented: $isModelConfigPresented) { ModelConfigSheetView(store: store) }
+    }
+
+    private var endpointSummary: String? {
+        guard let c = store.modelSlots["companion"] else { return nil }
+        return [c.protocolName, c.baseUrl].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    private func section<C: View>(_ title: String, @ViewBuilder content: () -> C) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.system(size: 12, weight: .semibold)).foregroundStyle(ChromaticPalette.fgMuted).padding(.leading, 4)
+            VStack(spacing: 0) { content() }
+                .padding(.horizontal, 16).padding(.vertical, 6)
+                .porcelainSurface(.card, radius: ChromaticPalette.radiusCard, accent: store.accent)
+        }
+    }
+
+    private func row<C: View>(_ title: String, subtitle: String?, @ViewBuilder control: () -> C) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.system(size: 13, weight: .medium)).foregroundStyle(ChromaticPalette.fgPrimary)
+                if let subtitle, !subtitle.isEmpty { Text(subtitle).font(.system(size: 11)).foregroundStyle(ChromaticPalette.fgMuted).lineLimit(1) }
+            }
+            Spacer(minLength: 8)
+            control()
+        }
+        .padding(.vertical, 10)
+    }
+
+    private var hairline: some View { Rectangle().fill(ChromaticPalette.hairline).frame(height: 1) }
+
+    private func effortPicker(selection: String, onSelect: @escaping (String) -> Void) -> some View {
+        segmented(selection, [("off", isZh ? "关" : "Off"), ("low", isZh ? "低" : "Low"), ("medium", isZh ? "中" : "Med"), ("high", isZh ? "高" : "High")], onSelect: onSelect)
+    }
+
+    private func segmented(_ selection: String, _ options: [(String, String)], onSelect: @escaping (String) -> Void) -> some View {
+        HStack(spacing: 2) {
+            ForEach(options, id: \.0) { id, label in
+                let active = selection == id
+                Button { ChromaticHaptics.soft(); onSelect(id) } label: {
+                    Text(label).font(.system(size: 11, weight: active ? .semibold : .medium))
+                        .foregroundStyle(active ? ChromaticPalette.fgPrimary : ChromaticPalette.fgSecondary)
+                        .padding(.horizontal, 9).frame(height: 24)
+                        .background(Capsule().fill(active ? Color.white : .clear).shadow(color: active ? Color(hex: 0x141822).opacity(0.08) : .clear, radius: 2, x: 0, y: 1))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(2.5).background(Capsule().fill(ChromaticPalette.bgWell))
+    }
+
+    private func toggleSwitch(isOn: Bool, action: @escaping () -> Void) -> some View {
+        Button { ChromaticHaptics.soft(); action() } label: {
+            ZStack(alignment: isOn ? .trailing : .leading) {
+                Capsule().fill(isOn ? store.accent.color : Color(hex: 0xD6DAE2)).frame(width: 36, height: 21)
+                Circle().fill(Color.white).frame(width: 17, height: 17).shadow(color: Color(hex: 0x141822).opacity(0.14), radius: 2, x: 0, y: 1).padding(2)
+            }
+            .animation(.spring(response: 0.22, dampingFraction: 0.78), value: isOn)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Model Slot, Base URL & Keychain API Key Sheet
+
+private struct ModelConfigSheetView: View {
+    @ObservedObject var store: CompanionStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedSlot = "companion"
+    @State private var inheritCompanion = false
+    @State private var protocolName = "openai_responses"
+    @State private var vendor = "openai"
+    @State private var modelName = ""
+    @State private var baseUrl = ""
+    @State private var secretName = "OPENAI_API_KEY"
+    @State private var apiKeyDraft = ""
+    @State private var revealKey = false
+    @State private var isSaving = false
+
+    private var isZh: Bool { store.language == .zh }
+    private var currentSlot: ModelSlotInfoDTO? { store.modelSlots[selectedSlot] }
+    private var canSave: Bool { (selectedSlot != "companion" && inheritCompanion) || !modelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(isZh ? "模型与 API 凭证" : "Model & API Credentials").font(.system(size: 15.5, weight: .semibold)).foregroundStyle(ChromaticPalette.fgPrimary)
+                    Text(isZh ? "API Key 写入本机钥匙串（Keychain），永不落盘明文" : "API keys stored in macOS Keychain").font(.system(size: 11.5)).foregroundStyle(ChromaticPalette.fgMuted)
+                }
+                Spacer()
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(ChromaticPalette.fgMuted)
+                        .frame(width: 28, height: 28).background(Circle().fill(ChromaticPalette.bgWell))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 22).padding(.top, 18).padding(.bottom, 12)
+
+            pillTabs(selectedSlot, [("companion", isZh ? "主对话" : "Companion"), ("worker", "Worker"), ("utility", "Utility")]) { id in
+                selectedSlot = id; loadSlot(id)
+            }
+            .padding(.horizontal, 22).padding(.bottom, 12)
+            Rectangle().fill(ChromaticPalette.hairline).frame(height: 1)
+
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 14) {
+                    if selectedSlot != "companion" {
+                        Toggle(isZh ? "跟随主对话模型配置" : "Inherit Companion Model", isOn: $inheritCompanion)
+                            .font(.system(size: 13, weight: .medium)).tint(store.accent.color)
+                    }
+                    if !inheritCompanion || selectedSlot == "companion" {
+                        labeled(isZh ? "接口协议" : "Protocol") {
+                            pillTabs(protocolName, [("openai_responses", "Responses"), ("chat_completions", "Chat Completions"), ("anthropic", "Anthropic")]) { id in
+                                protocolName = id
+                                if id == "anthropic" && secretName == "OPENAI_API_KEY" { secretName = "ANTHROPIC_API_KEY" }
+                            }
+                        }
+                        if protocolName == "chat_completions" {
+                            labeled(isZh ? "供应商适配" : "Vendor") {
+                                pillTabs(vendor, [("openai", "OpenAI"), ("deepseek", "DeepSeek"), ("gemini", "Gemini"), ("openrouter", "OpenRouter"), ("custom_relay", isZh ? "中转" : "Relay")]) { vendor = $0 }
+                            }
+                        }
+                        labeled("Base URL") { monoField("https://api.openai.com/v1", text: $baseUrl) }
+                        labeled(isZh ? "模型名称 (Model)" : "Model Name") { monoField("gpt-5 / claude-sonnet-4-6", text: $modelName) }
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text(isZh ? "钥匙串凭证槽位" : "Keychain Slot").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(ChromaticPalette.fgSecondary)
+                                Spacer()
+                                if currentSlot?.secretName == secretName && currentSlot?.secretPresent == true {
+                                    HStack(spacing: 6) {
+                                        Circle().fill(store.accent.color).frame(width: 5.5, height: 5.5)
+                                        Text(isZh ? "已存凭证" : "Saved").font(.system(size: 11)).foregroundStyle(ChromaticPalette.fgSecondary)
+                                        Button(isZh ? "清除" : "Clear") { Task { await store.clearModelSecret(key: secretName) } }
+                                            .font(.system(size: 11)).foregroundStyle(ChromaticPalette.fgMuted).buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                            pillTabs(secretName, [("OPENAI_API_KEY", "OpenAI"), ("ANTHROPIC_API_KEY", "Anthropic"), ("GEMINI_API_KEY", "Gemini"), ("CUSTOM_RELAY_API_KEY", isZh ? "中转站" : "Relay")]) { secretName = $0 }
+                            HStack(spacing: 6) {
+                                Group {
+                                    if revealKey { TextField(isZh ? "输入新 Key（留空沿用现有）" : "New API key (blank keeps current)", text: $apiKeyDraft) }
+                                    else { SecureField(isZh ? "输入新 Key（留空沿用现有）" : "New API key (blank keeps current)", text: $apiKeyDraft) }
+                                }
+                                .textFieldStyle(.plain).font(.system(size: 12.5, design: .monospaced)).foregroundStyle(ChromaticPalette.fgPrimary)
+                                Button { revealKey.toggle() } label: {
+                                    Image(systemName: revealKey ? "eye.slash" : "eye").font(.system(size: 12)).foregroundStyle(ChromaticPalette.fgMuted).frame(width: 26, height: 26)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 11).frame(height: 36).background(inputWell)
+                        }
+                    }
+                }
+                .padding(.horizontal, 22).padding(.vertical, 16)
+            }
+
+            Rectangle().fill(ChromaticPalette.hairline).frame(height: 1)
+            HStack {
+                Spacer()
+                Button(isZh ? "取消" : "Cancel") { dismiss() }
+                    .font(.system(size: 12.5, weight: .medium)).foregroundStyle(ChromaticPalette.fgSecondary)
+                    .padding(.horizontal, 14).frame(height: 32).background(Capsule().fill(ChromaticPalette.bgWell)).buttonStyle(.plain)
+                Button {
+                    Task {
+                        isSaving = true
+                        let ok = await store.saveModelSlotConfig(
+                            slot: selectedSlot, protocolName: protocolName, vendor: protocolName == "chat_completions" ? vendor : nil,
+                            model: modelName, baseUrl: baseUrl, secretName: secretName, apiKey: apiKeyDraft, inheritCompanion: inheritCompanion
+                        )
+                        isSaving = false
+                        if ok { apiKeyDraft = ""; dismiss() }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if isSaving { ProgressView().controlSize(.mini).tint(ChromaticPalette.fgOnAccent) }
+                        Text(isZh ? "保存并生效" : "Save & Apply").font(.system(size: 12.5, weight: .medium)).foregroundStyle(ChromaticPalette.fgOnAccent)
+                    }
+                    .padding(.horizontal, 16).frame(height: 32).background(Capsule().fill(store.accent.color.opacity(canSave ? 1.0 : 0.45)))
+                }
+                .buttonStyle(.plain).disabled(!canSave || isSaving)
+            }
+            .padding(.horizontal, 22).padding(.vertical, 12)
+        }
+        .background(Color.white)
+        #if os(macOS)
+        .frame(width: 480, height: 520)
+        #endif
+        .onAppear { loadSlot(selectedSlot) }
+    }
+
+    private func labeled<C: View>(_ title: String, @ViewBuilder content: () -> C) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(ChromaticPalette.fgSecondary)
+            content()
+        }
+    }
+
+    private func monoField(_ placeholder: String, text: Binding<String>) -> some View {
+        TextField(placeholder, text: text).textFieldStyle(.plain).font(.system(size: 12.5, design: .monospaced))
+            .foregroundStyle(ChromaticPalette.fgPrimary).padding(.horizontal, 11).frame(height: 36).background(inputWell)
+    }
+
+    private func pillTabs(_ selection: String, _ items: [(String, String)], onSelect: @escaping (String) -> Void) -> some View {
+        HStack(spacing: 2) {
+            ForEach(items, id: \.0) { id, label in
+                let active = selection == id
+                Button { ChromaticHaptics.soft(); onSelect(id) } label: {
+                    Text(label).font(.system(size: 11, weight: active ? .semibold : .medium))
+                        .foregroundStyle(active ? ChromaticPalette.fgPrimary : ChromaticPalette.fgSecondary)
+                        .frame(maxWidth: .infinity).frame(height: 26)
+                        .background(Capsule().fill(active ? Color.white : .clear).shadow(color: active ? Color(hex: 0x141822).opacity(0.08) : .clear, radius: 2, x: 0, y: 1))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(2.5).background(Capsule().fill(ChromaticPalette.bgWell))
+    }
+
+    private var inputWell: some View {
+        RoundedRectangle(cornerRadius: 10, style: .continuous).fill(ChromaticPalette.bgCanvas)
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(ChromaticPalette.hairline, lineWidth: 1))
+    }
+
+    private func loadSlot(_ slot: String) {
+        apiKeyDraft = ""; revealKey = false
+        let info = store.modelSlots[slot]
+        inheritCompanion = (slot != "companion") && (info?.inherited ?? true)
+        protocolName = info?.protocolName ?? (store.modelSlots["companion"]?.protocolName ?? "openai_responses")
+        if protocolName == "mock" { protocolName = "openai_responses" }
+        vendor = info?.vendor ?? "openai"; modelName = info?.model ?? ""; baseUrl = info?.baseUrl ?? ""
+        secretName = info?.secretName ?? (protocolName == "anthropic" ? "ANTHROPIC_API_KEY" : vendor == "gemini" ? "GEMINI_API_KEY" : vendor == "openai" ? "OPENAI_API_KEY" : "CUSTOM_RELAY_API_KEY")
+    }
+}
