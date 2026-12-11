@@ -160,7 +160,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     if (!wp) return err("An image path is required.");
     try {
       const { bytes, attachment } = readWorkspaceImage(deps.workspace.workspaceDir, wp, true);
-      return new Response(bytes, { headers: { "Content-Type": attachment.mimeType, "Cache-Control": "private, max-age=3600", "X-Content-Type-Options": "nosniff" } });
+      return new Response(bytes, { headers: { "Content-Type": attachment.mimeType, "Cache-Control": "private, no-store", "Vary": "Authorization", "X-Content-Type-Options": "nosniff" } });
     } catch (e) {
       return (e as NodeJS.ErrnoException).code === "ENOENT" ? err("Image not found.", 404) : err("Invalid workspace image path or file.");
     }

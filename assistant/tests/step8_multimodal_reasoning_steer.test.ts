@@ -124,7 +124,8 @@ describe("Stage 2 images", () => {
     const { image, url } = await response.json();
     const raw = await request(url);
     expect(raw.headers.get("content-type")).toBe("image/png");
-    expect(raw.headers.get("cache-control")).toBe("private, max-age=3600");
+    expect(raw.headers.get("cache-control")).toBe("private, no-store");
+    expect(raw.headers.get("vary")).toBe("Authorization");
     expect(Buffer.from(await raw.arrayBuffer())).toEqual(png);
     expect((await request("/api/workspace/image?path=inbox_images%2F..%2Fsecret")).status).toBe(400);
     expect((await request(messages, { images: [{ workspacePath: "inbox_images/../secret" }] })).status).toBe(400);

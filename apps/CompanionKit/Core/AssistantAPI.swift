@@ -1,4 +1,47 @@
 import Foundation
+import Security
+
+/// Stores the optional backend Bearer token in the OS Keychain instead of plaintext UserDefaults.
+public enum KeychainTokenStore {
+    private static let service = "com.local.personalagent.companion"
+    private static let account = "backend_api_token"
+
+    public static func load() -> String {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data,
+              let value = String(data: data, encoding: .utf8) else { return "" }
+        return value.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func save(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        if trimmed.isEmpty {
+            SecItemDelete(base as CFDictionary)
+            return
+        }
+        let data = Data(trimmed.utf8)
+        let updateStatus = SecItemUpdate(base as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if updateStatus == errSecItemNotFound {
+            var addQuery = base
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            SecItemAdd(addQuery as CFDictionary, nil)
+        }
+    }
+}
 
 public enum AssistantAPIError: LocalizedError, Sendable {
     case invalidURL(String)
@@ -14,18 +57,63 @@ public enum AssistantAPIError: LocalizedError, Sendable {
     }
 }
 
+/// Routes local/LAN/Tailscale hosts through a proxy-bypassing session while allowing public HTTPS tunnels to follow system network settings.
+enum BackendSessionRouter {
+    static func isDirectLocalHost(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased(), !host.isEmpty else { return true }
+        if host == "localhost" || host == "127.0.0.1" || host == "::1" || host.hasSuffix(".local") { return true }
+        let parts = host.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4 else { return false }
+        let (a, b) = (parts[0], parts[1])
+        return a == 127 || a == 10 || (a == 192 && b == 168) || (a == 172 && (16...31).contains(b)) || (a == 100 && (64...127).contains(b))
+    }
+
+    static func makeSessions(requestTimeout: TimeInterval, resourceTimeout: TimeInterval) -> (direct: URLSession, remote: URLSession) {
+        let directCfg = URLSessionConfiguration.default
+        directCfg.timeoutIntervalForRequest = requestTimeout
+        directCfg.timeoutIntervalForResource = resourceTimeout
+        directCfg.waitsForConnectivity = false
+        directCfg.urlCache = nil
+        directCfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        directCfg.connectionProxyDictionary = [:]
+
+        let remoteCfg = URLSessionConfiguration.default
+        remoteCfg.timeoutIntervalForRequest = requestTimeout
+        remoteCfg.timeoutIntervalForResource = resourceTimeout
+        remoteCfg.waitsForConnectivity = false
+        remoteCfg.urlCache = nil
+        remoteCfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return (URLSession(configuration: directCfg), URLSession(configuration: remoteCfg))
+    }
+}
+
 public final class AssistantAPIClient: @unchecked Sendable {
-    private let session: URLSession
+    private let directSession: URLSession
+    private let remoteSession: URLSession
     private let decoder = JSONDecoder()
+    private let tokenLock = NSLock()
+    private var apiToken: String = ""
+
+    public func setApiToken(_ token: String) {
+        tokenLock.lock()
+        apiToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        tokenLock.unlock()
+    }
+
+    private func currentToken() -> String {
+        tokenLock.lock()
+        defer { tokenLock.unlock() }
+        return apiToken
+    }
 
     public init() {
-        let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 65
-        cfg.timeoutIntervalForResource = 90
-        cfg.waitsForConnectivity = false
-        // Bypass system proxy so localhost / LAN / Tailscale backend connects directly.
-        cfg.connectionProxyDictionary = [:]
-        self.session = URLSession(configuration: cfg)
+        let pair = BackendSessionRouter.makeSessions(requestTimeout: 65, resourceTimeout: 90)
+        self.directSession = pair.direct
+        self.remoteSession = pair.remote
+    }
+
+    private func session(for url: URL) -> URLSession {
+        BackendSessionRouter.isDirectLocalHost(url) ? directSession : remoteSession
     }
 
     private func normalizedBase(_ raw: String) throws -> URL {
@@ -44,11 +132,13 @@ public final class AssistantAPIClient: @unchecked Sendable {
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.setValue("application/json", forHTTPHeaderField: "Accept")
+        let tok = currentToken()
+        if !tok.isEmpty { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
         if let body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [])
         }
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await session(for: url).data(for: req)
         guard let http = response as? HTTPURLResponse else { throw AssistantAPIError.httpError(statusCode: 0, message: "无响应") }
         guard (200..<300).contains(http.statusCode) else {
             let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
@@ -164,7 +254,10 @@ public final class AssistantAPIClient: @unchecked Sendable {
         comps?.path = "/api/workspace/image"
         comps?.queryItems = [URLQueryItem(name: "path", value: workspacePath)]
         guard let url = comps?.url else { throw AssistantAPIError.invalidURL("\(baseURL)/api/workspace/image") }
-        let (data, resp) = try await session.data(from: url)
+        var req = URLRequest(url: url)
+        let tok = currentToken()
+        if !tok.isEmpty { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
+        let (data, resp) = try await session(for: url).data(for: req)
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw AssistantAPIError.httpError(statusCode: (resp as? HTTPURLResponse)?.statusCode ?? 0, message: "图片加载失败")
         }
@@ -225,19 +318,25 @@ public final class AssistantAPIClient: @unchecked Sendable {
 public final class AssistantWebSocketClient: @unchecked Sendable {
     private let lock = NSLock()
     private var task: URLSessionWebSocketTask?
-    private let session: URLSession
+    private let directSession: URLSession
+    private let remoteSession: URLSession
     private var listenTask: Task<Void, Never>?
     private var activeConnectionId: UInt64 = 0
 
     public init() {
-        let cfg = URLSessionConfiguration.default
-        cfg.connectionProxyDictionary = [:]
-        self.session = URLSession(configuration: cfg)
+        let directCfg = URLSessionConfiguration.default
+        directCfg.connectionProxyDictionary = [:]
+        self.directSession = URLSession(configuration: directCfg)
+        self.remoteSession = URLSession(configuration: URLSessionConfiguration.default)
+    }
+
+    private func session(for url: URL) -> URLSession {
+        BackendSessionRouter.isDirectLocalHost(url) ? directSession : remoteSession
     }
 
     private func isCurrent(_ id: UInt64) -> Bool { lock.lock(); defer { lock.unlock() }; return activeConnectionId == id }
 
-    public func connect(baseURL: String, onEvent: @escaping @Sendable (RuntimeStreamEvent) -> Void, onDisconnect: @escaping @Sendable () -> Void) {
+    public func connect(baseURL: String, apiToken: String = "", onEvent: @escaping @Sendable (RuntimeStreamEvent) -> Void, onDisconnect: @escaping @Sendable () -> Void) {
         let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let wsBase: String
         if trimmed.hasPrefix("https://") { wsBase = "wss://" + trimmed.dropFirst(8) }
@@ -245,11 +344,15 @@ public final class AssistantWebSocketClient: @unchecked Sendable {
         else { disconnect(); return }
         guard let url = URL(string: "\(wsBase)/ws") else { disconnect(); return }
 
+        var wsRequest = URLRequest(url: url)
+        let cleanToken = apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanToken.isEmpty { wsRequest.setValue("Bearer \(cleanToken)", forHTTPHeaderField: "Authorization") }
+
         lock.lock()
         activeConnectionId &+= 1
         let myId = activeConnectionId
         let oldListen = listenTask, oldTask = task
-        let wsTask = session.webSocketTask(with: URLRequest(url: url))
+        let wsTask = session(for: url).webSocketTask(with: wsRequest)
         self.task = wsTask
         self.listenTask = Task { [weak self] in
             let decoder = JSONDecoder()

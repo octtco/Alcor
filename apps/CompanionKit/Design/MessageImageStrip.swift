@@ -11,16 +11,32 @@ public final class WorkspaceImageCache: @unchecked Sendable {
     public static let shared = WorkspaceImageCache()
 
     private let cache = NSCache<NSString, NSData>()
-    private let session: URLSession
+    private let directSession: URLSession
+    private let remoteSession: URLSession
+    private let tokenLock = NSLock()
+    private var apiToken: String = ""
+
+    public func setApiToken(_ token: String) {
+        let clean = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        tokenLock.lock()
+        let changed = apiToken != clean
+        apiToken = clean
+        tokenLock.unlock()
+        if changed { cache.removeAllObjects() }
+    }
+
+    private func currentToken() -> String {
+        tokenLock.lock()
+        defer { tokenLock.unlock() }
+        return apiToken
+    }
 
     private init() {
         cache.countLimit = 80
         cache.totalCostLimit = 64 * 1024 * 1024
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 30
-        config.connectionProxyDictionary = [:]
-        self.session = URLSession(configuration: config)
+        let pair = BackendSessionRouter.makeSessions(requestTimeout: 15, resourceTimeout: 30)
+        self.directSession = pair.direct
+        self.remoteSession = pair.remote
     }
 
     public func store(data: Data, baseURL: String, workspacePath: String) {
@@ -42,7 +58,11 @@ public final class WorkspaceImageCache: @unchecked Sendable {
         guard let url = comps?.url else { return nil }
 
         do {
-            let (data, response) = try await session.data(from: url)
+            var req = URLRequest(url: url)
+            let tok = currentToken()
+            if !tok.isEmpty { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
+            let targetSession = BackendSessionRouter.isDirectLocalHost(url) ? directSession : remoteSession
+            let (data, response) = try await targetSession.data(for: req)
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode), !data.isEmpty else {
                 return nil
             }

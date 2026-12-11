@@ -5,6 +5,7 @@ struct HubSettingsView<CaptureSection: View>: View {
     @ViewBuilder let captureSection: () -> CaptureSection
 
     @State private var serverDraft: String = ""
+    @State private var tokenDraft: String = ""
     @State private var isModelConfigPresented: Bool = false
     private var isZh: Bool { store.language == .zh }
 
@@ -30,22 +31,31 @@ struct HubSettingsView<CaptureSection: View>: View {
                     effortPicker(selection: store.workerReasoningEffort) { next in Task { await store.setReasoningEffort(next, forSlot: "worker") } }
                 }
                 hairline
-                row(isZh ? "服务地址" : "Backend URL", subtitle: store.connectionState.isConnected ? (isZh ? "已连接" : "Connected") : (isZh ? "离线" : "Offline")) {
+                fieldRow(isZh ? "服务地址" : "Backend URL", subtitle: connectionSubtitle) {
                     HStack(spacing: 6) {
-                        TextField("http://127.0.0.1:3789", text: $serverDraft)
-                            .textFieldStyle(.plain).font(.system(size: 12, design: .monospaced)).foregroundStyle(ChromaticPalette.fgPrimary)
-                            .padding(.horizontal, 9).frame(width: 190, height: 28)
-                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(ChromaticPalette.bgCanvas).overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(ChromaticPalette.hairline, lineWidth: 1)))
-                        Button {
-                            let clean = serverDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !clean.isEmpty else { return }
-                            store.serverURL = clean
-                            Task { await store.bootstrapAndConnect() }
-                        } label: {
+                        serverURLField
+                        Button { saveAndConnect() } label: {
                             Text(isZh ? "连接" : "Connect").font(.system(size: 11.5, weight: .medium)).foregroundStyle(ChromaticPalette.fgOnAccent)
                                 .padding(.horizontal, 11).frame(height: 28).background(Capsule().fill(store.accent.color))
                         }
                         .buttonStyle(.plain)
+                    }
+                }
+                hairline
+                fieldRow(isZh ? "访问密钥 (API Token)" : "API Token", subtitle: store.apiToken.isEmpty ? (isZh ? "本机可留空；公网隧道必填（存钥匙串）" : "Optional locally; required for tunnel") : (isZh ? "已保存在本机钥匙串" : "Saved in Keychain")) {
+                    HStack(spacing: 6) {
+                        apiTokenField
+                        if !tokenDraft.isEmpty || !store.apiToken.isEmpty {
+                            Button {
+                                tokenDraft = ""
+                                store.apiToken = ""
+                                Task { await store.bootstrapAndConnect() }
+                            } label: {
+                                Text(isZh ? "清除" : "Clear").font(.system(size: 11, weight: .medium)).foregroundStyle(ChromaticPalette.fgSecondary)
+                                    .padding(.horizontal, 9).frame(height: 28).background(Capsule().fill(ChromaticPalette.bgWell))
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                 }
             }
@@ -76,8 +86,81 @@ struct HubSettingsView<CaptureSection: View>: View {
 
             captureSection()
         }
-        .onAppear { serverDraft = store.serverURL }
+        .onAppear { serverDraft = store.serverURL; tokenDraft = store.apiToken }
         .sheet(isPresented: $isModelConfigPresented) { ModelConfigSheetView(store: store) }
+    }
+
+    private var connectionSubtitle: String {
+        switch store.connectionState {
+        case .connected: return isZh ? "已连接" : "Connected"
+        case .connecting: return isZh ? "连接中…" : "Connecting…"
+        case .offline(let reason):
+            let short = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+            if short.isEmpty { return isZh ? "离线" : "Offline" }
+            return isZh ? "离线 · \(short)" : "Offline · \(short)"
+        }
+    }
+
+    private func saveAndConnect() {
+        let clean = serverDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        store.serverURL = clean
+        store.apiToken = tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task { await store.bootstrapAndConnect() }
+    }
+
+    @ViewBuilder
+    private var serverURLField: some View {
+        let base = TextField("http://127.0.0.1:3789", text: $serverDraft)
+            .textFieldStyle(.plain)
+            .font(.system(size: 12, design: .monospaced))
+            .foregroundStyle(ChromaticPalette.fgPrimary)
+            .autocorrectionDisabled(true)
+            .onSubmit { saveAndConnect() }
+            .padding(.horizontal, 9)
+        #if os(iOS)
+        base.textInputAutocapitalization(.never).keyboardType(.URL)
+            .frame(maxWidth: .infinity, minHeight: 32, maxHeight: 32)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(ChromaticPalette.bgCanvas).overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(ChromaticPalette.hairline, lineWidth: 1)))
+        #else
+        base.frame(minWidth: 160, maxWidth: 220, minHeight: 28, maxHeight: 28)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(ChromaticPalette.bgCanvas).overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(ChromaticPalette.hairline, lineWidth: 1)))
+        #endif
+    }
+
+    @ViewBuilder
+    private var apiTokenField: some View {
+        let base = SecureField(isZh ? "与 ASSISTANT_API_TOKEN 一致" : "Bearer token", text: $tokenDraft)
+            .textFieldStyle(.plain)
+            .font(.system(size: 12, design: .monospaced))
+            .foregroundStyle(ChromaticPalette.fgPrimary)
+            .autocorrectionDisabled(true)
+            .onSubmit { saveAndConnect() }
+            .padding(.horizontal, 9)
+        #if os(iOS)
+        base.textInputAutocapitalization(.never)
+            .frame(maxWidth: .infinity, minHeight: 32, maxHeight: 32)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(ChromaticPalette.bgCanvas).overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(ChromaticPalette.hairline, lineWidth: 1)))
+        #else
+        base.frame(minWidth: 160, maxWidth: 220, minHeight: 28, maxHeight: 28)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(ChromaticPalette.bgCanvas).overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(ChromaticPalette.hairline, lineWidth: 1)))
+        #endif
+    }
+
+    @ViewBuilder
+    private func fieldRow<C: View>(_ title: String, subtitle: String?, @ViewBuilder control: () -> C) -> some View {
+        #if os(iOS)
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.system(size: 13, weight: .medium)).foregroundStyle(ChromaticPalette.fgPrimary)
+                if let subtitle, !subtitle.isEmpty { Text(subtitle).font(.system(size: 11)).foregroundStyle(ChromaticPalette.fgMuted).lineLimit(2) }
+            }
+            control()
+        }
+        .padding(.vertical, 10)
+        #else
+        row(title, subtitle: subtitle, control: control)
+        #endif
     }
 
     private var endpointSummary: String? {

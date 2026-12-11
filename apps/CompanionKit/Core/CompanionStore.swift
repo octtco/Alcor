@@ -36,6 +36,14 @@ public final class CompanionStore: ObservableObject {
             if serverURL != oldValue { resolvedApprovalStatusById = [:]; hasLoadedInbox = false }
         }
     }
+    @Published public var apiToken: String {
+        didSet {
+            let clean = apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            KeychainTokenStore.save(clean)
+            api.setApiToken(clean)
+            WorkspaceImageCache.shared.setApiToken(clean)
+        }
+    }
     @Published public var accent: ChromaticAccent { didSet { UserDefaults.standard.set(accent.rawValue, forKey: "pa.beta.accent") } }
     @Published public var language: AppLanguage { didSet { UserDefaults.standard.set(language.rawValue, forKey: "pa.beta.lang") } }
 
@@ -103,8 +111,12 @@ public final class CompanionStore: ObservableObject {
     public init() {
         let savedURL = UserDefaults.standard.string(forKey: "pa.beta.serverURL")
         self.serverURL = (savedURL?.isEmpty == false) ? savedURL! : "http://127.0.0.1:3789"
+        let savedToken = KeychainTokenStore.load()
+        self.apiToken = savedToken
         self.accent = UserDefaults.standard.string(forKey: "pa.beta.accent").flatMap(ChromaticAccent.init(rawValue:)) ?? .terracotta
         self.language = UserDefaults.standard.string(forKey: "pa.beta.lang").flatMap(AppLanguage.init(rawValue:)) ?? .zh
+        self.api.setApiToken(savedToken)
+        WorkspaceImageCache.shared.setApiToken(savedToken)
     }
 
     public var activeSideChatCount: Int { sideChats.filter { !$0.isDistilled }.count }
@@ -127,7 +139,9 @@ public final class CompanionStore: ObservableObject {
 
     public func bootstrapAndConnect() async {
         scopeGeneration &+= 1
-        let myGen = scopeGeneration, base = serverURL
+        let myGen = scopeGeneration, base = serverURL, token = apiToken
+        api.setApiToken(token)
+        WorkspaceImageCache.shared.setApiToken(token)
         reconnectTask?.cancel(); reconnectTask = nil
         connectionState = .connecting
         ws.disconnect()
@@ -173,7 +187,7 @@ public final class CompanionStore: ObservableObject {
 
             reconnectAttempt = 0
             connectionState = .connected
-            startWebSocket(generation: myGen, baseURL: base)
+            startWebSocket(generation: myGen, baseURL: base, apiToken: token)
             if let activeSideId = activeSideChat?.sessionId { await loadSideChatMessages(sessionId: activeSideId) }
         } catch {
             guard myGen == scopeGeneration else { return }
@@ -214,9 +228,10 @@ public final class CompanionStore: ObservableObject {
         }
     }
 
-    private func startWebSocket(generation: Int, baseURL: String) {
+    private func startWebSocket(generation: Int, baseURL: String, apiToken: String) {
         ws.connect(
             baseURL: baseURL,
+            apiToken: apiToken,
             onEvent: { [weak self] event in
                 Task { @MainActor in
                     guard let self, self.scopeGeneration == generation else { return }
