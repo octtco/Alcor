@@ -1,58 +1,91 @@
-# Personal Agent — 诚实的生活与身体记录助手
+# Personal Agent — 最小黄金核功能地图
 
-> 目标：打造一个**诚实、低摩擦、本地隐私可控**的个人助手，通过 Apple Watch 全天候采集语音、环境声与客观生理数据，沉淀为可溯源的本地纯文本日志，并在严格脱敏的前提下借助大模型完成长期复盘。
+> 本地优先、单用户常驻、零第三方 npm 运行时依赖的个人伴侣与后台事务助理：Bun 后端（~6.5k 行、6 张 SQLite 核心表、4 文件不可自改 Kernel）+ 原生 macOS SwiftUI 客户端（`CompanionKit` + `MacApp`，~6.4k 行）。
 
-## 选定方向
+---
 
-- **采集终端**：自研极简 **WatchOS + iOS 伴侣端**（参考 [auday.ai](https://auday.ai/) 思路，无付费开发者账号亦可真机运行）
-  - WatchOS：全天候分段录音（保留所有环境声）、中断自动续录、手腕一键打点
-  - iOS：接收手表切片、定时采集 Apple Health（心率/HRV/睡眠/运动等）、通过本地 Outbox 队列实时同步至 Mac
-- **同步通道**：统一 HTTPS 上传抽象，支持 **Tailscale 直连 / Cloudflare Tunnel 直连 / Cloudflare R2 阅后即焚中转**（脱离局域网，4G/5G 实时同步）
-- **本地处理管线（Mac / Apple Silicon）**：完整原始环境音频归档 + 本地声学/静音分析 + `mlx-whisper`（中英混合）转写 + 生理数据时间轴对齐 + Append-Only Markdown 写入 + 本地 Git 自动备份
-- **隐私与脱敏层**：原始音频与完整日志 100% 留存本地；出站至云端大模型前经过**规则 + 词典 + 本地轻量模型**三层脱敏与一致性假名映射，返回后本地还原，`#private` 片段永不出站
-- **运行底座**：Hermes Agent（`NousResearch/hermes-agent`）+ 自定义「诚实记录 Skill」
-
-## 核心设计原则（诚实三条铁律）
-
-1. **只追加，不篡改**：原始事实日志按天归档，禁止删除或润色历史记录；如有勘误，仅允许追加 `[更正]` 条目。
-2. **事实与推测隔离**：只记录用户明确陈述的内容与客观传感器/环境数据，不脑补、不美化、不做讨好式粉饰。
-3. **复盘必须溯源**：任何总结与问答都需引用具体日期、时间戳与原始音频/日志定位，查不到则如实告知。
-
-## 架构与文档
-
-- 详细技术方案、目录结构、数据格式与脱敏设计见 [DESIGN.md](./DESIGN.md)
-
-## 分阶段实施清单
-
-- [x] **阶段 0：方向与技术设计定稿**（Apple Watch 路线 B、非局域网实时同步、全环境声保留、被动声纹建档、出站脱敏方案）
-- [x] **阶段 1：项目骨架与本地存储层**（目录初始化、`data/` 独立 Git 仓库、Append-Only 写入/检索/声纹命名 CLI 与单元测试）
-- [x] **阶段 2：WatchOS + iOS 采集端**（全天分段录音、中断续录、手腕打点、HealthKit 导出、Outbox 实时上传，已通过 Xcode 26.6 双端编译）
-- [x] **阶段 3：Mac 本地处理与脱敏管线**（直连接收服务 + R2 阅后即焚拉取器、AES-256-GCM 解密、环境声 + `mlx-whisper` + 被动声纹聚类、生理对齐、三层脱敏与还原网关）
-- [x] **阶段 4：Hermes Agent 接入**（自定义「诚实记录 Skill」、安全脱敏检索/溯源校验还原脚本、晚间打卡与周报定时任务、全链路端到端验证）
-
-## 快速试用（CLI）
+## 1. 快速启动与一键验证
 
 ```bash
-# 1. 初始化 data/ 目录、独立 Git 仓库与敏感词库模板
-.venv/bin/pa-log init
-.venv/bin/pa-privacy init-map
+# 启动本地后端（默认监听 http://127.0.0.1:3789；支持 --port / --data-dir / --provider=auto|openai|mock）
+cd assistant && bun run start
 
-# 2. 启动 Mac 本地接收服务（供 Tailscale / Cloudflare Tunnel 实时上传）
-cp pipeline/config/default.yaml pipeline/config/local.yaml
-.venv/bin/pa-ingest --config pipeline/config/local.yaml
+# 开发热重载 / 手动一致性热备
+cd assistant && bun run dev
+cd assistant && bun run backup
 
-# 3. 挂载「诚实记录 Skill」到本机 Hermes Agent
-ln -s "$(pwd)/hermes/skills/honest-logger" ~/.hermes/skills/honest-logger
+# 一键全量确定性门禁（tsc + 轻量 lint + 101 项 bun test 含 arch_guard 契约守卫 + macOS Swift 编译）
+cd assistant && bun run verify
 
-# 4. 只追加写入与溯源检索（默认自动过滤 #private）
-.venv/bin/pa-log append speech "今天左肩有点酸" --speaker 我 --biometrics "HR 72 bpm" --tag 身体不适
-.venv/bin/pa-log speaker label SPK_003 老板
-.venv/bin/pa-log query --speaker 老板 --json
-
-# 5. 出站脱敏与本地还原测试
-.venv/bin/pa-privacy redact --date 2026-11-28
-.venv/bin/pa-privacy rehydrate "根据 logs/2026-11-28.md#L5-L6，[人_1] 安排了会议。"
-
-# 6. 触发 data/ 独立 Git 快照备份
-.venv/bin/pa-log backup
+# 冻结区 Python 音频/脱敏管线回归测试
+.venv/bin/pytest -q
 ```
+
+- **原生客户端**：打开 [apps/PersonalAgentCapture.xcodeproj](apps/PersonalAgentCapture.xcodeproj)，选择 `PersonalAgentMac` scheme 运行（如需重生成工程：`cd apps && xcodegen generate`）。
+- **常用环境变量**：`ASSISTANT_DATA_DIR`（默认 `data/assistant`）、`ASSISTANT_HOST`（默认 `127.0.0.1`）、`ASSISTANT_PORT`（默认 `3789`）、`ASSISTANT_PROVIDER`（`auto` / `openai` / `mock`）、`ASSISTANT_API_TOKEN`（可选 Bearer 鉴权）、`ASSISTANT_DAILY_BUDGET_USD`（默认 `5.0`）、`ASSISTANT_RESEARCH_BUDGET_USD`（默认 `0.20`）。模型 API Key 存放在 macOS Keychain（`CredentialBroker`），不在日志或状态接口中回传明文。
+
+---
+
+## 2. 目录与核心入口
+
+```text
+assistant/src/
+├── main.ts                 # 极薄装配入口与 CLI 启动
+├── types.ts                # 核心线协议契约（由 tests/arch_guard.test.ts 与 Swift BackendModels 双向守卫）
+├── kernel/                 # 【不可自改底座 · 严格 4 文件，单向依赖 kernel ← agent】
+│   ├── db.ts               # 6 表 bun:sqlite（001_core.sql）+ VACUUM INTO 热备/安全恢复 + 旧库冷备迁移
+│   ├── gateway.ts          # 多协议模型网关 + Prompt Cache 分车道 + 原子预算账本 + 出站密级矩阵
+│   ├── tool_gateway.ts     # 工具注册表 + 权限策略 + 副作用状态机（含 unknown 核实）+ 密钥/SSRF 硬拦
+│   └── cred_broker.ts      # macOS Keychain 凭证代理（security -i stdin 写入，不进 argv）
+└── agent/                  # 【白盒可演化主体】
+    ├── core/               # turn_loop / context_builder / tool_executor / rolling_context
+    ├── identity/           # SOUL.md / STYLE.md / USER.md / AGENTS.md 磁盘真源、快照与审批提案
+    ├── memory/             # FileMemory V1（本地 Markdown + corrections.md + Git 自动快照）
+    ├── execution/          # Side Chats（支线旁聊与自动沉淀）+ Work Sessions（后台事务）
+    ├── providers/          # 纯手搓 4 协议（openai / anthropic / chat_completions / mock）+ model_settings
+    ├── tools/              # workspace（可逆沙箱工作区）/ web_tools / macos_pim（日历与提醒事项）
+    ├── extensions/         # 4 个极薄扩展插槽定义（零空壳实现）
+    └── server/             # 极简 HTTP + WebSocket 服务（仅服务唯一主力原生端）
+
+apps/
+├── CompanionKit/           # 唯一主力端共享包：主对话、旁聊、Hub（待处理与事务 / 认知与记忆 / 设置）
+└── MacApp/                 # macOS 原生应用入口（PersonalAgentMac）
+```
+
+### 4 个极薄扩展插槽（`assistant/src/agent/extensions/types.ts`）
+1. **`MemoryModule`**：独立可替换的认知记忆层（V1 默认实现 `FileMemory`，便于后续记忆研究与消融替换）。
+2. **`ContextContributor`**：静态前缀之后的动态上下文追加点（预留接 `skills/` 等）。
+3. **`LifecycleHooks`**：`onTurnCompleted` / `onIdle` 生命周期钩子（预留接唤醒、动态、反馈归因等）。
+4. **`TaskExecutor`**：后台 `WorkSession` 执行后端插槽（内置 `RuntimeTaskExecutor`，预留接入外部 Coding Agent 如 `codex app-server`）。
+
+---
+
+## 3. 本地数据位置（默认 `data/assistant/`）
+
+| 路径 | 职责与说明 |
+| :--- | :--- |
+| `assistant.sqlite` | 极薄 6 表运行态库：`sessions`、`messages`、`side_chats`、`approvals_executions`、`budget_ledger`、`turn_traces` |
+| `state.json` | 轻量系统键值状态、工具权限规则与迁移记录（损坏时自动备份保留，不静默放宽权限） |
+| `identity/*.md` | `SOUL.md`、`STYLE.md`、`USER.md`、`AGENTS.md` 及历史快照真源 |
+| `memory/` | `FileMemory` 独立仓库：`memories.md`、`corrections.md` 与本地 Git 快照历史（隐私清除同步清理 Git 历史） |
+| `work_artifacts/index.json` | 后台 `WorkSession` 版本化文本产出索引 |
+| `workspace/` & `workspace_snapshots/` | 助理受限工作区及写前可逆快照 |
+| `backups/` & `migration_archive/` | 轮转热备（`VACUUM INTO`）；旧多表库迁移冷备单独永久保留在 `migration_archive/`，不参与轮转淘汰 |
+| `day0_baseline/` | 评测基线数据保留目录 |
+
+> 恢复旧 SQLite 备份时会自动停止在途任务、先备份当前库再切换，并进入 `restore_paused` 安全暂停态，核实外部副作用与文件状态后在 Hub 解除暂停。
+
+---
+
+## 4. 物理冻结区（原地保留，不随主线重构改动）
+
+- `pipeline/` & `tests/`：Python 音频/转写/生理对齐与脱敏管线（详见 [DESIGN.md](DESIGN.md)，回归命令 `.venv/bin/pytest -q`）。
+- `apps/WatchApp/`：Apple Watch 分段录音与打点采集端。
+- `apps/CompanionApp/`：iOS 采集与 HealthKit 同步端（与 `CompanionKit` 保持编译兼容，不改源码）。
+
+---
+
+## 5. 架构守卫与演进待办
+
+- **永久工程门禁**：依赖方向（`kernel ← agent`）、0 第三方 npm 运行时依赖、6 表上限、TS↔Swift DTO 与 WebSocket 事件契约全部固化在 [assistant/tests/arch_guard.test.ts](assistant/tests/arch_guard.test.ts) 与 `bun run verify`。
+- **暂退待办与后续演进**：本轮从主干撤出的进阶模块（`MCP`、`Skills`、`Spaces`、`Moments`、唤醒、`Fast Path`、`Telegram`、`Multi-Bot`、`Telemetry`、`life_log_query`、外部 Coding Agent 编排）均登记在 [docs/DISCUSSION_BACKLOG.md](docs/DISCUSSION_BACKLOG.md)，完整历史代码可通过 Git 标签 `pre-refactor-baseline` 随时查阅。

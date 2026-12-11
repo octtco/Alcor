@@ -1,7 +1,30 @@
 # Personal Agent — 架构改造与待讨论总清单
 
-> 本文件作为跨会话的统一总清单：后续凡是已敲定的改造项、或暂存待讨论的想法，均持续汇总到本文件。  
+> 本文件作为跨会话的统一总清单：后续凡是已敲定的改造项、本轮极简重构暂退待办的进阶模块、或暂存待讨论的想法，均持续汇总到本文件。  
 > 全仓同类问题深度复盘与 10 条防再犯工程铁律已沉淀至 [ENGINEERING_RETROSPECTIVE.md](./ENGINEERING_RETROSPECTIVE.md)。
+
+---
+
+## 零、2026-12-11 最小黄金核重构收官与暂退待办清单
+
+> **基线标签**：`pre-refactor-baseline`（重构前完整代码可随时按此 tag 找回）  
+> **重构结果**：后端压至 `6,496` 行（26 文件 / 4 文件不可自改 `kernel/` / 6 表 SQLite / 0 第三方 npm 运行时依赖），原生 Swift（`CompanionKit` + `MacApp`）压至 `6,406` 行，永久门禁固化于 `cd assistant && bun run verify`（含 `arch_guard.test.ts` TS↔Swift 契约校验、101 项测试全绿 + 冻结区 19 项 `pytest` 全绿）。  
+> **当前纪律**：**立即冻结重构，进入 2 周真实日常使用期**；以下暂退模块仅在真实日常使用暴露明确痛点时，按 4 个预留扩展插槽逐项插回。
+
+| 暂退模块 / 能力 | 现状与撤出方式 | 未来接回插槽 / 入口 | 历史源码参考 |
+| :--- | :--- | :--- | :--- |
+| **MCP Client** | 已从主干后端与 Swift 设置面板撤出 | `KernelToolGateway.registerTool` | `pre-refactor-baseline` |
+| **Skills 体系** | 已撤出旧 SQLite 2-gram 实现（方向仍按第 8 项重做） | `ContextContributor` + 工具注册 | `pre-refactor-baseline` |
+| **Spaces / 她的书房** | 已撤出表结构、API 与 Hub 面板 | 独立领域模块 + `ContextContributor` | `pre-refactor-baseline` |
+| **Moments / 顺风车唤醒 / Routines** | 已撤出空壳与独立调度器（`wake_traces` 噪音自然消除） | `LifecycleHooks`（`onTurnCompleted` / `onIdle`） | `pre-refactor-baseline` |
+| **Fast Path / Jev 语义门禁** | 已撤出，保留第 4–6 项设计讨论 | 入口适配 + `LifecycleHooks` | `pre-refactor-baseline` |
+| **Telegram 通道** | 已撤出，专注唯一主力原生 macOS 端 | `agent/server/` 或独立通道适配 | `pre-refactor-baseline` |
+| **Multi-Bot 多机器人** | 切回单主 Companion（旧库非 primary 数据冷备于 `migration_archive/`） | 未来确需时再恢复多租户会话隔离 | `pre-refactor-baseline` |
+| **重型 Telemetry & 旧 `src/eval/`** | 已撤出埋点面板与旧评测代码；保留 `turn_traces` 留痕与 `data/assistant/day0_baseline/` | 独立评测脚本 / `LifecycleHooks` | `pre-refactor-baseline` |
+| **`life_log_query` 日志桥接** | 暂撤出主干，待第 11 项攻克 `pipeline/` 采集可用性后再接回 | `ContextContributor` + 只读工具 | `pre-refactor-baseline` |
+| **外部 Coding Agent 编排（Codex）** | 暂未接入主干；`WorkSession` 已挂上 `TaskExecutor` 插槽 | `TaskExecutor`（先跑第 14 项阶段 0 独立探针） | [WORKER_ORCHESTRATION_PROPOSAL.md](./WORKER_ORCHESTRATION_PROPOSAL.md) |
+
+> **本轮已永久清理（不再回退）**：`assistant/prototypes/`、`assistant/web-src/` + `assistant/web/` + `node_modules/`、`hermes/`、`PersonaStore`、`CodingTools`、`routines` 空壳分支；同时 **第 13 项 `web_distill` 分车道 Bug 已修复并纳入回归测试**。
 
 ---
 
@@ -152,10 +175,9 @@
     - *路线 B（复用现有 24h PCM 流）*：前提是第 11 项先把手表的后台录音稳定性与续航跑通；在此基础上于现有 `installTap` 回调（过 `-38 dBFS` 阈值后）顺手挂极轻本地唤醒词检测，边际功耗低，但稳定性与 24h 录音强绑定。
   - **语音链路配套**：确定 TTS 合成位置（Mac 端生成流式音频回传 vs 端侧 `AVSpeechSynthesizer` 兜底）以及超时/长任务时的先语音回执再异步播报策略。
 
-### 13. Bug 待修：`main.ts` 中 `web_distill` 的 `cacheLane` 传错位置导致分车道未生效
+### 13. ✅ 已修复：`main.ts` 中 `web_distill` 的 `cacheLane` 分车道传递
 
-- **现状问题（已求证源码）**：[main.ts](../assistant/src/main.ts#L209-L213) 调 `gateway.streamModel({...})` 时把 `cacheLane: "web_distill"` 写在了请求对象**顶层**，没有包进 `metadata: { cacheLane: "web_distill" }`；而 [gateway.ts](../assistant/src/kernel/gateway.ts#L216-L217) 的 `resolveCacheKey()` 只读 `request.metadata?.cacheLane`，导致网页摘要蒸馏实际仍落回主对话车道 `sess_abc`（对比 `routines.ts`、`moments.ts`、`work_sessions.ts`、`side_chats.ts` 4 处均正确写在 `metadata` 内）。
-- **修复方式**：将 [main.ts](../assistant/src/main.ts#L210) 改为 `metadata: { cacheLane: "web_distill" }`，或在 `gateway.ts` / `types.ts` 统一类型定义防写错位置，并补一条单测校验 `web_distill` 实际发出 `sess_xxx:web_distill`。
+- **已修复并入测试**：已将 `web_distill` 的 `cacheLane` 放入 `metadata: { cacheLane: "web_distill" }`，并在 [step4_polish_wave1.test.ts](../assistant/tests/step4_polish_wave1.test.ts) 补齐回归断言（确认发出 `${sessionId}:web_distill`）。
 
 ### 14. Worker 编排层演进：保留白盒通用 Worker + 接入外部 Coding Agent 与分级权限（已出方案草案，待跑阶段 0 探针）
 
@@ -169,12 +191,9 @@
 
 ---
 
-## 阶段落地速览（2026-12-09）
+## 阶段落地速览（2026-12-11 更新）
 
-- ✅ **清单 1、2、3（核心架构与角色解耦）**：已完成并验证（见主干提交及 [ENGINEERING_RETROSPECTIVE.md](./ENGINEERING_RETROSPECTIVE.md)）。
-- ✅ **清单 11 的基础底座（只读生活日志桥接 + Watch/iPhone 同步可靠化）**：
-  - 后端已新增只读工具 `life_log_query` 与 `[TODAY LIFE & HEALTH SNAPSHOT]` 上下文快照，自动剥离 `#private` 与密钥，打通 `data/logs/YYYY-MM-DD.md` 到伴侣大脑的第一步；
-  - Watch 原子写入/打点持久化、iPhone 同步落盘/直传+后台全量入队防卡死、HealthKit 跨夜睡眠/血氧/错误处理与 Python `pa-ingest` 重试+`auto_git_backup`+`pa-r2-pull` CLI 均已修复。
-  - *待继续讨论拍板*：全天候实时过滤模型（是否增加极轻实时筛选器决定哪些语音主动写入上下文）以及是否启用 R2 云端中转/手表单机直连。
-- ⏳ **清单 4–10、12–13**：保留作为后续迭代讨论/修复议题（含第 13 项 `web_distill` 分车道小 Bug）。
-- 📋 **清单 14（外部 Agent 编排层与分级权限）**：已沉淀为 [WORKER_ORCHESTRATION_PROPOSAL.md](./WORKER_ORCHESTRATION_PROPOSAL.md)，随时可先跑零侵入的「阶段 0 独立探针」验证实机边界，再决定是否排期正式接入。
+- ✅ **极简黄金核大重构（Waves 1–4）**：已完成并冻结重构（见第零节与 [README.md](../README.md)），后端 `6,496` 行 / 6 表 / 0 npm 依赖，Swift `6,406` 行，`bun run verify`（101 项）+ `pytest`（19 项）全绿；正式转入 **2 周真实日常使用期**。
+- ✅ **清单 1、3、13 核心主干能力**：Companion/Worker 拆分、Side Chat 锚点与自动沉淀、Worker 澄清与审批续跑（含失败/超时回传、`unknown_side_effect` 核实流、取消自动过期审批）、`web_distill` 分车道均留在最小黄金核内。
+- ⏸ **清单 2、4–12、暂退进阶模块**：按第零节表格暂退待办（`pre-refactor-baseline` 留底），2 周日常使用后再按真实痛点通过 4 个扩展插槽逐项排期。
+- 📋 **清单 14（外部 Agent 编排层与分级权限）**：已沉淀为 [WORKER_ORCHESTRATION_PROPOSAL.md](./WORKER_ORCHESTRATION_PROPOSAL.md)，底层 `TaskExecutor` 插槽已就位，后续可随时先跑零侵入「阶段 0 独立探针」。
