@@ -300,11 +300,15 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     if (b.continueInChat === true) {
       const target = deps.db.getSession(outcome.execution.sessionId);
       const { toolName, dataClass, status, errorText } = outcome.execution;
-      if (target?.kind === "bot" && status === "completed") {
+      const bodyText = status === "completed" ? outcome.outputText
+        : status === "unknown" ? `执行状态不确定（unknown）：${errorText ?? "请不要盲目重试，先向用户说明状态并等待核实。"}`
+        : `执行失败（${status}）：${errorText ?? outcome.outputText.slice(0, 2000)}`;
+      if (target?.kind === "bot") {
         try {
+          const tail = status === "completed" ? "请基于上述内容直接继续完成用户请求。" : "请向用户如实说明该次工具执行失败或超时状态，不要假装成功。";
           const h = deps.runtime.sendMessage({
             sessionId: target.id, dataClass, allowRestrictedModelEgress: deps.gateway.getChannelDataScope("companion") === "full_trust",
-            content: `[系统通知：用户已批准并执行了 ${toolName}]\n执行结果：\n${outcome.outputText.slice(0, 24_000)}\n\n请基于上述内容直接继续完成用户请求。`,
+            content: `[系统通知：用户已批准并尝试执行 ${toolName}（状态：${status}）]\n${bodyText.slice(0, 24_000)}\n\n${tail}`,
           });
           void h.completion.catch(() => undefined);
           return json({ outcome, continuedSessionId: target.id, continuedMessageId: h.userMessage.id });
@@ -314,10 +318,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
         }
       }
       if (target?.kind === "work") {
-        const bodyText = status === "completed" ? outcome.outputText
-          : status === "unknown" ? `执行状态不确定（unknown）：${errorText ?? "请不要盲目重试，先向用户说明状态并等待核实。"}`
-          : `执行失败（${status}）：${errorText ?? outcome.outputText.slice(0, 2000)}\n\n请基于该失败结果调整计划或如实汇报。`;
-        return json({ outcome, continuedSessionId: target.id, resumedWork: deps.workSessions.deliverApprovedToolOutput(target.id, toolName, bodyText).resumed });
+        return json({ outcome, continuedSessionId: target.id, resumedWork: deps.workSessions.deliverApprovedToolOutput(target.id, toolName, `${bodyText}\n\n请基于该结果调整计划或如实汇报。`).resumed });
       }
     }
     return json({ outcome });

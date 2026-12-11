@@ -376,4 +376,48 @@ describe("Wave 2 ChatGPT Review Regressions (P0 / P1 / P2)", () => {
     await Promise.all([wBusy.completion, wQueued.completion]);
     expect(calledPrompts.some((p) => p.includes("SHOULD_NOT_RUN"))).toBe(false);
   });
+
+  test("Side-chat follow-ups: cancel expires pending work approvals, and bot approve reports execution failure/timeout back to main chat", async () => {
+    const dir = makeTempDir("pa-w3-sidechat-fixes-");
+    const app = bootstrapAssistant(
+      { ...loadConfig([], {}), dataDir: dir, migrationsDir: MIGRATIONS_DIR, port: 0, providerMode: "mock" },
+      { pimBackend: new InMemoryPimBackend(), disableBackgroundTimers: true }
+    );
+    cleanups.push(() => app.shutdown());
+    const primary = app.db.getOrCreatePrimaryBotSession();
+
+    // 1. Cancelling a work session automatically expires its pending tool_approval (and marks linked execution rejected)
+    const work = app.db.createSession({ kind: "work", title: "Cancel expire test", channel: "work" });
+    const pendingCal = await app.toolGateway.invoke(
+      "calendar_create_event",
+      { calendarName: "Work", title: "Expire me", startIso: "2026-12-12T10:00:00Z", endIso: "2026-12-12T11:00:00Z" },
+      { sessionId: work.id, channel: "work", contextDataClasses: ["personal"] }
+    );
+    expect(pendingCal.approval?.status).toBe("pending");
+    app.workSessions.controlWorkSession(work.id, "cancel");
+    expect(app.toolGateway.ledger.getApproval(pendingCal.approval!.id)?.status).toBe("expired");
+    expect(app.toolGateway.ledger.getExecution(pendingCal.execution.id)?.status).toBe("rejected");
+
+    // 2. Approving a failing tool in a bot session with continueInChat=true returns error status & feeds failure notice into main chat
+    app.toolGateway.registerTool({
+      descriptor: {
+        name: "failing_approved_tool", description: "Fails upon approved execution",
+        parameters: { type: "object", properties: { target: { type: "string" } }, required: ["target"], additionalProperties: false },
+        defaultPermission: "single_approval", sideEffect: true, egressTarget: "local", resultDataClass: "personal",
+      },
+      async execute() { throw new Error("Calendar write permission denied"); },
+    });
+    const req = await app.toolGateway.invoke("failing_approved_tool", { target: "test" }, { sessionId: primary.id, channel: "native", contextDataClasses: ["personal"] });
+    const res = await fetch(`${app.server.url}/api/inbox/${req.approval!.id}/approve`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ continueInChat: true }),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { outcome: { execution: { status: string; errorText: string | null } }; continuedSessionId?: string; continuedMessageId?: string };
+    expect(body.outcome.execution.status).toBe("failed");
+    expect(body.outcome.execution.errorText).toContain("Calendar write permission denied");
+    expect(body.continuedSessionId).toBe(primary.id);
+    await app.runtime.waitForSessionIdle(primary.id);
+    const msgs = app.db.listMessages(primary.id);
+    expect(msgs.some((m) => m.id === body.continuedMessageId && m.content.includes("执行失败（failed）") && m.content.includes("Calendar write permission denied"))).toBe(true);
+  });
 });

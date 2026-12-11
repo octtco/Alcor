@@ -239,6 +239,16 @@ export class WorkSessionManager {
       this.executor.cancel?.(workSessionId);
       const nextStatus = action === "pause" ? "paused" : "cancelled";
       this.db.updateSessionStatus(workSessionId, nextStatus);
+      if (action === "cancel") {
+        for (const a of this.sideEffects.listApprovals("pending")) {
+          if (a.sessionId !== workSessionId || a.kind === "unknown_side_effect") continue;
+          this.sideEffects.resolveApproval(a.id, "expired", "Work session cancelled");
+          if (a.toolExecutionId && this.sideEffects.getExecution(a.toolExecutionId)?.status === "awaiting_approval") {
+            this.sideEffects.transitionExecution(a.toolExecutionId, "rejected", { errorText: "Work session cancelled" });
+          }
+          this.runtime.emit({ type: "inbox.updated", approvalId: a.id });
+        }
+      }
       const updated = this.db.getSession(workSessionId)!;
       this.runtime.emit({ type: "work.updated", sessionId: workSessionId, status: nextStatus });
       return {
