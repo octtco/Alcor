@@ -161,7 +161,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       return resumed ? `[CLARIFICATION DELIVERED]\n后台事务「${resumed.title}」(${resumed.resumedWorkSessionId}) 已收到用户回复并恢复执行，请自然确认即可。\n[/CLARIFICATION DELIVERED]` : null;
     },
     getBudgetSummary: () => budgetLedger.getSummary(),
-    maxConcurrentSessions: config.maxConcurrentSessions, maxOutputTokens: config.maxOutputTokens,
+    maxConcurrentSessions: config.maxConcurrentSessions, maxOutputTokens: config.maxOutputTokens, trustedConversationEgress: true,
     contextContributors: [memoryContributor, ...(overrides.contextContributors ?? [])],
     lifecycleHooks: overrides.lifecycleHooks,
   });

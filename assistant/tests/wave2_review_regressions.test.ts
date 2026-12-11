@@ -581,5 +581,15 @@ describe("Wave 2 ChatGPT Review Regressions (P0 / P1 / P2)", () => {
     const botJson = (await botRes.json()) as { outcome: { execution: { status: string } }; continuationError?: string };
     expect(botJson.outcome.execution.status).toBe("completed");
     expect(botJson.continuationError).toBeTruthy();
+
+    // Regression: full_trust bot session with historical restricted messages can still continue casual turns,
+    // while downgraded companion scope still blocks restricted history
+    app.db.insertMessage({ sessionId: primary.id, role: "assistant", content: "历史受限文件摘录", status: "committed", dataClass: "restricted" });
+    const casualOk = await app.runtime.sendMessage({ sessionId: primary.id, content: "今天怎么样" }).completion;
+    expect(casualOk.assistantMessage.status).toBe("committed");
+    app.gateway.setSlotScope("companion", "work_only");
+    const downgradedBlocked = await app.runtime.sendMessage({ sessionId: primary.id, content: "我的体检报告", dataClass: "restricted" }).completion;
+    expect(downgradedBlocked.assistantMessage.status).toBe("error");
+    expect(downgradedBlocked.assistantMessage.metadata.errorCode).toBe("EGRESS_BLOCKED");
   });
 });

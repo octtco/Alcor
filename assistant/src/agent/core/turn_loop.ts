@@ -110,7 +110,7 @@ export interface RuntimeOptions {
   workspaceDir?: string; getBudgetSummary?: () => BudgetSummary;
   maxConcurrentSessions?: number; maxOutputTokens?: number; maxContextMessages?: number;
   maxToolSteps?: number; maxWorkerToolSteps?: number; contextWindowTokens?: number;
-  compactionReserveTokens?: number; compactionKeepRecentTokens?: number;
+  compactionReserveTokens?: number; compactionKeepRecentTokens?: number; trustedConversationEgress?: boolean;
   contextContributors?: ContextContributor[]; lifecycleHooks?: LifecycleHooks;
   contextAugmenter?: (p: { session: SessionRecord; userQuery: string; scope: ChannelDataScope }) => { text: string; recalledMemoryIds: string[]; dataClass: StoredDataClass } | null;
   onTurnCompleted?: (p: { session: SessionRecord; userMessage: MessageRecord; assistantMessage: MessageRecord; toolExecutions: ToolExecutionRecord[] }) => void;
@@ -389,7 +389,7 @@ export class AssistantRuntime {
           sessionId: session.id, messageId: assistantMessage.id, identityHashes, roleSlot, taskKind, stepIndex: step + 1,
           recalledMemoryIds: dynamic.recalledMemoryIds, contextDataClasses, instructions, messages: [], queryPreview: userMessage.content,
           items, tools: enabledTools.length > 0 ? enabledTools : undefined, maxOutputTokens, allowRestrictedModelEgress,
-          metadata: {},
+          metadata: { trustedConversation: opts.trustedConversationEgress === true && scope === "full_trust" && session.kind === "bot" },
           signal: controller.signal,
         };
         const est = estimateTokens(instructions) + estimateTokens(enabledTools) + estimateTokens(items);
