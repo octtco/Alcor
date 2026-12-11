@@ -104,6 +104,7 @@ struct HubSettingsView<CaptureSection: View>: View {
     private func saveAndConnect() {
         let clean = serverDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
+        NativeKeyboard.dismiss()
         store.serverURL = clean
         store.apiToken = tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         Task { await store.bootstrapAndConnect() }
@@ -316,7 +317,12 @@ private struct ModelConfigSheetView: View {
                     }
                 }
                 .padding(.horizontal, 22).padding(.vertical, 16)
+                .contentShape(Rectangle())
+                #if os(iOS)
+                .onTapGesture { NativeKeyboard.dismiss() }
+                #endif
             }
+            .scrollDismissesKeyboard(.interactively)
 
             Rectangle().fill(ChromaticPalette.hairline).frame(height: 1)
             HStack {
@@ -346,6 +352,7 @@ private struct ModelConfigSheetView: View {
             .padding(.horizontal, 22).padding(.vertical, 12)
         }
         .background(Color.white)
+        .keyboardDismissToolbar(isZh: isZh)
         #if os(macOS)
         .frame(width: 480, height: 520)
         #endif

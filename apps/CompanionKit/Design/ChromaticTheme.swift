@@ -312,3 +312,41 @@ public struct CircularCheckbox: View {
         .onHover { isHovering = $0 }
     }
 }
+
+// MARK: - Native iOS Keyboard Dismissal
+
+public enum NativeKeyboard {
+    @MainActor
+    public static func dismiss() {
+        #if os(iOS)
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        #endif
+    }
+}
+
+public extension View {
+    @ViewBuilder
+    func keyboardDismissToolbar(isZh: Bool) -> some View {
+        #if os(iOS)
+        self.toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button {
+                    ChromaticHaptics.light()
+                    NativeKeyboard.dismiss()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "keyboard.chevron.compact.down")
+                            .font(.system(size: 14, weight: .medium))
+                        Text(isZh ? "收起" : "Done")
+                            .font(.system(size: 13, weight: .medium))
+                    }
+                    .foregroundStyle(ChromaticPalette.fgSecondary)
+                }
+            }
+        }
+        #else
+        self
+        #endif
+    }
+}

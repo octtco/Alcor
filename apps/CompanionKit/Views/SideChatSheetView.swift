@@ -152,7 +152,15 @@ public struct SideChatSheetView: View {
                         Color.clear.frame(height: 8).id("side-bottom-anchor")
                     }
                     .padding(16).frame(maxWidth: .infinity, minHeight: viewport.size.height, alignment: .topLeading)
+                    .contentShape(Rectangle())
+                    #if os(iOS)
+                    .onTapGesture {
+                        composerFocused = false
+                        NativeKeyboard.dismiss()
+                    }
+                    #endif
                 }
+                .scrollDismissesKeyboard(.interactively)
                 .defaultScrollAnchor(.bottom)
                 .onAppear { var tx = Transaction(); tx.disablesAnimations = true; withTransaction(tx) { proxy.scrollTo("side-bottom-anchor", anchor: .bottom) } }
                 .onChange(of: store.activeSideMessages.last?.id) { _, _ in DispatchQueue.main.async { proxy.scrollTo("side-bottom-anchor", anchor: .bottom) } }
@@ -326,6 +334,7 @@ public struct SideChatSheetView: View {
         .porcelainSurface(.tactile, radius: 20, accent: store.accent)
         .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(composerFocused ? store.accent.color.opacity(0.32) : .clear, lineWidth: 1.25))
         .padding(.horizontal, 14).padding(.bottom, 14).padding(.top, 4)
+        .keyboardDismissToolbar(isZh: isZh)
     }
 
     private func sendSide() {

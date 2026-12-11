@@ -107,7 +107,7 @@ public struct CompanionRootView<CaptureSection: View>: View {
         ZStack(alignment: .top) {
             DialogueStreamView(store: store, topPadding: 64, horizontalInset: 16)
             HStack {
-                Button { ChromaticHaptics.light(); store.openHub() } label: {
+                Button { NativeKeyboard.dismiss(); ChromaticHaptics.light(); store.openHub() } label: {
                     HStack(spacing: 9) {
                         OrbitalSealAvatar(size: 36, accent: store.accent, colorKey: store.accent.rawValue, showNoticeDot: store.hasUnreadNotice)
                         Text(store.companionName).font(.system(size: 14.5, weight: .semibold)).foregroundStyle(ChromaticPalette.fgPrimary)

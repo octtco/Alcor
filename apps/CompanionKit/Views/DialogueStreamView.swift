@@ -85,7 +85,15 @@ public struct DialogueStreamView: View {
                         }
                         .frame(maxWidth: 650, alignment: .leading).padding(.top, topPadding).padding(.horizontal, horizontalInset)
                         .frame(maxWidth: .infinity, minHeight: viewport.size.height, alignment: .top)
+                        .contentShape(Rectangle())
+                        #if os(iOS)
+                        .onTapGesture {
+                            composerFocused = false
+                            NativeKeyboard.dismiss()
+                        }
+                        #endif
                     }
+                    .scrollDismissesKeyboard(.interactively)
                     .defaultScrollAnchor(.bottom)
                     .onAppear { snapToBottom(proxy: proxy, animated: false) }
                     .onChange(of: store.mainMessages.last?.id) { _, lastId in
@@ -121,6 +129,7 @@ public struct DialogueStreamView: View {
             if case .success(let urls) = result, let url = urls.first { Task { await store.importFileURL(url, forSideChat: false) } }
         }
         #if os(iOS)
+        .keyboardDismissToolbar(isZh: isZh)
         .photosPicker(isPresented: $isPhotoPickerPresented, selection: $selectedPhotoItem, matching: .images)
         .onChange(of: selectedPhotoItem) { _, item in
             guard let item else { return }

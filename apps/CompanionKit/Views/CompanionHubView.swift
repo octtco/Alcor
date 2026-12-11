@@ -56,9 +56,16 @@ public struct CompanionHubView<CaptureSection: View>: View {
                     }
                 }
                 .padding(.horizontal, 24).padding(.vertical, 20)
+                .contentShape(Rectangle())
+                #if os(iOS)
+                .onTapGesture { NativeKeyboard.dismiss() }
+                #endif
             }
+            .scrollDismissesKeyboard(.interactively)
         }
         .background(ChromaticPalette.bgCanvas)
+        .keyboardDismissToolbar(isZh: isZh)
+        .onChange(of: store.hubSection) { _, _ in NativeKeyboard.dismiss() }
     }
 
     // MARK: - Tab 1: Inbox Approvals & Work Sessions
