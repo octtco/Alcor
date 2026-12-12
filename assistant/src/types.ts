@@ -82,6 +82,7 @@ export interface MessageRecord {
     images?: MessageImageAttachment[];
     reasoningSummary?: string;
     steered?: boolean;
+    stepLimitReached?: boolean;
     factCard?: StructuredFactCard;
   };
   createdAt: string;
@@ -157,7 +158,7 @@ export interface TurnTraceRecord {
 export interface BackupInfo { filename: string; path: string; sizeBytes: number; createdAt: string; reason: string; }
 export interface BackupVerificationResult { ok: boolean; integrity: string; tables: string[]; error?: string; }
 export interface RecoveryReport {
-  interruptedMessagesRecovered: number; staleBudgetReservationsRecovered: number;
+  interruptedMessagesRecovered: number; staleBudgetReservationsRecovered: number; pausedWorkSessions: number;
   restorePaused: boolean; restorePausedReason: string | null;
 }
 

@@ -55,7 +55,7 @@ export interface TaskExecutionRequest {
   workSession: SessionRecord; prompt: string; dataClass: StoredDataClass; allowRestrictedModelEgress?: boolean;
 }
 export interface TaskExecutionResult {
-  outputText: string; toolExecutions: ToolExecutionRecord[]; aborted: boolean; error?: string;
+  outputText: string; toolExecutions: ToolExecutionRecord[]; aborted: boolean; exhaustedSteps?: boolean; error?: string;
 }
 export interface TaskExecutor {
   readonly name: string;

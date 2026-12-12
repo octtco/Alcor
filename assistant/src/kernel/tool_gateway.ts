@@ -396,7 +396,20 @@ export class KernelToolGateway {
     }
 
     const effectiveContextClass = toStoredDataClass(resolveEffectiveDataClass(egressClasses));
-    if (this.db.getSession(ctx.sessionId)?.status === "cancelled") return this.failEarly(ctx, effectiveName, effectiveArgs, argsHash, idempotencyKey, descriptor, "rejected", "Session has been cancelled.");
+    const session = this.db.getSession(ctx.sessionId);
+    if (session?.status === "cancelled") return this.failEarly(ctx, effectiveName, effectiveArgs, argsHash, idempotencyKey, descriptor, "rejected", "Session has been cancelled.");
+    // Replayed work turns must not submit the same external operation a second time.
+    if (session?.kind === "work" && descriptor.sideEffect && ctx.messageId) {
+      const previous = this.db.raw.query<{ id: string }, [string, string, string, string]>(
+        `SELECT id FROM approvals_executions WHERE record_kind='execution' AND session_id=? AND idempotency_key=?
+         AND args_hash=? AND side_effect=1 AND (status='unknown' OR (status='completed' AND message_id IS NOT ?))
+         ORDER BY created_at DESC LIMIT 1`
+      ).get(ctx.sessionId, idempotencyKey, argsHash, ctx.messageId);
+      if (previous) {
+        const execution = this.ledger.getExecution(previous.id)!;
+        return { execution, untrustedOutput: false, outputText: JSON.stringify({ status: execution.status, executionId: execution.id, repeated: false, message: "已存在相同操作，未重复执行。" }) };
+      }
+    }
     if (effectiveMode === "single_approval") {
       const exec = this.ledger.createExecution({ sessionId: ctx.sessionId, messageId: ctx.messageId, toolName: effectiveName, args: effectiveArgs, argsHash, idempotencyKey, permissionMode: "single_approval", status: "awaiting_approval", sideEffect: descriptor.sideEffect, dataClass: toStoredDataClass(resolveEffectiveDataClass([descriptor.resultDataClass, effectiveContextClass])) });
       const approval = this.ledger.createApproval({

@@ -93,7 +93,7 @@ describe("Core flows: Side Chat anchor & auto-distill, Worker clarification & In
     expect(clar.status).toBe("paused");
     expect(app.db.getSession(workSession.id)?.status).toBe("paused");
 
-    const replyTurn = await app.runtime.sendMessage({ sessionId: primary.id, content: "需要保留旧接口兼容" }).completion;
+    const replyTurn = await app.runtime.sendMessage({ sessionId: primary.id, content: "缓存重构：需要保留旧接口兼容" }).completion;
     expect(replyTurn.error).toBeUndefined();
     await app.runtime.waitForSessionIdle(workSession.id);
     expect(app.db.getSession(workSession.id)?.status).not.toBe("paused");

@@ -83,7 +83,6 @@ export class SideChatManager {
     if (!parent) throw new Error("Side chat not found.");
     const manual = input.summary?.trim() ?? "";
     const committed = this.db.listMessages(id).filter((m) => m.status === "committed" && m.content.trim());
-    if (!manual && committed.length === 0) throw new Error("Side chat has no messages to summarize; please provide a summary.");
 
     let summary = manual, parentMessageText: string | undefined;
     if (this.gateway && committed.length > 0 && (!summary || !this.gateway.getSlotInfo("companion").isMock)) {
@@ -114,14 +113,11 @@ export class SideChatManager {
           }
         }
       } catch {
-        // Fallback to deterministic extraction below
+        // A confirmed manual summary remains usable if the handoff wording fails.
+        summary = manual;
       }
     }
-    if (!summary) {
-      const last = [...committed].reverse().find((m) => m.role === "assistant")?.content.trim()
-        || [...committed].reverse().find((m) => m.role === "user")?.content.trim();
-      summary = (last || side.topic).slice(0, 1200);
-    }
+    if (!summary) throw new Error("自动总结失败，原旁聊已保留。请重试或手动填写总结。");
     return this.distillSideChat(id, { ...input, summary, parentMessageText });
   }
 }

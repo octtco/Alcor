@@ -164,7 +164,7 @@ export function buildStaticInstructions(params: {
 export function collectDynamicTurnContext(params: {
   db: KernelDatabase; session: SessionRecord; userMessage: MessageRecord; scope: ChannelDataScope;
   onBeforeBotTurn?: (session: SessionRecord, userContent: string) => string | null;
-  buildLiveWorkMap?: (session: SessionRecord) => string | null;
+  buildLiveWorkMap?: (session: SessionRecord, scope: ChannelDataScope) => string | { text: string; dataClass: StoredDataClass } | null;
   contextContributors: readonly ContextContributor[];
   contextAugmenter?: (p: { session: SessionRecord; userQuery: string; scope: ChannelDataScope }) => { text: string; recalledMemoryIds: string[]; dataClass: StoredDataClass } | null;
 }): { blocks: string[]; recalledMemoryIds: string[]; dataClasses: StoredDataClass[] } {
@@ -203,8 +203,11 @@ export function collectDynamicTurnContext(params: {
   }
 
   if (session.kind === "bot" && scope !== "public_only") {
-    const map = params.buildLiveWorkMap?.(session);
-    if (map) { blocks.push(map); dataClasses.push("personal"); }
+    const map = params.buildLiveWorkMap?.(session, scope);
+    if (map) {
+      blocks.push(typeof map === "string" ? map : map.text);
+      dataClasses.push(typeof map === "string" ? "personal" : map.dataClass);
+    }
   }
 
   if (scope !== "public_only") {

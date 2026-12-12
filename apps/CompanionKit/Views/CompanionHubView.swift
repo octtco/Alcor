@@ -2,6 +2,7 @@ import SwiftUI
 
 public struct CompanionHubView<CaptureSection: View>: View {
     @ObservedObject public var store: CompanionStore
+    @State private var selectedArtifact: WorkArtifactDTO?
     public let onClose: () -> Void
     @ViewBuilder public let captureSection: () -> CaptureSection
 
@@ -64,6 +65,9 @@ public struct CompanionHubView<CaptureSection: View>: View {
             .scrollDismissesKeyboard(.interactively)
         }
         .background(ChromaticPalette.bgCanvas)
+        .sheet(item: $selectedArtifact) { artifact in
+            WorkArtifactSheet(artifact: artifact, accent: store.accent, isZh: isZh)
+        }
         .onChange(of: store.hubSection) { _, _ in NativeKeyboard.dismiss() }
     }
 
@@ -137,6 +141,20 @@ public struct CompanionHubView<CaptureSection: View>: View {
                                 }
                             }
                             .padding(.vertical, 10)
+                            ForEach(store.workArtifacts.filter { $0.sessionId == work.id }) { artifact in
+                                Button { selectedArtifact = artifact } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "doc.text")
+                                        Text(artifact.title).lineLimit(1)
+                                        Spacer(minLength: 4)
+                                        Text("v\(artifact.version)").monospacedDigit()
+                                        Image(systemName: "chevron.right").font(.caption2)
+                                    }
+                                    .font(.subheadline).foregroundStyle(store.accent.color)
+                                    .padding(.leading, 17).frame(minHeight: 44).contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
                             if idx < visible.count - 1 { Rectangle().fill(ChromaticPalette.hairline).frame(height: 1) }
                         }
                     }
@@ -175,5 +193,57 @@ public struct CompanionHubView<CaptureSection: View>: View {
                 .background(Capsule().fill(primary ? store.accent.color : ChromaticPalette.bgWell))
         }
         .buttonStyle(.plain)
+    }
+}
+
+private struct WorkArtifactSheet: View {
+    let artifact: WorkArtifactDTO
+    let accent: ChromaticAccent
+    let isZh: Bool
+    @Environment(\.dismiss) private var dismiss
+    @State private var copied = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(artifact.title).font(.headline).foregroundStyle(ChromaticPalette.fgPrimary)
+                    HStack {
+                        Text("v\(artifact.version)")
+                        if let date = artifact.updatedAt {
+                            Text(LocalTimestampFormatter.dialogueHeader(from: date, isZh: isZh))
+                        }
+                    }
+                    .font(.caption).foregroundStyle(ChromaticPalette.fgMuted)
+                }
+                Spacer(minLength: 0)
+                Button {
+                    if let content = artifact.content {
+                        NativeClipboard.copy(content)
+                        copied = true
+                    }
+                } label: {
+                    Label(copied ? (isZh ? "已复制" : "Copied") : (isZh ? "复制全文" : "Copy all"),
+                          systemImage: copied ? "checkmark" : "doc.on.doc")
+                        .labelStyle(.iconOnly).frame(width: 32, height: 44)
+                }
+                .disabled(artifact.content?.isEmpty != false)
+                Button(isZh ? "完成" : "Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            .buttonStyle(.plain).foregroundStyle(accent.color).padding(20)
+            Divider()
+            ScrollView {
+                if let content = artifact.content, !content.isEmpty {
+                    RichMarkdownView(content: content, accent: accent, isZh: isZh)
+                        .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(20)
+                } else {
+                    Text(isZh ? "此版本暂无正文。" : "No content for this version.").padding(20)
+                }
+            }
+        }
+        .background(ChromaticPalette.bgCanvas)
+        #if os(macOS)
+        .frame(minWidth: 480, idealWidth: 680, minHeight: 360, idealHeight: 600)
+        #endif
     }
 }

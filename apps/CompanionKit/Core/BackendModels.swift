@@ -386,6 +386,7 @@ public struct WorkArtifactDTO: Codable, Identifiable, Equatable, Sendable {
     public let sessionId: String
     public let title: String
     public let kind: String
+    public let content: String?
     public let version: Int
     public let updatedAt: String?
 }

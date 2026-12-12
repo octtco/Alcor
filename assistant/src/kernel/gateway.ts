@@ -103,12 +103,19 @@ export class BudgetLedger {
   }
 
   /** Serializes concurrent turn reservations at SQLite level via `BEGIN IMMEDIATE`. */
-  public reserve(params: { sessionId: string | null; provider: string; model: string; reserveUsd: number; pool?: BudgetPool; roleSlot?: ModelRoleSlot }): BudgetLedgerRecord {
-    const reserveUsd = Number(Math.max(0, params.reserveUsd).toFixed(6));
+  public reserve(params: { sessionId: string | null; provider: string; model: string; reserveUsd: number; turnKey?: string; pool?: BudgetPool; roleSlot?: ModelRoleSlot }): BudgetLedgerRecord {
+    if (!Number.isFinite(params.reserveUsd) || params.reserveUsd < 0) throw new Error("Invalid budget reservation.");
+    const reserveUsd = Number(params.reserveUsd.toFixed(6));
+    // Group reservations by an indexed, opaque ID prefix without changing the v1 ledger schema.
+    const prefix = params.turnKey ? `bud_${hashPrefix(JSON.stringify([params.sessionId, params.turnKey])).slice(0, 32)}_` : "bud_";
     return this.db.raw.transaction(() => {
       const summary = this.getSummary();
-      if (reserveUsd > this.limits.turnLimitUsd) {
-        throw new BudgetExceededError(`Single turn reservation ($${reserveUsd.toFixed(4)}) exceeds turn limit ($${this.limits.turnLimitUsd.toFixed(4)}).`, summary);
+      const turnSpent = params.turnKey ? this.db.raw.query<{ total: number }, [string]>(
+        `SELECT COALESCE(SUM(CASE WHEN status='settled' THEN actual_usd ELSE reserved_usd END), 0) AS total
+         FROM budget_ledger WHERE id GLOB ? AND status IN ('reserved', 'settled')`
+      ).get(`${prefix}*`)!.total : 0;
+      if (turnSpent + reserveUsd > this.limits.turnLimitUsd + 1e-9) {
+        throw new BudgetExceededError(`Cumulative turn cost ($${(turnSpent + reserveUsd).toFixed(4)}) exceeds turn limit ($${this.limits.turnLimitUsd.toFixed(4)}).`, summary);
       }
       const projected = summary.settledUsd + summary.reservedUsd + reserveUsd;
       if (projected > this.limits.dailyLimitUsd + 1e-9) {
@@ -119,7 +126,7 @@ export class BudgetLedger {
         throw new BudgetExceededError("Background research daily budget exceeded.", summary);
       }
       const record: BudgetLedgerRecord = {
-        id: `bud_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`, sessionId: params.sessionId, provider: params.provider, model: params.model,
+        id: `${prefix}${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`, sessionId: params.sessionId, provider: params.provider, model: params.model,
         status: "reserved", pool, roleSlot: params.roleSlot ?? "companion", reservedUsd: reserveUsd, actualUsd: 0,
         inputTokens: 0, cachedTokens: 0, outputTokens: 0, createdAt: new Date().toISOString(), settledAt: null,
       };
@@ -150,6 +157,24 @@ export interface SlotConfig {
   reasoningEffort?: ReasoningEffort; reasoningSummary?: boolean;
 }
 export interface KernelGatewayOptions { db: KernelDatabase; budget: BudgetLedger; provider: ModelProvider; maxOutputTokensCap: number; defaultReserveUsd?: number; }
+
+// Estimate uncached input and the entire output allowance, not the previous step's usage.
+// Uses the upper-bound default provider pricing ($3/M input, $15/M output) so reservations stay
+// strictly conservative against actual settlement without false-blocking normal long chats or
+// the $0.20 background research pool.
+function estimateReserveUsd(request: ModelStreamRequest, messages: ModelInputMessage[], items: ModelStreamRequest["items"], maxOutputTokens: number): number {
+  let chars = request.instructions.length + JSON.stringify(request.tools ?? []).length, images = 0;
+  for (const item of items?.length ? items : messages) {
+    chars += 16;
+    if ("content" in item) {
+      chars += item.content.length;
+      images += item.images?.length ?? 0;
+    } else if (item.type === "function_call_output") chars += item.output.length;
+    else chars += JSON.stringify(item).length;
+  }
+  const inputTokens = Math.ceil(chars / 3) + images * 2048;
+  return (inputTokens * 3 + maxOutputTokens * 15) / 1_000_000;
+}
 
 /** Keep only the latest user request; never forward unrelated chat history across vendors. */
 export const minimizeWorkerContext = (messages: readonly ModelInputMessage[]): ModelInputMessage[] =>
@@ -318,9 +343,15 @@ export class KernelGateway {
       if (session.kind === "work" || session.channel.startsWith("eval")) this.options.db.lockSessionModel(session.id, slot, provider.name, provider.model);
 
       const maxOutputTokens = Math.min(Math.max(16, request.maxOutputTokens), this.maxOutputTokensCap);
-      const reserveUsd = request.estimatedReserveUsd ?? (provider.isMock ? 0 : this.defaultReserveUsd);
+      const messages = crossProvider && slot !== "companion" ? minimizeWorkerContext(scopedMessages) : scopedMessages;
+      const curIdx = turnStart && scopedItems ? scopedItems.indexOf(turnStart) : -1;
+      const lastUser = curIdx >= 0 ? curIdx : scopedItems?.findLastIndex((i) => i.type === "message" && i.role === "user") ?? -1;
+      const selectedItems = crossProvider && slot !== "companion" ? (lastUser >= 0 ? scopedItems?.slice(lastUser) : undefined) : scopedItems;
+      const selectedTurnIdx = turnStart && selectedItems ? selectedItems.indexOf(turnStart) : -1;
+      const reserveUsd = request.estimatedReserveUsd ?? (provider.isMock ? 0
+        : Math.max(this.defaultReserveUsd, estimateReserveUsd(request, messages, selectedItems, maxOutputTokens)));
       try {
-        reservationId = this.options.budget.reserve({ sessionId: request.sessionId, provider: provider.name, model: provider.model, reserveUsd, pool, roleSlot: slot }).id;
+        reservationId = this.options.budget.reserve({ sessionId: request.sessionId, turnKey: request.messageId, provider: provider.name, model: provider.model, reserveUsd, pool, roleSlot: slot }).id;
       } catch (err) {
         if (err instanceof BudgetExceededError) this.options.db.appendAuditEvent({ eventType: "gateway.budget_blocked", sessionId: request.sessionId, actor: "kernel", dataClass: "public", payload: { provider: provider.name, model: provider.model, reserveUsd, reason: err.message } });
         throw err;
@@ -329,11 +360,6 @@ export class KernelGateway {
       cachePrefixDrift = this.recordPrefix(request, provider, reasoningEffort);
       this.options.db.appendAuditEvent({ eventType: "gateway.model_started", sessionId: request.sessionId, actor: "kernel", dataClass: storedClass, payload: { reservationId, provider: provider.name, model: provider.model, isMock: provider.isMock, messageCount: scopedMessages.length, maxOutputTokens, reserveUsd, roleSlot: slot, pool, cachePrefixDrift, compaction: request.metadata?.compaction } });
 
-      const messages = crossProvider && slot !== "companion" ? minimizeWorkerContext(scopedMessages) : scopedMessages;
-      const curIdx = turnStart && scopedItems ? scopedItems.indexOf(turnStart) : -1;
-      const lastUser = curIdx >= 0 ? curIdx : scopedItems?.findLastIndex((i) => i.type === "message" && i.role === "user") ?? -1;
-      const selectedItems = crossProvider && slot !== "companion" ? (lastUser >= 0 ? scopedItems?.slice(lastUser) : undefined) : scopedItems;
-      const selectedTurnIdx = turnStart && selectedItems ? selectedItems.indexOf(turnStart) : -1;
       const items = selectedItems?.map((i) => i.type === "message"
         ? { type: "message" as const, role: i.role, content: i.content, ...(i.images?.length ? { images: i.images } : {}) }
         : i.type === "function_call"

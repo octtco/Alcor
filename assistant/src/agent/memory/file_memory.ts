@@ -267,17 +267,21 @@ export class FileMemory implements MemoryModule {
   }
 
   public purge(id: string): { purged: boolean } {
-    const before = this.memories.length;
+    const target = this.memories.find((m) => m.id === id);
+    if (!target) return { purged: false };
+    const truth = normalizeText(target.content);
     this.memories = this.memories.filter((m) => m.id !== id);
     this.corrections = this.corrections.filter((c) => c.memoryId !== id);
-    const purged = this.memories.length < before;
-    if (purged) {
-      // Reset local Git object store so purged content is not retained in prior commits.
-      const gitDir = path.join(this.directory, ".git");
-      if (this.enableGitSnapshots && fs.existsSync(gitDir)) fs.rmSync(gitDir, { recursive: true, force: true });
-      this.persistAndCommit(`memory: privacy purge ${id}`);
+    for (const c of this.corrections) {
+      if (target.sourceRefs.includes(`correction:${c.id}`) || (c.correctedTruth && normalizeText(c.correctedTruth) === truth)) {
+        c.correctedTruth = null;
+      }
     }
-    return { purged };
+    // Reset local Git object store so purged content is not retained in prior commits.
+    const gitDir = path.join(this.directory, ".git");
+    if (this.enableGitSnapshots && fs.existsSync(gitDir)) fs.rmSync(gitDir, { recursive: true, force: true });
+    this.persistAndCommit(`memory: privacy purge ${id}`);
+    return { purged: true };
   }
 
   public listCorrections(limit = 200): CorrectionRecord[] { return this.corrections.slice(0, Math.min(Math.max(1, limit), 500)); }

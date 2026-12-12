@@ -4,7 +4,7 @@ import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import { resolveEffectiveDataClass, type KernelGateway } from "../../kernel/gateway.ts";
 import type { SideEffectLedger, ToolHandler } from "../../kernel/tool_gateway.ts";
-import type { ModelInputMessage, SessionRecord, StoredDataClass, StructuredFactCard } from "../../types.ts";
+import type { ChannelDataScope, ModelInputMessage, SessionRecord, StoredDataClass, StructuredFactCard } from "../../types.ts";
 import { COMPANION_PROTOCOL_PREFIX, type AssistantRuntime } from "../core/turn_loop.ts";
 import type { TaskExecutionRequest, TaskExecutionResult, TaskExecutor } from "../extensions/types.ts";
 import type { IdentityStore } from "../identity/identity_store.ts";
@@ -16,6 +16,7 @@ export interface ArtifactRecord {
 
 export interface WorkTaskSpec {
   goal: string; parentSessionId: string | null; pendingUpdates: Array<{ text: string; createdAt: string }>;
+  confirmedNotes?: string[];
   profile?: "general" | "coding"; clarificationCount?: number; allowRestrictedModelEgress?: boolean;
   pendingClarification?: { question: string; requestedAt: string } | null;
 }
@@ -27,11 +28,30 @@ function parseTaskSpec(raw: string | null): WorkTaskSpec {
     return {
       goal: typeof p.goal === "string" ? p.goal : "", parentSessionId: typeof p.parentSessionId === "string" ? p.parentSessionId : null,
       pendingUpdates: Array.isArray(p.pendingUpdates) ? p.pendingUpdates : [], profile: p.profile === "coding" ? "coding" : "general",
+      confirmedNotes: Array.isArray(p.confirmedNotes) ? p.confirmedNotes.filter((n) => typeof n === "string").slice(-12) : [],
       clarificationCount: p.clarificationCount ?? 0, allowRestrictedModelEgress: p.allowRestrictedModelEgress === true,
       pendingClarification: p.pendingClarification && typeof p.pendingClarification.question === "string"
         ? { question: p.pendingClarification.question, requestedAt: String(p.pendingClarification.requestedAt ?? "") } : null,
     };
   } catch { return { goal: "", parentSessionId: null, pendingUpdates: [] }; }
+}
+
+function rememberNotes(spec: WorkTaskSpec, notes: string[]): void {
+  spec.confirmedNotes = [...(spec.confirmedNotes ?? []), ...notes].slice(-12).map((n) => n.slice(0, 500));
+}
+
+function composeWorkPrompt(spec: WorkTaskSpec, executions: ReturnType<SideEffectLedger["listExecutions"]>, updates: string[]): string {
+  const progress = executions.slice(0, 12).map((e) => {
+    const detail = e.errorText ?? JSON.stringify(e.result ?? "");
+    return `- ${e.toolName} [${e.status}] ${JSON.stringify(e.args).slice(0, 120)} → ${detail.slice(0, 180)}`;
+  });
+  return [
+    `任务目标：${spec.goal}`,
+    `已确认的约束与澄清：\n${spec.confirmedNotes?.join("\n") || "（无）"}`,
+    spec.pendingClarification ? `仍待用户确认：${spec.pendingClarification.question}` : "",
+    `工具进度（仅作记录，已完成的外部操作不要重复执行，未知结果须先核实）：\n${progress.join("\n") || "（无）"}`,
+    updates.length ? `最新补充与执行结果：\n${updates.join("\n")}\n请据此继续完成原任务。` : "请从已保存的进度继续完成原任务。",
+  ].filter(Boolean).join("\n\n");
 }
 
 /** Default built-in TaskExecutor backed by AssistantRuntime (swappable with external Coding Agents). */
@@ -44,7 +64,7 @@ export class RuntimeTaskExecutor implements TaskExecutor {
       sessionId: request.workSession.id, content: request.prompt, dataClass: request.dataClass,
       allowRestrictedModelEgress: request.allowRestrictedModelEgress,
     }).completion;
-    return { outputText: res.assistantMessage.content, toolExecutions: res.toolExecutions, aborted: res.aborted, error: res.error };
+    return { outputText: res.assistantMessage.content, toolExecutions: res.toolExecutions, aborted: res.aborted, exhaustedSteps: res.exhaustedSteps, error: res.error };
   }
 
   public cancel(sessionId: string): boolean { return this.runtime.abortSession(sessionId); }
@@ -82,13 +102,13 @@ export class WorkSessionManager {
       new Promise<boolean>((r) => setTimeout(() => r(false), Math.max(100, timeoutMs))),
     ]);
   }
-  private startWorkPass(workSessionId: string, prompt: string): Promise<void> {
+  private startWorkPass(workSessionId: string, initial = false): Promise<void> {
     const cur = this.running.get(workSessionId), curToken = this.runTokens.get(workSessionId);
     if (cur && cur.token === curToken) return cur.promise;
     const token = (curToken ?? 0) + 1;
     this.runTokens.set(workSessionId, token);
     const prev = cur?.promise.catch(() => undefined) ?? Promise.resolve();
-    const promise = prev.then(() => this.runWorkPass(workSessionId, prompt, token)).finally(() => {
+    const promise = prev.then(() => this.runWorkPass(workSessionId, token, initial)).finally(() => {
       if (this.running.get(workSessionId)?.token === token) this.running.delete(workSessionId);
     });
     this.running.set(workSessionId, { token, promise });
@@ -143,7 +163,7 @@ export class WorkSessionManager {
       });
       this.runtime.emit({ type: "message.created", sessionId: params.parentSessionId, message: msg });
     }
-    return { workSession: locked, completion: this.startWorkPass(locked.id, `任务目标：${spec.goal}`) };
+    return { workSession: locked, completion: this.startWorkPass(locked.id, true) };
   }
 
   public requestClarification(workSessionId: string, input: {
@@ -158,6 +178,7 @@ export class WorkSessionManager {
     const risky = /删除|覆盖|支付|提交|推送|授权|购买|发布|转账|不可逆|delete|overwrite|pay|publish|deploy/i.test(input.question);
     const safe = input.objective && input.reversible && !input.introducesNewIntent && !risky && spec.clarificationCount === 0 && known;
     spec.clarificationCount = (spec.clarificationCount ?? 0) + 1;
+    if (safe) rememberNotes(spec, [`${input.question}：${input.answerFromContext!.trim()}`]);
     this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(spec));
     this.db.appendAuditEvent({ eventType: safe ? "work.clarification_internal" : "work.clarification_user_required", sessionId: workSessionId, actor: "agent", dataClass: session.dataClass, payload: { question: input.question, count: spec.clarificationCount } });
     if (safe) return { status: "answered", answer: input.answerFromContext!.trim() };
@@ -170,7 +191,7 @@ export class WorkSessionManager {
     if (spec.parentSessionId) {
       const msg = this.db.insertMessage({
         sessionId: spec.parentSessionId, role: "assistant", status: "committed", dataClass: session.dataClass,
-        content: `「${session.title}」这边暂停等你确认一下：${input.question}（直接回复我就自动接着跑）`,
+        content: `「${session.title}」这边暂停等你确认一下：${input.question}（请带上事务名回复，例如「${session.title}：你的答案」）`,
         metadata: { workClarification: { workSessionId, requiresUser: true, question: input.question } },
       });
       this.runtime.emit({ type: "message.created", sessionId: spec.parentSessionId, message: msg });
@@ -178,23 +199,40 @@ export class WorkSessionManager {
     return { status: "paused" };
   }
 
-  public tryResumePendingClarification(parentSessionId: string, userReply: string) {
-    const parent = this.db.getSession(parentSessionId);
-    if (!parent || parent.kind !== "bot" || !userReply.trim() || userReply.trimStart().startsWith("[系统通知：")) return null;
-    if (this.db.getState("restore_paused") === "true" || this.db.getState("pause_all_background") === "true") return null;
-    const waiting = this.db.listSessions("work").filter((s) => s.status === "paused")
-      .map((w) => ({ w, spec: parseTaskSpec(w.taskSpecJson) }))
-      .filter(({ spec }) => spec.parentSessionId === parentSessionId && Boolean(spec.pendingClarification));
+  private waitingClarifications(parentSessionId: string) {
+    return this.db.listSessions("work").filter((w) => w.status === "paused").flatMap((w) => {
+      const spec = parseTaskSpec(w.taskSpecJson);
+      return spec.parentSessionId === parentSessionId && spec.pendingClarification
+        ? [{ workSessionId: w.id, title: w.title, question: spec.pendingClarification.question, dataClass: w.dataClass }] : [];
+    });
+  }
+
+  public buildLiveWorkMap(parentSessionId: string, scope: ChannelDataScope = "full_trust") {
+    const waiting = this.waitingClarifications(parentSessionId)
+      .filter((w) => scope === "full_trust" || w.dataClass !== "restricted");
     if (!waiting.length) return null;
-    // Direct reply resumes a lone waiting worker; when multiple wait, require explicit title/id match to avoid misrouting.
-    const picked = waiting.length === 1 ? waiting[0]! : waiting.find(({ w }) => userReply.includes(w.id) || userReply.includes(w.title));
+    return {
+      text: `[LIVE WORK MAP]\n以下事务暂停等待澄清。仅当用户明确回答了对应问题时，调用 work_session(action="resume", workSessionId=对应ID, note=用户答案)。无关或不明确的消息不要恢复事务。\n${JSON.stringify(waiting)}\n[/LIVE WORK MAP]`,
+      dataClass: resolveEffectiveDataClass(["personal", ...waiting.map((w) => w.dataClass)]) as StoredDataClass,
+    };
+  }
+
+  public tryResumePendingClarification(parentSessionId: string, userReply: string) {
+    const parent = this.db.getSession(parentSessionId), reply = userReply.trim();
+    if (!parent || parent.kind !== "bot" || !reply || reply.startsWith("[系统通知：")) return null;
+    if (this.backgroundPaused()) return null;
+    const waiting = this.waitingClarifications(parentSessionId);
+    const byId = waiting.filter((w) => reply.includes(w.workSessionId));
+    const matches = byId.length ? byId : waiting.filter((w) => w.title && reply.includes(w.title));
+    const explicitReply = /^(?:回复任务|回复事务|@(?:任务|事务))\s*[:：]\s*\S/.test(reply);
+    const picked = matches.length === 1 ? matches[0] : waiting.length === 1 && explicitReply ? waiting[0] : null;
     if (!picked) return null;
-    const { w, spec } = picked, question = spec.pendingClarification!.question;
-    spec.pendingClarification = null;
-    spec.pendingUpdates.push({ text: `用户已回复澄清问题「${question}」：${userReply.trim()}`, createdAt: new Date().toISOString() });
-    this.db.updateSessionTaskSpec(w.id, JSON.stringify(spec));
-    this.controlWorkSession(w.id, "resume");
-    return { resumedWorkSessionId: w.id, title: w.title, question };
+    this.controlWorkSession(picked.workSessionId, "resume", reply);
+    return { resumedWorkSessionId: picked.workSessionId, title: picked.title, question: picked.question };
+  }
+
+  private backgroundPaused(): boolean {
+    return this.db.getState("restore_paused") === "true" || this.db.getState("pause_all_background") === "true";
   }
 
   public deliverApprovedToolOutput(workSessionId: string, toolName: string, outputText: string, dataClass?: StoredDataClass) {
@@ -202,11 +240,12 @@ export class WorkSessionManager {
     if (!session || session.kind !== "work" || session.status === "cancelled") return { resumed: false, status: session?.status ?? ("cancelled" as const) };
     const nextClass = resolveEffectiveDataClass([session.dataClass, dataClass ?? "public"]) as StoredDataClass;
     if (nextClass !== session.dataClass) this.db.updateSessionDataClass(workSessionId, nextClass);
-    const prompt = `[系统通知：用户已批准并执行了工具 ${toolName}]\n执行结果：\n${outputText.slice(0, 24_000)}\n\n请基于上述内容继续完成当前事务目标。`;
+    const prompt = `[系统通知：用户已批准并尝试执行工具 ${toolName}]\n执行结果：\n${outputText.slice(0, 24_000)}\n\n请基于上述内容继续完成当前事务目标。`;
     if (session.status === "paused" || session.status === "completed") {
       const spec = parseTaskSpec(session.taskSpecJson);
       spec.pendingUpdates.push({ text: prompt, createdAt: new Date().toISOString() });
       this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(spec));
+      if (spec.pendingClarification) return { resumed: false, status: session.status };
       this.controlWorkSession(workSessionId, "resume");
       return { resumed: true, status: "active" as const };
     }
@@ -223,13 +262,20 @@ export class WorkSessionManager {
       .filter((e) => e.sideEffect && (e.status === "completed" || e.status === "unknown" || e.status === "pending"))
       .map((e) => ({ id: e.id, toolName: e.toolName, status: e.status }));
 
-    if (action === "update") {
+    if (action === "resume" && this.backgroundPaused()) {
+      throw new Error("当前处于恢复暂停或全局后台暂停状态，请先解除暂停后再恢复事务。");
+    }
+    const running = this.running.get(workSessionId);
+    const activeRun = running && running.token === this.runTokens.get(workSessionId);
+    if ((action === "update" || action === "resume") && note?.trim()) {
       const spec = parseTaskSpec(session.taskSpecJson);
-      const activeRun = this.running.get(workSessionId)?.token === this.runTokens.get(workSessionId);
-      const dispatchNow = session.status === "active" && !activeRun && Boolean(note?.trim());
-      if (note?.trim() && !dispatchNow) spec.pendingUpdates.push({ text: note.trim(), createdAt: new Date().toISOString() });
+      const text = spec.pendingClarification ? `用户已回复澄清问题「${spec.pendingClarification.question}」：${note.trim()}` : note.trim();
+      spec.pendingClarification = null;
+      spec.pendingUpdates.push({ text, createdAt: new Date().toISOString() });
       this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(spec));
-      if (dispatchNow) this.startWorkPass(workSessionId, `用户补充要求（下一安全边界生效）：${note!.trim()}`).catch(() => undefined);
+    }
+    if (action === "update") {
+      if (session.status === "active" && !activeRun && note?.trim()) this.startWorkPass(workSessionId).catch(() => undefined);
       const updated = this.db.getSession(workSessionId)!;
       this.runtime.emit({ type: "work.updated", sessionId: workSessionId, status: updated.status });
       return { session: updated, disclosedSideEffects, effectTiming: "已即时记录补充要求，将在下一个安全执行边界生效。" };
@@ -259,62 +305,74 @@ export class WorkSessionManager {
       };
     }
 
-    if (this.db.getState("restore_paused") === "true" || this.db.getState("pause_all_background") === "true") {
-      throw new Error("当前处于恢复暂停或全局后台暂停状态，请先解除暂停后再恢复事务。");
-    }
     this.gateway?.rebindWorkerSessionIfChanged(workSessionId);
     this.db.updateSessionStatus(workSessionId, "active");
     const updated = this.db.getSession(workSessionId)!;
     this.runtime.emit({ type: "work.updated", sessionId: workSessionId, status: "active" });
-    if (this.running.get(workSessionId)?.token !== this.runTokens.get(workSessionId)) {
-      const spec = parseTaskSpec(updated.taskSpecJson);
-      const batch = spec.pendingUpdates.splice(0);
-      if (batch.length) this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(spec));
-      this.startWorkPass(workSessionId, batch.length ? `恢复执行事务，合并最新补充要求：${batch.map((u) => u.text).join("；")}` : `继续完成事务目标：${spec.goal}`).catch(() => undefined);
-    }
+    if (!activeRun) this.startWorkPass(workSessionId).catch(() => undefined);
     return { session: updated, disclosedSideEffects, effectTiming: "已恢复事务执行。" };
   }
 
   public getWorkSessionDetail(workSessionId: string) {
     const session = this.db.getSession(workSessionId);
     if (!session) throw new Error(`Work session not found: ${workSessionId}`);
-    const executions = this.sideEffects.listExecutions(workSessionId, 100);
+    const state = this.workState(workSessionId);
     const artifacts = this.listArtifacts(workSessionId);
-    return { session, spec: parseTaskSpec(session.taskSpecJson), messages: this.db.listMessages(workSessionId), artifacts, executions, factCard: this.buildWorkFactCard(session, executions, artifacts) };
+    return { session, spec: parseTaskSpec(session.taskSpecJson), messages: this.db.listMessages(workSessionId), artifacts, executions: state.executions, factCard: this.buildWorkFactCard(session, state, artifacts) };
   }
 
-  private async runWorkPass(workSessionId: string, prompt: string, token: number): Promise<void> {
+  private async runWorkPass(workSessionId: string, token: number, initial = false): Promise<void> {
     if (this.runTokens.get(workSessionId) !== token) return;
     const current = this.db.getSession(workSessionId);
     if (!current || current.status !== "active") return;
     const initSpec = parseTaskSpec(current.taskSpecJson);
-    const result = await this.executor.execute({ workSession: current, prompt, dataClass: current.dataClass, allowRestrictedModelEgress: initSpec.allowRestrictedModelEgress === true || this.gateway?.getChannelDataScope("worker") === "full_trust" });
-    if (this.runTokens.get(workSessionId) !== token) return;
+    const updates = initSpec.pendingUpdates.splice(0).map((u) => u.text);
+    const prior = this.sideEffects.listExecutions(workSessionId, 12);
+    const prompt = initial && !updates.length ? `任务目标：${initSpec.goal}` : composeWorkPrompt(initSpec, prior, updates);
+    if (updates.length) {
+      rememberNotes(initSpec, updates);
+      this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(initSpec));
+    }
+    const dataClass = resolveEffectiveDataClass([current.dataClass, ...prior.map((e) => e.dataClass)]) as StoredDataClass;
+    if (dataClass !== current.dataClass) this.db.updateSessionDataClass(workSessionId, dataClass);
+    const result = await this.executor.execute({
+      workSession: this.db.getSession(workSessionId)!, prompt, dataClass,
+      allowRestrictedModelEgress: initSpec.allowRestrictedModelEgress === true || this.gateway?.getChannelDataScope("worker") === "full_trust",
+    });
     const latest = this.db.getSession(workSessionId);
-    if (!latest || latest.status === "paused" || latest.status === "cancelled") return;
+    if (this.runTokens.get(workSessionId) !== token || latest?.status !== "active") return;
 
     const spec = parseTaskSpec(latest.taskSpecJson);
-    const bgPaused = this.db.getState("restore_paused") === "true" || this.db.getState("pause_all_background") === "true";
-    if (spec.pendingUpdates.length > 0 && !result.aborted && !result.error && !bgPaused) {
-      const batch = spec.pendingUpdates.splice(0);
-      this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(spec));
-      await this.runWorkPass(workSessionId, `请在安全边界上按用户补充要求修订结果：${batch.map((u) => u.text).join("；")}`, token);
-      return;
-    }
-
     const effectiveDataClass = resolveEffectiveDataClass([latest.dataClass, ...result.toolExecutions.map((e) => e.dataClass)]) as StoredDataClass;
     if (effectiveDataClass !== latest.dataClass) this.db.updateSessionDataClass(workSessionId, effectiveDataClass);
+    let state = this.workState(workSessionId, result.toolExecutions);
+    const pauseReason = () => [
+      state.blocker,
+      result.exhaustedSteps ? "已达到本轮操作步数上限，任务未完成，进度已保存，可以恢复继续。" : "",
+      result.error || (result.aborted ? "执行已中断。" : ""),
+      this.backgroundPaused() ? "后台执行已暂停。" : "",
+    ].filter(Boolean).join("");
+    let reason = pauseReason();
+    if (!reason && spec.pendingUpdates.length) return this.runWorkPass(workSessionId, token);
+
     const savedArtifact = !result.aborted && !result.error && result.outputText.trim()
       ? this.saveArtifact({ sessionId: workSessionId, title: `${latest.title} · 产出报告`, kind: "markdown", content: result.outputText, dataClass: effectiveDataClass })
       : null;
-    const hasPendingApproval = this.sideEffects.listApprovals("pending").some((a) => a.sessionId === workSessionId && a.kind !== "unknown_side_effect");
-    const finalStatus: SessionRecord["status"] = result.aborted || result.error || hasPendingApproval || (bgPaused && spec.pendingUpdates.length > 0) ? "paused" : "completed";
-    const updated = { ...latest, status: finalStatus, dataClass: effectiveDataClass };
-    const allExecs = this.sideEffects.listExecutions(workSessionId, 100), allArts = this.listArtifacts(workSessionId);
-    const factCard = this.buildWorkFactCard(updated, allExecs, allArts);
     const parent = spec.parentSessionId ? this.db.getSession(spec.parentSessionId) : null;
-    const digested = parent ? await this.digestForParent(parent, updated, spec, finalStatus, (savedArtifact?.content || result.outputText || "").trim(), savedArtifact, allExecs, result.error) : null;
-    if (this.runTokens.get(workSessionId) !== token || this.db.getSession(workSessionId)?.status === "cancelled") return;
+    let digested = null;
+    if (parent && !reason) {
+      digested = await this.digestForParent(parent, { ...latest, dataClass: effectiveDataClass }, spec, result.outputText, savedArtifact, state.executions);
+      const fresh = this.db.getSession(workSessionId);
+      if (this.runTokens.get(workSessionId) !== token || fresh?.status !== "active") return;
+      // Handoff awaits a separate model call. Neither the ledger nor queued user input is frozen.
+      state = this.workState(workSessionId, result.toolExecutions);
+      reason = pauseReason();
+      if (!reason && parseTaskSpec(fresh.taskSpecJson).pendingUpdates.length) return this.runWorkPass(workSessionId, token);
+    }
+    if (reason) digested = { text: `「${latest.title}」已暂停：${reason}`, digestedByCompanion: false };
+    const finalStatus = reason ? "paused" : "completed";
+    const updated: SessionRecord = { ...latest, status: finalStatus, dataClass: effectiveDataClass };
+    const factCard = this.buildWorkFactCard(updated, state, this.listArtifacts(workSessionId));
     this.db.updateSessionStatus(workSessionId, finalStatus);
     if (parent && digested) {
       const msg = this.db.insertMessage({
@@ -327,12 +385,11 @@ export class WorkSessionManager {
   }
 
   private async digestForParent(
-    parent: SessionRecord, work: SessionRecord, spec: WorkTaskSpec, finalStatus: SessionRecord["status"],
-    output: string, artifact: ArtifactRecord | null, execs: ReturnType<SideEffectLedger["listExecutions"]>, error?: string
+    parent: SessionRecord, work: SessionRecord, spec: WorkTaskSpec,
+    output: string, artifact: ArtifactRecord | null, execs: ReturnType<SideEffectLedger["listExecutions"]>
   ): Promise<{ text: string; digestedByCompanion: boolean }> {
-    const fallback = finalStatus === "completed"
-      ? (output ? `「${work.title}」跑完了：\n\n${output.slice(0, 3600)}` : `「${work.title}」已完成，但本次没有生成额外正文输出。`)
-      : `「${work.title}」暂时停下来了${error ? `（原因：${error}）` : ""}，需要你确认后再继续。`;
+    const notice = output.length > 14_000 ? `\n\n[注：以上摘要输入已截断，完整正文共 ${output.length} 字符，请在「待处理与事务」查看对应产物版本]` : "";
+    const fallback = output ? `「${work.title}」跑完了：\n\n${output.slice(0, 3600)}${notice}` : `「${work.title}」已完成，但本次没有生成额外正文输出。`;
     if (!this.gateway) return { text: fallback, digestedByCompanion: false };
     try {
       const scope = this.gateway.getChannelDataScope("companion");
@@ -345,9 +402,9 @@ export class WorkSessionManager {
         .slice(-6).map((m) => ({ role: m.role as "user" | "assistant", content: m.content.slice(0, 1200), dataClass: m.dataClass }));
       const execLines = execs.slice(0, 20).map((e) => `- ${e.toolName} [${e.status}]${e.sideEffect ? " (sideEffect)" : ""}${e.errorText ? ` error=${e.errorText.slice(0, 240)}` : ""}`);
       const body = [
-        "[后台任务汇报素材]", `任务标题：${work.title}`, `任务目标：${spec.goal}`, `执行状态：${finalStatus}`,
-        error ? `错误信息：${error}` : "", artifact ? `已保存产物：${artifact.title} (v${artifact.version})` : "",
-        execLines.length ? `工具执行明细：\n${execLines.join("\n")}` : "", `Worker 完整输出：\n${output.slice(0, 14_000) || "（无正文输出）"}`,
+        "[后台任务汇报素材]", `任务标题：${work.title}`, `任务目标：${spec.goal}`, "执行状态：completed",
+        artifact ? `已保存产物：${artifact.title} (v${artifact.version})` : "",
+        execLines.length ? `工具执行明细：\n${execLines.join("\n")}` : "", `Worker 输出：\n${output.slice(0, 14_000) || "（无正文输出）"}${notice}`,
       ].filter(Boolean).join("\n");
       let generated = "";
       for await (const chunk of this.gateway.streamModel({
@@ -359,20 +416,36 @@ export class WorkSessionManager {
         if (chunk.type === "delta") generated += chunk.text;
         if (chunk.type === "completed") generated = chunk.text || generated;
       }
-      if (generated.trim()) return { text: generated.trim(), digestedByCompanion: true };
+      if (generated.trim()) return { text: generated.trim() + (notice && !generated.includes(notice.trim()) ? notice : ""), digestedByCompanion: true };
     } catch { /* Fallback cleanly to deterministic output summary */ }
     return { text: fallback, digestedByCompanion: false };
   }
 
-  private buildWorkFactCard(session: SessionRecord, execs: ReturnType<SideEffectLedger["listExecutions"]>, artifacts: ArtifactRecord[]): StructuredFactCard {
+  private workState(workSessionId: string, turnExecs: TaskExecutionResult["toolExecutions"] = []) {
+    const executions = this.sideEffects.listExecutions(workSessionId, 100);
+    const ids = new Set(executions.map((e) => e.id));
+    // Older unresolved operations must not disappear behind the recent execution limit.
+    const older = executions.length === 100 ? this.sideEffects.listUnknownExecutions() : [];
+    for (const e of [...older, ...turnExecs]) {
+      if (e.sessionId === workSessionId && !ids.has(e.id)) { executions.push(e); ids.add(e.id); }
+    }
+    const approvals = this.sideEffects.listApprovals("pending").filter((a) => a.sessionId === workSessionId);
+    const unknownIds = new Set(executions.filter((e) => e.status === "unknown").map((e) => e.id));
+    for (const a of approvals) if (a.kind === "unknown_side_effect") unknownIds.add(a.toolExecutionId ?? a.id);
+    const blocker = unknownIds.size ? "外部操作结果未知，须先核实外部结果，不能重复执行或报告完成。" : approvals.length ? "仍有操作等待审批。" : "";
+    return { executions, unknownCount: unknownIds.size, blocker };
+  }
+
+  private buildWorkFactCard(session: SessionRecord, state: ReturnType<WorkSessionManager["workState"]>, artifacts: ArtifactRecord[]): StructuredFactCard {
+    const { executions: execs, unknownCount } = state;
     const succeededCount = execs.filter((e) => e.status === "completed").length, failedCount = execs.filter((e) => e.status === "failed" || e.status === "rejected").length;
-    const pendingCount = execs.filter((e) => e.status === "awaiting_approval" || e.status === "pending").length, unknownCount = execs.filter((e) => e.status === "unknown").length;
+    const pendingCount = execs.filter((e) => e.status === "awaiting_approval" || e.status === "pending").length;
     const status: StructuredFactCard["status"] = session.status === "cancelled" ? "cancelled"
-      : session.status === "paused" ? "paused" : unknownCount > 0 ? "unknown" : pendingCount > 0 ? "awaiting_approval"
+      : unknownCount > 0 ? "unknown" : session.status === "paused" ? "paused" : pendingCount > 0 ? "awaiting_approval"
       : failedCount > 0 && succeededCount > 0 ? "partial" : failedCount > 0 ? "failed"
       : session.status === "active" ? "running" : "completed";
     return {
-      kind: "work_session", title: `后台事务：${session.title}`, status, succeededCount, failedCount, pendingCount, unknownCount,
+      kind: "work_session", title: `后台事务：${session.title}${unknownCount ? "（需核实外部结果）" : ""}`, status, succeededCount, failedCount, pendingCount, unknownCount,
       items: execs.slice(0, 12).map((e) => ({ label: e.toolName, status: e.status, detail: e.errorText ?? undefined, sideEffect: e.sideEffect })),
       artifacts: artifacts.map((a) => ({ id: a.id, title: `${a.title} (v${a.version})`, kind: a.kind })),
     };

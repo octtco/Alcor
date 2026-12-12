@@ -105,7 +105,7 @@ export class SessionConcurrencyController {
 
 export interface RuntimeOptions {
   db: KernelDatabase; gateway: KernelGateway; identityStore?: IdentityStore; toolGateway?: KernelToolGateway;
-  buildLiveWorkMap?: (session: SessionRecord) => string | null;
+  buildLiveWorkMap?: (session: SessionRecord, scope: ChannelDataScope) => string | { text: string; dataClass: StoredDataClass } | null;
   onBeforeBotTurn?: (session: SessionRecord, userContent: string) => string | null;
   workspaceDir?: string; getBudgetSummary?: () => BudgetSummary;
   maxConcurrentSessions?: number; maxOutputTokens?: number; maxContextMessages?: number;
@@ -123,7 +123,7 @@ export interface SendMessageInput {
 export interface TurnHandle { session: SessionRecord; userMessage: MessageRecord; completion: Promise<TurnResult>; }
 export interface TurnResult {
   assistantMessage: MessageRecord; toolExecutions: ToolExecutionRecord[]; factCard?: StructuredFactCard;
-  usage?: ModelUsage; aborted: boolean; error?: string;
+  usage?: ModelUsage; aborted: boolean; exhaustedSteps?: boolean; error?: string;
 }
 type SteerHandle = ({ mode: "started" } & TurnHandle) | { mode: "steered"; session: SessionRecord; userMessage: MessageRecord; completion?: never };
 interface PendingSteer { message: MessageRecord; images: MessageImageAttachment[]; allowRestrictedModelEgress?: boolean; }
@@ -384,6 +384,7 @@ export class AssistantRuntime {
       if (scope === "public_only" && userMessage.dataClass !== "public") {
         throw new EgressBlockedError("Public-only slot cannot receive private user messages.", userMessage.dataClass);
       }
+      let exhaustedSteps = false;
       for (let step = 0; step < effectiveMaxSteps; step += 1) {
         if (controller.signal.aborted) throw new DOMException("Turn aborted", "AbortError");
         let stepText = "", pendingCalls: ModelToolCall[] = [];
@@ -453,6 +454,7 @@ export class AssistantRuntime {
           }
         }
 
+        exhaustedSteps = step + 1 === effectiveMaxSteps && pendingCalls.length > 0;
         if (pendingCalls.length === 0 || !opts.toolGateway) {
           if (step + 1 < effectiveMaxSteps && drainSteers(stepText)) continue;
           break;
@@ -475,10 +477,19 @@ export class AssistantRuntime {
 
       this.db.updateSessionToolClearState(session.id, { lastModelCallAt: new Date().toISOString() });
       const factCard = buildToolFactCard(executedTools);
+      if (exhaustedSteps) {
+        accumulated += `${accumulated ? "\n\n" : ""}已达到本轮操作步数上限（${effectiveMaxSteps} 步），任务尚未完成。进度已保存，可以继续。`;
+        if (factCard?.status === "completed") factCard.status = "paused";
+      }
+      const toolSummary = !factCard ? ""
+        : factCard.unknownCount > 0 ? "外部操作结果未知，请先核实，不要重复执行。"
+        : factCard.pendingCount > 0 ? "有需要你确认的操作，批完我马上接着处理。"
+        : factCard.failedCount > 0 ? `刚才有 ${factCard.failedCount} 步工具执行失败了，你可以看下报错详情，或者告诉我怎么调整。`
+        : "这几步操作已经跑完了。";
       assistantMessage = this.db.updateMessage(assistantMessage.id, {
-        content: accumulated || (factCard ? (factCard.pendingCount > 0 ? "有需要你确认的操作，批完我马上接着处理。" : factCard.failedCount > 0 ? `刚才有 ${factCard.failedCount} 步工具执行失败了，你可以看下报错详情，或者告诉我怎么调整。` : "这几步操作已经跑完了。") : ""),
+        content: accumulated || toolSummary,
         status: "committed",
-        metadata: { usage: aggregateUsage, responseId: lastResponseId, factCard: factCard ?? null, toolExecutionIds: executedTools.map((e) => e.id), inlineApprovals: turnApprovals, toolTrace: turnToolTrace.length ? turnToolTrace : undefined, reasoningSummary: reasoningSummary(), taskKind },
+        metadata: { ...(exhaustedSteps ? { stepLimitReached: true } : {}), usage: aggregateUsage, responseId: lastResponseId, factCard: factCard ?? null, toolExecutionIds: executedTools.map((e) => e.id), inlineApprovals: turnApprovals, toolTrace: turnToolTrace.length ? turnToolTrace : undefined, reasoningSummary: reasoningSummary(), taskKind },
       });
       this.emit({ type: "message.completed", sessionId: session.id, message: assistantMessage, usage: aggregateUsage });
 
@@ -489,7 +500,7 @@ export class AssistantRuntime {
       if (!this.pendingSteers.get(session.id)?.length && opts.lifecycleHooks?.onIdle) {
         try { opts.lifecycleHooks.onIdle(session); } catch { /* Idle hook never fails committed turn. */ }
       }
-      return { assistantMessage, toolExecutions: executedTools, factCard, usage: aggregateUsage, aborted: false };
+      return { assistantMessage, toolExecutions: executedTools, factCard, usage: aggregateUsage, aborted: false, exhaustedSteps };
     } catch (err) {
       const isAbort = controller.signal.aborted || (err instanceof Error && err.name === "AbortError");
       const factCard = buildToolFactCard(executedTools);
