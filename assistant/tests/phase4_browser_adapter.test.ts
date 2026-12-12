@@ -437,6 +437,19 @@ else if (process.argv[2] === "nodejs") {
     await expect(pending).rejects.toBeInstanceOf(IndeterminateSideEffectError);
   });
 
+  test("parses sentinel JSON from stderr when stdout is empty (macOS ego-browser nodejs behavior)", async () => {
+    const adapter = new EgoLiteBrowserAdapter({
+      runScript: async () => ({
+        exitCode: 0,
+        stdout: "",
+        stderr: '[ego-browser:notice] update available\n__PA_BROWSER_JSON__:{"spaceId":9,"pageLabel":"p1","url":"https://93.184.216.34/","title":"OK","snapshot":"hello"}\n',
+      }),
+    });
+    const res = await adapter.read(navigate);
+    expect(res).toMatchObject({ adapter: "ego_lite", action: "navigate", spaceId: 9, pageLabel: "p1", title: "OK", snapshot: "hello" });
+    expect(res.notice).toContain("update available");
+  });
+
   test("version probe resolves explicit before env, handles missing, nonzero and timeout without Chromium", async () => {
     const seen: string[] = [];
     const runVersion = async (bin: string) => { seen.push(bin); return { exitCode: 0, stdout: "ego-browser test\nchromium fake" }; };

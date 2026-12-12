@@ -195,9 +195,12 @@ export class EgoLiteBrowserAdapter implements BrowserAdapter {
       const script = `const INPUT = ${safeJson(payload)};\n${EGO_SCRIPT}`;
       const proc = this.options.runScript ? await this.options.runScript(script, timeoutMs, bin ?? "ego-browser")
         : await this.runNodeScript(bin!, timeoutMs, script);
-      const lines = proc.stdout.split(/\r?\n/), logs = [...lines, ...(proc.stderr ?? "").split(/\r?\n/)];
+      const stdoutLines = proc.stdout.split(/\r?\n/);
+      const stderrLines = (proc.stderr ?? "").split(/\r?\n/);
+      const logs = [...stdoutLines, ...stderrLines];
       const notice = logs.filter(s => s.startsWith("[ego-browser:notice]")).join("\n");
-      const line = lines.findLast(s => s.startsWith(SENTINEL));
+      // On macOS, ego-browser nodejs writes console.log() output to stderr (same as --version).
+      const line = stdoutLines.findLast(s => s.startsWith(SENTINEL)) ?? stderrLines.findLast(s => s.startsWith(SENTINEL));
       if (proc.timedOut || proc.signalCode || proc.exitCode !== 0 || !line) {
         const signal = proc.signalCode === 15 || proc.exitCode === 143 ? "SIGTERM" : proc.signalCode;
         const code = proc.timedOut ? "timeout" : signal || uncertain.exec(logs.join("\n"))?.[0];
