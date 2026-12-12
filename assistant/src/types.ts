@@ -82,6 +82,10 @@ export interface MessageRecord {
     images?: MessageImageAttachment[];
     reasoningSummary?: string;
     steered?: boolean;
+    superseded?: boolean;
+    supersededAt?: string;
+    supersededReason?: string;
+    revisedFromMessageId?: string;
     stepLimitReached?: boolean;
     factCard?: StructuredFactCard;
   };
@@ -244,6 +248,7 @@ export interface StructuredFactCard {
 }
 
 export type RuntimeEvent =
+  | { type: "messages.superseded"; sessionId: string; messageIds: string[] }
   | { type: "message.created"; sessionId: string; message: MessageRecord }
   | { type: "message.delta"; sessionId: string; messageId: string; delta: string }
   | { type: "message.reasoning_delta"; sessionId: string; messageId: string; delta: string }

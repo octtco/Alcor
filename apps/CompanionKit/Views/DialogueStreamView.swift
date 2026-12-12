@@ -9,6 +9,7 @@ public struct DialogueStreamView: View {
     public let topPadding: CGFloat
     public let horizontalInset: CGFloat
 
+    @State private var editingMessage: MessageDTO?
     @State private var draftText: String = ""
     @State private var didInitialScroll = false
     @State private var autoFollowBottom = true
@@ -51,7 +52,7 @@ public struct DialogueStreamView: View {
                                         let traceInfo = store.effectiveTraceSteps(for: msg)
                                         let reasoningInfo = store.effectiveReasoningSummary(for: msg)
                                         MessageRowView(
-                                            message: msg, serverURL: store.serverURL, traceSteps: traceInfo.steps, isTraceLive: traceInfo.isLive,
+                                            store: store, message: msg, serverURL: store.serverURL, traceSteps: traceInfo.steps, isTraceLive: traceInfo.isLive,
                                             reasoningSummary: reasoningInfo.text, isReasoningLive: reasoningInfo.isLive,
                                             inlineApprovals: store.inlineApprovals(for: msg),
                                             anchoredSideChats: store.sideChats.filter { $0.anchorMessageId == msg.id },
@@ -65,6 +66,13 @@ public struct DialogueStreamView: View {
                                             onResolveUnknown: { app, outcome in Task { await store.resolveUnknownApproval(app, outcome: outcome) } },
                                             onOpenSideChat: { store.openSideChat(id: $0) },
                                             onOpenSettings: { store.openHub(section: .settings) },
+                                            onEdit: { editingMessage = msg },
+                                            onRetry: {
+                                                let failedPrompt = store.failedSends[msg.id]?.prompt
+                                                Task {
+                                                    if await store.retryMessage(msg, isSide: false), draftText == failedPrompt { draftText = "" }
+                                                }
+                                            },
                                             onBranch: {
                                                 let quote = String(msg.content.prefix(36)) + (msg.content.count > 36 ? "…" : "")
                                                 store.presentNewSideChat(anchorMessageId: msg.id, anchorQuote: quote)
@@ -160,6 +168,12 @@ public struct DialogueStreamView: View {
                 composerDock
             }
             .animation(.easeOut(duration: 0.18), value: autoFollowBottom)
+        }
+        .sheet(item: $editingMessage) { message in
+            MessageEditSheet(store: store, message: message, isSide: false)
+        }
+        .sheet(item: $store.presentedArtifact) { artifact in
+            WorkArtifactSheet(artifact: artifact, accent: store.accent, isZh: isZh)
         }
         .fileImporter(isPresented: $isFileImporterPresented, allowedContentTypes: [.image, .plainText, .sourceCode, .json, .xml, .html, .data], allowsMultipleSelection: false) { result in
             if case .success(let urls) = result, let url = urls.first { Task { await store.importFileURL(url, forSideChat: false) } }
@@ -368,6 +382,7 @@ public struct DialogueStreamView: View {
 // MARK: - Message Row
 
 private struct MessageRowView: View {
+    let store: CompanionStore
     let message: MessageDTO, serverURL: String, traceSteps: [TraceStepItem], isTraceLive: Bool
     let reasoningSummary: String, isReasoningLive: Bool, inlineApprovals: [ApprovalDTO], anchoredSideChats: [SideChatDTO]
     let accent: ChromaticAccent, isZh: Bool
@@ -375,7 +390,7 @@ private struct MessageRowView: View {
     let onSelectApprovalLayer: (String, ApprovalLayer) -> Void
     let onApprove: (ApprovalDTO) -> Void, onApproveAndContinue: (ApprovalDTO) -> Void, onReject: (ApprovalDTO) -> Void
     let onResolveUnknown: (ApprovalDTO, String) -> Void
-    let onOpenSideChat: (String) -> Void, onOpenSettings: () -> Void, onBranch: () -> Void
+    let onOpenSideChat: (String) -> Void, onOpenSettings: () -> Void, onEdit: () -> Void, onRetry: () -> Void, onBranch: () -> Void
 
     @State private var isHovered = false
     @State private var isContinuationExpanded = false
@@ -426,10 +441,18 @@ private struct MessageRowView: View {
         .onHover { hovering in withAnimation(.easeOut(duration: 0.14)) { isHovered = hovering } }
         .contextMenu {
             if isPureSystemError {
+                Button(action: onRetry) { Label(isZh ? "重试" : "Retry", systemImage: "arrow.clockwise") }
                 Button { NativeClipboard.copy(message.systemErrorDetail) } label: { Label(isZh ? "复制报错详情" : "Copy Error Details", systemImage: "doc.on.doc") }
                 Button { onOpenSettings() } label: { Label(isZh ? "打开设置" : "Open Settings", systemImage: "gearshape") }
             } else {
                 if !copyableText.isEmpty { Button { triggerCopy() } label: { Label(isZh ? "复制内容" : "Copy", systemImage: "doc.on.doc") } }
+                if message.isUser && !message.isSystemContinuation {
+                    Button(action: onEdit) { Label(isZh ? "编辑重发" : "Edit and resend", systemImage: "pencil") }
+                } else if message.canRegenerate {
+                    Button { Task { await store.regenerateMessage(message, isSide: false) } } label: {
+                        Label(isZh ? "重新生成" : "Regenerate", systemImage: "arrow.clockwise")
+                    }
+                }
                 Button { onBranch() } label: { Label(isZh ? "拉起旁聊" : "Branch to Side Chat", systemImage: "arrow.triangle.branch") }
             }
         }
@@ -499,7 +522,7 @@ private struct MessageRowView: View {
                     .equatable()
                     .textSelection(.enabled).frame(maxWidth: 560, alignment: .leading)
             }
-            SystemErrorNoticeView(code: message.systemErrorCode, detail: message.systemErrorDetail, providerModel: message.errorProviderModel, timestamp: message.displayTime, isZh: isZh, compact: false, onOpenSettings: onOpenSettings)
+            SystemErrorNoticeView(code: message.systemErrorCode, detail: message.systemErrorDetail, providerModel: message.errorProviderModel, timestamp: message.displayTime, isZh: isZh, compact: false, onOpenSettings: onOpenSettings, onRetry: onRetry)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -521,18 +544,27 @@ private struct MessageRowView: View {
         .porcelainSurface(.tactile, radius: ChromaticPalette.radiusCard, accent: accent)
     }
 
+    private var digestTitle: String {
+        switch message.workerDigestStatus {
+        case "completed": return isZh ? "后台事务完成汇报" : "Background task completed"
+        case "unknown": return isZh ? "后台事务需核实外部结果" : "Verify external outcome"
+        case "paused", "failed": return isZh ? "后台事务已暂停" : "Background task paused"
+        default: return isZh ? "后台事务进度" : "Background task update"
+        }
+    }
+
     private var assistantBlock: some View {
         VStack(alignment: .leading, spacing: 11) {
             if message.workClarificationQuestion != nil {
                 HStack(spacing: 6) {
                     Image(systemName: "questionmark.circle.fill").font(.system(size: 11, weight: .semibold))
-                    Text(isZh ? "后台任务等待你确认 · 直接回复即可继续" : "Background task awaiting reply").font(.system(size: 11, weight: .semibold))
+                    Text(isZh ? "后台任务等待你确认" : "Background task awaiting reply").font(.system(size: 11, weight: .semibold))
                 }
                 .foregroundStyle(accent.color).padding(.horizontal, 10).padding(.vertical, 4).background(Capsule().fill(accent.color.opacity(0.11)))
             } else if message.isWorkerDigest {
                 HStack(spacing: 5) {
-                    Image(systemName: "checkmark.seal").font(.system(size: 10.5, weight: .semibold))
-                    Text(isZh ? "后台事务完成汇报" : "Background task report").font(.system(size: 11, weight: .medium))
+                    Image(systemName: message.workerDigestStatus == "completed" ? "checkmark.seal" : "exclamationmark.circle").font(.system(size: 10.5, weight: .semibold))
+                    Text(digestTitle).font(.system(size: 11, weight: .medium))
                 }
                 .foregroundStyle(ChromaticPalette.fgMuted)
             }
@@ -549,6 +581,16 @@ private struct MessageRowView: View {
                     Circle().fill(accent.color.opacity(0.65)).frame(width: 5, height: 5)
                     Text(isZh ? "思考中…" : "Thinking…").font(.system(size: 12)).foregroundStyle(ChromaticPalette.fgMuted)
                 }
+            }
+            if let id = message.workClarificationSessionId {
+                WorkClarificationReply(store: store, sessionId: id, isZh: isZh)
+            }
+            if message.isWorkerDigest, let id = message.workerDigestArtifactId {
+                Button { store.openArtifact(id: id) } label: {
+                    Label(isZh ? "查看完整产物" : "View full artifact", systemImage: "doc.text")
+                        .font(.caption.weight(.medium)).padding(.horizontal, 12).padding(.vertical, 7)
+                        .foregroundStyle(accent.color).background(accent.soft, in: Capsule())
+                }.buttonStyle(.plain)
             }
             if !inlineApprovals.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
@@ -570,9 +612,11 @@ private struct MessageRowView: View {
     }
 
     private var actionBar: some View {
+        let canEdit = message.isUser && !message.isSystemContinuation
+        let canRegen = message.canRegenerate
         let show: Bool = {
             #if os(iOS)
-            return !copyableText.isEmpty
+            return !copyableText.isEmpty || canEdit || canRegen
             #else
             return isHovered || didCopy
             #endif
@@ -585,7 +629,20 @@ private struct MessageRowView: View {
                         .foregroundStyle(didCopy ? accent.color : ChromaticPalette.fgMuted).frame(width: 24, height: 22)
                         .background(Circle().fill(didCopy ? accent.soft : ChromaticPalette.bgWell.opacity(isHovered ? 0.85 : 0)))
                 }
-                .buttonStyle(.plain).opacity(show ? 1 : 0)
+                .buttonStyle(.plain).help(isZh ? "复制内容" : "Copy").opacity(show ? 1 : 0)
+            }
+            if canEdit {
+                Button { ChromaticHaptics.light(); onEdit() } label: {
+                    Image(systemName: "pencil").font(.system(size: 11)).foregroundStyle(ChromaticPalette.fgMuted)
+                        .frame(width: 24, height: 22).background(Circle().fill(ChromaticPalette.bgWell.opacity(isHovered ? 0.85 : 0)))
+                }
+                .buttonStyle(.plain).help(isZh ? "编辑重发" : "Edit and resend").opacity(show ? 1 : 0)
+            } else if canRegen {
+                Button { ChromaticHaptics.light(); Task { await store.regenerateMessage(message, isSide: false) } } label: {
+                    Image(systemName: "arrow.clockwise").font(.system(size: 11)).foregroundStyle(ChromaticPalette.fgMuted)
+                        .frame(width: 24, height: 22).background(Circle().fill(ChromaticPalette.bgWell.opacity(isHovered ? 0.85 : 0)))
+                }
+                .buttonStyle(.plain).help(isZh ? "重新生成" : "Regenerate").opacity(show ? 1 : 0)
             }
             #if os(macOS)
             Button { ChromaticHaptics.light(); onBranch() } label: {
@@ -597,6 +654,77 @@ private struct MessageRowView: View {
             if !message.isUser { Spacer() }
         }
         .frame(height: 22)
+    }
+}
+
+struct MessageEditSheet: View {
+    let store: CompanionStore
+    let message: MessageDTO
+    let isSide: Bool
+    @Environment(\.dismiss) private var dismiss
+    @State private var text = ""
+    @State private var saving = false
+    @State private var failure: String?
+    private var isZh: Bool { store.language == .zh }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Button(isZh ? "取消" : "Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button(isZh ? "编辑重发" : "Edit and resend") {
+                    saving = true
+                    Task {
+                        if await store.editAndResendMessage(message, newContent: text, isSide: isSide) { dismiss() }
+                        else { failure = store.toastMessage }
+                        saving = false
+                    }
+                }.disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty).buttonStyle(.borderedProminent)
+            }
+            Text(isZh ? "重发将替换这条消息及之后的对话。" : "Resending replaces this message and everything after it.")
+                .font(.caption).foregroundStyle(.secondary)
+            TextEditor(text: $text).padding(8).background(ChromaticPalette.bgWell, in: RoundedRectangle(cornerRadius: 12))
+            if let failure { Text(failure).font(.caption).foregroundStyle(ChromaticPalette.diffDelFg) }
+        }
+        .disabled(saving).padding(20).tint(store.accent.color)
+        .onAppear { text = message.parsedUserAttachments.prompt }
+        #if os(macOS)
+        .frame(minWidth: 420, minHeight: 280)
+        #else
+        .presentationDetents([.medium, .large])
+        #endif
+    }
+}
+
+private struct WorkClarificationReply: View {
+    @ObservedObject var store: CompanionStore
+    let sessionId: String
+    let isZh: Bool
+    @State private var expanded = false
+    @State private var answer = ""
+    @State private var busy = false
+    @State private var sent = false
+
+    var body: some View {
+        if sent || store.workSessions.contains(where: { $0.id == sessionId && $0.status != "paused" }) {
+            Text(isZh ? "已处理" : "Resolved").font(.caption).foregroundStyle(.secondary)
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                Button(isZh ? "回复此事务" : "Reply to task") { expanded.toggle() }.buttonStyle(.plain).foregroundStyle(store.accent.color)
+                if expanded {
+                    HStack {
+                        TextField(isZh ? "输入答复" : "Answer", text: $answer, axis: .vertical).textFieldStyle(.roundedBorder)
+                        Button(isZh ? "发送" : "Send") {
+                            busy = true
+                            Task {
+                                sent = await store.replyToWorkClarification(workSessionId: sessionId, answer: answer)
+                                busy = false
+                            }
+                        }.disabled(answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+            }.font(.callout).disabled(busy)
+        }
     }
 }
 

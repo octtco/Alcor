@@ -117,7 +117,7 @@ export interface RuntimeOptions {
 }
 
 export interface SendMessageInput {
-  sessionId: string; content: string; images?: MessageImageAttachment[];
+  sessionId: string; content: string; images?: MessageImageAttachment[]; revisedFromMessageId?: string;
   dataClass?: StoredDataClass; allowRestrictedModelEgress?: boolean;
 }
 export interface TurnHandle { session: SessionRecord; userMessage: MessageRecord; completion: Promise<TurnResult>; }
@@ -204,8 +204,12 @@ export class AssistantRuntime {
   }
   public resumeAccepting(): void { this.acceptingTurns = true; }
 
-  private prepareMessage(input: SendMessageInput) {
+  public assertAcceptingTurns(): void {
     if (!this.acceptingTurns) throw new Error("Runtime is temporarily paused for maintenance/restore.");
+  }
+
+  private prepareMessage(input: SendMessageInput) {
+    this.assertAcceptingTurns();
     const images = (input.images ?? []).map(({ workspacePath }) => readWorkspaceImage(this.workspaceDir, workspacePath, false).attachment);
     const trimmed = input.content.trim() || (images.length ? "请查看我发送的图片。" : "");
     if (!trimmed) throw new Error("Message content cannot be empty.");
@@ -249,10 +253,24 @@ export class AssistantRuntime {
     }
     const userMessage = this.db.insertMessage({
       sessionId: session.id, role: "user", content, status: "committed", dataClass,
-      metadata: images.length ? { images } : undefined,
+      metadata: {
+        ...(images.length ? { images } : {}),
+        ...(input.revisedFromMessageId ? { revisedFromMessageId: input.revisedFromMessageId } : {}),
+      },
     });
     this.emit({ type: "message.created", sessionId: session.id, message: userMessage });
     return { session, userMessage, completion: this.queueTurn(session, userMessage, input.allowRestrictedModelEgress) };
+  }
+
+  public retryUserMessage(params: { sessionId: string; userMessageId: string; allowRestrictedModelEgress?: boolean }): TurnHandle {
+    this.assertAcceptingTurns();
+    const session = this.db.getSession(params.sessionId);
+    const userMessage = this.db.getMessage(params.userMessageId);
+    if (!session || session.kind === "work") throw new Error("Invalid conversation session.");
+    if (!userMessage || userMessage.sessionId !== session.id || userMessage.role !== "user" || userMessage.metadata.superseded) {
+      throw new Error("User message not found.");
+    }
+    return { session, userMessage, completion: this.queueTurn(session, userMessage, params.allowRestrictedModelEgress) };
   }
 
   private queueTurn(session: SessionRecord, userMessage: MessageRecord, allowRestrictedModelEgress?: boolean): Promise<TurnResult> {

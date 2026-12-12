@@ -4,6 +4,10 @@ struct HubCognitiveView: View {
     @ObservedObject var store: CompanionStore
     @State private var editorContent: String = ""
     @State private var loadedSavedContent: String = ""
+    @State private var memoryQuery = ""
+    @State private var correctingId: String?
+    @State private var draftTruth = ""
+    @State private var savingTruth = false
     @State private var expandedMemoryIds: Set<String> = []
 
     private var isZh: Bool { store.language == .zh }
@@ -75,19 +79,30 @@ struct HubCognitiveView: View {
     }
 
     private var memoriesCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let query = memoryQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let visible = store.memories.filter { query.isEmpty || $0.content.localizedCaseInsensitiveContains(query) || $0.kind?.localizedCaseInsensitiveContains(query) == true }
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(isZh ? "长期记忆 (FileMemory)" : "Memories (FileMemory)").font(.system(size: 13.5, weight: .semibold)).foregroundStyle(ChromaticPalette.fgPrimary)
                 Spacer()
-                Text("\(store.memories.count)").font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundStyle(ChromaticPalette.fgMuted)
+                Text("\(visible.count)").font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundStyle(ChromaticPalette.fgMuted)
                     .padding(.horizontal, 7).frame(height: 20).background(Capsule().fill(ChromaticPalette.bgWell))
             }
 
-            if store.memories.isEmpty {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").foregroundStyle(ChromaticPalette.fgMuted)
+                TextField(isZh ? "搜索记忆" : "Search memories", text: $memoryQuery).textFieldStyle(.plain)
+                if !memoryQuery.isEmpty {
+                    Button { memoryQuery = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).accessibilityLabel(isZh ? "清空搜索" : "Clear search")
+                }
+            }.font(.callout).padding(10).background(ChromaticPalette.bgWell, in: RoundedRectangle(cornerRadius: 10))
+            if visible.isEmpty && !store.memories.isEmpty {
+                Text(isZh ? "没有匹配的记忆" : "No matching memories").font(.caption).foregroundStyle(.secondary)
+            } else if store.memories.isEmpty {
                 Text(isZh ? "尚未沉淀记忆事实。" : "No memories stored yet.").font(.system(size: 12)).foregroundStyle(ChromaticPalette.fgMuted).padding(.vertical, 6)
             } else {
                 VStack(alignment: .leading, spacing: 0) {
-                    let visible = store.memories
                     ForEach(Array(visible.enumerated()), id: \.element.id) { idx, mem in
                         let expanded = expandedMemoryIds.contains(mem.id)
                         VStack(alignment: .leading, spacing: 6) {
@@ -107,6 +122,8 @@ struct HubCognitiveView: View {
                                         Text(kind).font(.system(size: 10, design: .monospaced)).foregroundStyle(ChromaticPalette.fgMuted)
                                     }
                                     Spacer()
+                                    Button(isZh ? "纠正" : "Correct") { correctingId = mem.id; draftTruth = mem.content }
+                                        .buttonStyle(.plain).font(.caption).foregroundStyle(store.accent.color).disabled(savingTruth)
                                     Button { Task { await store.correctMemory(mem.id) } } label: {
                                         Text(isZh ? "撤销" : "Revoke").font(.system(size: 11)).foregroundStyle(ChromaticPalette.fgSecondary)
                                     }
@@ -115,6 +132,23 @@ struct HubCognitiveView: View {
                                         Text(isZh ? "隐私清除" : "Purge").font(.system(size: 11)).foregroundStyle(ChromaticPalette.diffDelFg)
                                     }
                                     .buttonStyle(.plain)
+                                }
+                                if correctingId == mem.id {
+                                    TextField(isZh ? "正确的事实" : "Corrected fact", text: $draftTruth, axis: .vertical)
+                                        .lineLimit(1...5).textFieldStyle(.roundedBorder).disabled(savingTruth)
+                                    HStack {
+                                        Button(isZh ? "保存纠正" : "Save correction") {
+                                            savingTruth = true
+                                            Task {
+                                                if await store.correctMemory(mem.id, correctedTruth: draftTruth.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                                                    correctingId = nil
+                                                    draftTruth = ""
+                                                }
+                                                savingTruth = false
+                                            }
+                                        }.disabled(draftTruth.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || draftTruth == mem.content)
+                                        Button(isZh ? "取消" : "Cancel") { correctingId = nil; draftTruth = "" }
+                                    }.font(.caption).buttonStyle(.bordered).disabled(savingTruth)
                                 }
                             }
                         }

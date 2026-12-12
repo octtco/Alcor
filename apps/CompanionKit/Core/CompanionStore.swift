@@ -62,9 +62,22 @@ public final class CompanionStore: ObservableObject {
     @Published public var mainMessages: [MessageDTO] = []
     @Published public var sideChats: [SideChatDTO] = []
     @Published public var activeSideChatId: String?
+    @Published public var sideDraftTextBySession: [String: String] = [:]
+    struct FailedSend {
+        let prompt: String
+        let content: String
+        let images: [MessageImageAttachmentDTO]
+        let filePaths: Set<String>
+    }
+    var failedSends: [String: FailedSend] = [:]
     @Published public var sideMessagesBySession: [String: [MessageDTO]] = [:]
     @Published public var approvals: [ApprovalDTO] = []
     @Published public var workSessions: [SessionDTO] = []
+    @Published public var activeWorkDetail: WorkSessionDetailDTO?
+    @Published public var presentedArtifact: WorkArtifactDTO?
+    var openWorkSessionId: String?
+    var workDetailSeq = 0
+    var workListSeq = 0
     @Published public var workArtifacts: [WorkArtifactDTO] = []
     @Published public var identityDocs: [IdentityDocDTO] = []
     @Published public var selectedIdentityDocKey: String = "SOUL.md"
@@ -148,6 +161,8 @@ public final class CompanionStore: ObservableObject {
         reconnectTask?.cancel(); reconnectTask = nil
         deltaFlushTask?.cancel(); deltaFlushTask = nil
         pendingTextDeltas.removeAll(); pendingReasoningDeltas.removeAll()
+        workListSeq &+= 1
+        workDetailSeq &+= 1
         connectionState = .connecting
         ws.disconnect()
         do {
@@ -174,6 +189,7 @@ public final class CompanionStore: ObservableObject {
 
             applyStatus(st)
             mainSession = main.session
+            for message in mainMessages where message.systemErrorCode == "CLIENT_ERROR" { failedSends[message.id] = nil }
             mainMessages = main.messages
             applyActiveTurnSnapshot(sessionId: main.session.id, active: main.active, snapshot: main.activeTurn)
             sideChats = loadedSides
@@ -291,6 +307,9 @@ public final class CompanionStore: ObservableObject {
                 liveApprovalsByMessage[mid] = liveApps
                 if let i = approvals.firstIndex(where: { $0.id == approval.id }) { approvals[i] = approval } else { approvals.insert(approval, at: 0) }
             }
+        case .messagesSuperseded(let sid, let ids):
+            removeMessages(sessionId: sid, ids: ids)
+            pendingSteerCountBySession[sid] = nil
         case .messageCreated(let sid, let msg):
             flushPendingDeltas()
             upsertMessage(sessionId: sid, message: msg)
@@ -327,12 +346,8 @@ public final class CompanionStore: ObservableObject {
             }
         case .inboxUpdated:
             Task { await self.refreshInbox() }
-        case .workUpdated:
-            Task {
-                if let work = try? await api.listWorkSessions(baseURL: serverURL) {
-                    workSessions = work.sessions; workArtifacts = work.artifacts ?? []
-                }
-            }
+        case .workUpdated(let id, _):
+            Task { await refreshWork(id) }
         case .systemStatus:
             Task { if let st = try? await api.getStatus(baseURL: serverURL) { applyStatus(st) } }
         }
@@ -406,6 +421,7 @@ public final class CompanionStore: ObservableObject {
             if let cur = running.last { (cur.summary, language == .zh ? "正在执行第 \(live.count) 步" : "Running step \(live.count)", .running) }
             else if awaitCnt > 0 { (language == .zh ? "已执行 \(live.count) 步 · 等待授权" : "\(live.count) steps · awaiting approval", language == .zh ? "请在下方确认后继续" : "Approve below", .awaitingApproval) }
             else if unkCnt > 0 { (language == .zh ? "已执行 \(live.count) 步 · \(unkCnt) 项待核实" : "\(live.count) steps · \(unkCnt) unknown", language == .zh ? "请核实外部执行结果" : "Verify external outcome", .unknown) }
+            else if live.contains(where: { $0.stepStatus == .paused }) { (language == .zh ? "已暂停" : "Paused", language == .zh ? "进度已保留" : "Progress saved", .paused) }
             else if failCnt > 0 { (language == .zh ? "已执行 \(live.count) 步 · \(failCnt) 项异常" : "\(live.count) steps · \(failCnt) failed", language == .zh ? "正在整理回复…" : "Composing…", .failed) }
             else { (language == .zh ? "已完成 \(live.count) 步工具调用" : "Completed \(live.count) steps", isLive ? (language == .zh ? "正在生成回复…" : "Synthesizing…") : (language == .zh ? "\(live.count) 项已完成" : "\(live.count) completed"), isLive ? .running : .completed) }
         var steps = [TraceStepItem(id: "\(message.id)-live-summary", title: title, subtitle: sub, meta: "\(live.count) 步", isSummary: true, status: st)]
@@ -452,6 +468,21 @@ public final class CompanionStore: ObservableObject {
         } else if isTrackedSide(sessionId) {
             var arr = sideMessagesBySession[sessionId] ?? []
             if !arr.contains(where: { $0.id == messageId }) { arr.append(placeholder); sideMessagesBySession[sessionId] = arr }
+        }
+    }
+
+    func removeMessages(sessionId: String, ids: [String]) {
+        guard !ids.isEmpty else { return }
+        let removed = Set(ids)
+        if sessionId == mainSession?.id { mainMessages.removeAll { removed.contains($0.id) } }
+        else { sideMessagesBySession[sessionId]?.removeAll { removed.contains($0.id) } }
+        for id in removed {
+            pendingTextDeltas["\(sessionId)|\(id)"] = nil
+            pendingReasoningDeltas[id] = nil
+            liveActivitiesByMessage[id] = nil
+            liveReasoningByMessage[id] = nil
+            liveApprovalsByMessage[id] = nil
+            failedSends[id] = nil
         }
     }
 

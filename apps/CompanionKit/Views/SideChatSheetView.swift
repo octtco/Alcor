@@ -8,7 +8,8 @@ public struct SideChatSheetView: View {
     @ObservedObject public var store: CompanionStore
     public let onClose: () -> Void
 
-    @State private var draftText = ""
+    @State private var editingMessage: MessageDTO?
+    @State private var importSessionId: String?
     @State private var distillDraft = ""
     @State private var distillToMemory = true
     @State private var isFileImporterPresented = false
@@ -35,15 +36,20 @@ public struct SideChatSheetView: View {
         }
         .background(ChromaticPalette.bgPorcelain)
         .overlay(alignment: .leading) { Rectangle().fill(ChromaticPalette.hairline).frame(width: 1) }
+        .sheet(item: $editingMessage) { message in
+            MessageEditSheet(store: store, message: message, isSide: true)
+        }
         .fileImporter(isPresented: $isFileImporterPresented, allowedContentTypes: [.image, .plainText, .sourceCode, .json, .xml, .html, .data], allowsMultipleSelection: false) { result in
-            if case .success(let urls) = result, let url = urls.first { Task { await store.importFileURL(url, forSideChat: true) } }
+            if case .success(let urls) = result, let url = urls.first, let sid = importSessionId {
+                Task { await store.importFileURL(url, forSideChat: true, sessionId: sid) }
+            }
         }
         #if os(iOS)
         .photosPicker(isPresented: $isPhotoPickerPresented, selection: $selectedPhotoItem, matching: .images)
         .onChange(of: selectedPhotoItem) { _, item in
-            guard let item else { return }
+            guard let item, let sid = importSessionId else { return }
             selectedPhotoItem = nil
-            Task { if let data = try? await item.loadTransferable(type: Data.self) { await store.importImageData(data, filename: "side-\(Int(Date().timeIntervalSince1970)).jpg", forSideChat: true) } }
+            Task { if let data = try? await item.loadTransferable(type: Data.self) { await store.importImageData(data, filename: "side-\(Int(Date().timeIntervalSince1970)).jpg", forSideChat: true, sessionId: sid) } }
         }
         #endif
     }
@@ -252,13 +258,18 @@ public struct SideChatSheetView: View {
                 .background(UnevenRoundedRectangle(topLeadingRadius: 15, bottomLeadingRadius: 15, bottomTrailingRadius: 4, topTrailingRadius: 15, style: .continuous).fill(store.accent.color))
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
-            .contextMenu { Button { NativeClipboard.copy(parsed.prompt.isEmpty ? msg.content : parsed.prompt) } label: { Label(isZh ? "复制内容" : "Copy", systemImage: "doc.on.doc") } }
+            .contextMenu {
+                Button { NativeClipboard.copy(parsed.prompt.isEmpty ? msg.content : parsed.prompt) } label: { Label(isZh ? "复制内容" : "Copy", systemImage: "doc.on.doc") }
+                Button { editingMessage = msg } label: { Label(isZh ? "编辑重发" : "Edit and resend", systemImage: "pencil") }
+            }
         } else if msg.isSystemError {
             VStack(alignment: .leading, spacing: 8) {
                 if !msg.partialAssistantContent.isEmpty {
                     RichMarkdownView(content: msg.partialAssistantContent, accent: store.accent, isZh: isZh, isStreaming: false, compact: true).equatable().textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                 }
-                SystemErrorNoticeView(code: msg.systemErrorCode, detail: msg.systemErrorDetail, providerModel: msg.errorProviderModel, timestamp: msg.displayTime, isZh: isZh, compact: true, onOpenSettings: { onClose(); store.openHub(section: .settings) })
+                SystemErrorNoticeView(code: msg.systemErrorCode, detail: msg.systemErrorDetail, providerModel: msg.errorProviderModel, timestamp: msg.displayTime, isZh: isZh, compact: true,
+                                      onOpenSettings: { onClose(); store.openHub(section: .settings) },
+                                      onRetry: { Task { await store.retryMessage(msg, isSide: true) } })
             }
         } else {
             let traceInfo = store.effectiveTraceSteps(for: msg), reasoningInfo = store.effectiveReasoningSummary(for: msg), msgApprovals = store.inlineApprovals(for: msg)
@@ -276,7 +287,16 @@ public struct SideChatSheetView: View {
                 }
                 ForEach(msgApprovals) { app in sideApprovalCard(app) }
             }
-            .contextMenu { if !msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { Button { NativeClipboard.copy(msg.content) } label: { Label(isZh ? "复制内容" : "Copy", systemImage: "doc.on.doc") } } }
+            .contextMenu {
+                if !msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button { NativeClipboard.copy(msg.content) } label: { Label(isZh ? "复制内容" : "Copy", systemImage: "doc.on.doc") }
+                }
+                if msg.canRegenerate {
+                    Button { Task { await store.regenerateMessage(msg, isSide: true) } } label: {
+                        Label(isZh ? "重新生成" : "Regenerate", systemImage: "arrow.clockwise")
+                    }
+                }
+            }
         }
     }
 
@@ -319,12 +339,17 @@ public struct SideChatSheetView: View {
     }
 
     private var bottomComposer: some View {
-        let canSend = (!draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.pendingSideAttachments.isEmpty || !store.pendingSideImages.isEmpty) && store.activeSideChat != nil
+        let sid = store.activeSideChat?.sessionId
+        let draftText = Binding<String>(
+            get: { sid.flatMap { store.sideDraftTextBySession[$0] } ?? "" },
+            set: { text in if let sid { store.sideDraftTextBySession[sid] = text } }
+        )
+        let canSend = (!draftText.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.pendingSideAttachments.isEmpty || !store.pendingSideImages.isEmpty) && store.activeSideChat != nil
         return HStack(spacing: 6) {
             Menu {
-                Button { ChromaticHaptics.light(); isFileImporterPresented = true } label: { Label(isZh ? "附带图片或文件" : "Attach Image or File", systemImage: "paperclip") }
+                Button { ChromaticHaptics.light(); importSessionId = store.activeSideChat?.sessionId; isFileImporterPresented = true } label: { Label(isZh ? "附带图片或文件" : "Attach Image or File", systemImage: "paperclip") }
                 #if os(iOS)
-                Button { ChromaticHaptics.light(); isPhotoPickerPresented = true } label: { Label(isZh ? "从相册选取图片" : "Photo Library", systemImage: "photo") }
+                Button { ChromaticHaptics.light(); importSessionId = store.activeSideChat?.sessionId; isPhotoPickerPresented = true } label: { Label(isZh ? "从相册选取图片" : "Photo Library", systemImage: "photo") }
                 #else
                 Button { ChromaticHaptics.light(); Task { _ = await store.pasteClipboardImage(forSideChat: true) } } label: { Label(isZh ? "粘贴剪贴板图片" : "Paste Clipboard Image", systemImage: "photo") }
                 #endif
@@ -335,7 +360,7 @@ public struct SideChatSheetView: View {
             }
             .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
 
-            TextField(store.isSendingSide ? (isZh ? "回复中，输入可直接插话…" : "Replying — type to steer…") : (isZh ? "在旁聊中继续深挖…" : "Explore in this side chat…"), text: $draftText, axis: .vertical)
+            TextField(store.isSendingSide ? (isZh ? "回复中，输入可直接插话…" : "Replying — type to steer…") : (isZh ? "在旁聊中继续深挖…" : "Explore in this side chat…"), text: draftText, axis: .vertical)
                 .lineLimit(1...5).textFieldStyle(.plain).font(.system(size: 12.5)).foregroundStyle(ChromaticPalette.fgPrimary)
                 .focused($composerFocused).padding(.vertical, 5).onSubmit { sendSide() }
 
@@ -368,12 +393,13 @@ public struct SideChatSheetView: View {
     }
 
     private func sendSide() {
-        let content = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let sid = store.activeSideChat?.sessionId else { return }
+        let content = (store.sideDraftTextBySession[sid] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !content.isEmpty || !store.pendingSideAttachments.isEmpty || !store.pendingSideImages.isEmpty else { return }
-        draftText = ""; ChromaticHaptics.light()
+        store.sideDraftTextBySession[sid] = nil; ChromaticHaptics.light()
         Task {
-            let ok = await store.sendSideMessage(content)
-            if !ok && draftText.isEmpty && !content.isEmpty { draftText = content }
+            let ok = await store.sendSideMessage(content, sessionId: sid)
+            if !ok && (store.sideDraftTextBySession[sid] ?? "").isEmpty && !content.isEmpty { store.sideDraftTextBySession[sid] = content }
         }
     }
 }

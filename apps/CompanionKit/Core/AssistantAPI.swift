@@ -168,6 +168,12 @@ public final class AssistantAPIClient: @unchecked Sendable {
         return try await request(baseURL: baseURL, path: "/api/sessions/\(encodePath(sessionId))/messages", method: "POST", body: body)
     }
 
+    public func reviseMessage(baseURL: String, sessionId: String, messageId: String, action: String, content: String? = nil) async throws -> SendMessageResponseDTO {
+        var body: [String: Any] = ["action": action]
+        if let content { body["content"] = content }
+        return try await request(baseURL: baseURL, path: "/api/sessions/\(encodePath(sessionId))/messages/\(encodePath(messageId))/revise", method: "POST", body: body)
+    }
+
     public func steerSession(baseURL: String, sessionId: String, content: String, images: [MessageImageAttachmentDTO] = []) async throws -> SendMessageResponseDTO {
         var body: [String: Any] = ["content": content]
         if !images.isEmpty { body["images"] = imageBody(images) }
@@ -232,10 +238,14 @@ public final class AssistantAPIClient: @unchecked Sendable {
         try await request(baseURL: baseURL, path: "/api/work")
     }
 
-    public func controlWorkSession(baseURL: String, id: String, action: String, note: String? = nil) async throws {
+    public func getWorkSessionDetail(baseURL: String, id: String) async throws -> WorkSessionDetailDTO {
+        (try await request(baseURL: baseURL, path: "/api/work/\(encodePath(id))") as WorkSessionDetailEnvelopeDTO).detail
+    }
+
+    public func controlWorkSession(baseURL: String, id: String, action: String, note: String? = nil) async throws -> WorkControlResultDTO? {
         var body: [String: Any] = ["action": action]
         if let note, !note.isEmpty { body["note"] = note }
-        let _: JSONValue = try await request(baseURL: baseURL, path: "/api/work/\(encodePath(id))/control", method: "POST", body: body)
+        return (try await request(baseURL: baseURL, path: "/api/work/\(encodePath(id))/control", method: "POST", body: body) as WorkControlEnvelopeDTO).result
     }
 
     // MARK: - Workspace Uploads & Images
@@ -397,6 +407,9 @@ public final class AssistantWebSocketClient: @unchecked Sendable {
         case "tool.completed":
             guard let sid = root["sessionId"] as? String, let mid = root["messageId"] as? String, let cid = root["callId"] as? String, let tn = root["toolName"] as? String else { return nil }
             return .toolCompleted(sessionId: sid, messageId: mid, callId: cid, toolName: tn, status: (root["status"] as? String) ?? "completed", detail: root["detail"] as? String, approval: decode("approval", as: ApprovalDTO.self))
+        case "messages.superseded":
+            guard let sid = root["sessionId"] as? String, let ids = root["messageIds"] as? [String] else { return nil }
+            return .messagesSuperseded(sessionId: sid, messageIds: ids)
         case "message.created":
             guard let sid = root["sessionId"] as? String, let msg = decode("message", as: MessageDTO.self) else { return nil }
             return .messageCreated(sessionId: sid, message: msg)

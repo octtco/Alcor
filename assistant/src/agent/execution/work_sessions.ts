@@ -16,7 +16,7 @@ export interface ArtifactRecord {
 
 export interface WorkTaskSpec {
   goal: string; parentSessionId: string | null; pendingUpdates: Array<{ text: string; createdAt: string }>;
-  confirmedNotes?: string[];
+  confirmedNotes?: string[]; pauseReason?: string;
   profile?: "general" | "coding"; clarificationCount?: number; allowRestrictedModelEgress?: boolean;
   pendingClarification?: { question: string; requestedAt: string } | null;
 }
@@ -28,6 +28,7 @@ function parseTaskSpec(raw: string | null): WorkTaskSpec {
     return {
       goal: typeof p.goal === "string" ? p.goal : "", parentSessionId: typeof p.parentSessionId === "string" ? p.parentSessionId : null,
       pendingUpdates: Array.isArray(p.pendingUpdates) ? p.pendingUpdates : [], profile: p.profile === "coding" ? "coding" : "general",
+      pauseReason: typeof p.pauseReason === "string" ? p.pauseReason : undefined,
       confirmedNotes: Array.isArray(p.confirmedNotes) ? p.confirmedNotes.filter((n) => typeof n === "string").slice(-12) : [],
       clarificationCount: p.clarificationCount ?? 0, allowRestrictedModelEgress: p.allowRestrictedModelEgress === true,
       pendingClarification: p.pendingClarification && typeof p.pendingClarification.question === "string"
@@ -183,11 +184,13 @@ export class WorkSessionManager {
     this.db.appendAuditEvent({ eventType: safe ? "work.clarification_internal" : "work.clarification_user_required", sessionId: workSessionId, actor: "agent", dataClass: session.dataClass, payload: { question: input.question, count: spec.clarificationCount } });
     if (safe) return { status: "answered", answer: input.answerFromContext!.trim() };
 
+    spec.pauseReason = undefined;
     spec.pendingClarification = { question: input.question.trim(), requestedAt: new Date().toISOString() };
     this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(spec));
     this.runTokens.set(workSessionId, (this.runTokens.get(workSessionId) ?? 0) + 1);
     this.executor.cancel?.(workSessionId);
     this.db.updateSessionStatus(workSessionId, "paused");
+    this.runtime.emit({ type: "work.updated", sessionId: workSessionId, status: "paused" });
     if (spec.parentSessionId) {
       const msg = this.db.insertMessage({
         sessionId: spec.parentSessionId, role: "assistant", status: "committed", dataClass: session.dataClass,
@@ -267,13 +270,14 @@ export class WorkSessionManager {
     }
     const running = this.running.get(workSessionId);
     const activeRun = running && running.token === this.runTokens.get(workSessionId);
+    const spec = parseTaskSpec(session.taskSpecJson);
+    if (action !== "update") spec.pauseReason = action === "pause" ? note?.trim() : undefined;
     if ((action === "update" || action === "resume") && note?.trim()) {
-      const spec = parseTaskSpec(session.taskSpecJson);
       const text = spec.pendingClarification ? `用户已回复澄清问题「${spec.pendingClarification.question}」：${note.trim()}` : note.trim();
       spec.pendingClarification = null;
       spec.pendingUpdates.push({ text, createdAt: new Date().toISOString() });
-      this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(spec));
     }
+    this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(spec));
     if (action === "update") {
       if (session.status === "active" && !activeRun && note?.trim()) this.startWorkPass(workSessionId).catch(() => undefined);
       const updated = this.db.getSession(workSessionId)!;
@@ -370,18 +374,29 @@ export class WorkSessionManager {
       if (!reason && parseTaskSpec(fresh.taskSpecJson).pendingUpdates.length) return this.runWorkPass(workSessionId, token);
     }
     if (reason) digested = { text: `「${latest.title}」已暂停：${reason}`, digestedByCompanion: false };
-    const finalStatus = reason ? "paused" : "completed";
-    const updated: SessionRecord = { ...latest, status: finalStatus, dataClass: effectiveDataClass };
+    const sessionStatus = reason ? "paused" : "completed";
+    const finalStatus = state.unknownCount ? "unknown" : sessionStatus;
+    const updated: SessionRecord = { ...latest, status: sessionStatus, dataClass: effectiveDataClass };
     const factCard = this.buildWorkFactCard(updated, state, this.listArtifacts(workSessionId));
-    this.db.updateSessionStatus(workSessionId, finalStatus);
+    if (reason) {
+      const currentSpec = parseTaskSpec(this.db.getSession(workSessionId)!.taskSpecJson);
+      this.db.updateSessionTaskSpec(workSessionId, JSON.stringify({ ...currentSpec, pauseReason: reason }));
+    }
+    this.db.updateSessionStatus(workSessionId, sessionStatus);
     if (parent && digested) {
       const msg = this.db.insertMessage({
         sessionId: parent.id, role: "assistant", content: digested.text, status: "committed", dataClass: effectiveDataClass,
-        metadata: { factCard, workSessionCard: { workSessionId: updated.id, title: updated.title, status: finalStatus }, workerDigest: { workSessionId: updated.id, artifactId: savedArtifact?.id ?? null, digestedByCompanion: digested.digestedByCompanion } },
+        metadata: {
+          factCard, workSessionCard: { workSessionId, title: latest.title, status: sessionStatus },
+          workerDigest: {
+            workSessionId, title: latest.title, finalStatus, artifactId: savedArtifact?.id ?? null,
+            pauseReason: reason || null, digestedByCompanion: digested.digestedByCompanion,
+          },
+        },
       });
       this.runtime.emit({ type: "message.created", sessionId: parent.id, message: msg });
     }
-    this.runtime.emit({ type: "work.updated", sessionId: workSessionId, status: finalStatus, factCard });
+    this.runtime.emit({ type: "work.updated", sessionId: workSessionId, status: sessionStatus, factCard });
   }
 
   private async digestForParent(

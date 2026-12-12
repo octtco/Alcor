@@ -3,9 +3,9 @@ import type { CredentialBroker, ManagedSecretName } from "../../kernel/cred_brok
 import type { BackupService, KernelDatabase } from "../../kernel/db.ts";
 import type { KernelGateway } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity, type KernelToolGateway } from "../../kernel/tool_gateway.ts";
-import type { PermissionMode, RecoveryReport, SessionKind, StoredDataClass } from "../../types.ts";
+import type { MessageImageAttachment, PermissionMode, RecoveryReport, SessionKind, StoredDataClass } from "../../types.ts";
 import { readWorkspaceImage, saveUploadedImage } from "../core/context_builder.ts";
-import type { AssistantRuntime } from "../core/turn_loop.ts";
+import type { AssistantRuntime, SendMessageInput } from "../core/turn_loop.ts";
 import type { SideChatManager } from "../execution/side_chats.ts";
 import type { WorkSessionManager } from "../execution/work_sessions.ts";
 import type { MemoryKind, MemoryModule } from "../extensions/types.ts";
@@ -104,6 +104,77 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
   return null;
 }
 
+interface EgressOptions { autoClassify?: boolean; allowRestrictedModelEgress?: boolean; }
+
+function checkMessageSensitivity(db: KernelDatabase, sessionId: string, content: string, images: MessageImageAttachment[], b: EgressOptions) {
+  const scan = classifyLocalSensitivity([content, ...images.map(({ basename }) => basename)].join("\n"));
+  if (scan.level === "secret") {
+    db.appendAuditEvent({ eventType: "gateway.secret_blocked_pre_send", sessionId, actor: "kernel", dataClass: "restricted", payload: { matchedSignals: scan.matchedSignals } });
+    return json({ error: scan.summary ?? "检测到疑似密钥或私钥，已由本机内核拦截。", blockedSecret: true, matchedSignals: scan.matchedSignals }, 400);
+  }
+  if (b.autoClassify === true && scan.level === "restricted" && b.allowRestrictedModelEgress !== true) {
+    return json({ needsRestrictedConfirm: true, matchedSignals: scan.matchedSignals, summary: scan.summary });
+  }
+  return scan;
+}
+
+function expireSupersededApprovals(deps: ApiRouterDeps, sessionId: string, messageIds: string[]): void {
+  const ids = new Set(messageIds), { ledger } = deps.toolGateway;
+  for (const approval of ledger.listApprovals("pending")) {
+    if (approval.sessionId !== sessionId || approval.kind === "unknown_side_effect" || !approval.toolExecutionId) continue;
+    const execution = ledger.getExecution(approval.toolExecutionId);
+    if (!execution?.messageId || !ids.has(execution.messageId)) continue;
+    ledger.resolveApproval(approval.id, "expired", "Message superseded");
+    if (execution.status === "awaiting_approval") ledger.transitionExecution(execution.id, "rejected", { errorText: "Message superseded" });
+    deps.runtime.emit({ type: "inbox.updated", approvalId: approval.id });
+  }
+}
+
+async function reviseMessage(req: Request, url: URL, deps: ApiRouterDeps, sessionId: string, messageId: string): Promise<Response> {
+  const b = await readJson<(EgressOptions & { action?: string; content?: unknown }) | null>(req);
+  const { db, runtime } = deps;
+  const session = db.getSession(sessionId);
+  if (!session) return err("Session not found", 404);
+  if (session.kind === "work") return err("Work sessions cannot be revised.");
+  const messages = db.listMessages(sessionId);
+  const index = messages.findIndex((m) => m.id === messageId), target = messages[index];
+  if (!target) return err("Message not found", 404);
+  if (runtime.isSessionActive(sessionId)) return err("Session is active.", 409);
+  if (!b || (b.action !== "edit" && b.action !== "retry" && b.action !== "regenerate")) return err("Invalid revision action.");
+  runtime.assertAcceptingTurns();
+  const allowRestrictedModelEgress = b.allowRestrictedModelEgress === true;
+  let trigger = index;
+  let edit: SendMessageInput | undefined;
+  if (b.action === "edit") {
+    if (target.role !== "user" || /^\[系统通知：用户已(?:批准|在对话提权卡片中批准)/.test(target.content.trim())) return err("Only user messages can be edited.");
+    if (typeof b.content !== "string" || !b.content.trim()) return err("Message content cannot be empty.");
+    const images = target.metadata.images ?? [];
+    const scan = checkMessageSensitivity(db, sessionId, b.content, images, b);
+    if (scan instanceof Response) return scan;
+    if (images.length && !deps.workspace) return err("Workspace unavailable.", 503);
+    for (const image of images) readWorkspaceImage(deps.workspace!.workspaceDir, image.workspacePath, false);
+    edit = {
+      sessionId, content: b.content, images, revisedFromMessageId: target.id, allowRestrictedModelEgress,
+      dataClass: scan.level === "restricted" ? "restricted" : (target.dataClass === "public" ? "public" : "personal"),
+    };
+  } else {
+    while (trigger >= 0 && messages[trigger]!.role !== "user") trigger--;
+    if (trigger < 0) return err("No preceding user message.");
+  }
+  const start = edit ? target : messages[trigger + 1];
+  const supersededIds = start ? db.supersedeMessagesFrom(sessionId, start.id, b.action) : [];
+  if (supersededIds.length) expireSupersededApprovals(deps, sessionId, supersededIds);
+  runtime.emit({ type: "messages.superseded", sessionId, messageIds: supersededIds });
+  const handle = edit ? runtime.sendMessage(edit) : runtime.retryUserMessage({ sessionId, userMessageId: messages[trigger]!.id, allowRestrictedModelEgress });
+  const response = { accepted: true, supersededIds, session: handle.session, userMessage: handle.userMessage };
+  if (url.searchParams.get("sync") === "true") {
+    const { assistantMessage, factCard, usage, aborted, error } = await handle.completion;
+    return json({ ...response, assistantMessage, factCard, usage, aborted, error });
+  }
+  handle.completion.catch(() => undefined);
+  return json(response, 202);
+}
+
 async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRouterDeps): Promise<Response | null> {
   const p = url.pathname, m = req.method.toUpperCase();
 
@@ -185,6 +256,9 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     return json({ session: deps.db.createSession({ title: typeof b.title === "string" ? b.title : undefined, kind: (b.kind === "work" ? "work" : "bot") as SessionKind, dataClass: parseClass(b.dataClass) ?? "personal", channel: typeof b.channel === "string" ? b.channel : "native" }) }, 201);
   }
 
+  const revise = /^\/api\/sessions\/([^/]+)\/messages\/([^/]+)\/revise$/.exec(p);
+  if (m === "POST" && revise) return reviseMessage(req, url, deps, decodeURIComponent(revise[1]!), decodeURIComponent(revise[2]!));
+
   const sessMsg = /^\/api\/sessions\/([^/]+)\/(messages|steer)$/.exec(p);
   if (sessMsg) {
     const sessionId = decodeURIComponent(sessMsg[1]!), isSteer = sessMsg[2] === "steer";
@@ -208,14 +282,8 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
         }
       }
       if (!content.trim() && !images.length) return err("Message content cannot be empty.");
-      const scan = classifyLocalSensitivity([content, ...images.map(({ basename }) => basename)].join("\n"));
-      if (scan.level === "secret") {
-        deps.db.appendAuditEvent({ eventType: "gateway.secret_blocked_pre_send", sessionId, actor: "kernel", dataClass: "restricted", payload: { matchedSignals: scan.matchedSignals } });
-        return json({ error: scan.summary ?? "检测到疑似密钥或私钥，已由本机内核拦截。", blockedSecret: true, matchedSignals: scan.matchedSignals }, 400);
-      }
-      if (b.autoClassify === true && scan.level === "restricted" && b.allowRestrictedModelEgress !== true) {
-        return json({ needsRestrictedConfirm: true, matchedSignals: scan.matchedSignals, summary: scan.summary });
-      }
+      const scan = checkMessageSensitivity(deps.db, sessionId, content, images, b);
+      if (scan instanceof Response) return scan;
       const input = { sessionId, content, images, dataClass: scan.level === "restricted" ? ("restricted" as const) : parseClass(b.dataClass), allowRestrictedModelEgress: b.allowRestrictedModelEgress === true };
       if (isSteer || (b.steerIfActive === true && deps.runtime.isSessionActive(sessionId))) {
         const { mode, session: steeredSession, userMessage, completion } = deps.runtime.steerSession(input);

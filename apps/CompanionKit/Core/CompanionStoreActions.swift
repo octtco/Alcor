@@ -4,7 +4,9 @@ import SwiftUI
 public extension CompanionStore {
     // MARK: - Attachments & Images
 
-    func importFileURL(_ url: URL, forSideChat: Bool = false) async {
+    func importFileURL(_ url: URL, forSideChat: Bool = false, sessionId: String? = nil) async {
+        let targetSideSessionId = forSideChat ? (sessionId ?? activeSideChat?.sessionId) : nil
+        guard !forSideChat || targetSideSessionId != nil else { return }
         isImportingFile = true
         defer { isImportingFile = false }
         let didAccess = url.startAccessingSecurityScopedResource()
@@ -13,7 +15,7 @@ public extension CompanionStore {
             let data = try Data(contentsOf: url)
             let imageExts: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tiff", "tif", "bmp"]
             if NativeImageCodec.isSupportedWireImage(data) || imageExts.contains(url.pathExtension.lowercased()) {
-                await importImageDataInternal(data, filename: url.lastPathComponent, forSideChat: forSideChat)
+                await importImageDataInternal(data, filename: url.lastPathComponent, targetSideSessionId: targetSideSessionId)
                 return
             }
             if data.count > 512_000 { showToast(language == .zh ? "文本文件超过 512 KB 上限" : "File exceeds 512 KB limit"); return }
@@ -21,26 +23,27 @@ public extension CompanionStore {
                 showToast(language == .zh ? "仅支持图片或 UTF-8 文本/代码文件" : "Supports images or UTF-8 text files"); return
             }
             let imported = try await api.importUpload(baseURL: serverURL, filename: url.lastPathComponent, content: text)
-            appendPendingAttachment(imported, forSideChat: forSideChat)
+            appendPendingAttachment(imported, targetSideSessionId: targetSideSessionId)
             showToast(language == .zh ? "已附带「\(imported.basename)」" : "Attached “\(imported.basename)”")
         } catch { showToast(error.localizedDescription) }
     }
 
-    func importImageData(_ data: Data, filename: String, forSideChat: Bool = false, source: String = "picker") async {
+    func importImageData(_ data: Data, filename: String, forSideChat: Bool = false, source: String = "picker", sessionId: String? = nil) async {
+        let targetSideSessionId = forSideChat ? (sessionId ?? activeSideChat?.sessionId) : nil
+        guard !forSideChat || targetSideSessionId != nil else { return }
         isImportingFile = true
         defer { isImportingFile = false }
-        await importImageDataInternal(data, filename: filename, forSideChat: forSideChat)
+        await importImageDataInternal(data, filename: filename, targetSideSessionId: targetSideSessionId)
     }
 
-    private func importImageDataInternal(_ data: Data, filename: String, forSideChat: Bool) async {
+    private func importImageDataInternal(_ data: Data, filename: String, targetSideSessionId: String?) async {
         guard let norm = NativeImageCodec.normalizeForUpload(data, filename: filename) else {
             showToast(language == .zh ? "图片格式不受支持或超过 8 MB 限制" : "Unsupported image or > 8 MB"); return
         }
         do {
             let uploaded = try await api.importImage(baseURL: serverURL, filename: norm.filename, dataBase64: norm.data.base64EncodedString())
             WorkspaceImageCache.shared.store(data: norm.data, baseURL: serverURL, workspacePath: uploaded.workspacePath)
-            if forSideChat {
-                guard let sid = activeSideChat?.sessionId else { return }
+            if let sid = targetSideSessionId {
                 var arr = pendingSideImagesBySession[sid] ?? []
                 if !arr.contains(where: { $0.workspacePath == uploaded.workspacePath }) { arr.append(uploaded); pendingSideImagesBySession[sid] = arr }
             } else if !pendingMainImages.contains(where: { $0.workspacePath == uploaded.workspacePath }) { pendingMainImages.append(uploaded) }
@@ -50,10 +53,12 @@ public extension CompanionStore {
 
     @discardableResult
     func pasteClipboardImage(forSideChat: Bool = false) async -> Bool {
+        let targetSideSessionId = forSideChat ? activeSideChat?.sessionId : nil
+        guard !forSideChat || targetSideSessionId != nil else { return false }
         guard let pasted = NativeClipboard.readImageData() else {
             showToast(language == .zh ? "剪贴板中暂无图片" : "No image on clipboard"); return false
         }
-        await importImageData(pasted.data, filename: pasted.filename, forSideChat: forSideChat)
+        await importImageData(pasted.data, filename: pasted.filename, forSideChat: forSideChat, sessionId: targetSideSessionId)
         return true
     }
 
@@ -62,9 +67,8 @@ public extension CompanionStore {
         else if !forSideChat { pendingMainImages.removeAll { $0.workspacePath == wp } }
     }
 
-    private func appendPendingAttachment(_ f: ImportedWorkspaceFileDTO, forSideChat: Bool) {
-        if forSideChat {
-            guard let sid = activeSideChat?.sessionId else { return }
+    private func appendPendingAttachment(_ f: ImportedWorkspaceFileDTO, targetSideSessionId: String?) {
+        if let sid = targetSideSessionId {
             var arr = pendingSideAttachmentsBySession[sid] ?? []
             if !arr.contains(where: { $0.workspacePath == f.workspacePath }) { arr.append(f); pendingSideAttachmentsBySession[sid] = arr }
         } else if !pendingMainAttachments.contains(where: { $0.workspacePath == f.workspacePath }) { pendingMainAttachments.append(f) }
@@ -96,8 +100,8 @@ public extension CompanionStore {
     }
 
     @discardableResult
-    func sendSideMessage(_ raw: String) async -> Bool {
-        guard let sid = activeSideChat?.sessionId else { showToast(language == .zh ? "请先选择旁聊会话" : "No active side chat"); return false }
+    func sendSideMessage(_ raw: String, sessionId: String? = nil) async -> Bool {
+        guard let sid = sessionId ?? activeSideChat?.sessionId else { showToast(language == .zh ? "请先选择旁聊会话" : "No active side chat"); return false }
         return await dispatchMessage(raw, sessionId: sid, isSide: true)
     }
 
@@ -135,17 +139,86 @@ public extension CompanionStore {
                 mergeRestored(images, into: &pendingMainImages, key: \.workspacePath)
                 if !active { isSendingMain = false }
             }
-            appendLocalSystemError(sessionId: sessionId, detail: error.localizedDescription)
+            let errorId = appendLocalSystemError(sessionId: sessionId, detail: error.localizedDescription)
+            failedSends[errorId] = FailedSend(prompt: raw, content: text, images: images, filePaths: Set(attachments.map(\.workspacePath)))
             return false
         }
     }
 
-    func appendLocalSystemError(sessionId: String, detail: String) {
+    @discardableResult
+    func appendLocalSystemError(sessionId: String, detail: String) -> String {
+        let id = "sys_err_\(UUID().uuidString)"
         upsertMessage(sessionId: sessionId, message: MessageDTO(
-            id: "sys_err_\(UUID().uuidString)", sessionId: sessionId, role: "system", content: detail, status: "error", dataClass: "personal",
+            id: id, sessionId: sessionId, role: "system", content: detail, status: "error", dataClass: "personal",
             metadata: ["systemError": .bool(true), "errorCode": .string("CLIENT_ERROR"), "errorMessage": .string(detail)],
             createdAt: ISO8601DateFormatter().string(from: Date()), updatedAt: nil
         ))
+        return id
+    }
+
+    @discardableResult
+    func retryMessage(_ message: MessageDTO, isSide: Bool) async -> Bool {
+        await revise(message, action: "retry", isSide: isSide)
+    }
+
+    func regenerateMessage(_ message: MessageDTO, isSide: Bool) async {
+        guard message.canRegenerate else { return }
+        await revise(message, action: "regenerate", isSide: isSide)
+    }
+
+    func editAndResendMessage(_ message: MessageDTO, newContent: String, isSide: Bool) async -> Bool {
+        var text = newContent.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard message.isUser, !message.isSystemContinuation, !text.isEmpty else { return false }
+        if let start = message.content.range(of: "\n\n[用户主动附带文件") {
+            text += message.content[start.lowerBound...]
+        }
+        return await revise(message, action: "edit", content: text, isSide: isSide)
+    }
+
+    @discardableResult
+    private func revise(_ message: MessageDTO, action: String, content: String? = nil, isSide: Bool) async -> Bool {
+        let sid = message.sessionId
+        guard !(isSide ? sendingSideSessionIds.contains(sid) : isSendingMain) else {
+            showToast(language == .zh ? "请等当前回复结束后再试" : "Wait for the current reply to finish")
+            return false
+        }
+        if isSide { setSendingSide(true, for: sid) } else { isSendingMain = true }
+        do {
+            let res: SendMessageResponseDTO
+            if action == "retry", message.systemErrorCode == "CLIENT_ERROR", message.id.hasPrefix("sys_err_") {
+                let rows = isSide ? sideMessagesBySession[sid] ?? [] : mainMessages
+                let previous = rows.prefix { $0.id != message.id }.last { $0.isUser && !$0.isSystemContinuation }
+                let failed = failedSends[message.id]
+                guard let text = failed?.content ?? previous?.content else {
+                    if isSide { setSendingSide(false, for: sid) } else { isSendingMain = false }
+                    showToast(language == .zh ? "未找到可重试的消息" : "No message to retry")
+                    return false
+                }
+                let images = failed?.images ?? previous?.attachedImages ?? []
+                res = try await api.sendMessage(baseURL: serverURL, sessionId: sid, content: text, images: images)
+                removeMessages(sessionId: sid, ids: [message.id])
+                if let failed {
+                    let paths = Set(images.map(\.workspacePath))
+                    if isSide {
+                        if sideDraftTextBySession[sid] == failed.prompt { sideDraftTextBySession[sid] = nil }
+                        pendingSideAttachmentsBySession[sid]?.removeAll { failed.filePaths.contains($0.workspacePath) }
+                        pendingSideImagesBySession[sid]?.removeAll { paths.contains($0.workspacePath) }
+                    } else {
+                        pendingMainAttachments.removeAll { failed.filePaths.contains($0.workspacePath) }
+                        pendingMainImages.removeAll { paths.contains($0.workspacePath) }
+                    }
+                }
+            } else {
+                res = try await api.reviseMessage(baseURL: serverURL, sessionId: sid, messageId: message.id, action: action, content: content)
+                removeMessages(sessionId: sid, ids: res.supersededIds ?? [])
+            }
+            if let user = res.userMessage { upsertMessage(sessionId: sid, message: user) }
+            return true
+        } catch {
+            if isSide { setSendingSide(false, for: sid) } else { isSendingMain = false }
+            showToast(error.localizedDescription)
+            return false
+        }
     }
 
     func abortMainStream() async {
@@ -180,6 +253,7 @@ public extension CompanionStore {
 
     func loadSideChatMessages(sessionId: String) async {
         if let res = try? await api.getSessionMessages(baseURL: serverURL, sessionId: sessionId) {
+            for message in sideMessagesBySession[sessionId] ?? [] where message.systemErrorCode == "CLIENT_ERROR" { failedSends[message.id] = nil }
             sideMessagesBySession[sessionId] = res.messages
             applyActiveTurnSnapshot(sessionId: sessionId, active: res.active, snapshot: res.activeTurn)
         }
@@ -281,12 +355,66 @@ public extension CompanionStore {
         } catch { showToast(error.localizedDescription) }
     }
 
-    func controlWorkSession(_ id: String, action: String) async {
+    internal func refreshWork(_ id: String? = nil) async {
+        workListSeq &+= 1
+        let seq = workListSeq
+        if let work = try? await api.listWorkSessions(baseURL: serverURL), seq == workListSeq {
+            workSessions = work.sessions
+            workArtifacts = work.artifacts ?? []
+        }
+        if let id, openWorkSessionId == id { await loadWorkSessionDetail(id) }
+    }
+
+    @discardableResult
+    func loadWorkSessionDetail(_ id: String) async -> WorkSessionDetailDTO? {
+        openWorkSessionId = id
+        workDetailSeq &+= 1
+        let seq = workDetailSeq
         do {
-            try await api.controlWorkSession(baseURL: serverURL, id: id, action: action)
-            if let work = try? await api.listWorkSessions(baseURL: serverURL) { workSessions = work.sessions; workArtifacts = work.artifacts ?? [] }
+            let detail = try await api.getWorkSessionDetail(baseURL: serverURL, id: id)
+            guard openWorkSessionId == id, seq == workDetailSeq, !Task.isCancelled else { return nil }
+            activeWorkDetail = detail
+            return detail
+        } catch {
+            if !Task.isCancelled && seq == workDetailSeq { showToast(error.localizedDescription) }
+            return nil
+        }
+    }
+
+    @discardableResult
+    func controlWorkSession(_ id: String, action: String, note: String? = nil) async -> WorkControlResultDTO? {
+        do {
+            let result = try await api.controlWorkSession(baseURL: serverURL, id: id, action: action, note: note)
+            if let result {
+                let text = action == "cancel" || action == "pause" ? result.disclosure : result.effectTiming
+                if let text, !text.isEmpty { showToast(text) }
+            }
+            await refreshWork(id)
             await refreshInbox()
-        } catch { showToast(error.localizedDescription) }
+            return result
+        } catch { showToast(error.localizedDescription); return nil }
+    }
+
+    func replyToWorkClarification(workSessionId: String, answer: String) async -> Bool {
+        let note = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !note.isEmpty else { return false }
+        return await controlWorkSession(workSessionId, action: "resume", note: note) != nil
+    }
+
+    func openArtifact(id: String) {
+        if let cached = workArtifacts.first(where: { $0.id == id }) { presentedArtifact = cached; return }
+        Task {
+            await refreshWork()
+            var artifact = workArtifacts.first { $0.id == id }
+            // /api/work only includes the 100 latest artifacts across all sessions.
+            if artifact == nil, let sid = mainMessages.first(where: { $0.workerDigestArtifactId == id })?.workerDigestSessionId {
+                let detail = try? await api.getWorkSessionDetail(baseURL: serverURL, id: sid)
+                artifact = detail?.artifacts?.first { $0.id == id }
+            }
+            guard !isHubOpen, presentedArtifact == nil else { return }
+            presentedArtifact = artifact
+            if artifact == nil { showToast(language == .zh ? "未找到此产物" : "Artifact not found") }
+        }
     }
 
     // MARK: - Identity, FileMemory & Model Settings
@@ -300,12 +428,14 @@ public extension CompanionStore {
         } catch { showToast(error.localizedDescription) }
     }
 
-    func correctMemory(_ id: String, correctedTruth: String? = nil) async {
+    @discardableResult
+    func correctMemory(_ id: String, correctedTruth: String? = nil) async -> Bool {
         do {
             try await api.correctMemory(baseURL: serverURL, id: id, correctedTruth: correctedTruth)
             if let mems = try? await api.listMemories(baseURL: serverURL) { memories = mems }
             showToast(language == .zh ? "已纠正记忆并记入防复生清单" : "Memory corrected")
-        } catch { showToast(error.localizedDescription) }
+            return true
+        } catch { showToast(error.localizedDescription); return false }
     }
 
     func purgeMemory(_ id: String) async {

@@ -92,8 +92,22 @@ public struct MessageDTO: Codable, Identifiable, Equatable, Sendable {
     public var isUser: Bool { role == "user" }
     public var isAssistant: Bool { role == "assistant" }
     public var isDistilled: Bool { metadata?["sideChatDistillation"] != nil }
+    public var canRegenerate: Bool {
+        isAssistant && status != "streaming" && !isSystemError && !isDistilled && !isWorkerDigest
+            && metadata?["workClarification"] == nil && metadata?["workSessionCard"] == nil
+    }
     public var isProactive: Bool { metadata?["proactive"]?.boolValue == true }
     public var isWorkerDigest: Bool { metadata?["workerDigest"] != nil }
+
+    public var workClarificationSessionId: String? { metadata?["workClarification"]?.objectValue?["workSessionId"]?.stringValue }
+    public var workerDigestSessionId: String? { metadata?["workerDigest"]?.objectValue?["workSessionId"]?.stringValue }
+    public var workerDigestStatus: String? {
+        metadata?["workerDigest"]?.objectValue?["finalStatus"]?.stringValue ?? metadata?["factCard"]?.objectValue?["status"]?.stringValue
+    }
+    public var workerDigestArtifactId: String? {
+        metadata?["workerDigest"]?.objectValue?["artifactId"]?.stringValue
+            ?? metadata?["factCard"]?.objectValue?["artifacts"]?.arrayValue?.first?.objectValue?["id"]?.stringValue
+    }
 
     public var workClarificationQuestion: String? {
         guard let q = metadata?["workClarification"]?.objectValue?["question"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -194,7 +208,11 @@ public struct MessageDTO: Codable, Identifiable, Equatable, Sendable {
         let failCnt = arr.filter { ["failed", "rejected"].contains($0.objectValue?["status"]?.stringValue ?? "") }.count
         let unkCnt = arr.filter { $0.objectValue?["status"]?.stringValue == "unknown" }.count
         let doneCnt = arr.filter { $0.objectValue?["status"]?.stringValue == "completed" }.count
-        let st: TraceStepStatus = awaitCnt > 0 ? .awaitingApproval : (unkCnt > 0 ? .unknown : (failCnt > 0 && doneCnt == 0 ? .failed : .completed))
+        let st: TraceStepStatus
+        if unkCnt > 0 { st = .unknown }
+        else if awaitCnt > 0 { st = .awaitingApproval }
+        else if arr.contains(where: { $0.objectValue?["status"]?.stringValue == "paused" }) { st = .paused }
+        else { st = failCnt > 0 && doneCnt == 0 ? .failed : .completed }
         let title = awaitCnt > 0 ? "已执行 \(arr.count) 步 · \(awaitCnt) 项待授权"
             : (unkCnt > 0 ? "已执行 \(arr.count) 步 · \(unkCnt) 项待核实"
             : (failCnt > 0 ? "已执行 \(arr.count) 步 · \(failCnt) 项异常" : "已执行 \(arr.count) 步工具核查"))
@@ -358,6 +376,7 @@ public struct SendMessageResponseDTO: Codable, Sendable {
     public let mode: String?
     public let session: SessionDTO?
     public let userMessage: MessageDTO?
+    public let supersededIds: [String]?
     public let accepted: Bool?
     public let needsRestrictedConfirm: Bool?
     public let summary: String?
@@ -394,6 +413,74 @@ public struct WorkArtifactDTO: Codable, Identifiable, Equatable, Sendable {
 public struct WorkListResponseDTO: Codable, Sendable {
     public let sessions: [SessionDTO]
     public let artifacts: [WorkArtifactDTO]?
+}
+
+public struct WorkSessionDetailEnvelopeDTO: Codable, Sendable { public let detail: WorkSessionDetailDTO }
+public struct WorkSessionDetailDTO: Codable, Sendable {
+    public let session: SessionDTO
+    public let spec: WorkTaskSpecDTO?
+    public let messages: [MessageDTO]?
+    public let artifacts: [WorkArtifactDTO]?
+    public let executions: [WorkExecutionDTO]?
+    public let factCard: WorkFactCardDTO?
+}
+
+public struct WorkTaskSpecDTO: Codable, Sendable {
+    public let goal: String?
+    public let parentSessionId: String?
+    public let profile: String?
+    public let confirmedNotes: [String]?
+    public let pendingUpdates: [WorkPendingUpdateDTO]?
+    public let pendingClarification: WorkPendingClarificationDTO?
+    public let clarificationCount: Int?
+    public let pauseReason: String?
+}
+
+public struct WorkPendingUpdateDTO: Codable, Sendable {
+    public let text: String?
+    public let createdAt: String?
+}
+
+public struct WorkPendingClarificationDTO: Codable, Sendable {
+    public let question: String?
+    public let requestedAt: String?
+}
+
+public struct WorkExecutionDTO: Codable, Identifiable, Sendable {
+    public let id: String
+    public let toolName: String?
+    public let status: String?
+    public let errorText: String?
+    public let sideEffect: Bool?
+    public let createdAt: String?
+}
+
+public struct WorkFactCardDTO: Codable, Sendable {
+    public let title: String?
+    public let status: String?
+    public let succeededCount: Int?
+    public let failedCount: Int?
+    public let pendingCount: Int?
+    public let unknownCount: Int?
+}
+
+public struct WorkControlEnvelopeDTO: Codable, Sendable { public let result: WorkControlResultDTO? }
+public struct WorkControlResultDTO: Codable, Sendable {
+    public let session: SessionDTO?
+    public let effectTiming: String?
+    public let disclosedSideEffects: [WorkDisclosedSideEffectDTO]?
+
+    public var disclosure: String {
+        ([effectTiming].compactMap { $0 } + (disclosedSideEffects ?? []).map { effect in
+            "\(effect.toolName ?? "—") · \(TraceStepStatus.shortLabel(effect.status ?? "unknown"))"
+        }).joined(separator: "\n")
+    }
+}
+
+public struct WorkDisclosedSideEffectDTO: Codable, Sendable {
+    public let id: String?
+    public let toolName: String?
+    public let status: String?
 }
 
 public struct IdentityDocDTO: Codable, Identifiable, Equatable, Sendable {
@@ -485,13 +572,14 @@ public struct ParsedMessageAttachment: Identifiable, Equatable, Sendable {
 }
 
 public enum TraceStepStatus: String, Equatable, Sendable {
-    case running, completed, awaitingApproval, failed, unknown
+    case running, completed, awaitingApproval, paused, failed, unknown
 
     public static func fromBackend(_ raw: String) -> TraceStepStatus {
         switch raw.lowercased() {
         case "running", "in_progress", "pending": return .running
         case "completed", "done", "succeeded": return .completed
-        case "awaiting_approval", "paused": return .awaitingApproval
+        case "awaiting_approval": return .awaitingApproval
+        case "paused": return .paused
         case "failed", "error", "rejected", "cancelled", "partial": return .failed
         default: return .unknown
         }
@@ -515,7 +603,8 @@ public enum TraceStepStatus: String, Equatable, Sendable {
         switch status {
         case .running: return "正在同步执行（已触发 \(count) 项）"
         case .completed: return "\(count) 项核查已完成"
-        case .awaitingApproval: return "包含待你授权或暂停的受控操作"
+        case .awaitingApproval: return "包含待你授权的受控操作"
+        case .paused: return "执行已暂停，进度已保留"
         case .failed: return "部分步骤未能完成，已如实记录"
         case .unknown: return "包含结果未知待核实的操作（共 \(count) 项）"
         }
@@ -572,6 +661,7 @@ public struct LiveToolActivityItem: Identifiable, Equatable, Sendable {
 public enum RuntimeStreamEvent: Sendable {
     case toolStarted(sessionId: String, messageId: String, callId: String, toolName: String, summary: String)
     case toolCompleted(sessionId: String, messageId: String, callId: String, toolName: String, status: String, detail: String?, approval: ApprovalDTO?)
+    case messagesSuperseded(sessionId: String, messageIds: [String])
     case messageCreated(sessionId: String, message: MessageDTO)
     case messageDelta(sessionId: String, messageId: String, delta: String)
     case messageReasoningDelta(sessionId: String, messageId: String, delta: String)

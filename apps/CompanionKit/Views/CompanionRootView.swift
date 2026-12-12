@@ -123,10 +123,12 @@ public struct CompanionRootView<CaptureSection: View>: View {
         .background(ChromaticPalette.bgDialogue.ignoresSafeArea())
         .sheet(isPresented: $store.isHubOpen) {
             CompanionHubView(store: store, onClose: { store.isHubOpen = false }, captureSection: captureSection)
+                .overlay { toastOverlay }
                 .presentationDragIndicator(.visible).presentationCornerRadius(28)
         }
         .sheet(isPresented: $store.isSideChatOpen) {
             SideChatSheetView(store: store) { store.isSideChatOpen = false; store.isDistillOpen = false }
+                .overlay { toastOverlay }
                 .presentationDragIndicator(.visible).presentationCornerRadius(26)
         }
         .sheet(item: $store.activeModal) { modal in

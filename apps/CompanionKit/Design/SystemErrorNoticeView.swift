@@ -66,6 +66,7 @@ public struct SystemErrorNoticeView: View {
     public let timestamp: String?
     public let isZh: Bool
     public let compact: Bool
+    public let onRetry: (() -> Void)?
     public let onOpenSettings: (() -> Void)?
 
     @State private var expanded = false
@@ -75,10 +76,10 @@ public struct SystemErrorNoticeView: View {
 
     public init(
         code: String?, detail: String, providerModel: String? = nil, timestamp: String? = nil,
-        isZh: Bool = true, compact: Bool = false, onOpenSettings: (() -> Void)? = nil
+        isZh: Bool = true, compact: Bool = false, onOpenSettings: (() -> Void)? = nil, onRetry: (() -> Void)? = nil
     ) {
         self.code = code; self.detail = detail; self.providerModel = providerModel
-        self.timestamp = timestamp; self.isZh = isZh; self.compact = compact; self.onOpenSettings = onOpenSettings
+        self.timestamp = timestamp; self.isZh = isZh; self.compact = compact; self.onOpenSettings = onOpenSettings; self.onRetry = onRetry
     }
 
     public var body: some View {
@@ -86,22 +87,39 @@ public struct SystemErrorNoticeView: View {
         let cleanedDetail = detail.trimmingCharacters(in: .whitespacesAndNewlines)
 
         VStack(alignment: .leading, spacing: 6) {
-            Button {
-                ChromaticHaptics.soft()
-                withAnimation(.easeOut(duration: 0.16)) { expanded.toggle() }
-            } label: {
-                HStack(spacing: 6) {
-                    Circle().fill(mutedDot).frame(width: 5, height: 5)
-                    Text("\(isZh ? "系统报错" : "System error") · \(diag.title)")
-                        .font(.system(size: compact ? 11 : 11.5)).foregroundStyle(ChromaticPalette.fgSecondary).lineLimit(1)
-                    Text(diag.badge).font(.system(size: 10, weight: .medium, design: .monospaced)).foregroundStyle(ChromaticPalette.fgMuted)
-                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 8.5, weight: .medium)).foregroundStyle(ChromaticPalette.fgMuted.opacity(0.85))
+            HStack(spacing: 8) {
+                Button {
+                    ChromaticHaptics.soft()
+                    withAnimation(.easeOut(duration: 0.16)) { expanded.toggle() }
+                } label: {
+                    HStack(spacing: 6) {
+                        Circle().fill(mutedDot).frame(width: 5, height: 5)
+                        Text("\(isZh ? "系统报错" : "System error") · \(diag.title)")
+                            .font(.system(size: compact ? 11 : 11.5)).foregroundStyle(ChromaticPalette.fgSecondary).lineLimit(1)
+                        Text(diag.badge).font(.system(size: 10, weight: .medium, design: .monospaced)).foregroundStyle(ChromaticPalette.fgMuted)
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 8.5, weight: .medium)).foregroundStyle(ChromaticPalette.fgMuted.opacity(0.85))
+                    }
+                    .padding(.horizontal, 11).frame(height: 26)
+                    .background(Capsule().fill(ChromaticPalette.bgWell.opacity(0.68)))
                 }
-                .padding(.horizontal, 11).frame(height: 26)
-                .background(Capsule().fill(ChromaticPalette.bgWell.opacity(0.68)))
+                .buttonStyle(.plain)
+                if let onRetry {
+                    Button {
+                        ChromaticHaptics.light()
+                        onRetry()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.clockwise").font(.system(size: 10, weight: .semibold))
+                            Text(isZh ? "重试" : "Retry").font(.system(size: compact ? 10.5 : 11, weight: .medium))
+                        }
+                        .foregroundStyle(ChromaticPalette.fgSecondary)
+                        .padding(.horizontal, 10).frame(height: 26)
+                        .background(Capsule().fill(ChromaticPalette.bgWell.opacity(0.68)))
+                    }
+                    .buttonStyle(.plain)
+                }
             }
-            .buttonStyle(.plain)
 
             if expanded {
                 VStack(alignment: .leading, spacing: 6) {

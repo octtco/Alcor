@@ -471,8 +471,30 @@ export class KernelDatabase {
     this.db.query("UPDATE sessions SET updated_at = ? WHERE id = ?").run(now, cur.sessionId);
     return this.getMessage(id)!;
   }
-  public listMessages(sessionId: string): MessageRecord[] {
-    return this.db.query<RowObj, [string]>("SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC").all(sessionId).map((r) => this.mapMessage(r));
+  public listMessages(sessionId: string, options?: { includeSuperseded?: boolean }): MessageRecord[] {
+    const messages = this.db.query<RowObj, [string]>("SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC").all(sessionId).map((r) => this.mapMessage(r));
+    return options?.includeSuperseded ? messages : messages.filter((m) => m.metadata.superseded !== true);
+  }
+
+  public supersedeMessagesFrom(sessionId: string, startMessageId: string, reason: string): string[] {
+    return this.db.transaction(() => {
+      const messages = this.listMessages(sessionId);
+      const start = messages.findIndex((m) => m.id === startMessageId);
+      if (start < 0) return [];
+      const supersededAt = nowIso(), messageIds: string[] = [];
+      const update = this.db.query("UPDATE messages SET metadata_json = ?, updated_at = ? WHERE id = ?");
+      for (const { id, metadata } of messages.slice(start)) {
+        update.run(JSON.stringify({ ...metadata, superseded: true, supersededAt, supersededReason: reason }), supersededAt, id);
+        messageIds.push(id);
+      }
+      const checkpoint = this.getSessionCompaction(sessionId);
+      if (checkpoint && messageIds.includes(checkpoint.cutoffMessageId)) {
+        this.db.query("UPDATE sessions SET compaction_json = NULL WHERE id = ?").run(sessionId);
+      }
+      this.db.query("UPDATE sessions SET updated_at = ? WHERE id = ?").run(supersededAt, sessionId);
+      this.appendAuditEvent({ eventType: "message.superseded", sessionId, actor: "user", dataClass: this.getSession(sessionId)?.dataClass, payload: { startMessageId, messageIds, reason } });
+      return messageIds;
+    })();
   }
 
   public insertTurnTrace(params: {

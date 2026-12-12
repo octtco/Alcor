@@ -2,6 +2,7 @@ import SwiftUI
 
 public struct CompanionHubView<CaptureSection: View>: View {
     @ObservedObject public var store: CompanionStore
+    @State private var selectedWork: SessionDTO?
     @State private var selectedArtifact: WorkArtifactDTO?
     public let onClose: () -> Void
     @ViewBuilder public let captureSection: () -> CaptureSection
@@ -65,6 +66,12 @@ public struct CompanionHubView<CaptureSection: View>: View {
             .scrollDismissesKeyboard(.interactively)
         }
         .background(ChromaticPalette.bgCanvas)
+        .sheet(item: $selectedWork, onDismiss: {
+            store.openWorkSessionId = nil
+            store.activeWorkDetail = nil
+        }) { work in
+            WorkSessionDetailSheet(store: store, work: work)
+        }
         .sheet(item: $selectedArtifact) { artifact in
             WorkArtifactSheet(artifact: artifact, accent: store.accent, isZh: isZh)
         }
@@ -125,13 +132,20 @@ public struct CompanionHubView<CaptureSection: View>: View {
                         let visible = store.workSessions
                         ForEach(Array(visible.enumerated()), id: \.element.id) { idx, work in
                             HStack(spacing: 10) {
-                                Circle().fill(work.status == "active" ? store.accent.color : ChromaticPalette.fgMuted.opacity(0.45)).frame(width: 7, height: 7)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(work.title).font(.system(size: 13, weight: .semibold)).foregroundStyle(ChromaticPalette.fgPrimary).lineLimit(1)
-                                    Text("\(work.status) · \(LocalTimestampFormatter.dialogueHeader(from: work.updatedAt ?? work.createdAt, isZh: isZh))")
-                                        .font(.system(size: 11)).foregroundStyle(ChromaticPalette.fgMuted)
+                                Button { selectedWork = work } label: {
+                                    HStack(spacing: 10) {
+                                        Circle().fill(work.status == "active" ? store.accent.color : ChromaticPalette.fgMuted.opacity(0.45)).frame(width: 7, height: 7)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(work.title).font(.system(size: 13, weight: .semibold)).foregroundStyle(ChromaticPalette.fgPrimary).lineLimit(1)
+                                            Text("\(workStatus(work.status, isZh)) · \(LocalTimestampFormatter.dialogueHeader(from: work.updatedAt ?? work.createdAt, isZh: isZh))")
+                                                .font(.system(size: 11)).foregroundStyle(ChromaticPalette.fgMuted)
+                                        }
+                                        Spacer(minLength: 8)
+                                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(ChromaticPalette.fgMuted)
+                                    }
+                                    .padding(.vertical, 10).contentShape(Rectangle())
                                 }
-                                Spacer(minLength: 8)
+                                .buttonStyle(.plain)
                                 if work.status == "active" {
                                     miniAction(isZh ? "暂停" : "Pause") { Task { await store.controlWorkSession(work.id, action: "pause") } }
                                     miniAction(isZh ? "取消" : "Cancel") { Task { await store.controlWorkSession(work.id, action: "cancel") } }
@@ -140,7 +154,6 @@ public struct CompanionHubView<CaptureSection: View>: View {
                                     miniAction(isZh ? "取消" : "Cancel") { Task { await store.controlWorkSession(work.id, action: "cancel") } }
                                 }
                             }
-                            .padding(.vertical, 10)
                             ForEach(store.workArtifacts.filter { $0.sessionId == work.id }) { artifact in
                                 Button { selectedArtifact = artifact } label: {
                                     HStack(spacing: 8) {
@@ -184,7 +197,6 @@ public struct CompanionHubView<CaptureSection: View>: View {
         .padding(16).frame(maxWidth: .infinity, alignment: .leading)
         .porcelainSurface(.card, radius: ChromaticPalette.radiusCard, accent: store.accent)
     }
-
     private func miniAction(_ title: String, primary: Bool = false, action: @escaping () -> Void) -> some View {
         Button { ChromaticHaptics.light(); action() } label: {
             Text(title).font(.system(size: 11.5, weight: .medium))
@@ -196,7 +208,146 @@ public struct CompanionHubView<CaptureSection: View>: View {
     }
 }
 
-private struct WorkArtifactSheet: View {
+private func workStatus(_ status: String, _ isZh: Bool) -> String {
+    switch status {
+    case "active", "running": return isZh ? "执行中" : "Running"
+    case "pending": return isZh ? "执行结果待定" : "Pending"
+    case "planned": return isZh ? "已计划" : "Planned"
+    case "approved": return isZh ? "已批准" : "Approved"
+    case "paused": return isZh ? "已暂停" : "Paused"
+    case "completed": return isZh ? "已完成" : "Completed"
+    case "cancelled": return isZh ? "已取消" : "Cancelled"
+    case "awaiting_approval": return isZh ? "等待审批" : "Awaiting approval"
+    case "unknown": return isZh ? "需核实外部结果" : "Verify external outcome"
+    default: return isZh ? TraceStepStatus.shortLabel(status) : status
+    }
+}
+
+private struct WorkSessionDetailSheet: View {
+    @ObservedObject var store: CompanionStore
+    let work: SessionDTO
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedArtifact: WorkArtifactDTO?
+    @State private var note = ""
+    @State private var feedback = ""
+    @State private var busy = false
+    @State private var loading = true
+    private var isZh: Bool { store.language == .zh }
+
+    private func status(_ detail: WorkSessionDetailDTO) -> String {
+        if detail.session.status == "paused" {
+            if detail.factCard?.status == "unknown" { return workStatus("unknown", isZh) }
+            if detail.spec?.pendingClarification != nil { return isZh ? "等待澄清" : "Awaiting clarification" }
+            if detail.executions?.contains(where: { $0.status == "awaiting_approval" }) == true { return workStatus("awaiting_approval", isZh) }
+            if detail.messages?.last?.metadata?["stepLimitReached"]?.boolValue == true || detail.spec?.pauseReason?.contains("步数上限") == true {
+                return isZh ? "已达步数上限" : "Step limit reached"
+            }
+        }
+        return workStatus(detail.session.status, isZh)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(work.title).font(.headline)
+                Spacer()
+                Button(isZh ? "完成" : "Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }.padding(20)
+            Divider()
+            ScrollView {
+                if let detail = store.activeWorkDetail, detail.session.id == work.id {
+                    VStack(alignment: .leading, spacing: 16) {
+                        Text(status(detail)).font(.headline).foregroundStyle(store.accent.color)
+                        if let goal = detail.spec?.goal { Text(goal).textSelection(.enabled) }
+                        if detail.session.status == "paused", let question = detail.spec?.pendingClarification?.question { Label(question, systemImage: "questionmark.circle") }
+                        if detail.session.status == "paused", let reason = detail.spec?.pauseReason { Text(reason).foregroundStyle(.secondary) }
+                        if !feedback.isEmpty {
+                            Text(feedback).font(.callout).padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                                .background(store.accent.soft, in: RoundedRectangle(cornerRadius: 12))
+                        }
+                        if ["active", "paused"].contains(detail.session.status) { controls(detail) }
+                        notes(isZh ? "已确认" : "Confirmed", detail.spec?.confirmedNotes ?? [])
+                        notes(isZh ? "待处理补充" : "Pending updates", detail.spec?.pendingUpdates?.compactMap(\.text) ?? [])
+                        if let artifacts = detail.artifacts, !artifacts.isEmpty {
+                            Text(isZh ? "产物" : "Artifacts").font(.headline)
+                            ForEach(artifacts) { artifact in
+                                Button { selectedArtifact = artifact } label: {
+                                    Label("\(artifact.title) · v\(artifact.version)", systemImage: "doc.text")
+                                }.buttonStyle(.plain).foregroundStyle(store.accent.color)
+                            }
+                        }
+                        if let entries = detail.executions, !entries.isEmpty {
+                            Text(isZh ? "执行记录" : "Execution log").font(.headline)
+                            ForEach(entries) { entry in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(entry.toolName ?? "—").font(.system(.callout, design: .monospaced))
+                                    Text(workStatus(entry.status ?? "—", isZh) + (entry.sideEffect == true ? (isZh ? " · 外部操作" : " · Side effect") : ""))
+                                        .foregroundStyle(.secondary)
+                                    if let error = entry.errorText { Text(error).foregroundStyle(ChromaticPalette.diffDelFg).textSelection(.enabled) }
+                                }.font(.caption)
+                            }
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(20)
+                } else if loading { ProgressView().padding() }
+                else { Button(isZh ? "重新加载" : "Reload") { Task { await load() } }.padding() }
+            }
+        }
+        .background(ChromaticPalette.bgCanvas).tint(store.accent.color)
+        #if os(macOS)
+        .frame(minWidth: 440, idealWidth: 560, minHeight: 380, idealHeight: 600)
+        #endif
+        .task { await load() }
+        .sheet(item: $selectedArtifact) { WorkArtifactSheet(artifact: $0, accent: store.accent, isZh: isZh) }
+    }
+
+    private func load() async {
+        loading = true
+        await store.loadWorkSessionDetail(work.id)
+        loading = false
+    }
+
+    @ViewBuilder private func notes(_ title: String, _ values: [String]) -> some View {
+        if !values.isEmpty {
+            Text(title).font(.headline)
+            ForEach(Array(values.enumerated()), id: \.offset) { _, text in Text(text).font(.callout) }
+        }
+    }
+
+    private func controls(_ detail: WorkSessionDetailDTO) -> some View {
+        let paused = detail.session.status == "paused"
+        let empty = note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let blocked = detail.factCard?.status == "unknown" || detail.executions?.contains { $0.status == "awaiting_approval" } == true
+        return VStack(alignment: .leading, spacing: 10) {
+            TextField(isZh ? "补充要求或回复澄清" : "Add instructions or clarify", text: $note, axis: .vertical)
+                .lineLimit(1...5).textFieldStyle(.roundedBorder)
+            HStack {
+                if paused {
+                    Button(isZh ? (empty ? "恢复" : "提交并恢复") : (empty ? "Resume" : "Send and resume")) { control("resume", note: note) }
+                        .disabled(blocked || (empty && detail.spec?.pendingClarification != nil))
+                } else {
+                    Button(isZh ? "提交补充" : "Update") { control("update", note: note) }.disabled(empty)
+                    Button(isZh ? "暂停" : "Pause") { control("pause") }
+                }
+                Spacer()
+                Button(isZh ? "取消事务" : "Cancel task", role: .destructive) { control("cancel") }
+            }.buttonStyle(.bordered)
+            if paused && blocked { Text(isZh ? "请先在待处理审批中核实或授权。" : "Resolve the pending item in Inbox first.").font(.caption) }
+        }.disabled(busy)
+    }
+
+    private func control(_ action: String, note: String? = nil) {
+        busy = true
+        Task {
+            defer { busy = false }
+            if let result = await store.controlWorkSession(work.id, action: action, note: note) {
+                feedback = result.disclosure
+                if note != nil { self.note = "" }
+            } else { feedback = store.toastMessage ?? "" }
+        }
+    }
+}
+
+struct WorkArtifactSheet: View {
     let artifact: WorkArtifactDTO
     let accent: ChromaticAccent
     let isZh: Bool
