@@ -43,6 +43,25 @@ function serverUrl(value: string): string {
   return url.href.replace(/\/+$/, "");
 }
 
+const APP_URL_SCHEME = "personalagent";
+
+function buildAppDeepLink(kind: Kind | "test", target: { approvalId?: string; messageId?: string; workSessionId?: string } | undefined, redacted: boolean): string {
+  if (kind === "test") return `${APP_URL_SCHEME}://settings`;
+  if (kind === "approval_required") {
+    return !redacted && target?.approvalId
+      ? `${APP_URL_SCHEME}://inbox?approvalId=${encodeURIComponent(target.approvalId)}`
+      : `${APP_URL_SCHEME}://inbox`;
+  }
+  if (kind === "work_paused") {
+    return !redacted && target?.workSessionId
+      ? `${APP_URL_SCHEME}://inbox?workId=${encodeURIComponent(target.workSessionId)}`
+      : `${APP_URL_SCHEME}://inbox`;
+  }
+  return !redacted && target?.messageId
+    ? `${APP_URL_SCHEME}://chat?messageId=${encodeURIComponent(target.messageId)}`
+    : `${APP_URL_SCHEME}://chat`;
+}
+
 function clipPushText(text: string, maxChars: number): string {
   const clean = text.trim();
   return clean.length > maxChars ? `${clean.slice(0, maxChars - 1).trimEnd()}…` : clean;
@@ -123,24 +142,25 @@ export class NotificationManager {
       const a = event.approval;
       const restricted = [a.details?.contextDataClass, a.details?.dataClass].some((dc) => dc === "restricted" || dc === "secret") ||
         this.deps.db.getSession(a.sessionId)?.dataClass === "restricted" || this.deps.db.getMessage(event.messageId)?.dataClass === "restricted";
-      return this.automatic("approval_required", `approval:${a.id}`, "需要你审批受控操作", a.title, restricted ? "restricted" : "personal");
+      return this.automatic("approval_required", `approval:${a.id}`, "需要你审批受控操作", a.title, restricted ? "restricted" : "personal", { approvalId: a.id });
     }
     if (event.type !== "message.created") return;
     const { id, content, metadata, dataClass } = event.message;
-    if (metadata.workClarification) return this.automatic("clarification", `clarification:${id}`, "后台事务需要你澄清", content, dataClass);
+    if (metadata.workClarification) return this.automatic("clarification", `clarification:${id}`, "后台事务需要你澄清", content, dataClass, { messageId: id });
     const digest = metadata.workerDigest as { workSessionId?: string; finalStatus?: string } | undefined;
     const status = digest?.finalStatus;
     if (!status || !["completed", "paused", "unknown", "failed"].includes(status)) return;
     const completed = status === "completed";
     return this.automatic(completed ? "work_completed" : "work_paused", `work:${digest?.workSessionId ?? id}:${status}`,
-      completed ? "后台事务已完成" : "后台事务暂停或异常", content, dataClass);
+      completed ? "后台事务已完成" : "后台事务暂停或异常", content, dataClass,
+      completed ? { messageId: id } : { workSessionId: digest?.workSessionId });
   }
 
   private audit(outcome: "sent" | "failed" | "suppressed", kind: Kind | "test", reason?: string) {
     this.deps.db.appendAuditEvent({ eventType: `notification.bark_${outcome}`, actor: "system", payload: { kind, reason } });
   }
 
-  private async automatic(kind: Kind, key: string, title: string, body: string, dataClass: StoredDataClass) {
+  private async automatic(kind: Kind, key: string, title: string, body: string, dataClass: StoredDataClass, target?: { approvalId?: string; messageId?: string; workSessionId?: string }) {
     const settings = this.settings(), now = this.now(), time = now.getTime();
     const suppress = (reason: string) => this.audit("suppressed", kind, reason);
     if (!settings.enabled) return suppress("disabled");
@@ -154,31 +174,33 @@ export class NotificationManager {
     // Reserve before awaiting fetch so bursts cannot bypass either limit.
     this.recent.set(key, time);
     this.attempts.push(time);
-    await this.deliver(settings, kind, title, body, dataClass);
+    await this.deliver(settings, kind, title, body, dataClass, target);
   }
 
   public sendTestPush() {
     return this.deliver(this.settings(), "test", "Personal Agent · 测试推送", "Bark 移动端推送通道已连通。", "public");
   }
 
-  private async deliver(settings: BarkNotificationSettings, kind: Kind | "test", title: string, body: string, dataClass: StoredDataClass) {
+  private async deliver(settings: BarkNotificationSettings, kind: Kind | "test", title: string, body: string, dataClass: StoredDataClass, target?: { approvalId?: string; messageId?: string; workSessionId?: string }) {
     const deviceKey = this.deps.credBroker.getManagedSecret("BARK_DEVICE_KEY");
     if (!deviceKey) throw new Error("请先设置 Bark Device Key。");
     const url = new URL(settings.serverUrl);
     url.pathname = url.pathname.replace(/\/+$/, "") + "/push";
-    if (dataClass === "restricted" || detectInlineSecretPattern([title, body])) {
+    const redacted = dataClass === "restricted" || detectInlineSecretPattern([title, body]);
+    if (redacted) {
       title = "Personal Agent · 隐私事务提醒";
       body = "有一条受限隐私事务或审批需要你在 App 内查看。";
     } else {
       title = clipPushText(title, 100);
       body = clipPushText(body, 280);
     }
+    const appUrl = buildAppDeepLink(kind, target, redacted);
     const level = kind === "test" || kind === "work_completed" ? "active" : "timeSensitive";
     let response: Response;
     try {
       response = await (this.deps.fetchImpl ?? fetch)(url.href, {
         method: "POST", headers: { "Content-Type": "application/json; charset=utf-8" },
-        body: JSON.stringify({ device_key: deviceKey, title, body, group: settings.group, level }),
+        body: JSON.stringify({ device_key: deviceKey, title, body, group: settings.group, level, url: appUrl }),
         signal: AbortSignal.timeout(10_000), redirect: "error",
       });
     } catch {

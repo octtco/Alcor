@@ -188,6 +188,7 @@ public final class CompanionStore: ObservableObject {
     var hasLoadedInbox: Bool = false
     var inboxRefreshSeq: Int = 0
     var turnFinishSeqBySession: [String: Int] = [:]
+    var pendingDeepLinkMessageId: String?
 
     public init() {
         self.serverURL = AssistantAPIClient.savedServerURL
@@ -259,6 +260,10 @@ public final class CompanionStore: ObservableObject {
             for message in mainMessages where message.systemErrorCode == "CLIENT_ERROR" { failedSends[message.id] = nil }
             applyMainPage(main)
             applyActiveTurnSnapshot(sessionId: main.session.id, active: main.active, snapshot: main.activeTurn)
+            if let deepLinkMessageId = pendingDeepLinkMessageId {
+                pendingDeepLinkMessageId = nil
+                Task { await jumpToMainMessage(id: deepLinkMessageId) }
+            }
             sideChats = loadedSides
             if let cur = activeSideChatId, !sideChats.contains(where: { $0.sessionId == cur }) { activeSideChatId = nil }
             if activeSideChatId == nil { activeSideChatId = sideChats.first?.sessionId }

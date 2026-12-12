@@ -43,9 +43,9 @@ public extension CompanionStore {
 
     func jumpToSearchHit(_ hit: MessageSearchHitDTO) async {
         isSearchOpen = false
-        historySeq &+= 1
-        let seq = historySeq, id = hit.message.id
         if hit.isSideChat == true {
+            historySeq &+= 1
+            let seq = historySeq
             if !sideChats.contains(where: { $0.sessionId == hit.sessionId }), let parent = mainSession?.id {
                 // Bootstrap only loads the most recent 100 side chats.
                 let sides = try? await api.listSideChats(baseURL: serverURL, parentSessionId: parent)
@@ -56,11 +56,18 @@ public extension CompanionStore {
             return
         }
         guard hit.sessionId == mainSession?.id else { return }
+        await jumpToMainMessage(id: hit.message.id)
+    }
+
+    func jumpToMainMessage(id: String) async {
+        guard !id.isEmpty, let mainId = mainSession?.id else { return }
+        historySeq &+= 1
+        let seq = historySeq
         if !mainMessages.contains(where: { $0.id == id }) {
             do {
                 let previous = Dictionary(uniqueKeysWithValues: mainMessages.map { ($0.id, $0) })
                 let page = try await api.getMainChat(baseURL: serverURL, fromId: id, contextBefore: 10)
-                guard seq == historySeq, page.session.id == mainSession?.id, !Task.isCancelled else { return }
+                guard seq == historySeq, page.session.id == mainId, !Task.isCancelled else { return }
                 guard page.messages.contains(where: { $0.id == id }) else {
                     showToast(language == .zh ? "消息已被替换" : "Message no longer available")
                     return
@@ -77,6 +84,52 @@ public extension CompanionStore {
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(2))
             if self?.scrollToMessageRequest?.nonce == nonce { self?.highlightedMessageId = nil }
+        }
+    }
+
+    func handleDeepLink(_ url: URL) async {
+        guard url.scheme?.lowercased() == "personalagent" else { return }
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let host = (components?.host ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let firstPath = url.pathComponents.first { $0 != "/" }?.lowercased() ?? ""
+        let route = host.isEmpty ? firstPath : host
+        let query = Dictionary(
+            (components?.queryItems ?? []).compactMap { item in item.value.map { (item.name, $0) } },
+            uniquingKeysWith: { _, latest in latest }
+        )
+
+        isSearchOpen = false
+        isSideChatOpen = false
+        isDistillOpen = false
+        activeModal = nil
+        presentedArtifact = nil
+
+        switch route {
+        case "inbox", "approval", "work":
+            pendingDeepLinkMessageId = nil
+            openHub(section: .inbox, source: "deeplink")
+            if connectionState.isConnected {
+                let workId = query["workId"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+                Task { await refreshInbox() }
+                Task { await refreshWork((workId?.isEmpty == false) ? workId : nil) }
+            }
+        case "settings":
+            pendingDeepLinkMessageId = nil
+            openHub(section: .settings, source: "deeplink")
+        case "files", "workspace":
+            pendingDeepLinkMessageId = nil
+            openHub(section: .files, source: "deeplink")
+        default:
+            isHubOpen = false
+            if let messageId = query["messageId"]?.trimmingCharacters(in: .whitespacesAndNewlines), !messageId.isEmpty {
+                pendingDeepLinkMessageId = messageId
+                if mainSession != nil && connectionState.isConnected {
+                    pendingDeepLinkMessageId = nil
+                    await jumpToMainMessage(id: messageId)
+                }
+            } else {
+                pendingDeepLinkMessageId = nil
+            }
         }
     }
 

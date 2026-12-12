@@ -95,11 +95,24 @@ describe("Phase 3 Bark", () => {
       expect(req.headers.get("content-type")).toBe("application/json; charset=utf-8");
     }
     const bodies = await Promise.all(pushes.map((req) => req.json()));
-    expect(bodies[0]).toMatchObject({ device_key: KEY, group: "Inbox", title: expect.any(String), body: "请确认", level: "timeSensitive" });
-    expect(bodies.slice(1, 6).map((p) => [p.body, p.level])).toEqual([
-      ["需要细节", "timeSensitive"], ["completed", "active"], ["paused", "timeSensitive"], ["unknown", "timeSensitive"], ["failed", "timeSensitive"],
+    expect(bodies[0]).toMatchObject({
+      device_key: KEY, group: "Inbox", title: expect.any(String), body: "请确认", level: "timeSensitive",
+      url: `personalagent://inbox?approvalId=${encodeURIComponent(approval.id)}`,
+    });
+    expect(bodies.slice(1, 6).map((p) => [p.body, p.level, p.url])).toEqual([
+      ["需要细节", "timeSensitive", expect.stringMatching(/^personalagent:\/\/chat\?messageId=msg_/)],
+      ["completed", "active", expect.stringMatching(/^personalagent:\/\/chat\?messageId=msg_/)],
+      ["paused", "timeSensitive", "personalagent://inbox?workId=work"],
+      ["unknown", "timeSensitive", "personalagent://inbox?workId=work"],
+      ["failed", "timeSensitive", "personalagent://inbox?workId=work"],
     ]);
-    for (const item of bodies.slice(6)) expect(item).toMatchObject({ title: "Personal Agent · 隐私事务提醒", body: "有一条受限隐私事务或审批需要你在 App 内查看。" });
+    for (const item of bodies.slice(6)) {
+      expect(item).toMatchObject({ title: "Personal Agent · 隐私事务提醒", body: "有一条受限隐私事务或审批需要你在 App 内查看。" });
+      expect(item.url).toMatch(/^personalagent:\/\/(?:chat|inbox)$/);
+    }
+    expect(bodies[6].url).toBe("personalagent://chat");
+    expect(bodies[7].url).toBe("personalagent://chat");
+    expect(bodies[8].url).toBe("personalagent://inbox");
     expect(audits("notification.bark_sent")).toHaveLength(9);
   });
 
@@ -176,7 +189,10 @@ describe("Phase 3 Bark", () => {
     expect(db.getState("bark_settings_v1")).not.toContain(KEY);
     expect((await (await api("GET", url)).json()).bark).toMatchObject({ deviceKeyMasked: "bark••••1234", deviceKeyPresent: true, enabled: false });
     expect(await (await api("POST", `${url}/test`)).json()).toMatchObject({ ok: true });
-    expect(await pushes[0]!.json()).toEqual({ device_key: KEY, title: "Personal Agent · 测试推送", body: "Bark 移动端推送通道已连通。", group: "PersonalAgent", level: "active" });
+    expect(await pushes[0]!.json()).toEqual({
+      device_key: KEY, title: "Personal Agent · 测试推送", body: "Bark 移动端推送通道已连通。",
+      group: "PersonalAgent", level: "active", url: "personalagent://settings",
+    });
     for (const status of [403, 0]) {
       setStatus(status);
       const response = await api("POST", `${url}/test`);

@@ -21,6 +21,7 @@ public struct CompanionRootView<CaptureSection: View>: View {
             #endif
         }
         .task { await store.bootstrapAndConnect() }
+        .onOpenURL { url in Task { await store.handleDeepLink(url) } }
         .sheet(isPresented: $store.isSearchOpen, onDismiss: {
             // Wait for dismissal before presenting a side chat on iOS.
             guard let hit = selectedHit else { return }
