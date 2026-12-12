@@ -53,23 +53,24 @@ public struct InlineApprovalCard: View {
             }
 
             if layer == .summary {
+                if let action = approval.browserActionSummary {
+                    Text(verbatim: action).font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(ChromaticPalette.fgPrimary).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Text(approval.summary).font(.system(size: 13)).lineSpacing(3.5).foregroundStyle(ChromaticPalette.fgSecondary)
                     .fixedSize(horizontal: false, vertical: true).transition(.opacity)
             } else {
                 diffBlockView.transition(.opacity)
             }
 
-            HStack(alignment: .center, spacing: 8) {
-                Text(isZh ? approval.scopeHintZh : approval.scopeHintEn)
-                    .font(.system(size: 11.5, weight: .medium)).foregroundStyle(accent.color).lineLimit(1)
-                Spacer(minLength: 6)
-
-                if approval.status == "pending" {
-                    actionButtons.opacity(isBusy ? 0.72 : 1.0)
-                } else {
-                    Text(resolvedLabel).font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(approval.status == "approved_failed" ? ChromaticPalette.diffDelFg : (approval.status == "approved_unknown" ? accent.color : ChromaticPalette.fgMuted))
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center, spacing: 8) {
+                    scopeHint.fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 6)
+                    singleLineControls.fixedSize(horizontal: true, vertical: false)
                 }
+                VStack(alignment: .leading, spacing: 8) { scopeHint; approvalControls }
             }
         }
         .padding(.horizontal, 15).padding(.vertical, 14)
@@ -79,24 +80,53 @@ public struct InlineApprovalCard: View {
         .onHover { isHovered = $0 }
     }
 
+    private var scopeHint: some View {
+        Text(isZh ? approval.scopeHintZh : approval.scopeHintEn)
+            .font(.system(size: 11.5, weight: .medium)).foregroundStyle(accent.color)
+    }
+
+    @ViewBuilder
+    private var singleLineControls: some View {
+        if approval.status == "pending" {
+            HStack(spacing: 6) { actionButtons }.opacity(isBusy ? 0.72 : 1.0)
+        } else {
+            resolvedStatusText
+        }
+    }
+
+    @ViewBuilder
+    private var approvalControls: some View {
+        if approval.status == "pending" {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) { actionButtons }.fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: .leading, spacing: 6) { actionButtons }
+            }.opacity(isBusy ? 0.72 : 1.0)
+        } else {
+            resolvedStatusText
+        }
+    }
+
+    private var resolvedStatusText: some View {
+        Text(resolvedLabel).font(.system(size: 12, weight: .medium))
+            .foregroundStyle(approval.status == "approved_failed" ? ChromaticPalette.diffDelFg : (approval.status == "approved_unknown" ? accent.color : ChromaticPalette.fgMuted))
+    }
+
     @ViewBuilder
     private var actionButtons: some View {
-        HStack(spacing: 6) {
-            if approval.isUnknownSideEffect {
-                if let onResolveUnknown {
-                    pillButton(isZh ? "未生效" : "Not Applied", primary: false) { onResolveUnknown("failed") }
-                    pillButton(isZh ? "已生效" : "Applied", primary: true) { onResolveUnknown("completed") }
-                } else {
-                    Text(isZh ? "请在桌面端待处理中核实" : "Verify in Inbox").font(.system(size: 11.5)).foregroundStyle(ChromaticPalette.fgMuted)
-                }
+        if approval.isUnknownSideEffect {
+            if let onResolveUnknown {
+                pillButton(isZh ? "未生效" : "Not Applied", primary: false) { onResolveUnknown("failed") }
+                pillButton(isZh ? "已生效" : "Applied", primary: true) { onResolveUnknown("completed") }
             } else {
-                pillButton(isZh ? "拒绝" : "Reject", primary: false, action: onReject)
-                if let onApproveAndContinue, approval.supportsContinueInChat {
-                    pillButton(isZh ? "仅批准" : "Approve", primary: false, action: onApprove)
-                    pillButton(isZh ? "批准并继续" : "Approve & Continue", primary: true, action: onApproveAndContinue)
-                } else {
-                    pillButton(isZh ? "批准执行" : "Approve", primary: true, action: onApprove)
-                }
+                Text(isZh ? "请在桌面端待处理中核实" : "Verify in Inbox").font(.system(size: 11.5)).foregroundStyle(ChromaticPalette.fgMuted)
+            }
+        } else {
+            pillButton(isZh ? "拒绝" : "Reject", primary: false, action: onReject)
+            if let onApproveAndContinue, approval.supportsContinueInChat {
+                pillButton(isZh ? "仅批准" : "Approve", primary: false, action: onApprove)
+                pillButton(isZh ? "批准并继续" : "Approve & Continue", primary: true, action: onApproveAndContinue)
+            } else {
+                pillButton(isZh ? "批准执行" : "Approve", primary: true, action: onApprove)
             }
         }
     }

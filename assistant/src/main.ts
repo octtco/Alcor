@@ -126,7 +126,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   toolGateway.registerAlias("workspace_delete", "workspace_write", (a) => ({ ...a, action: "delete" }));
   toolGateway.registerAlias("workspace_undo", "workspace_write", (a) => ({ ...a, action: "undo" }));
 
-  const browserAdapter: BrowserAdapter = overrides.browserAdapter ?? new EgoLiteBrowserAdapter({ env });
+  const browserAdapter: BrowserAdapter = overrides.browserAdapter ?? new EgoLiteBrowserAdapter({ env, state: db });
   for (const t of createBrowserTools({ adapter: browserAdapter, workspace })) toolGateway.registerTool(t);
 
   const pimBackend: PimBackend = overrides.pimBackend ?? (process.platform === "darwin" && env.ASSISTANT_PIM_BACKEND !== "memory" ? new MacOSPimBackend() : new InMemoryPimBackend());

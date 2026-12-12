@@ -10,7 +10,7 @@ import type {
 import { PRIVATE_SCOPE_TOOLS, toolAllowedInSession, traceArguments } from "./context_builder.ts";
 import { parseToolArguments, reserveToolCallId } from "./rolling_context.ts";
 
-const TOOL_OUTPUT_SPILL_THRESHOLD_CHARS = 10_000;
+export const TOOL_OUTPUT_SPILL_THRESHOLD_CHARS = 10_000;
 
 // --- FIFO Reader-Writer Lock for Parallel Safe Tools ---
 
@@ -62,7 +62,7 @@ export function summarizeToolStart(toolName: string, args: Record<string, unknow
   switch (toolName) {
     case "browser_read": {
       const actions: Record<string, string> = {
-        navigate: `浏览网页：${f("url").slice(0, 70)}`, snapshot: "读取页面快照", screenshot: "截取网页截图",
+        navigate: `浏览网页：${URL.parse(f("url"))?.hostname ?? ""}`, extract: "提取网页正文", snapshot: "读取页面快照", screenshot: "截取网页截图",
         tabs: "查看浏览器标签页", hand_off: "交由用户操作浏览器", close: "关闭浏览器任务空间",
       };
       return actions[f("action")] ?? "读取浏览器";
@@ -103,7 +103,10 @@ export function buildToolFactCard(executions: readonly ToolExecutionRecord[]): S
     else if (ex.status === "awaiting_approval" || ex.status === "pending" || ex.status === "planned" || ex.status === "approved") pendingCount += 1;
     else if (ex.status === "unknown") unknownCount += 1;
     else failedCount += 1;
-    return { label: ex.toolName, status: ex.status, detail: ex.errorText ?? undefined, sideEffect: ex.sideEffect };
+    const browser = ex.toolName === "browser_read" || ex.toolName === "browser_act";
+    const screenshot = (ex.result as { screenshotWorkspacePath?: string } | null)?.screenshotWorkspacePath;
+    const detail = ex.errorText ?? (browser ? screenshot ?? summarizeToolStart(ex.toolName, ex.args) : undefined);
+    return { label: ex.toolName, status: ex.status, detail, sideEffect: ex.sideEffect };
   });
   const status: StructuredFactCard["status"] = unknownCount > 0 ? "unknown"
     : pendingCount > 0 ? "awaiting_approval" : failedCount > 0 && succeededCount > 0 ? "partial" : failedCount > 0 ? "failed" : "completed";
@@ -134,6 +137,7 @@ export async function executeToolBatch(params: {
   const initialCount = params.executedTools.length;
   const batchFailure: { error?: unknown; failed: boolean } = { failed: false };
 
+  let browserPaused = false;
   const results = await Promise.all(params.pendingCalls.map((call) => {
     const callId = reserveToolCallId(call.callId, params.usedCallIds);
     const resolvedName = toolGateway.resolveToolName(call.name);
@@ -153,6 +157,11 @@ export async function executeToolBatch(params: {
       const setOutput = (output: string) => { res.output = { type: "function_call_output", callId, output, dataClass: callItem.dataClass }; };
 
       try {
+        const browser = resolvedName === "browser_read" || resolvedName === "browser_act";
+        if (browser && browserPaused) {
+          setOutput(JSON.stringify({ skipped: true, reason: "浏览器操作等待用户确认，未执行后续操作。" }));
+          return res;
+        }
         const scopeBlocked = scope === "public_only" && (PRIVATE_SCOPE_TOOLS.has(call.name) || PRIVATE_SCOPE_TOOLS.has(resolvedName));
         if (scopeBlocked || !toolAllowedInSession(resolvedName, session.kind)) {
           setOutput(scopeBlocked ? "Tool unavailable in public-only scope." : "Tool unavailable in this session.");
@@ -166,9 +175,15 @@ export async function executeToolBatch(params: {
         const ex = outcome.execution;
         res.execution = ex;
         res.approval = outcome.approval;
+        if (browser && (outcome.approval || (ex.result as { handedOff?: boolean } | null)?.handedOff)) browserPaused = true;
+        // Historical replay uses a 1500-character preview. Do not store half a JSON document.
+        const preview = browser && outcome.outputText.length > 1500
+          ? JSON.stringify({ _untrusted_data: true, status: ex.status, action: parsedArgs.action, previewOmitted: true,
+            pageLabel: (ex.result as { pageLabel?: string } | null)?.pageLabel, hint: "按需重新 extract 或 snapshot。" })
+          : outcome.outputText;
         const traceClass = resolveEffectiveDataClass([responseDataClass, ex.dataClass]) as StoredDataClass;
         res.trace = {
-          ...traceCall, status: ex.status, dataClass: traceClass, outputPreview: toolTracePreview(outcome.outputText, 1_500),
+          ...traceCall, status: ex.status, dataClass: traceClass, outputPreview: toolTracePreview(preview, 1_500),
           errorText: ex.errorText ? toolTracePreview(ex.errorText, 400) : undefined, approvalId: outcome.approval?.id,
         };
         emit({ type: "tool.completed", ...activity, status: ex.status, detail: ex.errorText ?? outcome.approval?.title, approval: outcome.approval });
@@ -210,6 +225,11 @@ export async function executeToolBatch(params: {
     const cachedPct = inputTokens ? Math.round(100 * cachedTokens / inputTokens) : 0;
     const budget = params.getBudgetSummary?.();
     const budgetPart = budget ? ` | daily left $${budget.remainingUsd.toFixed(2)}` : "";
-    last.output += `\n[meter] step ${params.stepIndex}/${params.effectiveMaxSteps} | in ${inputTokens} (cached ${cachedPct}%) out ${outputTokens} | cost $${estimatedCostUsd.toFixed(4)}${budgetPart} | ${((Date.now() - params.startedAt) / 1000).toFixed(1)}s`;
+    const meter = `[meter] step ${params.stepIndex}/${params.effectiveMaxSteps} | in ${inputTokens} (cached ${cachedPct}%) out ${outputTokens} | cost $${estimatedCostUsd.toFixed(4)}${budgetPart} | ${((Date.now() - params.startedAt) / 1000).toFixed(1)}s`;
+    const name = stepCalls.find(c => c.callId === last.callId)?.name;
+    if ((name === "browser_read" || name === "browser_act") && last.output.startsWith("{")) {
+      try { last.output = JSON.stringify({ ...JSON.parse(last.output), _meter: meter }); }
+      catch { last.output += `\n${meter}`; }
+    } else last.output += `\n${meter}`;
   }
 }

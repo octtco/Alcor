@@ -89,6 +89,12 @@ export class ReversibleWorkspace {
     return { full, stat };
   }
 
+  public validateGeneratedFile(relativePath: string) {
+    const { full } = this.checkedFile(relativePath);
+    if (this.computeDirSize(this.workspaceDir) > this.maxTotalBytes) throw new Error("Workspace disk quota exceeded.");
+    fs.chmodSync(full, 0o600);
+  }
+
   public readFileBytes(relativePath: string) {
     const { full, stat } = this.checkedFile(relativePath);
     const fd = fs.openSync(full, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);

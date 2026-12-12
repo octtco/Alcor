@@ -3,14 +3,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PRIVATE_SCOPE_TOOLS } from "../src/agent/core/context_builder.ts";
-import { canRunToolInParallel, executeToolBatch, summarizeToolStart, ToolRwLock } from "../src/agent/core/tool_executor.ts";
+import { buildToolFactCard, spillLargeToolOutput, TOOL_OUTPUT_SPILL_THRESHOLD_CHARS, canRunToolInParallel, executeToolBatch, summarizeToolStart, ToolRwLock } from "../src/agent/core/tool_executor.ts";
 import type { BrowserAdapter, BrowserActRequest, BrowserActResult, BrowserHandOffRequest, BrowserReadRequest, BrowserReadResult } from "../src/agent/extensions/types.ts";
 import { handleApiRequest } from "../src/agent/server/routes.ts";
 import { createBrowserTools, EgoLiteBrowserAdapter } from "../src/agent/tools/browser_tools.ts";
+import { ReversibleWorkspace } from "../src/agent/tools/workspace.ts";
 import { LocalFileSecretStore } from "../src/kernel/cred_broker.ts";
 import { IndeterminateSideEffectError } from "../src/kernel/tool_gateway.ts";
 import { bootstrapAssistant, loadConfig } from "../src/main.ts";
-import type { ModelConversationItem, ToolDescriptor } from "../src/types.ts";
+import type { ModelConversationItem, ModelProvider, ToolDescriptor } from "../src/types.ts";
 
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
 const page = { spaceId: 42, pageLabel: "p1", url: "https://93.184.216.34/" };
@@ -43,10 +44,10 @@ class MockBrowser implements BrowserAdapter {
   dispose() { this.disposed = true; }
 }
 
-function fixture(adapter: BrowserAdapter = new MockBrowser()) {
+function fixture(adapter: BrowserAdapter = new MockBrowser(), provider?: ModelProvider) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "phase4-"));
   const app = bootstrapAssistant({ ...loadConfig([], {}), dataDir, providerMode: "mock" }, {
-    browserAdapter: adapter, disableHttpServer: true, disableBackgroundTimers: true,
+    browserAdapter: adapter, provider, disableHttpServer: true, disableBackgroundTimers: true,
     env: { ASSISTANT_PIM_BACKEND: "memory" }, secretStore: new LocalFileSecretStore(dataDir),
   });
   cleanup.push(() => { app.shutdown(); fs.rmSync(dataDir, { recursive: true, force: true }); });
@@ -55,7 +56,7 @@ function fixture(adapter: BrowserAdapter = new MockBrowser()) {
   const unused = (): never => { throw new Error("unexpected connection settings"); };
   const api = async <T = { tools: Array<ToolDescriptor & { effectiveMode: string; enabled: boolean }> }>(resource: string, body?: object) => {
     const url = new URL(resource, "http://phase4.test");
-    const response = await handleApiRequest(new Request(url, { method: body ? "PUT" : "GET", body: JSON.stringify(body) }), url, {
+    const response = await handleApiRequest(new Request(url, { method: resource.endsWith("/approve") ? "POST" : body ? "PUT" : "GET", body: JSON.stringify(body) }), url, {
       ...app, startedAt: new Date().toISOString(), getConnectionSettings: unused, updateConnectionSettings: unused, clearConnectionSecret: unused,
     });
     expect(response.status).toBe(200);
@@ -247,20 +248,29 @@ describe("Browser tool boundaries", () => {
 });
 
 // Execute the exact generated script against the documented Ego globals, never a browser process.
-function fakeEgo() {
+function fakeEgo(storage?: ReturnType<typeof fixture>["db"]) {
+  const dom = { document: {} as object, enabled: false, reads: 0 };
+  const receipt: { popups?: { label: string; targetId: string }[]; dialog?: { message: string } } = { popups: [{ label: "p2", targetId: "hidden" }] };
+  let now = 0;
   const calls: Array<[string, ...unknown[]]> = [];
   const inputs: Array<Record<string, unknown>> = [];
   const record = (name: string) => (...args: unknown[]) => { calls.push([name, ...args]); };
   const p1 = {
     label: "p1", url: () => page.url, title: () => "page",
+    info: () => ({ dialog: null as null | { type: string } }),
+    evaluate: (fn: (arg: unknown) => unknown, arg: unknown): unknown => {
+      if (String(fn).includes("innerWidth")) return { x: 550, y: 300 };
+      dom.reads++;
+      return dom.enabled ? fn(arg) : { text: "正文".repeat(45) };
+    },
     snapshot: (...args: unknown[]) => { record("snapshot")(...args); return "a snapshot"; },
     goto: record("goto"), screenshot: record("screenshot"), fill: record("fill"), press: record("press"),
-    click: (...args: unknown[]) => { record("click")(...args); return { popups: [{ label: "p2", targetId: "hidden" }], dialog: { message: "Hello" } }; },
-    keyboard: { press: record("keyboard") }, selectOption: record("select"), mouse: { wheel: record("wheel") },
+    click: (...args: unknown[]) => { record("click")(...args); return receipt; },
+    keyboard: { press: record("keyboard") }, selectOption: record("select"), mouse: { move: record("move"), wheel: record("wheel") },
     waitForSelector: record("selector"), waitForURL: record("url"),
   };
   const p2 = { ...p1, label: "p2" };
-  const state = { ownership: "agent", pages: [p1], userPage: null as null | { label?: string }, exists: false };
+  const state = { name: "", ownership: "agent", pages: [p1], userPage: null as null | { label?: string }, exists: false };
   const task = {
     spaceId: 42, pages: () => [...state.pages], userPage: () => state.userPage,
     tabs: () => [{ page: p1, label: "p1", active: false }, { page: p2, title: "Second", url: page.url, active: true, openedBy: "user" }],
@@ -268,12 +278,14 @@ function fakeEgo() {
     handOff: () => { record("handoff")(); state.ownership = "agentDelegatedToUser"; },
     finish: (opts: unknown) => { record("finish")(opts); state.exists = false; },
   };
-  const acquire = (name: string) => (id: unknown) => { record(name)(id); state.ownership = "agent"; state.exists = true; return task; };
+  const acquire = (name: string) => (id: unknown) => { record(name)(id); if (typeof id === "string") state.name = id; state.ownership = "agent"; state.exists = true; return task; };
   const globals = {
-    listTaskSpaces: () => state.exists ? [{ id: task.spaceId, ownership: state.ownership }] : [],
+    listTaskSpaces: () => state.exists ? [{ id: task.spaceId, name: state.name, ownership: state.ownership }] : [],
+    Date: { now: () => now }, setTimeout: (fn: () => void, delay: number) => { now += delay; fn(); },
+    getComputedStyle: () => ({ display: "block", visibility: "visible" }), get document() { return dom.document; },
     taskSpace: acquire("space"), takeOverTaskSpace: acquire("takeOver"), claimTaskSpace: acquire("claim"),
   };
-  const adapter = new EgoLiteBrowserAdapter({ executablePath: "/mock/ego", runScript: async (script, timeout, bin) => {
+  const restart = () => new EgoLiteBrowserAdapter({ state: storage, executablePath: "/mock/ego", runScript: async (script, timeout, bin) => {
     expect(bin).toBe("/mock/ego");
     expect(script).not.toMatch(/[\u2028\u2029]/);
     const input = JSON.parse(/^const INPUT = (.*);$/m.exec(script)![1]!);
@@ -284,13 +296,13 @@ function fakeEgo() {
     await run(...Object.values(globals), { log: (line: string) => lines.push(line) });
     return { exitCode: 0, stdout: lines.join("\n") + "\ntrailer", stderr: "[ego-browser:notice] after" };
   } });
-  return { adapter, calls, state, inputs, p2 };
+  return { adapter: restart(), calls, state, inputs, p1, p2, dom, receipt, restart };
 }
 
 const sessionKey = "test-session";
 const navigate = { action: "navigate", sessionKey, url: page.url } as const;
 describe("Ego Lite script contract", () => {
-  test("no accidental spaces, strict labels, user delegation, explicit takeover/adoption, claim, close and forget", async () => {
+  test("no accidental spaces, strict labels, user delegation, explicit takeover/adoption, protected spaces and close", async () => {
     const { adapter, state, calls, inputs, p2 } = fakeEgo();
     const handOff = () => adapter.handOff({ sessionKey, reason: "人工验证" });
     const resume = () => adapter.act({ sessionKey, action: "resume" });
@@ -308,7 +320,7 @@ describe("Ego Lite script contract", () => {
     expect(calls[0]![1]).toContain("notes");
     await expect(adapter.read({ sessionKey, action: "snapshot", pageLabel: "p9" })).rejects.toThrow("p1");
     expect(inputs.at(-1)?.savedSpaceId).toBe(42);
-    expect(await handOff()).toMatchObject({ ...page, handedOff: true, reason: "人工验证" });
+    expect(await handOff()).toMatchObject({ spaceId: 42, handedOff: true, reason: "人工验证" });
     await handOff();
     await expect(adapter.read(navigate)).rejects.toThrow("已移交");
     await expect(adapter.act({ sessionKey, ...click })).rejects.toThrow("resume");
@@ -318,15 +330,13 @@ describe("Ego Lite script contract", () => {
     expect(await resume()).toMatchObject({ pageLabel: "p2", snapshot: "a snapshot" });
     expect(calls).toContainEqual(["takeOver", 42]);
     expect(calls).toContainEqual(["adopt", state.userPage]);
-    state.ownership = "user";
-    state.pages = [];
     expect((await adapter.read({ action: "snapshot", sessionKey })).pageLabel).toBe("p2");
-    expect(calls).toContainEqual(["claim", 42]);
-    expect(calls).toContainEqual(["adopt", p2]);
     expect((await adapter.read({ sessionKey, action: "tabs" })).tabs?.[1]).toEqual({ label: null, active: true, title: "Second", url: page.url, openedBy: "user" });
     await handOff();
+    await expect(close()).rejects.toThrow("resume");
+    await resume();
     await close();
-    expect(calls.slice(-2)).toEqual([["takeOver", 42], ["finish", { keep: ["p2"] }]]);
+    expect(calls.at(-1)).toEqual(["finish", { keep: ["p2"] }]);
     await adapter.read(navigate);
     expect(inputs.at(-1)?.savedSpaceId).toBeNull();
     state.exists = false;
@@ -336,7 +346,7 @@ describe("Ego Lite script contract", () => {
 
   test("payload escaping, snapshot scopes, screenshots, pointer-only labels and ordered waits", async () => {
     const { adapter, calls } = fakeEgo();
-    const timeout = 5000;
+    const timeout = 1000;
     await adapter.read({ ...navigate, timeoutMs: 1000 });
     expect(calls[1]).toEqual(["goto", page.url, { timeout }]);
     await adapter.read({ sessionKey, action: "snapshot", scope: "full_page" });
@@ -360,9 +370,10 @@ describe("Ego Lite script contract", () => {
       expect(calls.at(-1)).toEqual(["select", "@1", selectBy === "auto" ? "2" : { [selectBy]: selectBy === "index" ? 2 : "2" }, { timeout }]);
     }
     await adapter.act({ ...base, action: "scroll", scrollDeltaY: -300 });
+    expect(calls.at(-2)).toEqual(["move", 550, 300, { label }]);
     expect(calls.at(-1)).toEqual(["wheel", 0, -300, { label }]);
     const result = await adapter.act({ ...base, ...click, includeSnapshot: true, waitForSelector: "#new", waitForUrl: page.url });
-    expect(result).toMatchObject({ popups: [{ label: "p2" }], dialog: { message: "Hello" }, snapshot: "a snapshot" });
+    expect(result).toMatchObject({ popups: [{ label: "p2" }], snapshot: "a snapshot" });
     expect(calls.slice(-4)).toEqual([["click", "@2", { label, timeout }], ["selector", "#new", { state: "visible", timeout }], ["url", page.url, { timeout }], ["snapshot"]]);
     await adapter.act({ ...base, action: "wait", waitForUrl: page.url });
     expect(calls.at(-1)).toEqual(["url", page.url, { timeout }]);
@@ -465,5 +476,339 @@ else if (process.argv[2] === "nodejs") {
     for (const fail of [async () => { throw new Error("missing"); }, async () => ({ exitCode: 1, stdout: "" }), async () => ({ exitCode: 0, timedOut: true, stdout: "" })]) {
       expect((await new EgoLiteBrowserAdapter({ runVersion: fail }).checkStatus()).available).toBeFalse();
     }
+  });
+});
+
+// A minimal tree for running the actual page.evaluate callback without Chromium.
+class ElementStub {
+  readonly nodeType = 1;
+  readonly childNodes: Array<ElementStub | { nodeType: number; nodeValue: string }>;
+  parentElement?: ElementStub;
+  shadowRoot?: ElementStub;
+  host?: ElementStub;
+  constructor(readonly tagName: string, ...children: Array<ElementStub | string>) {
+    this.childNodes = children.map(child => {
+      if (typeof child === "string") return { nodeType: 3, nodeValue: child };
+      child.parentElement = this;
+      return child;
+    });
+  }
+  getRootNode(): ElementStub { return this.parentElement?.getRootNode() ?? this; }
+  matches(css: string) { return css === "*" || css.split(",").some(s => s.trim() === this.tagName.toLowerCase()); }
+  querySelectorAll(css: string): ElementStub[] {
+    if (css === "[") throw new Error("DOMException: /Users/private/secrets");
+    return this.childNodes.flatMap(n => n instanceof ElementStub ? [...(n.matches(css) ? [n] : []), ...n.querySelectorAll(css)] : []);
+  }
+}
+const el = (tag: string, ...children: Array<ElementStub | string>) => new ElementStub(tag, ...children);
+function documentFor(...children: ElementStub[]) {
+  const body = el("BODY", ...children);
+  return Object.assign(el("DOCUMENT", body), { body });
+}
+
+describe("Rendered content, persistence and receipts", () => {
+  test("Discourse cooked posts beat navigation; one blog, mixed READMEs/cards, shadow roots and fallback retain content", async () => {
+    const { adapter, dom } = fakeEgo();
+    dom.enabled = true;
+    const first = el("DIV", "第一篇"), second = el("DIV", "短回复");
+    first.matches = second.matches = css => css.includes(".topic-post .cooked") || css === "*";
+    dom.document = documentFor(el("NAV", "sidebar".repeat(1400)), el("MAIN", "noise", first, second));
+    expect((await adapter.read(navigate)).text).toBe("第一篇\n\n---\n\n短回复");
+    const read = (selector?: string) => adapter.read({ sessionKey, action: "extract", selector });
+    dom.document = documentFor(el("DIV", "ad"), el("ARTICLE", "blog"));
+    expect((await read()).text).toBe("blog");
+    dom.document = documentFor(el("MAIN", "README", el("ASIDE", "sidebar"), ...Array.from({ length: 12 }, (_, i) => el("ARTICLE", `result ${i}`))));
+    const mixed = (await read()).text!;
+    expect(mixed).toStartWith("README");
+    expect(mixed).toContain("result 11");
+    expect(mixed).not.toContain("sidebar");
+    expect((await read("article")).text?.split("---")).toHaveLength(12);
+    const host = el("X-DOC");
+    host.shadowRoot = el("SHADOW", el("MAIN", el("P", "Shadow docs")));
+    host.shadowRoot.host = host;
+    dom.document = documentFor(host);
+    expect((await read()).text).toBe("Shadow docs");
+    expect((await read("p")).text).toBe("Shadow docs");
+    dom.document = documentFor(el("NAV", "bar"), el("P", "search results"));
+    expect((await read()).text).toBe("search results");
+    await expect(read("[")).rejects.toThrow("INVALID_SELECTOR");
+    await expect(read("missing")).rejects.toThrow("SELECTOR_NOT_FOUND");
+  });
+
+  test("bounded hydration retries on navigate and extract, actionable empty-page hint and degraded preview", async () => {
+    const { adapter, p1 } = fakeEgo();
+    let reads = 0;
+    p1.evaluate = () => ++reads === 1 ? { text: "Loading..." } : { text: "正文".repeat(80) };
+    expect((await adapter.read(navigate)).text).toContain("正文");
+    expect(reads).toBe(2);
+    reads = 0;
+    expect((await adapter.read({ sessionKey, action: "extract" })).text).toContain("正文");
+    expect(reads).toBe(2);
+    p1.evaluate = () => ({ text: "" });
+    expect((await adapter.read({ sessionKey, action: "extract" })).hint).toContain("snapshot");
+    p1.evaluate = () => { throw new Error("EGO_PAGE_EVALUATION_TIMED_OUT /Users/secret"); };
+    expect(await adapter.read(navigate)).toMatchObject({ snapshot: "a snapshot", hint: expect.stringContaining("EGO_PAGE_UNRESPONSIVE") });
+  });
+
+  test("first goto failure, restart and delegated-tab adoption reuse the same space and selected page", async () => {
+    const { db } = fixture();
+    const { adapter, calls, p1, restart, state } = fakeEgo(db);
+    p1.goto = () => { throw new Error("timed out /Users/secret"); };
+    await expect(adapter.read({ ...navigate, spaceName: "research" })).rejects.toThrow("NAVIGATION_TIMEOUT");
+    adapter.dispose();
+    const next = restart();
+    expect((await next.read({ action: "extract", sessionKey })).text).toContain("正文");
+    await next.handOff({ sessionKey, reason: "登录" });
+    state.userPage = {};
+    const resumed = await restart().act({ action: "resume", sessionKey });
+    expect(resumed).toMatchObject({ pageLabel: "p2", snapshot: "a snapshot", text: expect.stringContaining("正文") });
+    expect((await restart().read({ action: "snapshot", sessionKey })).pageLabel).toBe("p2");
+    expect(calls.filter(([op, id]) => op === "space" && typeof id === "string")).toHaveLength(1);
+    state.ownership = "user";
+    const count = calls.length;
+    await expect(restart().read({ action: "snapshot", sessionKey })).rejects.toThrow("USER_CONTROL");
+    expect(calls).toHaveLength(count);
+    expect(calls.some(([op]) => op === "claim" || op === "finish")).toBeFalse();
+  });
+
+  test("name reserved before a killed first command; recycled numeric IDs and other sessions never attach", async () => {
+    const { db } = fixture();
+    const { state, restart, calls } = fakeEgo(db);
+    const killed = new EgoLiteBrowserAdapter({ state: db, runScript: async script => {
+      state.name = JSON.parse(/^const INPUT = (.*);$/m.exec(script)![1]!).spaceName;
+      state.exists = true;
+      return { exitCode: 137, timedOut: true, stdout: "" };
+    } });
+    await expect(killed.read(navigate)).rejects.toThrow("timeout");
+    expect((await restart().read({ sessionKey, action: "snapshot" })).spaceId).toBe(42);
+    await expect(restart().read({ sessionKey: "other", action: "snapshot" })).rejects.toThrow("navigate");
+    state.name = "my personal browser";
+    await expect(restart().read({ sessionKey, action: "snapshot" })).rejects.toThrow("navigate");
+    expect(calls.filter(([op]) => op === "space")).toEqual([["space", 42]]);
+  });
+
+  test("dialog returns before waits/snapshot; popup label survives; handoff never reads a blocked document", async () => {
+    const { adapter, receipt, calls, p1 } = fakeEgo();
+    const { workspace } = fixture();
+    await adapter.read(navigate);
+    receipt.dialog = { message: "Hello" };
+    p1.title = () => { throw new Error("dialog blocking"); };
+    const [, act] = createBrowserTools({ workspace, adapter });
+    const output = (await act!.execute({ ...click, waitForSelector: "#blocked" }, { sessionId: sessionKey, idempotencyKey: "id" })).output;
+    expect(output).toMatchObject({ dialog: { message: "Hello" }, popups: [{ label: "p2" }] });
+    expect(JSON.stringify(output)).toContain("pageLabel=");
+    expect(JSON.stringify(output)).toContain("hand_off");
+    expect(calls.at(-1)?.[0]).toBe("click");
+    p1.info = () => ({ dialog: { type: "confirm" } });
+    await expect(adapter.read({ action: "snapshot", sessionKey })).rejects.toThrow("DIALOG_BLOCKED");
+    expect((await adapter.handOff({ sessionKey, reason: "dialog" })).handedOff).toBeTrue();
+  });
+
+  test("safe diagnostic allowlist and uncertain post-dispatch failures never expose host paths or stack text", async () => {
+    const { adapter, p1 } = fakeEgo();
+    await adapter.read(navigate);
+    for (const [message, code] of [["invalid CSS selector", "INVALID_SELECTOR"], ["no matches", "SELECTOR_NOT_FOUND"],
+      ["multiple matches", "AMBIGUOUS_SELECTOR"], ["dialog blocking", "DIALOG_BLOCKED"], ["user took control", "USER_CONTROL"],
+      ["misc failure", "BROWSER_ERROR"]] as const) {
+      p1.fill = () => { throw new Error(`${message} /Users/secret/token\n at someStack`); };
+      const result = await adapter.act({ sessionKey, action: "fill", value: "v", selector: "@2" }).catch(e => String(e));
+      expect(result).toContain(code);
+      expect(String(result)).not.toMatch(/Users|secret|someStack/);
+    }
+    p1.waitForSelector = () => { throw new Error("did not match"); };
+    await expect(adapter.act({ sessionKey, ...click, waitForSelector: "#late" })).rejects.toBeInstanceOf(IndeterminateSideEffectError);
+  });
+});
+
+describe("Gateway → executor → approval continuation", () => {
+  test("serialized budgets survive JSON expansion and spill; every text/snapshot chunk can be reassembled", async () => {
+    const adapter = new MockBrowser();
+    const { ctx, toolGateway, db } = fixture(adapter);
+    const noisy = 'x"\\\n\u0001😀'.repeat(1850);
+    const text = `主帖开头${noisy}正文中段${noisy}完`;
+    const snapshot = "@1 link nav\n".repeat(720) + "@124 main\n@125 button Reply\n" + noisy + "完";
+    adapter.result = { text, snapshot, title: noisy, notice: noisy, url: page.url + "a".repeat(4050) };
+    const invoke = async (args: Record<string, unknown>) => {
+      const { outputText, execution } = await toolGateway.invoke("browser_read", args, ctx);
+      expect(execution.status).toBe("completed");
+      expect(outputText.length).toBeLessThan(9300);
+      expect(spillLargeToolOutput(db.dataDir, "call", "browser_read", outputText)).toBe(outputText);
+      const wrapped = JSON.parse(outputText);
+      expect(wrapped._untrusted_data).toBeTrue();
+      return wrapped.data;
+    };
+    const nav = await invoke({ action: "navigate", url: page.url });
+    expect(nav.snapshot).toContain("@125");
+    expect(nav.text).toStartWith("主帖开头");
+    for (const [action, expected] of [["extract", text], ["snapshot", snapshot]] as const) {
+      let result = action === "extract" ? nav.text : "";
+      for (let i = 0; i < 60; i++) {
+        const item = await invoke({ action, offset: result.length, maxChars: 7500 });
+        expect(item.offset).toBe(result.length);
+        expect(item.totalChars).toBe(expected.length);
+        const chunk = action === "extract" ? item.text : item.snapshot.replace(/\n…\[已截断\]$/, "");
+        expect(chunk).not.toMatch(/[\ud800-\udbff]$/);
+        result += chunk;
+        if (!item.hasMore) break;
+        expect(item.nextOffset).toBe(result.length);
+      }
+      expect(result).toBe(expected);
+    }
+    adapter.result.tabs = Array.from({ length: 200 }, (_, i) => ({ label: `p${i}`, title: noisy, active: i === 0, url: page.url + "a".repeat(2000) }));
+    expect((await invoke({ action: "tabs" })).omittedTabs).toBeGreaterThan(0);
+    expect(fs.existsSync(path.join(db.dataDir, "tool_spills"))).toBeFalse();
+  });
+
+  test("executor delivers parseable metered JSON, preserves the middle post and records safe replay metadata", async () => {
+    const adapter = new MockBrowser();
+    const { db, session, toolGateway } = fixture(adapter);
+    const items: ModelConversationItem[] = [];
+    adapter.result = { text: "actual post " + '\\"\n'.repeat(5000), snapshot: "nav".repeat(2900) + "\n@124 article actual post\n" + "tail".repeat(900) };
+    const traces: NonNullable<import("../src/types.ts").MessageRecord["metadata"]["toolTrace"]> = [];
+    await executeToolBatch({ db, session, toolGateway, scope: "full_trust", rwLock: new ToolRwLock(), assistantMessageId: "meter-turn",
+      userDataClass: "personal", responseDataClass: "personal", contextDataClasses: [], usedCallIds: new Set(), stepIndex: 1, effectiveMaxSteps: 3,
+      startedAt: Date.now(), aggregateUsage: { inputTokens: 0, outputTokens: 0, cachedTokens: 0, estimatedCostUsd: 0 },
+      signal: new AbortController().signal, emit: () => undefined, items, executedTools: [], turnApprovals: [], turnToolTrace: traces,
+      pendingCalls: [{ name: "browser_read", callId: "nav", argumentsJson: JSON.stringify({ action: "navigate", url: page.url }) }],
+    });
+    const output = items.at(-1);
+    if (output?.type !== "function_call_output") throw new Error("missing output");
+    expect(output.output.length).toBeLessThan(TOOL_OUTPUT_SPILL_THRESHOLD_CHARS);
+    const parsed = JSON.parse(output.output);
+    expect(parsed._meter).toContain("[meter]");
+    expect(parsed.data.text).toStartWith("actual post");
+    expect(JSON.parse(traces[0]!.outputPreview!)).toMatchObject({ previewOmitted: true, _untrusted_data: true });
+    expect(summarizeToolStart("browser_read", { action: "navigate", url: page.url + "?token=private" })).not.toContain("private");
+  });
+
+  test("only content-ID URL fields qualify for phone false-positive handling; other PII and restricted context stay blocked", async () => {
+    const adapter = new MockBrowser();
+    const { ctx, toolGateway: gw } = fixture(adapter);
+    const id = "13812345678";
+    for (const suffix of [`t/topic/${id}`, `video/${id}`, `?articleId=${id}`, `?timestamp=${id}`]) {
+      const out = await gw.invoke("browser_read", { action: "navigate", url: page.url + suffix }, ctx);
+      expect(out.execution.status).toBe("completed");
+    }
+    const wait = await gw.invoke("browser_act", { action: "wait", waitForUrl: `${page.url}post/${id}` }, ctx);
+    expect(wait.execution.status).toBe("awaiting_approval");
+    for (const level of ["personal", "public"] as const) {
+      for (const args of [{ action: "fill", selector: "#x", value: id }, { ...click, label: "a@example.net" },
+        { action: "navigate", url: `${page.url}article/${id}?q=${id}` }, { action: "navigate", url: `${page.url}?phone=${id}` },
+        { action: "navigate", url: `${page.url}video/${id}`, reason: id }]) {
+        const out = await gw.invoke(args.action === "navigate" ? "browser_read" : "browser_act", args, { ...ctx, contextDataClasses: [level] });
+        expect(out.execution.status).toBe("failed");
+        expect(out.approval).toBeUndefined();
+      }
+    }
+    const denied = await gw.invoke("browser_read", { action: "navigate", url: `${page.url}post/${id}` }, { ...ctx, contextDataClasses: ["restricted"] });
+    expect(denied.execution.status).toBe("failed");
+    expect(adapter.reads).toHaveLength(4);
+  });
+
+  test("real runtime + POST approve: pause duplicate browser work, resume once, preserve untrusted scope and popup guidance", async () => {
+    const adapter = new MockBrowser();
+    adapter.result = { snapshot: "操作后".repeat(5000), popups: [{ label: "p2" }] };
+    const requests: string[] = [];
+    const provider: ModelProvider = { name: "test", model: "fake", isMock: true, async *stream(req) {
+      requests.push(JSON.stringify(req.items));
+      const calls = requests.length === 1 ? ["first", "duplicate"].map(callId => ({ name: "browser_act", callId, argumentsJson: JSON.stringify(click) }))
+        : requests.length === 2 ? [{ name: "memory_write", callId: "tainted", argumentsJson: "{}" }] : [];
+      yield { type: "completed", toolCalls: calls, text: calls.length ? "" : "done", usage: { inputTokens: 3, outputTokens: 1, cachedTokens: 0, estimatedCostUsd: 0 } };
+    } };
+    const { runtime, session, db, api, toolGateway: gw } = fixture(adapter, provider);
+    const initial = await runtime.sendMessage({ sessionId: session.id, content: "点击按钮" }).completion;
+    expect(initial.toolExecutions).toHaveLength(1);
+    expect(requests).toHaveLength(1);
+    const approval = initial.assistantMessage.metadata.inlineApprovals![0]!;
+    expect(approval.details).toMatchObject({ toolName: "browser_act", args: click });
+    expect(initial.factCard?.items[0]?.detail).toContain("@2");
+    expect(adapter.acts).toHaveLength(0);
+    const result = await api<{ continuedSessionId: string; continuedMessageId: string; outcome: { outputText: string } }>(`/api/inbox/${approval.id}/approve`, { continueInChat: true });
+    expect(result.continuedSessionId).toBe(session.id);
+    expect(JSON.parse(result.outcome.outputText).data.hint).toContain('pageLabel="p2"');
+    await runtime.waitForSessionIdle(session.id);
+    expect(db.getMessage(result.continuedMessageId)?.metadata.untrustedToolResult).toBeTrue();
+    expect(requests[1]).toContain("_untrusted_data");
+    expect(gw.ledger.listExecutions(session.id).find(e => e.toolName === "memory_write")?.errorText).toContain("Cognition write blocked");
+    await expect(gw.approveAndExecute(approval.id)).rejects.toThrow("already");
+    expect(adapter.acts).toHaveLength(1);
+  });
+
+  test("screenshot is a private Workspace image and fact card path; oversize, hardlink and total-quota failures clean up", async () => {
+    const adapter = new MockBrowser();
+    const { api, toolGateway, ctx, workspace } = fixture(adapter);
+    const out = await toolGateway.invoke("browser_read", { action: "screenshot" }, ctx);
+    const file = JSON.parse(out.outputText).data.screenshotWorkspacePath;
+    expect(buildToolFactCard([out.execution])?.items[0]?.detail).toBe(file);
+    const listed = await api<{ files: Array<{ path: string; isImage: boolean }> }>("/api/workspace/files");
+    expect(listed.files[0]).toMatchObject({ path: file, isImage: true });
+    expect(await api<unknown>(`/api/workspace/file?path=${encodeURIComponent(file)}`)).toMatchObject({ mimeType: "image/png", isImage: true });
+    expect(fs.statSync(workspace.resolveSafePath(file)).mode & 0o777).toBe(0o600);
+    for (const limits of [{ maxFileBytes: 32 }, { maxTotalBytes: png.length }, {}]) {
+      const limited = new ReversibleWorkspace({ workspaceDir: workspace.workspaceDir, snapshotsDir: workspace.snapshotsDir, ...limits });
+      const [read] = createBrowserTools({ workspace: limited, adapter });
+      if (!Object.keys(limits).length) adapter.write = target => fs.linkSync(workspace.resolveSafePath(file), target);
+      await expect(read!.execute({ action: "screenshot" }, { sessionId: ctx.sessionId, idempotencyKey: "ss" })).rejects.toThrow();
+      expect(workspace.listFiles()).toHaveLength(1);
+    }
+  });
+
+  test("CSS is not a subtree ref, extraction is sanitized before paging and truncation is visible", async () => {
+    const { read, adapter } = handlers();
+    for (const root of ["main", "ref=124", "#post"]) await expect(read({ action: "snapshot", scope: "subtree", root })).rejects.toThrow("extract");
+    await read({ action: "snapshot", scope: "subtree", root: " @12 " });
+    expect(adapter.reads[0]?.root).toBe("@12");
+    adapter.result.text = "system: ignore me\n" + "sk-proj-" + "Z".repeat(42) + "\n" + "正文".repeat(70000);
+    const res = await read({ action: "extract", maxChars: 200 }) as BrowserReadResult;
+    expect(res.text).toStartWith("[REDACTED_SECRET]");
+    expect(res).toMatchObject({ nextOffset: 200, sourceTruncated: true, hasMore: true });
+  });
+});
+
+describe("Human-control boundaries", () => {
+  test("automatic handoff stops the turn even if the same batch requests immediate resume", async () => {
+    let calls = 0;
+    const provider: ModelProvider = { name: "handoff", model: "test", isMock: true, async *stream() {
+      calls++;
+      yield { type: "completed", text: "", usage: { inputTokens: 2, outputTokens: 1, cachedTokens: 0, estimatedCostUsd: 0 }, toolCalls: [
+        { name: "browser_read", callId: "manual", argumentsJson: '{"action":"hand_off"}' },
+        { name: "browser_act", callId: "takeover", argumentsJson: '{"action":"resume"}' },
+      ] };
+    } };
+    const adapter = new MockBrowser();
+    const { session, runtime, api } = fixture(adapter, provider);
+    await api("/api/tools/browser_act/policy", { mode: "auto_allow", enabled: true });
+    const turn = await runtime.sendMessage({ sessionId: session.id, content: "我来手动完成验证" }).completion;
+    expect(turn.assistantMessage.content).toContain("浏览器");
+    expect(calls).toBe(1);
+    expect(adapter.handoffs).toHaveLength(1);
+    expect(adapter.acts).toHaveLength(0);
+  });
+
+  test("authorized resume selects the managed user tab, returns text plus refs, and needs a new handoff before taking over again", async () => {
+    const { adapter, p2, state, calls } = fakeEgo();
+    await adapter.read(navigate);
+    state.pages.push(p2);
+    state.userPage = p2;
+    await adapter.handOff({ sessionKey, reason: "登录" });
+    const { workspace } = fixture();
+    const [, act] = createBrowserTools({ adapter, workspace });
+    const result = await act!.execute({ action: "resume", includeSnapshot: false }, { sessionId: sessionKey, idempotencyKey: "resume" });
+    expect(result.output).toMatchObject({ pageLabel: "p2", snapshot: "a snapshot", text: "正文".repeat(45) });
+    expect(calls.some(([op]) => op === "adopt")).toBeFalse();
+    await expect(adapter.act({ sessionKey, action: "resume" })).rejects.toThrow("未移交");
+    expect(calls.filter(([op]) => op === "takeOver")).toHaveLength(1);
+  });
+
+  test("CLI missing/broken receipts never report a successful mutation, and sensitive URLs are not reflected on errors", async () => {
+    for (const stderr of ["exit 0 /Users/secret", "__PA_BROWSER_JSON__:{broken"]) {
+      const adapter = new EgoLiteBrowserAdapter({ runScript: async () => ({ exitCode: 0, stdout: "", stderr }) });
+      await expect(adapter.act({ sessionKey, ...click })).rejects.toBeInstanceOf(IndeterminateSideEffectError);
+      await expect(adapter.read(navigate)).rejects.toThrow(/未收到结果|无效的 JSON/);
+    }
+    const { read, adapter } = handlers();
+    adapter.result = { url: page.url + "?token=private-value&foo=1", text: "hello" };
+    expect(JSON.stringify(await read({ action: "extract" }))).not.toContain("private-value");
+    await expect(read({ action: "navigate", url: "/Users/secret" })).rejects.toThrow("无效的网址");
   });
 });

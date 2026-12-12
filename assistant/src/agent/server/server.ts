@@ -43,6 +43,8 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
           return Response.json({ error: "Forbidden cross-origin request" }, { status: 403 });
         }
         if (!isAuthorized(req, url, options.apiToken)) return Response.json({ error: "Unauthorized" }, { status: 401 });
+        // Approval waits for the browser command (up to 60s), not just for an inbox update.
+        if (req.method === "POST" && /^\/api\/inbox\/[^/]+\/approve$/.test(url.pathname)) bunServer.timeout(req, 80);
         return handleApiRequest(req, url, options.deps);
       }
       return new Response("Not Found", { status: 404 });

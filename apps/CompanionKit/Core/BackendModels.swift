@@ -130,8 +130,9 @@ public struct MessageDTO: Codable, Identifiable, Equatable, Sendable {
     }
 
     public var systemContinuationStatus: String {
-        if content.contains("（状态：failed）") || content.contains("（状态：rejected）") { return "failed" }
-        if content.contains("（状态：unknown）") { return "unknown" }
+        let header = content.prefix { $0 != "\n" }
+        if header.contains("（状态：failed）") || header.contains("（状态：rejected）") { return "failed" }
+        if header.contains("（状态：unknown）") { return "unknown" }
         return "completed"
     }
 
@@ -296,6 +297,20 @@ public struct ApprovalDTO: Codable, Identifiable, Equatable, Sendable {
     public var isUnknownSideEffect: Bool { kind == "unknown_side_effect" }
     public var supportsContinueInChat: Bool { !isIdentityProposal && !isUnknownSideEffect && toolExecutionId != nil }
     public var proposalId: String? { details?["revisionId"]?.stringValue ?? details?["proposalId"]?.stringValue }
+
+    public var browserActionSummary: String? {
+        guard let tool = details?["toolName"]?.stringValue, ["browser_act", "browser_read"].contains(tool),
+              let args = details?["args"]?.objectValue, let action = args["action"]?.stringValue else { return nil }
+        let page = args["pageLabel"]?.stringValue.map { " · \($0)" } ?? ""
+        var lines = [action + page]
+        for key in ["url", "selector", "selectBy", "value", "scrollDeltaY", "waitForSelector", "waitForUrl", "keepPages"] {
+            guard let value = args[key] else { continue }
+            let text = value.arrayValue?.compactMap(\.stringValue).joined(separator: ", ") ?? Self.fmt(value)
+            let preview = text.isEmpty ? "\"\"" : String(text.prefix(140)) + (text.count > 140 ? "…" : "")
+            lines.append("\(key): \(preview)")
+        }
+        return lines.joined(separator: "\n")
+    }
 
     public var diffText: String {
         if let diff = details?["diff"]?.stringValue ?? details?["diffText"]?.stringValue, !diff.isEmpty { return diff }
@@ -729,6 +744,8 @@ public enum TraceStepStatus: String, Equatable, Sendable {
 public enum ToolDisplayHelper {
     public static func friendlyTitle(for toolName: String) -> String {
         switch toolName {
+        case "browser_read": return "浏览器读取"
+        case "browser_act": return "网页交互"
         case "web_fetch": return "抓取网页内容"
         case "web_search": return "搜索公开网页"
         case "workspace_read", "workspace_list": return "读取工作区文件"

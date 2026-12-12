@@ -142,6 +142,7 @@ public final class AssistantAPIClient: @unchecked Sendable {
         guard let url = URL(string: path, relativeTo: root) else { throw AssistantAPIError.invalidURL("\(baseURL)\(path)") }
         var req = URLRequest(url: url)
         req.httpMethod = method
+        if path.hasPrefix("/api/inbox/"), path.hasSuffix("/approve") { req.timeoutInterval = 80 }
         req.setValue(accept, forHTTPHeaderField: "Accept")
         let tok = currentToken()
         if !tok.isEmpty { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }

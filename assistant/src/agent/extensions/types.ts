@@ -68,13 +68,15 @@ export interface BrowserTabInfo {
   label: string | null; title: string; url: string; active: boolean; openedBy?: string;
 }
 export interface BrowserReadRequest {
-  sessionKey: string; action: "navigate" | "snapshot" | "screenshot" | "tabs" | "close";
+  sessionKey: string; action: "navigate" | "extract" | "snapshot" | "screenshot" | "tabs" | "close";
   url?: string; pageLabel?: string; scope?: "viewport" | "full_page" | "subtree"; root?: string;
+  selector?: string; offset?: number; maxChars?: number;
   spaceName?: string; saveScreenshotPath?: string; keepPages?: string[]; timeoutMs?: number;
 }
 export interface BrowserReadResult {
   adapter: string; action: BrowserReadRequest["action"]; spaceId: string | number | null; pageLabel: string | null;
-  url?: string; title?: string; snapshot?: string; screenshotPath?: string; tabs?: BrowserTabInfo[]; closed?: boolean; notice?: string;
+  url?: string; title?: string; snapshot?: string; text?: string; hint?: string; sourceTruncated?: boolean; totalChars?: number; offset?: number;
+  hasMore?: boolean; nextOffset?: number; screenshotPath?: string; tabs?: BrowserTabInfo[]; closed?: boolean; notice?: string;
 }
 export interface BrowserActRequest {
   sessionKey: string; action: "click" | "fill" | "press" | "select" | "scroll" | "wait" | "resume";
@@ -84,7 +86,7 @@ export interface BrowserActRequest {
 }
 export interface BrowserActResult {
   adapter: string; action: BrowserActRequest["action"]; spaceId: string | number | null; pageLabel: string | null;
-  url?: string; title?: string; snapshot?: string; popups?: Array<{ label: string }>;
+  url?: string; title?: string; snapshot?: string; text?: string; hint?: string; sourceTruncated?: boolean; popups?: Array<{ label: string }>;
   dialog?: { type?: string; message?: string } | null; notice?: string;
 }
 export interface BrowserHandOffRequest {

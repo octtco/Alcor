@@ -117,7 +117,7 @@ export interface RuntimeOptions {
 }
 
 export interface SendMessageInput {
-  sessionId: string; content: string; images?: MessageImageAttachment[]; revisedFromMessageId?: string;
+  sessionId: string; content: string; images?: MessageImageAttachment[]; revisedFromMessageId?: string; untrustedToolResult?: boolean;
   dataClass?: StoredDataClass; allowRestrictedModelEgress?: boolean;
 }
 export interface TurnHandle { session: SessionRecord; userMessage: MessageRecord; completion: Promise<TurnResult>; }
@@ -255,6 +255,7 @@ export class AssistantRuntime {
       sessionId: session.id, role: "user", content, status: "committed", dataClass,
       metadata: {
         ...(images.length ? { images } : {}),
+        ...(input.untrustedToolResult && { untrustedToolResult: true }),
         ...(input.revisedFromMessageId ? { revisedFromMessageId: input.revisedFromMessageId } : {}),
       },
     });
@@ -339,6 +340,9 @@ export class AssistantRuntime {
       sessionId: session.id, role: "assistant", content: "", status: "streaming", dataClass: responseDataClass,
       metadata: { provider: providerInfo.name, model: providerInfo.model, isMock: providerInfo.isMock, taskKind },
     });
+    if (userMessage.metadata.untrustedToolResult || (session.kind === "work" && userMessage.content.includes('"_untrusted_data":true'))) {
+      opts.toolGateway?.markUntrustedTurn(session.id, assistantMessage.id);
+    }
     const controller = new AbortController();
     const snapshot: ActiveTurnSnapshot = { messageId: assistantMessage.id, tools: [], reasoningSummary: "", pendingSteerCount: 0 };
     this.activeControllers.set(session.id, controller);
@@ -402,7 +406,7 @@ export class AssistantRuntime {
       if (scope === "public_only" && userMessage.dataClass !== "public") {
         throw new EgressBlockedError("Public-only slot cannot receive private user messages.", userMessage.dataClass);
       }
-      let exhaustedSteps = false;
+      let exhaustedSteps = false, handedOff = false;
       for (let step = 0; step < effectiveMaxSteps; step += 1) {
         if (controller.signal.aborted) throw new DOMException("Turn aborted", "AbortError");
         let stepText = "", pendingCalls: ModelToolCall[] = [];
@@ -490,6 +494,12 @@ export class AssistantRuntime {
           contextDataClasses.push(nextDc);
           assistantMessage = this.db.updateMessage(assistantMessage.id, { dataClass: responseDataClass });
         }
+        handedOff = executedTools.slice(beforeTools).some(e => e.toolName === "browser_read" && e.status === "completed" && e.args.action === "hand_off");
+        if (handedOff || executedTools.slice(beforeTools).some(e => (e.toolName === "browser_read" || e.toolName === "browser_act")
+          && (e.status === "awaiting_approval" || e.status === "unknown"))) {
+          exhaustedSteps = false;
+          break;
+        }
         if (step + 1 < effectiveMaxSteps) drainSteers();
       }
 
@@ -501,7 +511,8 @@ export class AssistantRuntime {
       }
       const toolSummary = !factCard ? ""
         : factCard.unknownCount > 0 ? "外部操作结果未知，请先核实，不要重复执行。"
-        : factCard.pendingCount > 0 ? "有需要你确认的操作，批完我马上接着处理。"
+        : handedOff ? "已将浏览器交给你，请在浏览器中完成人工操作后告诉我。"
+        : factCard.pendingCount > 0 ? "请核对审批卡。选择「批准并继续」后，我会根据执行结果接着处理。"
         : factCard.failedCount > 0 ? `刚才有 ${factCard.failedCount} 步工具执行失败了，你可以看下报错详情，或者告诉我怎么调整。`
         : "这几步操作已经跑完了。";
       assistantMessage = this.db.updateMessage(assistantMessage.id, {
