@@ -62,3 +62,46 @@ export interface TaskExecutor {
   execute(request: TaskExecutionRequest): Promise<TaskExecutionResult>;
   cancel?(sessionId: string): boolean;
 }
+
+// 5. BrowserAdapter — pluggable browser control backend (Ego Lite first; future built-in browser swaps only this adapter)
+export interface BrowserTabInfo {
+  label: string | null; title: string; url: string; active: boolean; openedBy?: string;
+}
+export interface BrowserReadRequest {
+  sessionKey: string; action: "navigate" | "snapshot" | "screenshot" | "tabs" | "close";
+  url?: string; pageLabel?: string; scope?: "viewport" | "full_page" | "subtree"; root?: string;
+  spaceName?: string; saveScreenshotPath?: string; keepPages?: string[]; timeoutMs?: number;
+}
+export interface BrowserReadResult {
+  adapter: string; action: BrowserReadRequest["action"]; spaceId: string | number | null; pageLabel: string | null;
+  url?: string; title?: string; snapshot?: string; screenshotPath?: string; tabs?: BrowserTabInfo[]; closed?: boolean; notice?: string;
+}
+export interface BrowserActRequest {
+  sessionKey: string; action: "click" | "fill" | "press" | "select" | "scroll" | "wait" | "resume";
+  pageLabel?: string; selector?: string; value?: string; selectBy?: "auto" | "value" | "label" | "index";
+  scrollDeltaY?: number; waitForSelector?: string; waitForUrl?: string; label?: string;
+  includeSnapshot?: boolean; timeoutMs?: number;
+}
+export interface BrowserActResult {
+  adapter: string; action: BrowserActRequest["action"]; spaceId: string | number | null; pageLabel: string | null;
+  url?: string; title?: string; snapshot?: string; popups?: Array<{ label: string }>;
+  dialog?: { type?: string; message?: string } | null; notice?: string;
+}
+export interface BrowserHandOffRequest {
+  sessionKey: string; reason: string; pageLabel?: string; timeoutMs?: number;
+}
+export interface BrowserHandOffResult {
+  adapter: string; spaceId: string | number | null; pageLabel: string | null;
+  url?: string; title?: string; handedOff: boolean; reason: string; notice?: string;
+}
+export interface BrowserAdapterStatus {
+  adapter: string; available: boolean; version?: string; detail?: string;
+}
+export interface BrowserAdapter {
+  readonly name: string;
+  checkStatus(): Promise<BrowserAdapterStatus>;
+  read(request: BrowserReadRequest): Promise<BrowserReadResult>;
+  act(request: BrowserActRequest): Promise<BrowserActResult>;
+  handOff(request: BrowserHandOffRequest): Promise<BrowserHandOffResult>;
+  dispose?(): Promise<void> | void;
+}

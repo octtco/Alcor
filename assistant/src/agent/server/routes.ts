@@ -10,7 +10,7 @@ import type { NotificationManager } from "../execution/notifications.ts";
 import type { RoutineManager } from "../execution/routines.ts";
 import type { SideChatManager } from "../execution/side_chats.ts";
 import type { WorkSessionManager } from "../execution/work_sessions.ts";
-import type { MemoryKind, MemoryModule } from "../extensions/types.ts";
+import type { BrowserAdapter, MemoryKind, MemoryModule } from "../extensions/types.ts";
 import type { DocKey, IdentityStore } from "../identity/identity_store.ts";
 import type { ModelSettings, ModelSettingsManager } from "../providers/model_settings.ts";
 import type { ReversibleWorkspace } from "../tools/workspace.ts";
@@ -28,7 +28,7 @@ export interface ApiRouterDeps {
   db: KernelDatabase; backupService: BackupService; credBroker: CredentialBroker; gateway: KernelGateway;
   toolGateway: KernelToolGateway; runtime: AssistantRuntime; workSessions: WorkSessionManager;
   memoryStore: MemoryModule; identity: IdentityStore; modelSettings: ModelSettingsManager; sideChats: SideChatManager;
-  workspace?: ReversibleWorkspace;
+  workspace?: ReversibleWorkspace; browserAdapter?: BrowserAdapter;
   notifications?: NotificationManager; routines?: RoutineManager;
   getConnectionSettings: () => ConnectionSettingsSnapshot;
   updateConnectionSettings: (update: ConnectionSettingsUpdate) => ConnectionSettingsSnapshot;
@@ -497,6 +497,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   }
   if (m === "GET" && p === "/api/artifacts") return json({ artifacts: deps.workSessions.listArtifacts(url.searchParams.get("sessionId") ?? undefined) });
 
+  if (m === "GET" && p === "/api/browser/status" && deps.browserAdapter) return json({ browser: await deps.browserAdapter.checkStatus() });
   if (m === "GET" && p === "/api/tools") return json({ tools: deps.toolGateway.listDescriptors(true), rules: deps.toolGateway.policy.listRules() });
   const toolPol = /^\/api\/tools\/([^/]+)\/policy$/.exec(p);
   if (m === "PUT" && toolPol) {

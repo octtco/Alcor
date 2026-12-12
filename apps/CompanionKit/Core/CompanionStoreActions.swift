@@ -638,6 +638,42 @@ public extension CompanionStore {
         } catch { showToast(error.localizedDescription) }
     }
 
+    // MARK: - Browser Control
+
+    private func applyBrowserPolicies(_ tools: [ToolDescriptorSummaryDTO]) {
+        browserReadPolicy = tools.first { $0.name == "browser_read" }
+        browserActPolicy = tools.first { $0.name == "browser_act" }
+    }
+
+    func refreshBrowserSettings() async {
+        guard !isUpdatingBrowserPolicy else { return }
+        browserSettingsSeq &+= 1
+        let seq = browserSettingsSeq, base = serverURL
+        async let status = try? api.fetchBrowserStatus(baseURL: base)
+        async let tools = try? api.fetchTools(baseURL: base)
+        let (current, policies) = await (status, tools)
+        guard seq == browserSettingsSeq, base == serverURL else { return }
+        browserStatus = current
+        applyBrowserPolicies(policies ?? [])
+    }
+
+    func updateBrowserToolPolicy(toolName: String, mode: String) async {
+        guard !isUpdatingBrowserPolicy, ["browser_read", "browser_act"].contains(toolName),
+              ["auto_allow", "single_approval", "deny"].contains(mode) else { return }
+        isUpdatingBrowserPolicy = true
+        browserSettingsSeq &+= 1
+        let seq = browserSettingsSeq, base = serverURL
+        defer { if seq == browserSettingsSeq { isUpdatingBrowserPolicy = false } }
+        do {
+            let tools = try await api.updateToolPolicy(baseURL: base, name: toolName, mode: mode, enabled: mode != "deny")
+            guard seq == browserSettingsSeq, base == serverURL else { return }
+            applyBrowserPolicies(tools)
+            showToast(language == .zh ? "浏览器权限已更新" : "Browser permissions updated")
+        } catch {
+            if seq == browserSettingsSeq { showToast(error.localizedDescription) }
+        }
+    }
+
     // MARK: - Notifications & Routines
 
     @discardableResult

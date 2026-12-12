@@ -4,7 +4,7 @@ import { NotificationManager } from "./agent/execution/notifications.ts";
 import { RoutineManager } from "./agent/execution/routines.ts";
 import { SideChatManager } from "./agent/execution/side_chats.ts";
 import { WorkSessionManager } from "./agent/execution/work_sessions.ts";
-import type { ContextContributor, LifecycleHooks, MemoryModule, TaskExecutor } from "./agent/extensions/types.ts";
+import type { BrowserAdapter, ContextContributor, LifecycleHooks, MemoryModule, TaskExecutor } from "./agent/extensions/types.ts";
 import { IdentityStore } from "./agent/identity/identity_store.ts";
 import { FileMemory } from "./agent/memory/file_memory.ts";
 import { MockModelProvider } from "./agent/providers/mock.ts";
@@ -12,6 +12,7 @@ import { ModelSettingsManager } from "./agent/providers/model_settings.ts";
 import { OpenAIResponsesProvider } from "./agent/providers/openai.ts";
 import type { ApiRouterDeps, ConnectionSettingsSnapshot, ConnectionSettingsUpdate } from "./agent/server/routes.ts";
 import { createAssistantServer, type RunningAssistantServer } from "./agent/server/server.ts";
+import { createBrowserTools, EgoLiteBrowserAdapter } from "./agent/tools/browser_tools.ts";
 import { createPimTools, InMemoryPimBackend, MacOSPimBackend, type PimBackend } from "./agent/tools/macos_pim.ts";
 import { createRuntimeInspectTools } from "./agent/tools/runtime_inspect.ts";
 import { createWebTools } from "./agent/tools/web_tools.ts";
@@ -74,6 +75,7 @@ export function loadConfig(argv: string[] = process.argv.slice(2), env: Record<s
 export interface BootstrappedAssistant<Server = RunningAssistantServer> {
   config: AssistantConfig; db: KernelDatabase; backupService: BackupService; credBroker: CredentialBroker;
   budgetLedger: BudgetLedger; gateway: KernelGateway; toolGateway: KernelToolGateway; workspace: ReversibleWorkspace;
+  browserAdapter: BrowserAdapter;
   pimBackend: PimBackend; memoryStore: MemoryModule; identity: IdentityStore; modelSettings: ModelSettingsManager;
   sideChats: SideChatManager; runtime: AssistantRuntime; workSessions: WorkSessionManager; server: Server;
   notifications: NotificationManager; routines: RoutineManager;
@@ -81,6 +83,7 @@ export interface BootstrappedAssistant<Server = RunningAssistantServer> {
 }
 
 export interface BootstrapOverrides {
+  browserAdapter?: BrowserAdapter;
   provider?: ModelProvider; env?: Record<string, string | undefined>; pimBackend?: PimBackend;
   secretStore?: SecretStoreBackend; memoryModule?: MemoryModule; taskExecutor?: TaskExecutor;
   contextContributors?: ContextContributor[]; lifecycleHooks?: LifecycleHooks;
@@ -122,6 +125,9 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   toolGateway.registerAlias("workspace_list", "workspace_read", (a) => ({ ...a, action: "list" }));
   toolGateway.registerAlias("workspace_delete", "workspace_write", (a) => ({ ...a, action: "delete" }));
   toolGateway.registerAlias("workspace_undo", "workspace_write", (a) => ({ ...a, action: "undo" }));
+
+  const browserAdapter: BrowserAdapter = overrides.browserAdapter ?? new EgoLiteBrowserAdapter({ env });
+  for (const t of createBrowserTools({ adapter: browserAdapter, workspace })) toolGateway.registerTool(t);
 
   const pimBackend: PimBackend = overrides.pimBackend ?? (process.platform === "darwin" && env.ASSISTANT_PIM_BACKEND !== "memory" ? new MacOSPimBackend() : new InMemoryPimBackend());
   for (const t of createPimTools(pimBackend)) toolGateway.registerTool(t);
@@ -220,7 +226,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const notifications = new NotificationManager({ db, credBroker, runtime, fetchImpl: overrides.fetchImpl });
   const routines = new RoutineManager({ dataDir: config.dataDir, db, workSessions, runtime });
   const apiDeps: ApiRouterDeps = {
-    notifications, routines,
+    notifications, routines, browserAdapter,
     db, backupService, credBroker, gateway, toolGateway, workspace, runtime, workSessions, memoryStore,
     identity, modelSettings, sideChats, getConnectionSettings, updateConnectionSettings, clearConnectionSecret,
     recoveryReport, startedAt,
@@ -239,10 +245,11 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   return {
     config, db, backupService, credBroker, budgetLedger, gateway, toolGateway, workspace, pimBackend,
     memoryStore, identity, modelSettings, sideChats, runtime, workSessions, server, recoveryReport,
-    notifications, routines,
+    notifications, routines, browserAdapter,
     shutdown: () => {
       if (routineTimer) clearInterval(routineTimer);
       notifications.dispose();
+      void browserAdapter.dispose?.();
       runtime.abortAll(); server?.stop(); db.close();
     },
   };

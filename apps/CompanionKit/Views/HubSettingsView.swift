@@ -76,6 +76,8 @@ struct HubSettingsView<CaptureSection: View>: View {
                 }
             }
 
+            browserSection
+
             section(isZh ? "外观与运行控制" : "Appearance & Safety") {
                 row(isZh ? "点缀色" : "Accent", subtitle: store.accent.displayNameZh) {
                     HStack(spacing: 8) {
@@ -105,6 +107,49 @@ struct HubSettingsView<CaptureSection: View>: View {
         }
         .onAppear { serverDraft = store.serverURL; tokenDraft = store.apiToken }
         .sheet(isPresented: $isModelConfigPresented) { ModelConfigSheetView(store: store) }
+    }
+
+    private var browserSection: some View {
+        let status = store.browserStatus
+        let available = status?.available == true
+        let adapter = status?.adapter ?? "ego_lite"
+        let missing = isZh ? "未检测到 ego-browser" : "ego-browser not detected"
+        let unknown = isZh ? "无法读取状态，请检查后端连接或版本。" : "Check backend connection or version."
+        return section(isZh ? "浏览器控制" : "Browser Control") {
+            row(adapter == "ego_lite" ? "Ego Lite" : adapter,
+                subtitle: available ? status?.version : (status == nil ? unknown : (isZh ? status?.detail ?? missing : missing))) {
+                Circle().fill(available ? Color.green : Color.orange).frame(width: 8, height: 8)
+                    .accessibilityLabel(available ? (isZh ? "可用" : "Available") : (isZh ? "不可用" : "Unavailable"))
+                Button { Task { await store.refreshBrowserSettings() } } label: {
+                    Image(systemName: "arrow.clockwise").foregroundStyle(ChromaticPalette.fgMuted).padding(6)
+                }
+                .buttonStyle(.plain).accessibilityLabel(isZh ? "刷新浏览器状态" : "Refresh browser status")
+            }
+            hairline
+            browserPolicyRow(store.browserReadPolicy, interaction: false)
+            hairline
+            browserPolicyRow(store.browserActPolicy, interaction: true)
+            Text(isZh ? "登录、验证码、二次验证和支付始终交由你在浏览器中完成。" : "You handle sign-in, CAPTCHA, 2FA and payments in the browser.")
+                .font(.caption).foregroundStyle(ChromaticPalette.fgMuted).fixedSize(horizontal: false, vertical: true).padding(.bottom, 8)
+        }
+        .disabled(store.isUpdatingBrowserPolicy).opacity(store.isUpdatingBrowserPolicy ? 0.65 : 1)
+    }
+
+    private func browserPolicyRow(_ policy: ToolDescriptorSummaryDTO?, interaction: Bool) -> some View {
+        let title = interaction ? (isZh ? "网页交互" : "Interaction") : (isZh ? "读取与快照" : "Read & snapshot")
+        let auto = ("auto_allow", isZh ? "自动" : "Auto")
+        let ask = ("single_approval", isZh ? "审批" : "Ask")
+        let off = ("deny", isZh ? "禁用" : "Off")
+        return row(title, subtitle: interaction ? "browser_act" : "browser_read") {
+            if let policy {
+                let mode = policy.enabled ? policy.effectiveMode : "deny"
+                segmented(mode, interaction ? [ask, auto, off] : [auto, ask, off]) { next in
+                    if next != mode { Task { await store.updateBrowserToolPolicy(toolName: policy.name, mode: next) } }
+                }
+            } else {
+                Text(isZh ? "不可用" : "Unavailable").font(.caption).foregroundStyle(ChromaticPalette.fgMuted)
+            }
+        }
     }
 
     private var connectionSubtitle: String {

@@ -116,6 +116,11 @@ public final class AssistantAPIClient: @unchecked Sendable {
         BackendSessionRouter.isDirectLocalHost(url) ? directSession : remoteSession
     }
 
+    public static var savedServerURL: String {
+        if let saved = UserDefaults.standard.string(forKey: "pa.beta.serverURL"), !saved.isEmpty { return saved }
+        return "http://127.0.0.1:3789"
+    }
+
     private func normalizedBase(_ raw: String) throws -> URL {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let url = URL(string: trimmed), let scheme = url.scheme, scheme == "http" || scheme == "https" else {
@@ -272,6 +277,26 @@ public final class AssistantAPIClient: @unchecked Sendable {
         var body: [String: Any] = ["action": action]
         if let note, !note.isEmpty { body["note"] = note }
         return (try await request(baseURL: baseURL, path: "/api/work/\(encodePath(id))/control", method: "POST", body: body) as WorkControlEnvelopeDTO).result
+    }
+
+    // MARK: - Browser Control
+
+    public func fetchBrowserStatus(baseURL: String = AssistantAPIClient.savedServerURL) async throws -> BrowserStatusDTO {
+        (try await request(baseURL: baseURL, path: "/api/browser/status") as BrowserStatusResponseDTO).browser
+    }
+
+    public func fetchTools(baseURL: String = AssistantAPIClient.savedServerURL) async throws -> [ToolDescriptorSummaryDTO] {
+        (try await request(baseURL: baseURL, path: "/api/tools") as ToolsListResponseDTO).tools
+    }
+
+    public func updateToolPolicy(baseURL: String = AssistantAPIClient.savedServerURL, name: String, mode: String, enabled: Bool) async throws -> [ToolDescriptorSummaryDTO] {
+        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/%"))
+        guard let encoded = name.addingPercentEncoding(withAllowedCharacters: allowed) else { throw AssistantAPIError.invalidURL(name) }
+        let policy = UpdateToolPolicyRequestDTO(mode: mode, enabled: enabled)
+        let response: UpdateToolPolicyResponseDTO = try await request(
+            baseURL: baseURL, path: "/api/tools/\(encoded)/policy", method: "PUT", body: ["mode": policy.mode, "enabled": policy.enabled]
+        )
+        return response.tools
     }
 
     // MARK: - Notifications & Routines

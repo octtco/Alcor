@@ -457,6 +457,29 @@ public struct WorkArtifactDTO: Codable, Identifiable, Equatable, Sendable {
     public let updatedAt: String?
 }
 
+public struct BrowserStatusDTO: Codable, Equatable, Sendable {
+    public let adapter: String
+    public let available: Bool
+    public let version: String?
+    public let detail: String?
+}
+
+public struct BrowserStatusResponseDTO: Codable, Sendable { public let browser: BrowserStatusDTO }
+
+public struct ToolDescriptorSummaryDTO: Codable, Identifiable, Equatable, Sendable {
+    public let name: String
+    public let description: String
+    public let defaultPermission: String
+    public let effectiveMode: String
+    public let enabled: Bool
+    public let sideEffect: Bool
+    public var id: String { name }
+}
+
+public struct ToolsListResponseDTO: Codable, Sendable { public let tools: [ToolDescriptorSummaryDTO] }
+public struct UpdateToolPolicyRequestDTO: Codable, Sendable { public let mode: String; public let enabled: Bool }
+public struct UpdateToolPolicyResponseDTO: Codable, Sendable { public let tools: [ToolDescriptorSummaryDTO] }
+
 public struct NotificationSettingsEnvelopeDTO: Codable, Sendable { public let bark: BarkSettingsDTO }
 public struct TestPushResponseDTO: Codable, Sendable { public let ok: Bool }
 public struct BarkSettingsDTO: Codable, Equatable, Sendable {

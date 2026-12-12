@@ -39,6 +39,9 @@ public final class CompanionStore: ObservableObject {
             UserDefaults.standard.set(serverURL, forKey: "pa.beta.serverURL")
             if serverURL != oldValue {
                 resolvedApprovalStatusById = [:]; hasLoadedInbox = false
+                browserSettingsSeq &+= 1
+                browserStatus = nil; browserReadPolicy = nil; browserActPolicy = nil
+                isUpdatingBrowserPolicy = false
                 barkSettings = nil; routines = []; unseenWorkNoticeIds.removeAll()
                 workspaceRoot = nil; workspaceFiles = []; searchResults = []
                 workspaceSeq &+= 1; searchSeq &+= 1; historySeq &+= 1
@@ -130,6 +133,11 @@ public final class CompanionStore: ObservableObject {
     private var notifiedIds: Set<String> = []
     #endif
     @Published public var unseenWorkNoticeIds: Set<String> = []
+    @Published public var browserStatus: BrowserStatusDTO?
+    @Published public var browserReadPolicy: ToolDescriptorSummaryDTO?
+    @Published public var browserActPolicy: ToolDescriptorSummaryDTO?
+    @Published public var isUpdatingBrowserPolicy = false
+    var browserSettingsSeq = 0
     @Published public var barkSettings: BarkSettingsDTO?
     @Published public var isSavingNotifications = false
     @Published public var isTestingBark = false
@@ -182,8 +190,7 @@ public final class CompanionStore: ObservableObject {
     var turnFinishSeqBySession: [String: Int] = [:]
 
     public init() {
-        let savedURL = UserDefaults.standard.string(forKey: "pa.beta.serverURL")
-        self.serverURL = (savedURL?.isEmpty == false) ? savedURL! : "http://127.0.0.1:3789"
+        self.serverURL = AssistantAPIClient.savedServerURL
         let savedToken = KeychainTokenStore.load()
         self.apiToken = savedToken
         self.accent = UserDefaults.standard.string(forKey: "pa.beta.accent").flatMap(ChromaticAccent.init(rawValue:)) ?? .terracotta
@@ -270,6 +277,7 @@ public final class CompanionStore: ObservableObject {
             connectionState = .connected
             startWebSocket(generation: myGen, baseURL: base, apiToken: token)
             Task { await refreshRoutines() }
+            Task { await refreshBrowserSettings() }
             Task {
                 let previous = barkSettings
                 if let settings = try? await api.getNotificationSettings(baseURL: base),

@@ -45,7 +45,7 @@ export class ToolRwLock {
 
 export function canRunToolInParallel(toolName: string, descriptor: ToolDescriptor | null, effectiveMode?: string): boolean {
   return descriptor !== null && descriptor.sideEffect === false && !descriptor.cognitionWrite
-    && toolName !== "tool_search" && toolName !== "host_read_file"
+    && toolName !== "tool_search" && toolName !== "host_read_file" && toolName !== "browser_read"
     && effectiveMode !== "single_approval" && descriptor.defaultPermission !== "single_approval";
 }
 
@@ -60,6 +60,14 @@ export function formatHonestError(err: unknown): string {
 export function summarizeToolStart(toolName: string, args: Record<string, unknown>): string {
   const f = (k: string) => (typeof args[k] === "string" ? args[k] : "");
   switch (toolName) {
+    case "browser_read": {
+      const actions: Record<string, string> = {
+        navigate: `浏览网页：${f("url").slice(0, 70)}`, snapshot: "读取页面快照", screenshot: "截取网页截图",
+        tabs: "查看浏览器标签页", hand_off: "交由用户操作浏览器", close: "关闭浏览器任务空间",
+      };
+      return actions[f("action")] ?? "读取浏览器";
+    }
+    case "browser_act": return f("action") === "resume" ? "恢复浏览器控制" : `网页交互(${f("action")})：${(f("label") || f("selector") || f("pageLabel") || "当前页面").slice(0, 60)}`;
     case "web_search": return `搜索网页：${f("query").slice(0, 60)}`;
     case "web_fetch": return `抓取网页：${f("url").slice(0, 70)}`;
     case "memory_search": return `检索记忆：${f("query").slice(0, 60)}`;
