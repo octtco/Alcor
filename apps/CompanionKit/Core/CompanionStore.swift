@@ -1,5 +1,9 @@
 import Foundation
 import SwiftUI
+#if os(macOS)
+import AppKit
+import UserNotifications
+#endif
 
 public enum ConnectionState: Equatable {
     case connecting, connected, offline(String)
@@ -35,6 +39,7 @@ public final class CompanionStore: ObservableObject {
             UserDefaults.standard.set(serverURL, forKey: "pa.beta.serverURL")
             if serverURL != oldValue {
                 resolvedApprovalStatusById = [:]; hasLoadedInbox = false
+                barkSettings = nil; routines = []; unseenWorkNoticeIds.removeAll()
                 workspaceRoot = nil; workspaceFiles = []; searchResults = []
                 workspaceSeq &+= 1; searchSeq &+= 1; historySeq &+= 1
                 isLoadingWorkspaceFiles = false; isSearchingMessages = false
@@ -117,6 +122,23 @@ public final class CompanionStore: ObservableObject {
     @Published public var restorePaused: Bool = false
     @Published public var restorePausedReason: String?
 
+    // MARK: - Notifications & Routines
+    #if os(macOS)
+    @Published public var macNotificationsEnabled = UserDefaults.standard.object(forKey: "pa.beta.macNotifications") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(macNotificationsEnabled, forKey: "pa.beta.macNotifications") }
+    }
+    private var notifiedIds: Set<String> = []
+    #endif
+    @Published public var unseenWorkNoticeIds: Set<String> = []
+    @Published public var barkSettings: BarkSettingsDTO?
+    @Published public var isSavingNotifications = false
+    @Published public var isTestingBark = false
+    @Published public var routines: [RoutineDTO] = []
+    @Published public var busyRoutineIds: Set<String> = []
+    @Published public var isSavingRoutine = false
+    var routineRefreshBase: String?
+    var routineRevision = 0
+
     // MARK: - Streaming, Inline Approvals & Pending Attachments
     @Published public var liveActivitiesByMessage: [String: [LiveToolActivityItem]] = [:]
     @Published public var liveReasoningByMessage: [String: String] = [:]
@@ -138,7 +160,9 @@ public final class CompanionStore: ObservableObject {
 
     // MARK: - UI Navigation State
     @Published public var isHubOpen = false
-    @Published public var hubSection: HubSection = .inbox
+    @Published public var hubSection: HubSection = .inbox {
+        didSet { if hubSection == .inbox { unseenWorkNoticeIds.removeAll() } }
+    }
     @Published public var isSideChatOpen = false
     @Published public var isDistillOpen = false
     @Published public var activeModal: ActiveModal?
@@ -170,7 +194,8 @@ public final class CompanionStore: ObservableObject {
 
     public var activeSideChatCount: Int { sideChats.filter { !$0.isDistilled }.count }
     public var pendingApprovalsCount: Int { approvals.filter { $0.status == "pending" }.count }
-    public var hasUnreadNotice: Bool { pendingApprovalsCount > 0 || restorePaused }
+    public var inboxBadgeCount: Int { pendingApprovalsCount + unseenWorkNoticeIds.count }
+    public var hasUnreadNotice: Bool { inboxBadgeCount > 0 || restorePaused }
     public var activeSideChat: SideChatDTO? {
         if let id = activeSideChatId, let found = sideChats.first(where: { $0.sessionId == id }) { return found }
         return sideChats.first
@@ -244,6 +269,14 @@ public final class CompanionStore: ObservableObject {
             reconnectAttempt = 0
             connectionState = .connected
             startWebSocket(generation: myGen, baseURL: base, apiToken: token)
+            Task { await refreshRoutines() }
+            Task {
+                let previous = barkSettings
+                if let settings = try? await api.getNotificationSettings(baseURL: base),
+                   myGen == scopeGeneration, base == serverURL, !isSavingNotifications, previous == barkSettings {
+                    barkSettings = settings
+                }
+            }
             if let activeSideId = activeSideChat?.sessionId { await loadSideChatMessages(sessionId: activeSideId) }
         } catch {
             guard myGen == scopeGeneration else { return }
@@ -322,6 +355,23 @@ public final class CompanionStore: ObservableObject {
         }
     }
 
+    private func postMacNotificationIfNeeded(id: String, title: String, body: String, isRestricted: Bool) {
+        #if os(macOS)
+        guard macNotificationsEnabled, Bundle.main.bundleURL.pathExtension == "app", Bundle.main.bundleIdentifier != nil,
+              NSApp?.isActive != true, notifiedIds.insert(id).inserted else { return }
+        Task {
+            let center = UNUserNotificationCenter.current()
+            guard (try? await center.requestAuthorization(options: [.alert, .sound])) == true,
+                  macNotificationsEnabled, NSApp?.isActive != true else { return }
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = isRestricted ? "请在 App 内查看这条隐私事务。" : String(body.prefix(180))
+            content.sound = .default
+            try? await center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+        }
+        #endif
+    }
+
     private func handleStreamEvent(_ event: RuntimeStreamEvent) {
         switch event {
         case .toolStarted(let sid, let mid, let cid, let tn, let summary):
@@ -344,6 +394,13 @@ public final class CompanionStore: ObservableObject {
             }
             liveActivitiesByMessage[mid] = items
             if let approval {
+                if approval.status == "pending" {
+                    let restricted = approval.details?["contextDataClass"]?.stringValue == "restricted"
+                        || approval.details?["dataClass"]?.stringValue == "restricted"
+                        || workSessions.contains { $0.id == sid && $0.dataClass == "restricted" }
+                        || (sid == mainSession?.id && mainSession?.dataClass == "restricted")
+                    postMacNotificationIfNeeded(id: approval.id, title: "需要你审批受控操作", body: approval.title, isRestricted: restricted)
+                }
                 var liveApps = liveApprovalsByMessage[mid] ?? []
                 if let i = liveApps.firstIndex(where: { $0.id == approval.id }) { liveApps[i] = approval } else { liveApps.append(approval) }
                 liveApprovalsByMessage[mid] = liveApps
@@ -355,6 +412,11 @@ public final class CompanionStore: ObservableObject {
         case .messageCreated(let sid, let msg):
             flushPendingDeltas()
             upsertMessage(sessionId: sid, message: msg)
+            if msg.workClarificationSessionId != nil || msg.isWorkerDigest {
+                if !(isHubOpen && hubSection == .inbox) { unseenWorkNoticeIds.insert(msg.id) }
+                let title = msg.workClarificationSessionId != nil ? "后台事务需要你澄清" : "后台事务有新进展"
+                postMacNotificationIfNeeded(id: msg.id, title: title, body: msg.content, isRestricted: msg.dataClass == "restricted")
+            }
             if msg.role == "assistant" && msg.status == "streaming" {
                 if sid == mainSession?.id { isSendingMain = true }
                 else if isTrackedSide(sid) { setSendingSide(true, for: sid) }
@@ -391,6 +453,7 @@ public final class CompanionStore: ObservableObject {
         case .workUpdated(let id, _):
             Task { await refreshWork(id) }
         case .systemStatus:
+            if isHubOpen && hubSection == .inbox { Task { await refreshRoutines() } }
             Task { if let st = try? await api.getStatus(baseURL: serverURL) { applyStatus(st) } }
         }
     }

@@ -457,6 +457,51 @@ public struct WorkArtifactDTO: Codable, Identifiable, Equatable, Sendable {
     public let updatedAt: String?
 }
 
+public struct NotificationSettingsEnvelopeDTO: Codable, Sendable { public let bark: BarkSettingsDTO }
+public struct TestPushResponseDTO: Codable, Sendable { public let ok: Bool }
+public struct BarkSettingsDTO: Codable, Equatable, Sendable {
+    public var enabled: Bool
+    public var serverUrl: String
+    public var group: String
+    public var notifyOnWorkCompleted: Bool
+    public var notifyOnWorkPaused: Bool
+    public var notifyOnApprovalRequired: Bool
+    public var notifyOnClarification: Bool
+    public var quietHoursStart: String?
+    public var quietHoursEnd: String?
+    public let deviceKeyPresent: Bool
+    public let deviceKeySource: String
+    public let deviceKeyMasked: String?
+}
+
+public struct RoutinesListResponseDTO: Codable, Sendable { public let routines: [RoutineDTO] }
+public struct RoutineEnvelopeDTO: Codable, Sendable { public let routine: RoutineDTO }
+public struct RoutineRunResponseDTO: Codable, Sendable {
+    public let routine: RoutineDTO
+    public let workSession: SessionDTO
+}
+public struct RoutineScheduleDTO: Codable, Equatable, Sendable {
+    public let kind: String
+    public let time: String?
+    public let weekday: Int?
+    public let everyMinutes: Int?
+}
+public struct RoutineDTO: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let goal: String
+    public let enabled: Bool
+    public let schedule: RoutineScheduleDTO
+    public let dataClass: String
+    public let lastRunKey: String?
+    public let lastRunAt: String?
+    public let lastWorkSessionId: String?
+    public let lastStatus: String
+    public let lastError: String?
+    public let createdAt: String
+    public let updatedAt: String
+}
+
 public struct WorkListResponseDTO: Codable, Sendable {
     public let sessions: [SessionDTO]
     public let artifacts: [WorkArtifactDTO]?

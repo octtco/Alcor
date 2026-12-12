@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
-import type { CredentialBroker, ManagedSecretName } from "../../kernel/cred_broker.ts";
+import type { CredentialBroker, ProviderSecretName } from "../../kernel/cred_broker.ts";
 import type { BackupService, KernelDatabase } from "../../kernel/db.ts";
 import type { KernelGateway } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity, type KernelToolGateway } from "../../kernel/tool_gateway.ts";
 import type { MessageImageAttachment, PermissionMode, RecoveryReport, SessionKind, SessionRecord, StoredDataClass } from "../../types.ts";
 import { readWorkspaceImage, saveUploadedImage } from "../core/context_builder.ts";
 import type { AssistantRuntime, SendMessageInput } from "../core/turn_loop.ts";
+import type { NotificationManager } from "../execution/notifications.ts";
+import type { RoutineManager } from "../execution/routines.ts";
 import type { SideChatManager } from "../execution/side_chats.ts";
 import type { WorkSessionManager } from "../execution/work_sessions.ts";
 import type { MemoryKind, MemoryModule } from "../extensions/types.ts";
@@ -27,6 +29,7 @@ export interface ApiRouterDeps {
   toolGateway: KernelToolGateway; runtime: AssistantRuntime; workSessions: WorkSessionManager;
   memoryStore: MemoryModule; identity: IdentityStore; modelSettings: ModelSettingsManager; sideChats: SideChatManager;
   workspace?: ReversibleWorkspace;
+  notifications?: NotificationManager; routines?: RoutineManager;
   getConnectionSettings: () => ConnectionSettingsSnapshot;
   updateConnectionSettings: (update: ConnectionSettingsUpdate) => ConnectionSettingsSnapshot;
   clearConnectionSecret: (key: "OPENAI_API_KEY") => ConnectionSettingsSnapshot;
@@ -99,11 +102,11 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
   if (p === "/api/settings/models" && m === "GET") return json({ settings: deps.modelSettings.getSettings() });
   if (p === "/api/settings/models" && m === "PUT") return json({ settings: deps.modelSettings.updateSettings(await readJson<ModelSettings>(req)) });
   if (p === "/api/settings/secrets" && m === "POST") {
-    const body = await readJson<{ key?: ManagedSecretName; value?: string }>(req);
+    const body = await readJson<{ key?: ProviderSecretName; value?: string }>(req);
     return body.key && body.value ? json({ secret: deps.modelSettings.setSecret(body.key, body.value) }) : err("key and value required.");
   }
   const sec = /^\/api\/settings\/secrets\/([^/]+)$/.exec(p);
-  if (sec && m === "DELETE") return json({ secret: deps.modelSettings.deleteSecret(sec[1]! as ManagedSecretName) });
+  if (sec && m === "DELETE") return json({ secret: deps.modelSettings.deleteSecret(sec[1]! as ProviderSecretName) });
 
   if (p === "/api/chat/main" && m === "GET") {
     const session = deps.db.getOrCreatePrimaryBotSession();
@@ -203,6 +206,11 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       pendingInboxCount: deps.toolGateway.ledger.listApprovals("pending").length,
       lastBackupAt: deps.db.getState("last_backup_at"), migrations: deps.db.getAppliedMigrations(),
     });
+  }
+  if (deps.notifications) {
+    if (p === "/api/settings/notifications" && m === "GET") return json({ bark: deps.notifications.getSnapshot() });
+    if (p === "/api/settings/notifications" && m === "PUT") return json({ bark: deps.notifications.updateSettings(await readJson(req)) });
+    if (p === "/api/settings/notifications/test" && m === "POST") return json({ ok: true, ...await deps.notifications.sendTestPush() });
   }
   if (m === "GET" && p === "/api/settings/connections") return json({ connections: deps.getConnectionSettings() });
   if (m === "PUT" && p === "/api/settings/connections") {
@@ -449,6 +457,18 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       }
     }
     return json({ outcome });
+  }
+
+  if (deps.routines) {
+    if (p === "/api/routines" && m === "GET") return json({ routines: deps.routines.listRoutines() });
+    if (p === "/api/routines" && m === "POST") return json({ routine: deps.routines.createRoutine(await readJson(req)) }, 201);
+    const match = /^\/api\/routines\/([^/]+)(\/run)?$/.exec(p);
+    if (match) {
+      const id = decodeURIComponent(match[1]!);
+      if (match[2] && m === "POST") return json(await deps.routines.runNow(id), 202);
+      if (!match[2] && m === "PUT") return json({ routine: deps.routines.updateRoutine(id, await readJson(req)) });
+      if (!match[2] && m === "DELETE") return json({ deleted: deps.routines.deleteRoutine(id) });
+    }
   }
 
   // --- Work Sessions, Tools & Memories ---

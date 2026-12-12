@@ -10,6 +10,7 @@ public struct CompanionHubView<CaptureSection: View>: View {
     @State private var selectedFile: WorkspaceFileItemDTO?
     @State private var fileQuery = ""
     @State private var selectedWork: SessionDTO?
+    @State private var routineEditor: RoutineEditorTarget?
     @State private var selectedArtifact: WorkArtifactDTO?
     public let onClose: () -> Void
     @ViewBuilder public let captureSection: () -> CaptureSection
@@ -45,7 +46,7 @@ public struct CompanionHubView<CaptureSection: View>: View {
                 CosmosSegmentedTabs(
                     selection: $store.hubSection,
                     items: [
-                        CosmosTabItem(value: .inbox, title: isZh ? "事务" : "Work", badgeCount: store.pendingApprovalsCount),
+                        CosmosTabItem(value: .inbox, title: isZh ? "事务" : "Work", badgeCount: store.inboxBadgeCount),
                         CosmosTabItem(value: .files, title: isZh ? "文件" : "Files"),
                         CosmosTabItem(value: .cognitive, title: isZh ? "记忆" : "Memory"),
                         CosmosTabItem(value: .settings, title: isZh ? "设置" : "Settings"),
@@ -83,6 +84,10 @@ public struct CompanionHubView<CaptureSection: View>: View {
             store.activeWorkDetail = nil
         }) { work in
             WorkSessionDetailSheet(store: store, work: work)
+                .onAppear { store.unseenWorkNoticeIds.removeAll() }
+        }
+        .sheet(item: $routineEditor) { target in
+            RoutineEditorSheet(store: store, routine: target.routine)
         }
         .sheet(item: $selectedArtifact) { artifact in
             WorkArtifactSheet(artifact: artifact, accent: store.accent, isZh: isZh)
@@ -188,7 +193,45 @@ public struct CompanionHubView<CaptureSection: View>: View {
                     .porcelainSurface(.card, radius: ChromaticPalette.radiusCard, accent: store.accent)
                 }
             }
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    sectionHeader(isZh ? "定时任务 (Routines)" : "Routines", count: store.routines.count)
+                    miniAction(isZh ? "+ 新建" : "+ New", primary: true) { routineEditor = RoutineEditorTarget(routine: nil) }
+                }
+                ForEach(store.routines) { routine in
+                    routineRow(routine)
+                }
+            }
         }
+        .task {
+            store.unseenWorkNoticeIds.removeAll()
+            await store.refreshRoutines()
+        }
+    }
+
+    private func routineRow(_ routine: RoutineDTO) -> some View {
+        let busy = store.busyRoutineIds.contains(routine.id)
+        let active = store.workSessions.contains { $0.id == routine.lastWorkSessionId && $0.status == "active" }
+        return HStack(spacing: 10) {
+            Button { routineEditor = RoutineEditorTarget(routine: routine) } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(routine.title).font(.system(size: 13, weight: .semibold)).foregroundStyle(ChromaticPalette.fgPrimary).lineLimit(2)
+                    Text(routine.schedule.summary(isZh)).foregroundStyle(ChromaticPalette.fgSecondary)
+                    Text(routine.runSummary(isZh)).foregroundStyle(ChromaticPalette.fgMuted)
+                }
+                .font(.caption).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+            }.buttonStyle(.plain).disabled(busy)
+            Toggle(routine.title, isOn: Binding(get: { routine.enabled }, set: { _ in Task { await store.toggleRoutine(routine) } }))
+                .labelsHidden().toggleStyle(.switch).controlSize(.small).tint(store.accent.color).disabled(busy)
+            if busy { ProgressView().controlSize(.small) }
+            else {
+                miniAction(isZh ? "立即运行" : "Run now", disabled: active || store.restorePaused || store.backgroundPaused) {
+                    Task { await store.runRoutineNow(routine) }
+                }
+            }
+        }
+        .padding(14).porcelainSurface(.card, radius: ChromaticPalette.radiusCard, accent: store.accent)
     }
 
     private var workspaceFilesTab: some View {
@@ -659,3 +702,132 @@ private struct FileActivitySheet: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 #endif
+
+
+private func weekdayLabels(_ isZh: Bool) -> [String] {
+    isZh ? ["周日", "周一", "周二", "周三", "周四", "周五", "周六"] : ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+}
+
+private extension RoutineScheduleDTO {
+    func summary(_ isZh: Bool) -> String {
+        switch kind {
+        case "weekly":
+            let day = weekdayLabels(isZh)[weekday ?? 0]
+            return (isZh ? "每\(day) " : "Every \(day) ") + (time ?? "")
+        case "interval": return isZh ? "每 \(everyMinutes ?? 0) 分钟" : "Every \(everyMinutes ?? 0) min"
+        default: return (isZh ? "每天 " : "Daily ") + (time ?? "")
+        }
+    }
+}
+
+private extension RoutineDTO {
+    func runSummary(_ isZh: Bool) -> String {
+        let label: String
+        switch lastStatus {
+        case "triggered": label = isZh ? "已触发" : "Started"
+        case "failed": label = isZh ? "失败" : "Failed"
+        case "skipped": label = isZh ? "已跳过" : "Skipped"
+        default: return isZh ? "尚未运行" : "Never run"
+        }
+        let date = lastStatus == "skipped" ? updatedAt : lastRunAt
+        return [label, LocalTimestampFormatter.dialogueHeader(from: date, isZh: isZh), lastError].compactMap { $0 }.joined(separator: " · ")
+    }
+}
+
+private struct RoutineEditorTarget: Identifiable {
+    let routine: RoutineDTO?
+    var id: String { routine?.id ?? "new" }
+}
+
+private struct RoutineEditorSheet: View {
+    @ObservedObject var store: CompanionStore
+    let routine: RoutineDTO?
+    @Environment(\.dismiss) private var dismiss
+    @State private var title = ""
+    @State private var goal = ""
+    @State private var enabled = false
+    @State private var kind = "daily"
+    @State private var time = "08:30"
+    @State private var weekday = 1
+    @State private var minutes = "60"
+    @State private var confirmingDelete = false
+    @State private var failure: String?
+    private var isZh: Bool { store.language == .zh }
+    private var busy: Bool { store.isSavingRoutine || store.busyRoutineIds.contains(routine?.id ?? "") }
+    private var valid: Bool {
+        guard (1...80).contains(title.trimmingCharacters(in: .whitespacesAndNewlines).count),
+              (1...2000).contains(goal.trimmingCharacters(in: .whitespacesAndNewlines).count) else { return false }
+        if kind == "interval" { return (15...10080).contains(Int(minutes) ?? 0) }
+        return time.range(of: #"^([01]\d|2[0-3]):[0-5]\d$"#, options: .regularExpression) != nil
+    }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack {
+                Text(isZh ? "定时任务" : "Routine").font(.headline)
+                Spacer()
+                Button(isZh ? "取消" : "Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    TextField(isZh ? "标题（最多 80 字）" : "Title (max 80)", text: $title).textFieldStyle(.roundedBorder)
+                    Text(isZh ? "任务目标" : "Goal").font(.subheadline)
+                    TextEditor(text: $goal).frame(minHeight: 130).padding(6)
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(ChromaticPalette.hairline))
+                    Picker(isZh ? "周期" : "Schedule", selection: $kind) {
+                        Text(isZh ? "每天" : "Daily").tag("daily")
+                        Text(isZh ? "每周" : "Weekly").tag("weekly")
+                        Text(isZh ? "间隔" : "Interval").tag("interval")
+                    }.pickerStyle(.segmented)
+                    if kind == "weekly" {
+                        Picker(isZh ? "星期" : "Weekday", selection: $weekday) {
+                            ForEach(0..<7, id: \.self) { i in Text(weekdayLabels(isZh)[i]).tag(i) }
+                        }
+                    }
+                    if kind == "interval" {
+                        LabeledContent(isZh ? "间隔分钟 (15–10080)" : "Minutes (15–10080)") {
+                            TextField("60", text: $minutes).textFieldStyle(.roundedBorder).frame(width: 88)
+                        }
+                    } else {
+                        LabeledContent(isZh ? "运行时间 (HH:MM)" : "Time (HH:MM)") {
+                            TextField("08:30", text: $time).textFieldStyle(.roundedBorder).frame(width: 88)
+                        }
+                    }
+                    Toggle(isZh ? "启用定时运行" : "Enable schedule", isOn: $enabled).toggleStyle(.switch)
+                    if let failure { Text(failure).font(.caption).foregroundStyle(.red) }
+                }
+            }
+            HStack {
+                if let routine {
+                    Button(isZh ? "删除" : "Delete", role: .destructive) { confirmingDelete = true }
+                        .confirmationDialog(isZh ? "删除这个定时任务？" : "Delete routine?", isPresented: $confirmingDelete) {
+                            Button(isZh ? "删除" : "Delete", role: .destructive) {
+                                Task { if await store.deleteRoutine(routine) { dismiss() } else { failure = store.toastMessage } }
+                            }
+                        }
+                }
+                Spacer()
+                if busy { ProgressView().controlSize(.small) }
+                Button(isZh ? "保存" : "Save") { Task { await save() } }.buttonStyle(.borderedProminent).disabled(!valid)
+            }
+        }
+        .padding(22).tint(store.accent.color).disabled(busy).interactiveDismissDisabled(busy)
+        #if os(macOS)
+        .frame(width: 460, height: 520)
+        #endif
+        .onAppear {
+            guard let routine else { return }
+            title = routine.title; goal = routine.goal; enabled = routine.enabled
+            kind = routine.schedule.kind; time = routine.schedule.time ?? "08:30"
+            weekday = routine.schedule.weekday ?? 1; minutes = String(routine.schedule.everyMinutes ?? 60)
+        }
+    }
+
+    private func save() async {
+        let schedule = RoutineScheduleDTO(kind: kind, time: kind == "interval" ? nil : time,
+                                          weekday: kind == "weekly" ? weekday : nil, everyMinutes: kind == "interval" ? Int(minutes) : nil)
+        if await store.saveRoutine(id: routine?.id, title: title, goal: goal, enabled: enabled,
+                                   schedule: schedule, dataClass: routine?.dataClass ?? "personal") { dismiss() }
+        else { failure = store.toastMessage }
+    }
+}

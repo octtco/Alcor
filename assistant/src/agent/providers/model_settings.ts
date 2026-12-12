@@ -1,4 +1,4 @@
-import { CredentialBroker, type ManagedSecretName, type ProviderSecretName } from "../../kernel/cred_broker.ts";
+import { CredentialBroker, type ProviderSecretName } from "../../kernel/cred_broker.ts";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import type { BudgetLedger, KernelGateway, SlotConfig } from "../../kernel/gateway.ts";
 import type { ChannelDataScope, ModelProvider, ModelRoleSlot, ReasoningEffort } from "../../types.ts";
@@ -36,13 +36,13 @@ export class ModelSettingsManager {
   ) {}
 
   private createProvider(s: ModelSlotSetting): ModelProvider {
+    if (s.secretName !== undefined && !SECRETS.includes(s.secretName)) throw new Error("Unknown secret name.");
     if (s.protocol === "mock") return new MockModelProvider();
     if (!s.model?.trim() || s.model.length > 120) throw new Error("Model name required.");
     if (s.vendor && !["openai", "gemini", "deepseek", "openrouter", "custom_relay"].includes(s.vendor)) throw new Error("Unknown model vendor.");
     const secret = s.secretName ?? (s.protocol === "anthropic" ? "ANTHROPIC_API_KEY"
       : s.vendor === "gemini" ? "GEMINI_API_KEY"
       : ["deepseek", "openrouter", "custom_relay"].includes(s.vendor ?? "") ? "CUSTOM_RELAY_API_KEY" : "OPENAI_API_KEY");
-    if (!SECRETS.includes(secret)) throw new Error("Unknown secret name.");
     const apiKey = this.broker.getProviderApiKey(secret);
     if (!apiKey) throw new Error(`Missing credential: ${secret}`);
     if (s.baseUrl) {
@@ -151,6 +151,16 @@ export class ModelSettingsManager {
     }
   }
 
-  public setSecret(name: ManagedSecretName, value: string) { this.broker.setManagedSecret(name, value); this.reload(); return { name, ...this.broker.getSecretStatus(name) }; }
-  public deleteSecret(name: ManagedSecretName) { this.broker.deleteManagedSecret(name); this.reload(); return { name, present: false }; }
+  public setSecret(name: ProviderSecretName, value: string) {
+    if (!SECRETS.includes(name)) throw new Error("Unknown secret name.");
+    this.broker.setManagedSecret(name, value);
+    this.reload();
+    return { name, ...this.broker.getSecretStatus(name) };
+  }
+  public deleteSecret(name: ProviderSecretName) {
+    if (!SECRETS.includes(name)) throw new Error("Unknown secret name.");
+    this.broker.deleteManagedSecret(name);
+    this.reload();
+    return { name, present: false };
+  }
 }

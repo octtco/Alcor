@@ -1,5 +1,7 @@
 import path from "node:path";
 import { AssistantRuntime } from "./agent/core/turn_loop.ts";
+import { NotificationManager } from "./agent/execution/notifications.ts";
+import { RoutineManager } from "./agent/execution/routines.ts";
 import { SideChatManager } from "./agent/execution/side_chats.ts";
 import { WorkSessionManager } from "./agent/execution/work_sessions.ts";
 import type { ContextContributor, LifecycleHooks, MemoryModule, TaskExecutor } from "./agent/extensions/types.ts";
@@ -14,7 +16,7 @@ import { createPimTools, InMemoryPimBackend, MacOSPimBackend, type PimBackend } 
 import { createRuntimeInspectTools } from "./agent/tools/runtime_inspect.ts";
 import { createWebTools } from "./agent/tools/web_tools.ts";
 import { createWorkspaceTools, ReversibleWorkspace } from "./agent/tools/workspace.ts";
-import { CredentialBroker, type ManagedSecretName, type SecretStoreBackend } from "./kernel/cred_broker.ts";
+import { CredentialBroker, type ProviderSecretName, type SecretStoreBackend } from "./kernel/cred_broker.ts";
 import { BackupService, KernelDatabase, runStartupRecovery } from "./kernel/db.ts";
 import { BudgetLedger, KernelGateway } from "./kernel/gateway.ts";
 import { KernelToolGateway, PermissionPolicyStore, SideEffectLedger } from "./kernel/tool_gateway.ts";
@@ -74,6 +76,7 @@ export interface BootstrappedAssistant<Server = RunningAssistantServer> {
   budgetLedger: BudgetLedger; gateway: KernelGateway; toolGateway: KernelToolGateway; workspace: ReversibleWorkspace;
   pimBackend: PimBackend; memoryStore: MemoryModule; identity: IdentityStore; modelSettings: ModelSettingsManager;
   sideChats: SideChatManager; runtime: AssistantRuntime; workSessions: WorkSessionManager; server: Server;
+  notifications: NotificationManager; routines: RoutineManager;
   recoveryReport: RecoveryReport; shutdown: () => void;
 }
 
@@ -81,6 +84,7 @@ export interface BootstrapOverrides {
   provider?: ModelProvider; env?: Record<string, string | undefined>; pimBackend?: PimBackend;
   secretStore?: SecretStoreBackend; memoryModule?: MemoryModule; taskExecutor?: TaskExecutor;
   contextContributors?: ContextContributor[]; lifecycleHooks?: LifecycleHooks;
+  fetchImpl?: typeof fetch;
   disableBackgroundTimers?: boolean; disableHttpServer?: boolean;
 }
 
@@ -207,13 +211,16 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     return getConnectionSettings();
   };
 
-  const clearConnectionSecret = (key: ManagedSecretName): ConnectionSettingsSnapshot => {
+  const clearConnectionSecret = (key: ProviderSecretName): ConnectionSettingsSnapshot => {
     credBroker.deleteManagedSecret(key);
     reloadLiveConnections();
     return getConnectionSettings();
   };
 
+  const notifications = new NotificationManager({ db, credBroker, runtime, fetchImpl: overrides.fetchImpl });
+  const routines = new RoutineManager({ dataDir: config.dataDir, db, workSessions, runtime });
   const apiDeps: ApiRouterDeps = {
+    notifications, routines,
     db, backupService, credBroker, gateway, toolGateway, workspace, runtime, workSessions, memoryStore,
     identity, modelSettings, sideChats, getConnectionSettings, updateConnectionSettings, clearConnectionSecret,
     recoveryReport, startedAt,
@@ -222,12 +229,22 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     host: config.host, port: config.port, deps: apiDeps, apiToken: env.ASSISTANT_API_TOKEN?.trim() || undefined,
   });
 
+  const routineTimer = overrides.disableBackgroundTimers ? undefined : setInterval(() => {
+    void routines.tick().catch(() => console.error("[personal-agent] Routine scheduler tick failed."));
+  }, 30_000);
+  routineTimer?.unref?.();
+
   for (const ex of sideEffectLedger.listUnknownExecutions()) void toolGateway.verifyUnknownExecution(ex.id).catch(() => undefined);
 
   return {
     config, db, backupService, credBroker, budgetLedger, gateway, toolGateway, workspace, pimBackend,
     memoryStore, identity, modelSettings, sideChats, runtime, workSessions, server, recoveryReport,
-    shutdown: () => { runtime.abortAll(); server?.stop(); db.close(); },
+    notifications, routines,
+    shutdown: () => {
+      if (routineTimer) clearInterval(routineTimer);
+      notifications.dispose();
+      runtime.abortAll(); server?.stop(); db.close();
+    },
   };
 }
 

@@ -408,6 +408,7 @@ public extension CompanionStore {
 
     func openHub(section: HubSection? = nil, source: String = "avatar") {
         if let section { hubSection = section }
+        if hubSection == .inbox { unseenWorkNoticeIds.removeAll() }
         isHubOpen = true
         Task {
             if let work = try? await api.listWorkSessions(baseURL: serverURL) { workSessions = work.sessions; workArtifacts = work.artifacts ?? [] }
@@ -635,6 +636,100 @@ public extension CompanionStore {
             if let updated = try? await api.getModelSettings(baseURL: serverURL) { applyModelSettings(updated, fallbackStatus: status) }
             showToast(language == .zh ? "已清除钥匙串凭证 \(key)" : "Cleared secret \(key)")
         } catch { showToast(error.localizedDescription) }
+    }
+
+    // MARK: - Notifications & Routines
+
+    @discardableResult
+    func saveBarkSettings(_ settings: BarkSettingsDTO, deviceKey: String = "", clearDeviceKey: Bool = false) async -> Bool {
+        guard !isSavingNotifications, !isTestingBark else { return false }
+        isSavingNotifications = true
+        defer { isSavingNotifications = false }
+        let base = serverURL
+        var patch: [String: Any] = [
+            "enabled": settings.enabled, "serverUrl": settings.serverUrl, "group": settings.group,
+            "notifyOnWorkCompleted": settings.notifyOnWorkCompleted, "notifyOnWorkPaused": settings.notifyOnWorkPaused,
+            "notifyOnApprovalRequired": settings.notifyOnApprovalRequired, "notifyOnClarification": settings.notifyOnClarification,
+            "quietHoursStart": settings.quietHoursStart ?? "", "quietHoursEnd": settings.quietHoursEnd ?? "",
+        ]
+        if clearDeviceKey { patch["clearDeviceKey"] = true }
+        else if !deviceKey.isEmpty { patch["deviceKey"] = deviceKey }
+        do {
+            let updated = try await api.updateNotificationSettings(baseURL: base, patch: patch)
+            guard base == serverURL else { return false }
+            barkSettings = updated
+            showToast(language == .zh ? "已保存推送设置" : "Notifications saved")
+            return true
+        } catch { showToast(error.localizedDescription); return false }
+    }
+
+    func sendTestBarkPush() async {
+        guard !isTestingBark, !isSavingNotifications else { return }
+        isTestingBark = true
+        defer { isTestingBark = false }
+        do {
+            _ = try await api.sendTestNotification(baseURL: serverURL)
+            showToast(language == .zh ? "测试推送已发送" : "Test notification sent")
+        } catch { showToast(error.localizedDescription) }
+    }
+
+    func refreshRoutines() async {
+        let base = serverURL, revision = routineRevision
+        guard routineRefreshBase != base else { return }
+        routineRefreshBase = base
+        defer { if routineRefreshBase == base { routineRefreshBase = nil } }
+        if let list = try? await api.listRoutines(baseURL: base), base == serverURL, revision == routineRevision {
+            routines = list
+        }
+    }
+
+    private func mutateRoutine(_ id: String?, operation: () async throws -> RoutineDTO?) async -> Bool {
+        if let id, !busyRoutineIds.insert(id).inserted { return false }
+        defer { if let id { busyRoutineIds.remove(id) } }
+        let base = serverURL
+        do {
+            let updated = try await operation()
+            guard base == serverURL else { return false }
+            routineRevision &+= 1
+            if let updated {
+                if let i = routines.firstIndex(where: { $0.id == updated.id }) { routines[i] = updated }
+                else { routines.append(updated) }
+            } else { routines.removeAll { $0.id == id } }
+            return true
+        } catch { showToast(error.localizedDescription); return false }
+    }
+
+    func saveRoutine(id: String?, title: String, goal: String, enabled: Bool, schedule: RoutineScheduleDTO, dataClass: String) async -> Bool {
+        guard !isSavingRoutine else { return false }
+        isSavingRoutine = true
+        defer { isSavingRoutine = false }
+        return await mutateRoutine(id) {
+            let scheduleBody = try JSONSerialization.jsonObject(with: JSONEncoder().encode(schedule))
+            let input: [String: Any] = ["title": title, "goal": goal, "enabled": enabled, "schedule": scheduleBody, "dataClass": dataClass]
+            if let id { return try await api.updateRoutine(baseURL: serverURL, id: id, patch: input) }
+            return try await api.createRoutine(baseURL: serverURL, input: input)
+        }
+    }
+
+    func toggleRoutine(_ routine: RoutineDTO) async {
+        _ = await mutateRoutine(routine.id) {
+            try await api.updateRoutine(baseURL: serverURL, id: routine.id, patch: ["enabled": !routine.enabled])
+        }
+    }
+
+    func deleteRoutine(_ routine: RoutineDTO) async -> Bool {
+        await mutateRoutine(routine.id) {
+            try await api.deleteRoutine(baseURL: serverURL, id: routine.id)
+            return nil
+        }
+    }
+
+    func runRoutineNow(_ routine: RoutineDTO) async {
+        _ = await mutateRoutine(routine.id) {
+            let result = try await api.runRoutineNow(baseURL: serverURL, id: routine.id)
+            await refreshWork()
+            return result.routine
+        }
     }
 
     func toggleBackgroundPause() async {

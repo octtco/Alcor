@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 
-export type ManagedSecretName = "OPENAI_API_KEY" | "GEMINI_API_KEY" | "ANTHROPIC_API_KEY" | "CUSTOM_RELAY_API_KEY";
-export type ProviderSecretName = ManagedSecretName;
+export type ProviderSecretName = "OPENAI_API_KEY" | "GEMINI_API_KEY" | "ANTHROPIC_API_KEY" | "CUSTOM_RELAY_API_KEY";
+export type ManagedSecretName = ProviderSecretName | "BARK_DEVICE_KEY";
 
 export interface CredentialLookupResult {
   present: boolean;
@@ -19,7 +19,7 @@ export interface SecretStoreBackend {
 
 const KEYCHAIN_SERVICE = "personal-agent.assistant";
 const MANAGED_SECRETS = new Set<ManagedSecretName>([
-  "OPENAI_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "CUSTOM_RELAY_API_KEY",
+  "OPENAI_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "CUSTOM_RELAY_API_KEY", "BARK_DEVICE_KEY",
 ]);
 
 export function maskSecret(value: string | null): string | null {
@@ -109,8 +109,19 @@ export class CredentialBroker {
   public getStoreKind(): "keychain" | "local_file" { return this.store.kind; }
   public getOpenAIApiKey(): string | null { return this.getSecret("OPENAI_API_KEY"); }
   public getOpenAIStatus(): CredentialLookupResult { return this.getSecretStatus("OPENAI_API_KEY"); }
-  public getProviderApiKey(name: ProviderSecretName): string | null { return this.getSecret(name); }
-  public getProviderSecretStatus(name: ProviderSecretName): CredentialLookupResult { return this.getSecretStatus(name); }
+  public getProviderApiKey(name: ProviderSecretName): string | null {
+    this.assertProviderName(name);
+    return this.getSecret(name);
+  }
+  public getProviderSecretStatus(name: ProviderSecretName): CredentialLookupResult {
+    this.assertProviderName(name);
+    return this.getSecretStatus(name);
+  }
+
+  public getManagedSecret(name: ManagedSecretName): string | null {
+    this.assertAllowedName(name);
+    return this.getSecret(name);
+  }
 
   public setManagedSecret(name: ManagedSecretName, value: string): CredentialLookupResult {
     this.assertAllowedName(name);
@@ -145,6 +156,11 @@ export class CredentialBroker {
 
   private getSecret(name: ManagedSecretName): string | null {
     return this.readFromStoreCached(name) || this.env[name]?.trim() || null;
+  }
+
+  private assertProviderName(name: ManagedSecretName): void {
+    this.assertAllowedName(name);
+    if (name === "BARK_DEVICE_KEY") throw new Error("Not a provider secret.");
   }
 
   private assertAllowedName(name: ManagedSecretName): void {

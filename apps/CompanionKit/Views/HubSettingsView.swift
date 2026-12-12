@@ -61,6 +61,21 @@ struct HubSettingsView<CaptureSection: View>: View {
                 }
             }
 
+            section(isZh ? "通知与 Bark 推送" : "Notifications & Bark") {
+                #if os(macOS)
+                row(isZh ? "macOS 桌面通知" : "macOS notifications", subtitle: nil) {
+                    toggleSwitch(isOn: store.macNotificationsEnabled) { store.macNotificationsEnabled.toggle() }
+                }
+                hairline
+                #endif
+                if let settings = store.barkSettings {
+                    BarkSettingsForm(store: store, draft: settings).id(store.serverURL)
+                } else {
+                    Text(isZh ? "未读取到 Bark 设置，请检查后端连接。" : "Bark settings unavailable. Check your connection.")
+                        .font(.caption).foregroundStyle(ChromaticPalette.fgMuted).padding(.vertical, 12)
+                }
+            }
+
             section(isZh ? "外观与运行控制" : "Appearance & Safety") {
                 row(isZh ? "点缀色" : "Accent", subtitle: store.accent.displayNameZh) {
                     HStack(spacing: 8) {
@@ -401,5 +416,88 @@ private struct ModelConfigSheetView: View {
         if protocolName == "mock" { protocolName = "openai_responses" }
         vendor = info?.vendor ?? "openai"; modelName = info?.model ?? ""; baseUrl = info?.baseUrl ?? ""
         secretName = info?.secretName ?? (protocolName == "anthropic" ? "ANTHROPIC_API_KEY" : vendor == "gemini" ? "GEMINI_API_KEY" : vendor == "openai" ? "OPENAI_API_KEY" : "CUSTOM_RELAY_API_KEY")
+    }
+}
+
+
+private struct BarkSettingsForm: View {
+    @ObservedObject var store: CompanionStore
+    @State var draft: BarkSettingsDTO
+    @State private var deviceKey = ""
+    @State private var clearKey = false
+    private var isZh: Bool { store.language == .zh }
+    private var busy: Bool { store.isSavingNotifications || store.isTestingBark }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Toggle(isZh ? "Bark 移动端推送" : "Bark mobile push", isOn: $draft.enabled)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(isZh ? "Bark 服务地址" : "Bark server")
+                TextField("https://api.day.app", text: $draft.serverUrl)
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .keyboardType(.URL).textInputAutocapitalization(.never)
+                    #endif
+                LabeledContent(isZh ? "分组" : "Group") { TextField("PersonalAgent", text: $draft.group) }
+            }
+            HStack {
+                Text("Device Key")
+                if draft.deviceKeyPresent && !clearKey {
+                    Text("\(draft.deviceKeySource == "keychain" ? "Keychain" : draft.deviceKeySource) · \(draft.deviceKeyMasked ?? "••••")")
+                        .font(.caption.monospaced()).padding(5).background(ChromaticPalette.bgWell, in: Capsule())
+                    Spacer()
+                    if draft.deviceKeySource != "env" {
+                        Button(isZh ? "清除" : "Clear", role: .destructive) { deviceKey = ""; clearKey = true }
+                    }
+                } else if clearKey {
+                    Text(isZh ? "保存后清除" : "Clear on save").foregroundStyle(.secondary)
+                    Button(isZh ? "撤销" : "Undo") { clearKey = false }
+                }
+            }
+            SecureField(isZh ? "留空保留原密钥" : "Leave blank to keep current key", text: $deviceKey).disabled(clearKey)
+            Divider()
+            Toggle(isZh ? "任务完成" : "Completed", isOn: $draft.notifyOnWorkCompleted)
+            Toggle(isZh ? "任务暂停或异常" : "Paused or failed", isOn: $draft.notifyOnWorkPaused)
+            Toggle(isZh ? "待审批" : "Approval required", isOn: $draft.notifyOnApprovalRequired)
+            Toggle(isZh ? "待澄清" : "Clarification needed", isOn: $draft.notifyOnClarification)
+            HStack(spacing: 12) {
+                timeField(isZh ? "免打扰开始" : "Quiet hours start", $draft.quietHoursStart)
+                timeField(isZh ? "结束" : "End", $draft.quietHoursEnd)
+            }
+            HStack {
+                Button {
+                    Task {
+                        if await store.saveBarkSettings(draft, deviceKey: deviceKey, clearDeviceKey: clearKey) {
+                            draft = store.barkSettings ?? draft
+                            deviceKey = ""; clearKey = false
+                        }
+                    }
+                } label: {
+                    if store.isSavingNotifications { ProgressView().controlSize(.small) }
+                    else { Text(isZh ? "保存推送设置" : "Save settings") }
+                }.buttonStyle(.borderedProminent)
+                Button { Task { await store.sendTestBarkPush() } } label: {
+                    if store.isTestingBark { ProgressView().controlSize(.small) }
+                    else { Text(isZh ? "发送测试推送" : "Send test") }
+                }.buttonStyle(.bordered)
+                .disabled(!draft.deviceKeyPresent || clearKey || !deviceKey.isEmpty || draft.serverUrl != store.barkSettings?.serverUrl)
+            }
+            if !deviceKey.isEmpty || draft.serverUrl != store.barkSettings?.serverUrl || clearKey {
+                Text(isZh ? "地址或密钥有未保存更改，请先保存再发送测试推送。" : "Save URL or key changes before sending a test push.")
+                    .font(.system(size: 11)).foregroundStyle(ChromaticPalette.fgMuted)
+            }
+        }
+        .font(.system(size: 13, weight: .medium)).foregroundStyle(ChromaticPalette.fgPrimary)
+        .textFieldStyle(.roundedBorder).toggleStyle(.switch).tint(store.accent.color)
+        .controlSize(.small).padding(.vertical, 10).disabled(busy)
+    }
+
+    private func timeField(_ title: String, _ value: Binding<String?>) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title)
+            TextField(isZh ? "HH:MM（可选）" : "HH:MM (optional)", text: Binding(
+                get: { value.wrappedValue ?? "" }, set: { value.wrappedValue = $0 }
+            ))
+        }
     }
 }

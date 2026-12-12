@@ -274,6 +274,40 @@ public final class AssistantAPIClient: @unchecked Sendable {
         return (try await request(baseURL: baseURL, path: "/api/work/\(encodePath(id))/control", method: "POST", body: body) as WorkControlEnvelopeDTO).result
     }
 
+    // MARK: - Notifications & Routines
+
+    public func getNotificationSettings(baseURL: String) async throws -> BarkSettingsDTO {
+        (try await request(baseURL: baseURL, path: "/api/settings/notifications") as NotificationSettingsEnvelopeDTO).bark
+    }
+
+    public func updateNotificationSettings(baseURL: String, patch: [String: Any]) async throws -> BarkSettingsDTO {
+        (try await request(baseURL: baseURL, path: "/api/settings/notifications", method: "PUT", body: patch) as NotificationSettingsEnvelopeDTO).bark
+    }
+
+    public func sendTestNotification(baseURL: String) async throws -> TestPushResponseDTO {
+        try await request(baseURL: baseURL, path: "/api/settings/notifications/test", method: "POST")
+    }
+
+    public func listRoutines(baseURL: String) async throws -> [RoutineDTO] {
+        (try await request(baseURL: baseURL, path: "/api/routines") as RoutinesListResponseDTO).routines
+    }
+
+    public func createRoutine(baseURL: String, input: [String: Any]) async throws -> RoutineDTO {
+        (try await request(baseURL: baseURL, path: "/api/routines", method: "POST", body: input) as RoutineEnvelopeDTO).routine
+    }
+
+    public func updateRoutine(baseURL: String, id: String, patch: [String: Any]) async throws -> RoutineDTO {
+        (try await request(baseURL: baseURL, path: "/api/routines/\(encodePath(id))", method: "PUT", body: patch) as RoutineEnvelopeDTO).routine
+    }
+
+    public func deleteRoutine(baseURL: String, id: String) async throws {
+        let _: JSONValue = try await request(baseURL: baseURL, path: "/api/routines/\(encodePath(id))", method: "DELETE")
+    }
+
+    public func runRoutineNow(baseURL: String, id: String) async throws -> RoutineRunResponseDTO {
+        try await request(baseURL: baseURL, path: "/api/routines/\(encodePath(id))/run", method: "POST")
+    }
+
     // MARK: - Workspace Uploads & Images
 
     public func importUpload(baseURL: String, filename: String, content: String) async throws -> ImportedWorkspaceFileDTO {
