@@ -1,7 +1,14 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+#elseif os(iOS)
+import UIKit
+#endif
 
 public struct CompanionHubView<CaptureSection: View>: View {
     @ObservedObject public var store: CompanionStore
+    @State private var selectedFile: WorkspaceFileItemDTO?
+    @State private var fileQuery = ""
     @State private var selectedWork: SessionDTO?
     @State private var selectedArtifact: WorkArtifactDTO?
     public let onClose: () -> Void
@@ -15,7 +22,7 @@ public struct CompanionHubView<CaptureSection: View>: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            // Top bar + Hero identity + 3 Golden-Core tabs
+            // Top bar + Hero identity + Hub tabs
             VStack(spacing: 14) {
                 HStack(alignment: .center, spacing: 12) {
                     OrbitalSealAvatar(size: 46, accent: store.accent, colorKey: store.accent.rawValue, showNoticeDot: store.hasUnreadNotice)
@@ -38,12 +45,13 @@ public struct CompanionHubView<CaptureSection: View>: View {
                 CosmosSegmentedTabs(
                     selection: $store.hubSection,
                     items: [
-                        CosmosTabItem(value: .inbox, title: isZh ? "待处理与事务" : "Inbox & Work", badgeCount: store.pendingApprovalsCount),
-                        CosmosTabItem(value: .cognitive, title: isZh ? "认知与记忆" : "Identity & Memory"),
+                        CosmosTabItem(value: .inbox, title: isZh ? "事务" : "Work", badgeCount: store.pendingApprovalsCount),
+                        CosmosTabItem(value: .files, title: isZh ? "文件" : "Files"),
+                        CosmosTabItem(value: .cognitive, title: isZh ? "记忆" : "Memory"),
                         CosmosTabItem(value: .settings, title: isZh ? "设置" : "Settings"),
                     ],
-                    accent: store.accent
-                )
+                    accent: store.accent, compact: true
+                ).minimumScaleFactor(0.8)
             }
             .padding(.horizontal, 24).padding(.top, 20).padding(.bottom, 14)
 
@@ -53,6 +61,7 @@ public struct CompanionHubView<CaptureSection: View>: View {
                 Group {
                     switch store.hubSection {
                     case .inbox: inboxAndWorkTab
+                    case .files: workspaceFilesTab
                     case .cognitive: HubCognitiveView(store: store)
                     case .settings: HubSettingsView(store: store, captureSection: captureSection)
                     }
@@ -66,6 +75,9 @@ public struct CompanionHubView<CaptureSection: View>: View {
             .scrollDismissesKeyboard(.interactively)
         }
         .background(ChromaticPalette.bgCanvas)
+        .sheet(item: $selectedFile) { file in
+            WorkspaceFilePreviewSheet(store: store, file: file)
+        }
         .sheet(item: $selectedWork, onDismiss: {
             store.openWorkSessionId = nil
             store.activeWorkDetail = nil
@@ -176,6 +188,51 @@ public struct CompanionHubView<CaptureSection: View>: View {
                     .porcelainSurface(.card, radius: ChromaticPalette.radiusCard, accent: store.accent)
                 }
             }
+        }
+    }
+
+    private var workspaceFilesTab: some View {
+        LazyVStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                TextField(isZh ? "搜索文件名或路径" : "Search files and paths", text: $fileQuery)
+                    .textFieldStyle(.roundedBorder)
+                Button { Task { await store.refreshWorkspaceFiles(query: fileQuery) } } label: {
+                    if store.isLoadingWorkspaceFiles { ProgressView().controlSize(.small) }
+                    else { Image(systemName: "arrow.clockwise") }
+                }
+                .frame(width: 32, height: 32).buttonStyle(.plain).foregroundStyle(store.accent.color)
+                .accessibilityLabel(isZh ? "刷新" : "Refresh").disabled(store.isLoadingWorkspaceFiles)
+            }
+            if store.workspaceFiles.isEmpty && !store.isLoadingWorkspaceFiles {
+                emptyCard(isZh ? "未找到文件" : "No files found", desc: isZh ? "工作区中的文件会显示在这里。" : "Workspace files appear here.")
+            }
+            ForEach(store.workspaceFiles) { file in
+                Button { selectedFile = file } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: file.isImage ? "photo" : (file.isText ? "doc.text" : "doc"))
+                            .foregroundStyle(store.accent.color).frame(width: 22)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(file.basename).font(.subheadline.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                            let dir = (file.path as NSString).deletingLastPathComponent
+                            if !dir.isEmpty { Text(dir).font(.caption).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary) }
+                            Text("\(ByteFormatHelper.format(file.sizeBytes)) · \(LocalTimestampFormatter.dialogueHeader(from: file.updatedAt, isZh: isZh))")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 0)
+                        if file.snapshotsCount > 0 {
+                            Label("\(file.snapshotsCount)", systemImage: "clock.arrow.circlepath")
+                                .font(.caption).foregroundStyle(store.accent.color).padding(6).background(store.accent.soft, in: Capsule())
+                        }
+                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                    }.padding(14).contentShape(Rectangle())
+                        .porcelainSurface(.card, radius: ChromaticPalette.radiusCard, accent: store.accent)
+                }.buttonStyle(.plain)
+            }
+        }
+        .task(id: fileQuery) {
+            if !fileQuery.isEmpty { try? await Task.sleep(for: .milliseconds(220)) }
+            guard !Task.isCancelled else { return }
+            await store.refreshWorkspaceFiles(query: fileQuery)
         }
     }
 
@@ -356,6 +413,13 @@ struct WorkArtifactSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var copied = false
 
+    private var exportName: String {
+        let invalid = CharacterSet(charactersIn: "/\\:*?\"<>|").union(.controlCharacters)
+        var title = artifact.title.components(separatedBy: invalid).joined(separator: "-").trimmingCharacters(in: .whitespacesAndNewlines)
+        while title.utf8.count > 210 { title.removeLast() }
+        return "\(title.isEmpty ? "Artifact" : title)-v\(artifact.version).md"
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 14) {
@@ -381,6 +445,9 @@ struct WorkArtifactSheet: View {
                         .labelStyle(.iconOnly).frame(width: 32, height: 44)
                 }
                 .disabled(artifact.content?.isEmpty != false)
+                if let content = artifact.content, !content.isEmpty {
+                    ExportFileButton(filename: exportName, isArtifact: true, isZh: isZh) { Data(content.utf8) }
+                }
                 Button(isZh ? "完成" : "Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             .buttonStyle(.plain).foregroundStyle(accent.color).padding(20)
@@ -400,3 +467,195 @@ struct WorkArtifactSheet: View {
         #endif
     }
 }
+
+private struct WorkspaceFilePreviewSheet: View {
+    @ObservedObject var store: CompanionStore
+    let file: WorkspaceFileItemDTO
+    @Environment(\.dismiss) private var dismiss
+    @State private var detail: WorkspaceFileDetailDTO?
+    @State private var image: Image?
+    @State private var loading = true
+    @State private var copied = false
+    @State private var failure: String?
+    private var isZh: Bool { store.language == .zh }
+    private var busy: Bool { loading || store.busyWorkspacePaths.contains(file.path) }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(file.basename).font(.headline).lineLimit(1).truncationMode(.middle)
+                Spacer()
+                Button(isZh ? "完成" : "Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }.padding(20)
+            Divider()
+            if loading { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
+            else if let detail {
+                ScrollView {
+                    preview(detail).frame(maxWidth: .infinity, alignment: .leading).padding(20)
+                }
+            } else {
+                Button(isZh ? "重新加载" : "Reload") { Task { await load() } }.frame(maxHeight: .infinity)
+            }
+            if let failure { Text(failure).foregroundStyle(.red).font(.caption).padding(8) }
+            Divider()
+            actions.padding(16).disabled(busy)
+        }
+        .background(ChromaticPalette.bgCanvas).tint(store.accent.color)
+        #if os(macOS)
+        .frame(minWidth: 520, idealWidth: 680, minHeight: 380, idealHeight: 600)
+        #endif
+        .task { await load() }
+    }
+
+    @ViewBuilder private func preview(_ detail: WorkspaceFileDetailDTO) -> some View {
+        if let content = detail.content {
+            VStack(alignment: .leading, spacing: 12) {
+                if detail.truncated == true {
+                    Text(isZh ? "仅预览前 512 KB，导出可获取完整文件。" : "Preview limited to 512 KB. Export for the full file.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if detail.mimeType == "text/markdown" {
+                    RichMarkdownView(content: content, accent: store.accent, isZh: isZh)
+                } else {
+                    Text(verbatim: content).font(.system(.callout, design: .monospaced))
+                }
+            }.textSelection(.enabled)
+        } else if let image {
+            image.resizable().scaledToFit().frame(maxWidth: .infinity)
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                Label(detail.basename, systemImage: "doc").font(.headline)
+                Text(detail.path).textSelection(.enabled)
+                Text("\(detail.mimeType) · \(ByteFormatHelper.format(detail.sizeBytes))")
+                Text(LocalTimestampFormatter.dialogueHeader(from: detail.updatedAt, isZh: isZh))
+            }.font(.callout).padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                .porcelainSurface(.card, radius: ChromaticPalette.radiusCard, accent: store.accent)
+        }
+    }
+
+    private var actions: some View {
+        VStack(spacing: 10) {
+            HStack {
+                if let content = detail?.content {
+                    Button(copied ? (isZh ? "已复制" : "Copied") : (isZh ? "复制" : "Copy")) {
+                        NativeClipboard.copy(content); copied = true
+                    }
+                }
+                #if os(macOS)
+                if let url = localFile {
+                    Button(isZh ? "在访达中显示" : "Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                }
+                #endif
+                Spacer()
+                ExportFileButton(filename: file.basename, isArtifact: false, isZh: isZh) {
+                    await store.downloadWorkspaceFileData(path: file.path)
+                }
+            }
+            if (detail?.snapshotsCount ?? file.snapshotsCount) > 0 {
+                Button(isZh ? "撤回上一版本" : "Restore previous version") {
+                    Task {
+                        if await store.undoWorkspaceFile(path: file.path) { await load() }
+                        else { failure = store.toastMessage }
+                    }
+                }
+            }
+        }.buttonStyle(.bordered)
+    }
+
+    #if os(macOS)
+    private var localFile: URL? {
+        guard store.isLocalBackend, let root = store.workspaceRoot else { return nil }
+        let url = URL(fileURLWithPath: root).appendingPathComponent(file.path).resolvingSymlinksInPath()
+        guard url.path.hasPrefix(root + "/"), FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return url
+    }
+    #endif
+
+    private func load() async {
+        loading = true; copied = false; image = nil; failure = nil
+        defer { loading = false }
+        detail = await store.loadWorkspaceFileDetail(path: file.path)
+        guard let detail else { failure = store.toastMessage; return }
+        if detail.isImage {
+            var data: Data?
+            if file.path.hasPrefix("inbox_images/") {
+                data = try? await store.api.fetchImageData(baseURL: store.serverURL, workspacePath: file.path)
+            }
+            if data == nil && !Task.isCancelled { data = await store.downloadWorkspaceFileData(path: file.path) }
+            image = data.flatMap(NativeImageCodec.makeSwiftUIImage)
+        }
+    }
+}
+
+private struct ExportFileButton: View {
+    let filename: String
+    let isArtifact: Bool
+    let isZh: Bool
+    let data: () async -> Data?
+    @State private var exporting = false
+    @State private var failure: String?
+    #if os(iOS)
+    @State private var temporaryFile: URL?
+    @State private var sharing = false
+    #endif
+
+    var body: some View {
+        Button { Task { await export() } } label: {
+            if exporting { ProgressView().controlSize(.small) }
+            else {
+                #if os(macOS)
+                Label(isArtifact ? (isZh ? "导出 .md" : "Export .md") : (isZh ? "导出保存" : "Save As"), systemImage: "square.and.arrow.down")
+                #else
+                Label(isArtifact ? (isZh ? "分享 / 存储" : "Share / Save") : (isZh ? "分享 / 存储到文件" : "Share / Save to Files"), systemImage: "square.and.arrow.up")
+                #endif
+            }
+        }
+        .disabled(exporting).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+        .alert(isZh ? "导出失败" : "Export failed", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+            Button(isZh ? "好" : "OK", role: .cancel) {}
+        } message: { Text(failure ?? "") }
+        #if os(iOS)
+        .sheet(isPresented: $sharing, onDismiss: {
+            if let temporaryFile { try? FileManager.default.removeItem(at: temporaryFile.deletingLastPathComponent()) }
+            temporaryFile = nil
+        }) {
+            if let temporaryFile { FileActivitySheet(url: temporaryFile) }
+        }
+        #endif
+    }
+
+    @MainActor private func export() async {
+        guard !exporting else { return }
+        exporting = true
+        defer { exporting = false }
+        do {
+            guard !filename.isEmpty, filename != ".", filename != "..", !filename.contains("/"), !filename.contains("\0") else {
+                throw CocoaError(.fileWriteInvalidFileName)
+            }
+            guard let bytes = await data() else { failure = isZh ? "无法下载文件" : "Could not download file"; return }
+            #if os(macOS)
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = filename
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            try bytes.write(to: url, options: .atomic)
+            #elseif os(iOS)
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("pa-export/\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let url = directory.appendingPathComponent(filename)
+            try bytes.write(to: url, options: .atomic)
+            temporaryFile = url
+            sharing = true
+            #endif
+        } catch { failure = error.localizedDescription }
+    }
+}
+
+#if os(iOS)
+private struct FileActivitySheet: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
+#endif

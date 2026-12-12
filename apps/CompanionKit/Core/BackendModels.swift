@@ -368,8 +368,55 @@ public struct ApproveInboxResponseDTO: Codable, Sendable {
 public struct MainChatResponseDTO: Codable, Sendable {
     public let session: SessionDTO
     public let messages: [MessageDTO]
+    public let hasMore: Bool?
+    public let oldestMessageId: String?
+    public let totalCount: Int?
     public let active: Bool?
     public let activeTurn: ActiveTurnSnapshotDTO?
+}
+
+public struct MessageSearchResponseDTO: Codable, Sendable {
+    public let query: String?
+    public let results: [MessageSearchHitDTO]
+}
+
+public struct MessageSearchHitDTO: Codable, Identifiable, Sendable {
+    public var id: String { message.id }
+    public let message: MessageDTO
+    public let sessionId: String
+    public let sessionTitle: String?
+    public let isSideChat: Bool?
+    public let snippet: String?
+}
+
+public struct WorkspaceFileListResponseDTO: Codable, Sendable {
+    public let workspaceRoot: String?
+    public let files: [WorkspaceFileItemDTO]
+}
+
+public struct WorkspaceFileItemDTO: Codable, Identifiable, Sendable {
+    public var id: String { path }
+    public let path: String
+    public let basename: String
+    public let sizeBytes: Int
+    public let updatedAt: String
+    public let mimeType: String
+    public let isText: Bool
+    public let isImage: Bool
+    public let snapshotsCount: Int
+}
+
+public struct WorkspaceFileDetailDTO: Codable, Sendable {
+    public let path: String
+    public let basename: String
+    public let sizeBytes: Int
+    public let updatedAt: String
+    public let mimeType: String
+    public let isText: Bool
+    public let isImage: Bool
+    public let content: String?
+    public let truncated: Bool?
+    public let snapshotsCount: Int?
 }
 
 public struct SendMessageResponseDTO: Codable, Sendable {

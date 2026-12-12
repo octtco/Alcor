@@ -32,6 +32,18 @@ interface PersistedStateFile {
 }
 type RowObj = Record<string, unknown>;
 
+const visibleMessage = "CASE WHEN json_valid(metadata_json) THEN json_type(metadata_json, '$.superseded') END IS NOT 'true'";
+const boundedInt = (value: number | undefined, fallback: number, min: number, max: number) =>
+  value == null || !Number.isFinite(value) ? fallback : Math.min(max, Math.max(min, Math.trunc(value)));
+
+function searchSnippet(content: string, terms: string[]): string {
+  const text = content.replace(/\s+/gu, " ").trim(), lower = text.toLowerCase();
+  const match = terms.reduce((first, term) => Math.min(first, lower.indexOf(term)), text.length);
+  const chars = Array.from(text), center = Array.from(text.slice(0, match)).length;
+  const start = Math.max(0, Math.min(center - 60, chars.length - 120));
+  return (start ? "…" : "") + chars.slice(start, start + 120).join("") + (start + 120 < chars.length ? "…" : "");
+}
+
 const nowIso = () => new Date().toISOString();
 const newId = (prefix: string) => `${prefix}_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
 const str = (v: unknown, fb = "") => (v == null ? fb : String(v));
@@ -474,6 +486,54 @@ export class KernelDatabase {
   public listMessages(sessionId: string, options?: { includeSuperseded?: boolean }): MessageRecord[] {
     const messages = this.db.query<RowObj, [string]>("SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC").all(sessionId).map((r) => this.mapMessage(r));
     return options?.includeSuperseded ? messages : messages.filter((m) => m.metadata.superseded !== true);
+  }
+
+  public listMessagesPage(sessionId: string, options: {
+    limit?: number; beforeId?: string; fromId?: string; contextBefore?: number; includeSuperseded?: boolean;
+  } = {}) {
+    const where = `session_id = ?${options.includeSuperseded ? "" : ` AND ${visibleMessage}`}`;
+    const totalCount = this.db.query<{ n: number }, [string]>(`SELECT count(*) AS n FROM messages WHERE ${where}`).get(sessionId)!.n;
+    const cursorId = options.beforeId ?? options.fromId;
+    const cursor = cursorId === undefined ? null : this.db.query<{ created_at: string; rowid: number }, [string, string]>(
+      `SELECT created_at, rowid FROM messages WHERE ${options.beforeId !== undefined ? "session_id = ?" : where} AND id = ?`,
+    ).get(sessionId, cursorId);
+    if (options.beforeId !== undefined && !cursor) return { messages: [], hasMore: false, oldestMessageId: null, totalCount };
+
+    const jump = cursor && options.beforeId === undefined;
+    const count = jump ? boundedInt(options.contextBefore, 10, 0, 50) : boundedInt(options.limit, 50, 1, 200);
+    const position = cursor ? [cursor.created_at, cursor.rowid] : [];
+    const older = this.db.query<RowObj, (string | number)[]>(`SELECT * FROM messages WHERE ${where}
+      ${cursor ? "AND (created_at, rowid) < (?, ?)" : ""} ORDER BY created_at DESC, rowid DESC LIMIT ?`)
+      .all(sessionId, ...position, count + 1);
+    const hasMore = older.length > count;
+    if (hasMore) older.pop();
+    const messages = older.reverse().map((row) => this.mapMessage(row));
+    if (jump) {
+      const tail = this.db.query<RowObj, (string | number)[]>(`SELECT * FROM messages WHERE ${where}
+        AND (created_at, rowid) >= (?, ?) ORDER BY created_at, rowid`);
+      for (const row of tail.iterate(sessionId, ...position)) messages.push(this.mapMessage(row));
+    }
+    return { messages, hasMore, oldestMessageId: messages[0]?.id ?? null, totalCount };
+  }
+
+  public searchMessages(sessionId: string, query: string, options: { limit?: number; includeSideChats?: boolean } = {}) {
+    const results: Array<{ message: MessageRecord; sessionId: string; sessionTitle: string; isSideChat: boolean; snippet: string }> = [];
+    const terms = query.trim().toLowerCase().split(/\s+/u).filter(Boolean);
+    if (!terms.length) return results;
+    const limit = boundedInt(options.limit, 30, 1, 50);
+    const rows = this.db.query<RowObj, [string, number, string]>(`SELECT m.*, s.title, sc.session_id AS side_id
+      FROM messages m JOIN sessions s ON s.id = m.session_id LEFT JOIN side_chats sc ON sc.session_id = m.session_id
+      WHERE m.session_id IN (SELECT ? UNION ALL SELECT session_id FROM side_chats WHERE ? AND parent_session_id = ?)
+        AND ${visibleMessage}
+      ORDER BY m.created_at DESC, m.rowid DESC`);
+    for (const row of rows.iterate(sessionId, Number(options.includeSideChats !== false), sessionId)) {
+      const lower = str(row.content).toLowerCase();
+      if (!terms.every((term) => lower.includes(term))) continue;
+      const message = this.mapMessage(row);
+      results.push({ message, sessionId: message.sessionId, sessionTitle: str(row.title), isSideChat: row.side_id != null, snippet: searchSnippet(message.content, terms) });
+      if (results.length === limit) break;
+    }
+    return results;
   }
 
   public supersedeMessagesFrom(sessionId: string, startMessageId: string, reason: string): string[] {

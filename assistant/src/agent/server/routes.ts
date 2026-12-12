@@ -3,7 +3,7 @@ import type { CredentialBroker, ManagedSecretName } from "../../kernel/cred_brok
 import type { BackupService, KernelDatabase } from "../../kernel/db.ts";
 import type { KernelGateway } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity, type KernelToolGateway } from "../../kernel/tool_gateway.ts";
-import type { MessageImageAttachment, PermissionMode, RecoveryReport, SessionKind, StoredDataClass } from "../../types.ts";
+import type { MessageImageAttachment, PermissionMode, RecoveryReport, SessionKind, SessionRecord, StoredDataClass } from "../../types.ts";
 import { readWorkspaceImage, saveUploadedImage } from "../core/context_builder.ts";
 import type { AssistantRuntime, SendMessageInput } from "../core/turn_loop.ts";
 import type { SideChatManager } from "../execution/side_chats.ts";
@@ -56,6 +56,19 @@ function importWorkspaceUpload(workspace: ReversibleWorkspace, filename: string,
   return { workspacePath: file.path, basename: safeName, sizeBytes: file.sizeBytes, preview: content.slice(0, 4_000), fullIncluded, content: fullIncluded ? content : undefined };
 }
 
+function chatResponse(deps: ApiRouterDeps, session: SessionRecord, params: URLSearchParams) {
+  const active = deps.runtime.isSessionActive(session.id), activeTurn = deps.runtime.getActiveTurnSnapshot(session.id);
+  if (!["limit", "beforeId", "fromId"].some((key) => params.has(key))) {
+    const messages = deps.db.listMessages(session.id);
+    return json({ session, messages, hasMore: false, oldestMessageId: messages[0]?.id ?? null, totalCount: messages.length, active, activeTurn });
+  }
+  const page = deps.db.listMessagesPage(session.id, {
+    limit: Number(params.get("limit") ?? 50), beforeId: params.get("beforeId") ?? undefined,
+    fromId: params.get("fromId") ?? undefined, contextBefore: Number(params.get("contextBefore") ?? 10),
+  });
+  return json({ session, ...page, active, activeTurn });
+}
+
 export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDeps): Promise<Response | null> {
   const p = url.pathname, m = req.method.toUpperCase();
 
@@ -94,7 +107,7 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
 
   if (p === "/api/chat/main" && m === "GET") {
     const session = deps.db.getOrCreatePrimaryBotSession();
-    return json({ session, messages: deps.db.listMessages(session.id), active: deps.runtime.isSessionActive(session.id), activeTurn: deps.runtime.getActiveTurnSnapshot(session.id) });
+    return chatResponse(deps, session, url.searchParams);
   }
   if (p === "/api/side-chats" && m === "GET") return json({ sideChats: deps.sideChats.listSideChats(url.searchParams.get("parentSessionId") ?? undefined) });
   if (p === "/api/side-chats" && m === "POST") return json({ sideChat: deps.sideChats.createSideChat(await readJson(req)) }, 201);
@@ -217,6 +230,42 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     return json({ ok: true, pauseAllBackground: paused });
   }
 
+  // --- Workspace files ---
+  if (m === "GET" && p === "/api/workspace/files") {
+    if (!deps.workspace) return err("Workspace unavailable.", 503);
+    const q = url.searchParams.get("q")?.trim().toLowerCase();
+    const files = deps.workspace.listFilesDetailed(url.searchParams.get("dir") ?? ".");
+    return json({ workspaceRoot: deps.workspace.workspaceDir, files: q ? files.filter((f) => f.path.toLowerCase().includes(q)) : files });
+  }
+  if (m === "GET" && (p === "/api/workspace/file" || p === "/api/workspace/file/download")) {
+    if (!deps.workspace) return err("Workspace unavailable.", 503);
+    const path = url.searchParams.get("path");
+    if (!path) return err("A file path is required.");
+    try {
+      const bytes = deps.workspace.readFileBytes(path), file = deps.workspace.inspectFile(path, bytes);
+      if (p.endsWith("/download")) {
+        const name = encodeURIComponent(file.basename).replace(/['()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+        return new Response(bytes, { headers: {
+          "Content-Type": file.mimeType, "Content-Disposition": `attachment; filename*=UTF-8''${name}`,
+          "Cache-Control": "private, no-store", "Vary": "Authorization", "X-Content-Type-Options": "nosniff",
+        } });
+      }
+      if (!file.isText) return json(file);
+      const max = 512 * 1024, truncated = bytes.length > max;
+      const content = new TextDecoder().decode(bytes.subarray(0, max), { stream: truncated });
+      return json({ ...file, content, truncated });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return err("File not found.", 404);
+      return err("Invalid workspace file path or file.");
+    }
+  }
+  if (m === "POST" && p === "/api/workspace/file/undo") {
+    if (!deps.workspace) return err("Workspace unavailable.", 503);
+    const body = await readJson<{ path?: unknown }>(req);
+    if (typeof body?.path !== "string") return err("A file path is required.");
+    return json({ restored: deps.workspace.undoLatest(body.path) });
+  }
+
   // --- Workspace Uploads & Images ---
   if (p === "/api/workspace/import-image" && m === "POST") {
     if (!deps.workspace) return err("Workspace unavailable.", 503);
@@ -259,13 +308,24 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   const revise = /^\/api\/sessions\/([^/]+)\/messages\/([^/]+)\/revise$/.exec(p);
   if (m === "POST" && revise) return reviseMessage(req, url, deps, decodeURIComponent(revise[1]!), decodeURIComponent(revise[2]!));
 
+  const search = /^\/api\/sessions\/([^/]+)\/messages\/search$/.exec(p);
+  if (m === "GET" && search) {
+    const sessionId = decodeURIComponent(search[1]!);
+    if (!deps.db.getSession(sessionId)) return err("Session not found", 404);
+    const query = url.searchParams.get("q") ?? "";
+    const results = deps.db.searchMessages(sessionId, query, {
+      limit: Number(url.searchParams.get("limit") ?? 30), includeSideChats: url.searchParams.get("includeSideChats") !== "false",
+    });
+    return json({ query, results });
+  }
+
   const sessMsg = /^\/api\/sessions\/([^/]+)\/(messages|steer)$/.exec(p);
   if (sessMsg) {
     const sessionId = decodeURIComponent(sessMsg[1]!), isSteer = sessMsg[2] === "steer";
     const session = deps.db.getSession(sessionId);
     if (!session) return err("Session not found", 404);
     if (m === "GET" && !isSteer) {
-      return json({ session, messages: deps.db.listMessages(sessionId), active: deps.runtime.isSessionActive(sessionId), activeTurn: deps.runtime.getActiveTurnSnapshot(sessionId) });
+      return chatResponse(deps, session, url.searchParams);
     }
     if (m === "POST") {
       const b = await readJson<{ content?: unknown; images?: unknown; dataClass?: string; allowRestrictedModelEgress?: boolean; autoClassify?: boolean; steerIfActive?: boolean } | null>(req);

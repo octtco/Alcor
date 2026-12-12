@@ -127,11 +127,17 @@ public final class AssistantAPIClient: @unchecked Sendable {
     private func encodePath(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? s }
 
     private func request<T: Decodable>(baseURL: String, path: String, method: String = "GET", body: [String: Any]? = nil) async throws -> T {
+        let data = try await authorizedRequest(baseURL: baseURL, path: path, method: method, body: body)
+        do { return try decoder.decode(T.self, from: data) }
+        catch { throw AssistantAPIError.decodingError(error.localizedDescription) }
+    }
+
+    private func authorizedRequest(baseURL: String, path: String, method: String = "GET", body: [String: Any]? = nil, accept: String = "application/json") async throws -> Data {
         let root = try normalizedBase(baseURL)
         guard let url = URL(string: path, relativeTo: root) else { throw AssistantAPIError.invalidURL("\(baseURL)\(path)") }
         var req = URLRequest(url: url)
         req.httpMethod = method
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue(accept, forHTTPHeaderField: "Accept")
         let tok = currentToken()
         if !tok.isEmpty { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
         if let body {
@@ -145,8 +151,14 @@ public final class AssistantAPIClient: @unchecked Sendable {
                 ?? String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
             throw AssistantAPIError.httpError(statusCode: http.statusCode, message: msg)
         }
-        do { return try decoder.decode(T.self, from: data) }
-        catch { throw AssistantAPIError.decodingError(error.localizedDescription) }
+        return data
+    }
+
+    private func queryString(_ values: [String: String?]) -> String {
+        var components = URLComponents()
+        components.queryItems = values.compactMap { name, value in value.map { URLQueryItem(name: name, value: $0) } }
+        guard let query = components.percentEncodedQuery, !query.isEmpty else { return "" }
+        return "?" + query.replacingOccurrences(of: "+", with: "%2B")
     }
 
     private func imageBody(_ images: [MessageImageAttachmentDTO]) -> [[String: Any]] {
@@ -156,9 +168,23 @@ public final class AssistantAPIClient: @unchecked Sendable {
     // MARK: - Core Status & Dialogue
 
     public func getStatus(baseURL: String) async throws -> StatusResponseDTO { try await request(baseURL: baseURL, path: "/api/status") }
-    public func getMainChat(baseURL: String) async throws -> MainChatResponseDTO { try await request(baseURL: baseURL, path: "/api/chat/main") }
-    public func getSessionMessages(baseURL: String, sessionId: String) async throws -> MainChatResponseDTO {
-        try await request(baseURL: baseURL, path: "/api/sessions/\(encodePath(sessionId))/messages")
+
+    private func historyQuery(_ limit: Int?, _ beforeId: String?, _ fromId: String?, _ contextBefore: Int?) -> String {
+        queryString(["limit": limit.map(String.init), "beforeId": beforeId, "fromId": fromId, "contextBefore": contextBefore.map(String.init)])
+    }
+
+    public func getMainChat(baseURL: String, limit: Int? = nil, beforeId: String? = nil, fromId: String? = nil, contextBefore: Int? = nil) async throws -> MainChatResponseDTO {
+        try await request(baseURL: baseURL, path: "/api/chat/main" + historyQuery(limit, beforeId, fromId, contextBefore))
+    }
+
+    public func getSessionMessages(baseURL: String, sessionId: String, limit: Int? = nil, beforeId: String? = nil, fromId: String? = nil, contextBefore: Int? = nil) async throws -> MainChatResponseDTO {
+        try await request(baseURL: baseURL, path: "/api/sessions/\(encodePath(sessionId))/messages" + historyQuery(limit, beforeId, fromId, contextBefore))
+    }
+
+    public func searchMessages(baseURL: String, sessionId: String, query: String, limit: Int = 30, includeSideChats: Bool = true) async throws -> [MessageSearchHitDTO] {
+        let params = queryString(["q": query, "limit": String(limit), "includeSideChats": String(includeSideChats)])
+        let response: MessageSearchResponseDTO = try await request(baseURL: baseURL, path: "/api/sessions/\(encodePath(sessionId))/messages/search" + params)
+        return response.results
     }
 
     public func sendMessage(baseURL: String, sessionId: String, content: String, images: [MessageImageAttachmentDTO] = [], steerIfActive: Bool = false) async throws -> SendMessageResponseDTO {
@@ -259,19 +285,23 @@ public final class AssistantAPIClient: @unchecked Sendable {
     }
 
     public func fetchImageData(baseURL: String, workspacePath: String) async throws -> Data {
-        let root = try normalizedBase(baseURL)
-        var comps = URLComponents(url: root, resolvingAgainstBaseURL: false)
-        comps?.path = "/api/workspace/image"
-        comps?.queryItems = [URLQueryItem(name: "path", value: workspacePath)]
-        guard let url = comps?.url else { throw AssistantAPIError.invalidURL("\(baseURL)/api/workspace/image") }
-        var req = URLRequest(url: url)
-        let tok = currentToken()
-        if !tok.isEmpty { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
-        let (data, resp) = try await session(for: url).data(for: req)
-        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw AssistantAPIError.httpError(statusCode: (resp as? HTTPURLResponse)?.statusCode ?? 0, message: "图片加载失败")
-        }
-        return data
+        try await authorizedRequest(baseURL: baseURL, path: "/api/workspace/image" + queryString(["path": workspacePath]), accept: "image/*")
+    }
+
+    public func listWorkspaceFiles(baseURL: String, query: String? = nil) async throws -> WorkspaceFileListResponseDTO {
+        try await request(baseURL: baseURL, path: "/api/workspace/files" + queryString(["q": query]))
+    }
+
+    public func getWorkspaceFile(baseURL: String, path: String) async throws -> WorkspaceFileDetailDTO {
+        try await request(baseURL: baseURL, path: "/api/workspace/file" + queryString(["path": path]))
+    }
+
+    public func downloadWorkspaceFile(baseURL: String, path: String) async throws -> Data {
+        try await authorizedRequest(baseURL: baseURL, path: "/api/workspace/file/download" + queryString(["path": path]), accept: "*/*")
+    }
+
+    public func undoWorkspaceFile(baseURL: String, path: String) async throws {
+        let _: JSONValue = try await request(baseURL: baseURL, path: "/api/workspace/file/undo", method: "POST", body: ["path": path])
     }
 
     // MARK: - Identity, FileMemory, Models & System Controls

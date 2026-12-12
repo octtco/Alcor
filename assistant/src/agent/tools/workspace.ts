@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -7,6 +8,14 @@ export interface WorkspaceConfig {
   workspaceDir: string; snapshotsDir: string;
   maxFileBytes?: number; maxTotalBytes?: number; maxSnapshotBytes?: number;
 }
+
+const mimeTypes: Record<string, string> = {
+  ".md": "text/markdown", ".txt": "text/plain", ".json": "application/json", ".ts": "text/typescript", ".tsx": "text/typescript",
+  ".js": "text/javascript", ".jsx": "text/javascript", ".py": "text/x-python", ".swift": "text/x-swift", ".html": "text/html",
+  ".css": "text/css", ".csv": "text/csv", ".tsv": "text/tab-separated-values", ".yaml": "application/yaml", ".yml": "application/yaml",
+  ".xml": "application/xml", ".svg": "image/svg+xml", ".sh": "text/x-shellscript", ".sql": "application/sql",
+  ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".pdf": "application/pdf",
+};
 
 /** Hardened workspace sandbox: blocks traversal, symlinks (every segment), hardlinks, enforces quotas & reversible snapshots. */
 export class ReversibleWorkspace {
@@ -34,6 +43,7 @@ export class ReversibleWorkspace {
       throw new Error("Workspace file path cannot be empty.");
     }
     if (path.isAbsolute(trimmed)) throw new Error("Absolute paths are forbidden in workspace.");
+    if (trimmed.split(path.sep).includes("..")) throw new Error("Path traversal ('..') is forbidden in workspace.");
     const normalized = path.normalize(trimmed);
     const segments = normalized.split(path.sep).filter(Boolean);
     if (segments.some((s) => s === ".." || s === ".")) throw new Error("Path traversal ('..') is forbidden in workspace.");
@@ -42,8 +52,8 @@ export class ReversibleWorkspace {
     let current = this.workspaceDir;
     for (const seg of segments) {
       current = path.join(current, seg);
-      if (fs.existsSync(current)) {
-        const st = fs.lstatSync(current);
+      const st = fs.lstatSync(current, { throwIfNoEntry: false });
+      if (st) {
         if (st.isSymbolicLink()) throw new Error(`Symbolic link access is forbidden in workspace: ${seg}`);
         if (st.isFile() && st.nlink > 1) throw new Error(`Hardlinked file access is forbidden in workspace: ${seg}`);
         const real = fs.realpathSync(current);
@@ -70,6 +80,50 @@ export class ReversibleWorkspace {
     };
     walk(startDir);
     return results.sort((a, b) => a.path.localeCompare(b.path));
+  }
+
+  private checkedFile(relativePath: string) {
+    const full = this.resolveSafePath(relativePath), stat = fs.lstatSync(full);
+    if (!stat.isFile() || stat.nlink !== 1) throw new Error("Expected a regular, unlinked workspace file.");
+    if (stat.size > this.maxFileBytes) throw new Error(`File exceeds maximum readable size (${this.maxFileBytes} bytes).`);
+    return { full, stat };
+  }
+
+  public readFileBytes(relativePath: string) {
+    const { full, stat } = this.checkedFile(relativePath);
+    const fd = fs.openSync(full, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      const current = fs.fstatSync(fd);
+      if (!current.isFile() || current.nlink !== 1 || current.dev !== stat.dev || current.ino !== stat.ino || current.size !== stat.size) {
+        throw new Error("Workspace file changed while opening.");
+      }
+      const bytes = Buffer.alloc(current.size);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const count = fs.readSync(fd, bytes, offset, bytes.length - offset, offset);
+        if (!count) throw new Error("Incomplete workspace file.");
+        offset += count;
+      }
+      return bytes;
+    } finally { fs.closeSync(fd); }
+  }
+
+  public inspectFile(relativePath: string, bytes?: Buffer) {
+    const { full, stat } = this.checkedFile(relativePath), rel = path.relative(this.workspaceDir, full);
+    const mimeType = mimeTypes[path.extname(full).toLowerCase()] ?? "application/octet-stream";
+    const isImage = mimeType.startsWith("image/") && mimeType !== "image/svg+xml";
+    let isText = !isImage && mimeType !== "application/pdf";
+    if (mimeType === "application/octet-stream") {
+      const data = bytes ?? this.readFileBytes(rel);
+      isText = !data.includes(0) && isUtf8(data);
+    }
+    return { path: rel, basename: path.basename(full), sizeBytes: stat.size, updatedAt: stat.mtime.toISOString(),
+      mimeType, isText, isImage, snapshotsCount: this.listSnapshots(rel).length };
+  }
+
+  public listFilesDetailed(subDir = ".") {
+    return this.listFiles(subDir).filter((file) => file.sizeBytes <= this.maxFileBytes)
+      .map((file) => this.inspectFile(file.path)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
   public readFile(relativePath: string): { path: string; content: string; sizeBytes: number } {
@@ -116,11 +170,18 @@ export class ReversibleWorkspace {
   public undoLatest(relativePath: string): { path: string; restoredFrom: string } {
     const full = this.resolveSafePath(relativePath), rel = path.relative(this.workspaceDir, full);
     const snapDir = this.snapshotDirFor(rel);
-    const snaps = fs.existsSync(snapDir) ? fs.readdirSync(snapDir).filter((f) => f.endsWith(".snap")).sort().reverse() : [];
+    const snaps = this.listSnapshots(rel);
     if (!snaps.length) throw new Error(`No reversible snapshot found for: ${rel}`);
     const latest = snaps[0]!, snapPath = path.join(snapDir, latest);
+    const snap = fs.lstatSync(snapPath);
+    if (!snap.isFile() || snap.nlink !== 1 || snap.size > this.maxFileBytes) throw new Error("Invalid workspace snapshot.");
+    const existing = fs.lstatSync(full, { throwIfNoEntry: false });
+    if (existing && !existing.isFile()) throw new Error("Invalid workspace restore target.");
+    if (this.computeDirSize(this.workspaceDir) - (existing?.size ?? 0) + snap.size > this.maxTotalBytes) throw new Error("Workspace disk quota exceeded.");
     fs.mkdirSync(path.dirname(full), { recursive: true });
-    fs.copyFileSync(snapPath, full);
+    const tmp = `${full}.tmp.${crypto.randomUUID()}`;
+    fs.copyFileSync(snapPath, tmp, fs.constants.COPYFILE_EXCL);
+    try { fs.renameSync(tmp, full); } finally { fs.rmSync(tmp, { force: true }); }
     fs.unlinkSync(snapPath);
     return { path: rel, restoredFrom: latest };
   }
@@ -137,7 +198,9 @@ export class ReversibleWorkspace {
   private saveSnapshot(relPath: string, sourceFullPath: string): string {
     const snapDir = this.snapshotDirFor(relPath);
     fs.mkdirSync(snapDir, { recursive: true });
-    const snapName = `${Date.now()}-${crypto.randomUUID().slice(0, 6)}.snap`;
+    // Snapshot names sort newest-first even for multiple writes in one millisecond.
+    const last = Number.parseInt(this.listSnapshots(relPath)[0] ?? "0", 10) || 0;
+    const snapName = `${Math.max(Date.now(), last + 1)}-${crypto.randomUUID().slice(0, 6)}.snap`;
     fs.copyFileSync(sourceFullPath, path.join(snapDir, snapName));
     this.enforceSnapshotQuota();
     return snapName;

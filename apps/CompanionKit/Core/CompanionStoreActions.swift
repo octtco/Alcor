@@ -2,6 +2,124 @@ import Foundation
 import SwiftUI
 
 public extension CompanionStore {
+    // MARK: - Conversation history
+
+    func loadOlderMainMessages() async -> String? {
+        guard !isLoadingOlderMessages, mainHasMoreMessages, let cursor = mainOldestMessageId else { return nil }
+        let firstId = mainMessages.first?.id, seq = historySeq
+        isLoadingOlderMessages = true
+        defer { isLoadingOlderMessages = false }
+        do {
+            let page = try await api.getMainChat(baseURL: serverURL, limit: 50, beforeId: cursor)
+            guard seq == historySeq, page.session.id == mainSession?.id, !Task.isCancelled else { return nil }
+            var seen = Set(mainMessages.map(\.id))
+            mainMessages.insert(contentsOf: page.messages.filter { seen.insert($0.id).inserted }, at: 0)
+            mainHasMoreMessages = page.hasMore ?? false
+            mainOldestMessageId = page.oldestMessageId ?? mainMessages.first?.id
+            return firstId
+        } catch {
+            if seq == historySeq && !Task.isCancelled { showToast(error.localizedDescription) }
+            return nil
+        }
+    }
+
+    func searchConversation(query: String) async {
+        searchSeq &+= 1
+        let seq = searchSeq, text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        searchResults = []
+        guard !text.isEmpty, let sid = mainSession?.id else { isSearchingMessages = false; return }
+        isSearchingMessages = true
+        defer { if seq == searchSeq { isSearchingMessages = false } }
+        do {
+            try await Task.sleep(for: .milliseconds(250))
+            guard seq == searchSeq else { return }
+            let hits = try await api.searchMessages(baseURL: serverURL, sessionId: sid, query: text)
+            guard seq == searchSeq, sid == mainSession?.id, !Task.isCancelled else { return }
+            searchResults = hits
+        } catch {
+            if seq == searchSeq && !Task.isCancelled { showToast(error.localizedDescription) }
+        }
+    }
+
+    func jumpToSearchHit(_ hit: MessageSearchHitDTO) async {
+        isSearchOpen = false
+        historySeq &+= 1
+        let seq = historySeq, id = hit.message.id
+        if hit.isSideChat == true {
+            if !sideChats.contains(where: { $0.sessionId == hit.sessionId }), let parent = mainSession?.id {
+                // Bootstrap only loads the most recent 100 side chats.
+                let sides = try? await api.listSideChats(baseURL: serverURL, parentSessionId: parent)
+                guard seq == historySeq, let side = sides?.first(where: { $0.sessionId == hit.sessionId }) else { return }
+                if !sideChats.contains(where: { $0.sessionId == hit.sessionId }) { sideChats.append(side) }
+            }
+            openSideChat(id: hit.sessionId)
+            return
+        }
+        guard hit.sessionId == mainSession?.id else { return }
+        if !mainMessages.contains(where: { $0.id == id }) {
+            do {
+                let previous = Dictionary(uniqueKeysWithValues: mainMessages.map { ($0.id, $0) })
+                let page = try await api.getMainChat(baseURL: serverURL, fromId: id, contextBefore: 10)
+                guard seq == historySeq, page.session.id == mainSession?.id, !Task.isCancelled else { return }
+                guard page.messages.contains(where: { $0.id == id }) else {
+                    showToast(language == .zh ? "消息已被替换" : "Message no longer available")
+                    return
+                }
+                // Apply the complete timeline, then replay only local changes made during the fetch.
+                let live = mainMessages.filter { previous[$0.id] != $0 || $0.systemErrorCode == "CLIENT_ERROR" }
+                applyMainPage(page)
+                for message in live { upsertMessage(sessionId: page.session.id, message: message) }
+            } catch { showToast(error.localizedDescription); return }
+        }
+        let nonce = (scrollToMessageRequest?.nonce ?? 0) &+ 1
+        highlightedMessageId = id
+        scrollToMessageRequest = (id, nonce)
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            if self?.scrollToMessageRequest?.nonce == nonce { self?.highlightedMessageId = nil }
+        }
+    }
+
+    // MARK: - Workspace files
+
+    func refreshWorkspaceFiles(query: String? = nil) async {
+        guard !isLoadingWorkspaceFiles || workspaceQuery != query else { return }
+        workspaceSeq &+= 1
+        let seq = workspaceSeq
+        workspaceQuery = query
+        isLoadingWorkspaceFiles = true
+        defer { if seq == workspaceSeq { isLoadingWorkspaceFiles = false } }
+        do {
+            let result = try await api.listWorkspaceFiles(baseURL: serverURL, query: query)
+            guard seq == workspaceSeq, !Task.isCancelled else { return }
+            workspaceRoot = result.workspaceRoot
+            workspaceFiles = result.files
+        } catch {
+            if seq == workspaceSeq && !Task.isCancelled { showToast(error.localizedDescription) }
+        }
+    }
+
+    func loadWorkspaceFileDetail(path: String) async -> WorkspaceFileDetailDTO? {
+        do { return try await api.getWorkspaceFile(baseURL: serverURL, path: path) }
+        catch { if !Task.isCancelled { showToast(error.localizedDescription) }; return nil }
+    }
+
+    func downloadWorkspaceFileData(path: String) async -> Data? {
+        do { return try await api.downloadWorkspaceFile(baseURL: serverURL, path: path) }
+        catch { if !Task.isCancelled { showToast(error.localizedDescription) }; return nil }
+    }
+
+    func undoWorkspaceFile(path: String) async -> Bool {
+        guard busyWorkspacePaths.insert(path).inserted else { return false }
+        defer { busyWorkspacePaths.remove(path) }
+        do {
+            try await api.undoWorkspaceFile(baseURL: serverURL, path: path)
+            isLoadingWorkspaceFiles = false
+            await refreshWorkspaceFiles(query: workspaceQuery)
+            return true
+        } catch { showToast(error.localizedDescription); return false }
+    }
+
     // MARK: - Attachments & Images
 
     func importFileURL(_ url: URL, forSideChat: Bool = false, sessionId: String? = nil) async {
@@ -225,8 +343,8 @@ public extension CompanionStore {
         guard let sid = mainSession?.id else { return }
         do {
             let aborted = try await api.abortSession(baseURL: serverURL, sessionId: sid)
-            if !aborted, let main = try? await api.getMainChat(baseURL: serverURL) {
-                mainMessages = main.messages
+            if !aborted, let main = try? await api.getMainChat(baseURL: serverURL, fromId: mainOldestMessageId, contextBefore: 0) {
+                applyMainPage(main)
                 applyActiveTurnSnapshot(sessionId: main.session.id, active: main.active, snapshot: main.activeTurn)
             }
         } catch { showToast(language == .zh ? "停止失败：\(error.localizedDescription)" : "Failed to stop: \(error.localizedDescription)") }

@@ -4,6 +4,7 @@ public struct CompanionRootView<CaptureSection: View>: View {
     @ObservedObject public var store: CompanionStore
     @ViewBuilder public let captureSection: () -> CaptureSection
     @State private var isProfileHovered = false
+    @State private var selectedHit: MessageSearchHitDTO?
 
     public init(store: CompanionStore, @ViewBuilder captureSection: @escaping () -> CaptureSection) {
         self.store = store; self.captureSection = captureSection
@@ -12,11 +13,26 @@ public struct CompanionRootView<CaptureSection: View>: View {
     private var isZh: Bool { store.language == .zh }
 
     public var body: some View {
-        #if os(macOS)
-        macOSLayout.task { await store.bootstrapAndConnect() }
-        #else
-        iOSLayout.task { await store.bootstrapAndConnect() }
-        #endif
+        Group {
+            #if os(macOS)
+            macOSLayout
+            #else
+            iOSLayout
+            #endif
+        }
+        .task { await store.bootstrapAndConnect() }
+        .sheet(isPresented: $store.isSearchOpen, onDismiss: {
+            // Wait for dismissal before presenting a side chat on iOS.
+            guard let hit = selectedHit else { return }
+            selectedHit = nil
+            Task { await store.jumpToSearchHit(hit) }
+        }) {
+            DialogueSearchSheet(store: store) { hit in
+                selectedHit = hit
+                store.isSearchOpen = false
+            }
+            .overlay { toastOverlay }
+        }
     }
 
     #if os(macOS)
@@ -28,8 +44,13 @@ public struct CompanionRootView<CaptureSection: View>: View {
                     ZStack(alignment: .topLeading) {
                         DialogueStreamView(store: store, topPadding: isVeryNarrow ? 82 : 24, horizontalInset: 24)
                         companionAnchor(isWide: isWide).padding(.top, isWide ? 46 : 42).padding(.leading, isWide ? 24 : 18)
-                        if !store.isSideChatOpen {
-                            HStack { Spacer(); sideEdgeButton.padding(.top, 14).padding(.trailing, 20) }.transition(.opacity)
+                        HStack {
+                            Spacer()
+                            HStack(spacing: 10) {
+                                searchButton
+                                if !store.isSideChatOpen { sideEdgeButton.transition(.opacity) }
+                            }
+                            .padding(.top, 14).padding(.trailing, 20)
                         }
                     }
                     .animation(.spring(response: 0.28, dampingFraction: 0.86), value: isWide)
@@ -115,7 +136,7 @@ public struct CompanionRootView<CaptureSection: View>: View {
                 }
                 .buttonStyle(.plain)
                 Spacer()
-                sideEdgeButton
+                dialogueButtons
             }
             .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 6)
             toastOverlay
@@ -140,6 +161,27 @@ public struct CompanionRootView<CaptureSection: View>: View {
         }
     }
     #endif
+
+    private var dialogueButtons: some View {
+        HStack(spacing: 10) {
+            searchButton
+            sideEdgeButton
+        }
+    }
+
+    private var searchButton: some View {
+        Button { store.isSearchOpen = true } label: {
+            Image(systemName: "magnifyingglass").font(.system(size: 14, weight: .medium))
+                .foregroundStyle(ChromaticPalette.fgSecondary).frame(width: 34, height: 34)
+                .porcelainSurface(.tactile, radius: 999, accent: store.accent)
+        }
+        .buttonStyle(.plain).help(isZh ? "搜索对话 (⌘F)" : "Search conversations (⌘F)")
+        .accessibilityLabel(isZh ? "搜索对话" : "Search conversations")
+        .disabled(store.isHubOpen || store.activeModal != nil || store.mainSession == nil)
+        #if os(macOS)
+        .keyboardShortcut("f", modifiers: .command)
+        #endif
+    }
 
     private var sideEdgeButton: some View {
         Button {
@@ -171,5 +213,61 @@ public struct CompanionRootView<CaptureSection: View>: View {
             Spacer()
         }
         .allowsHitTesting(false)
+    }
+}
+
+private struct DialogueSearchSheet: View {
+    @ObservedObject var store: CompanionStore
+    let onSelect: (MessageSearchHitDTO) -> Void
+    @State private var query = ""
+    @FocusState private var focused: Bool
+    @Environment(\.dismiss) private var dismiss
+    private var isZh: Bool { store.language == .zh }
+
+    var body: some View {
+        VStack(spacing: 14) {
+            HStack(spacing: 12) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField(isZh ? "搜索主聊和旁聊" : "Search all conversations", text: $query)
+                    .textFieldStyle(.plain).focused($focused)
+                if store.isSearchingMessages { ProgressView().controlSize(.small) }
+                Button(isZh ? "取消" : "Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            Divider()
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    if store.searchResults.isEmpty && !store.isSearchingMessages {
+                        let empty = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        Text(empty ? (isZh ? "用空格分隔多个关键词" : "Separate keywords with spaces") : (isZh ? "没有匹配的消息" : "No messages found"))
+                            .font(.callout).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(.top, 24)
+                    }
+                    ForEach(store.searchResults) { hit in
+                        Button { onSelect(hit) } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    let side = hit.isSideChat == true
+                                    Label(side ? (hit.sessionTitle ?? (isZh ? "旁聊" : "Side chat")) : (isZh ? "主聊" : "Main chat"),
+                                          systemImage: side ? "arrow.triangle.branch" : "bubble.left").lineLimit(1).foregroundStyle(store.accent.color)
+                                    Spacer()
+                                    if let date = hit.message.createdAt {
+                                        Text(LocalTimestampFormatter.dialogueHeader(from: date, isZh: isZh)).foregroundStyle(.secondary)
+                                    }
+                                }.font(.caption)
+                                Text(hit.snippet ?? hit.message.content).font(.callout).lineLimit(3).multilineTextAlignment(.leading)
+                            }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                        Divider()
+                    }
+                }
+            }.scrollDismissesKeyboard(.interactively)
+        }
+        .padding(20).tint(store.accent.color).background(ChromaticPalette.bgCanvas)
+        .onAppear { focused = true }
+        .task(id: query) { await store.searchConversation(query: query) }
+        #if os(macOS)
+        .frame(minWidth: 460, idealWidth: 580, minHeight: 380, idealHeight: 520)
+        #else
+        .presentationDragIndicator(.visible)
+        #endif
     }
 }

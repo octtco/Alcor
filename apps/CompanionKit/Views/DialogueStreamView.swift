@@ -40,6 +40,7 @@ public struct DialogueStreamView: View {
                         LazyVStack(alignment: .leading, spacing: 18) {
                             if case .offline(let detail) = store.connectionState { offlineBanner(detail: detail) }
 
+                            if store.mainHasMoreMessages { olderMessagesButton(proxy: proxy) }
                             if store.mainMessages.isEmpty && store.connectionState.isConnected {
                                 calmEmptyDialogue
                             } else {
@@ -79,6 +80,11 @@ public struct DialogueStreamView: View {
                                             }
                                         )
                                     }
+                                    .background {
+                                        if store.highlightedMessageId == msg.id {
+                                            RoundedRectangle(cornerRadius: 16).fill(store.accent.color.opacity(0.10)).padding(-6)
+                                        }
+                                    }
                                     .id(msg.id)
                                 }
                             }
@@ -114,12 +120,20 @@ public struct DialogueStreamView: View {
                     .streamingScrollTracking(autoFollow: $autoFollowBottom, isUserScrolling: $isUserScrolling)
                     .defaultScrollAnchor(.bottom)
                     .onAppear { snapToBottom(proxy: proxy, animated: false) }
+                    .onChange(of: store.scrollToMessageRequest?.nonce) { _, _ in
+                        guard let target = store.scrollToMessageRequest?.id else { return }
+                        autoFollowBottom = false
+                        proxy.scrollTo(target, anchor: .center)
+                        DispatchQueue.main.async {
+                            withAnimation(.easeOut(duration: 0.22)) { proxy.scrollTo(target, anchor: .center) }
+                        }
+                    }
                     .onChange(of: scrollToBottomTrigger) { _, _ in
                         autoFollowBottom = true
                         snapToBottom(proxy: proxy, animated: true)
                     }
                     .onChange(of: store.mainMessages.last?.id) { _, lastId in
-                        guard lastId != nil else { return }
+                        guard lastId != nil, store.highlightedMessageId == nil else { return }
                         if !didInitialScroll { snapToBottom(proxy: proxy, animated: false) }
                         else if store.mainMessages.last?.isUser == true {
                             autoFollowBottom = true
@@ -186,6 +200,27 @@ public struct DialogueStreamView: View {
             Task { if let data = try? await item.loadTransferable(type: Data.self) { await store.importImageData(data, filename: "photo-\(Int(Date().timeIntervalSince1970)).jpg", forSideChat: false) } }
         }
         #endif
+    }
+
+    private func olderMessagesButton(proxy: ScrollViewProxy) -> some View {
+        Button {
+            Task {
+                guard let anchorId = await store.loadOlderMainMessages() else { return }
+                autoFollowBottom = false
+                await Task.yield()
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) { proxy.scrollTo(anchorId, anchor: .top) }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                if store.isLoadingOlderMessages { ProgressView().controlSize(.small) }
+                Text(isZh ? "加载更早消息" : "Load earlier messages").font(.caption)
+            }
+            .foregroundStyle(store.accent.color).padding(.horizontal, 14).frame(height: 30)
+            .background(store.accent.soft, in: Capsule())
+        }
+        .buttonStyle(.plain).disabled(store.isLoadingOlderMessages).frame(maxWidth: .infinity).padding(.top, 4)
     }
 
     private func followBottomIfNeeded(proxy: ScrollViewProxy) {

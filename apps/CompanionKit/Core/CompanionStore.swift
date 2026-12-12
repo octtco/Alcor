@@ -7,7 +7,7 @@ public enum ConnectionState: Equatable {
 }
 
 public enum HubSection: String, CaseIterable, Identifiable {
-    case inbox, cognitive, settings
+    case inbox, files, cognitive, settings
     public var id: String { rawValue }
 }
 
@@ -33,7 +33,12 @@ public final class CompanionStore: ObservableObject {
     @Published public var serverURL: String {
         didSet {
             UserDefaults.standard.set(serverURL, forKey: "pa.beta.serverURL")
-            if serverURL != oldValue { resolvedApprovalStatusById = [:]; hasLoadedInbox = false }
+            if serverURL != oldValue {
+                resolvedApprovalStatusById = [:]; hasLoadedInbox = false
+                workspaceRoot = nil; workspaceFiles = []; searchResults = []
+                workspaceSeq &+= 1; searchSeq &+= 1; historySeq &+= 1
+                isLoadingWorkspaceFiles = false; isSearchingMessages = false
+            }
         }
     }
     @Published public var apiToken: String {
@@ -60,6 +65,28 @@ public final class CompanionStore: ObservableObject {
     // MARK: - Golden Core Runtime Data
     @Published public var mainSession: SessionDTO?
     @Published public var mainMessages: [MessageDTO] = []
+    @Published public var mainHasMoreMessages = false
+    @Published public var mainOldestMessageId: String?
+    @Published public var isLoadingOlderMessages = false
+    @Published public var highlightedMessageId: String?
+    @Published public var scrollToMessageRequest: (id: String, nonce: Int)?
+    @Published public var isSearchOpen = false
+    @Published public var searchResults: [MessageSearchHitDTO] = []
+    @Published public var isSearchingMessages = false
+    var historySeq = 0
+    var searchSeq = 0
+
+    @Published public var workspaceRoot: String?
+    @Published public var workspaceFiles: [WorkspaceFileItemDTO] = []
+    @Published public var isLoadingWorkspaceFiles = false
+    @Published public var busyWorkspacePaths: Set<String> = []
+    var workspaceSeq = 0
+    var workspaceQuery: String?
+    public var isLocalBackend: Bool {
+        guard let host = URL(string: serverURL)?.host?.lowercased() else { return false }
+        return ["localhost", "127.0.0.1", "::1", "[::1]"].contains(host)
+    }
+
     @Published public var sideChats: [SideChatDTO] = []
     @Published public var activeSideChatId: String?
     @Published public var sideDraftTextBySession: [String: String] = [:]
@@ -168,6 +195,7 @@ public final class CompanionStore: ObservableObject {
         reconnectTask?.cancel(); reconnectTask = nil
         deltaFlushTask?.cancel(); deltaFlushTask = nil
         pendingTextDeltas.removeAll(); pendingReasoningDeltas.removeAll()
+        historySeq &+= 1
         workListSeq &+= 1
         workDetailSeq &+= 1
         connectionState = .connecting
@@ -191,13 +219,13 @@ public final class CompanionStore: ObservableObject {
             let loadedMems = (try? await memReq) ?? []
             let loadedModels = try? await modelsReq
             // Fetch main chat snapshot last so the gap to WebSocket attach stays sub-millisecond on localhost.
-            let main = try await api.getMainChat(baseURL: base)
+            let main = try await api.getMainChat(baseURL: base, limit: 50)
             guard myGen == scopeGeneration else { return }
 
             applyStatus(st)
             mainSession = main.session
             for message in mainMessages where message.systemErrorCode == "CLIENT_ERROR" { failedSends[message.id] = nil }
-            mainMessages = main.messages
+            applyMainPage(main)
             applyActiveTurnSnapshot(sessionId: main.session.id, active: main.active, snapshot: main.activeTurn)
             sideChats = loadedSides
             if let cur = activeSideChatId, !sideChats.contains(where: { $0.sessionId == cur }) { activeSideChatId = nil }
@@ -222,6 +250,13 @@ public final class CompanionStore: ObservableObject {
             connectionState = .offline(error.localizedDescription)
             scheduleReconnect()
         }
+    }
+
+    func applyMainPage(_ page: MainChatResponseDTO) {
+        historySeq &+= 1
+        mainMessages = page.messages
+        mainHasMoreMessages = page.hasMore ?? false
+        mainOldestMessageId = page.oldestMessageId ?? page.messages.first?.id
     }
 
     func applyStatus(_ st: StatusResponseDTO) {
@@ -481,8 +516,10 @@ public final class CompanionStore: ObservableObject {
     func removeMessages(sessionId: String, ids: [String]) {
         guard !ids.isEmpty else { return }
         let removed = Set(ids)
-        if sessionId == mainSession?.id { mainMessages.removeAll { removed.contains($0.id) } }
-        else { sideMessagesBySession[sessionId]?.removeAll { removed.contains($0.id) } }
+        if sessionId == mainSession?.id {
+            historySeq &+= 1
+            mainMessages.removeAll { removed.contains($0.id) }
+        } else { sideMessagesBySession[sessionId]?.removeAll { removed.contains($0.id) } }
         for id in removed {
             pendingTextDeltas["\(sessionId)|\(id)"] = nil
             pendingReasoningDeltas[id] = nil
