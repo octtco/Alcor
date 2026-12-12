@@ -39,6 +39,13 @@ public struct SideChatSheetView: View {
         .sheet(item: $editingMessage) { message in
             MessageEditSheet(store: store, message: message, isSide: true)
         }
+        .onChange(of: store.activeSideChatId) { _, _ in
+            #if os(macOS)
+            if store.activeSideMessages.isEmpty {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { composerFocused = true }
+            }
+            #endif
+        }
         .fileImporter(isPresented: $isFileImporterPresented, allowedContentTypes: [.image, .plainText, .sourceCode, .json, .xml, .html, .data], allowsMultipleSelection: false) { result in
             if case .success(let urls) = result, let url = urls.first, let sid = importSessionId {
                 Task { await store.importFileURL(url, forSideChat: true, sessionId: sid) }
@@ -71,10 +78,14 @@ public struct SideChatSheetView: View {
                             if store.isDistillOpen { distillDraft = "" }
                         }
                     } label: {
-                        Text(isZh ? "沉淀回主线" : "Distill").font(.system(size: 11.5, weight: .medium)).foregroundStyle(ChromaticPalette.fgSecondary)
-                            .padding(.horizontal, 11).frame(height: 27).background(Capsule().fill(ChromaticPalette.bgWell))
+                        HStack(spacing: 5) {
+                            if store.isDistillingActiveSide { ProgressView().controlSize(.mini) }
+                            Text(store.isDistillingActiveSide ? (isZh ? "沉淀中…" : "Distilling…") : (isZh ? "沉淀回主线" : "Distill"))
+                                .font(.system(size: 11.5, weight: .medium)).foregroundStyle(ChromaticPalette.fgSecondary)
+                        }
+                        .padding(.horizontal, 11).frame(height: 27).background(Capsule().fill(ChromaticPalette.bgWell))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.plain).disabled(store.isDistillingActiveSide)
                 }
                 Button { ChromaticHaptics.light(); onClose() } label: {
                     Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(ChromaticPalette.fgMuted)
@@ -98,10 +109,12 @@ public struct SideChatSheetView: View {
                         .buttonStyle(.plain)
                     }
                     Button { ChromaticHaptics.light(); store.presentNewSideChat(anchorMessageId: nil, anchorQuote: nil) } label: {
-                        Text(isZh ? "+ 新旁聊" : "+ New").font(.system(size: 11.5, weight: .medium)).foregroundStyle(ChromaticPalette.fgSecondary)
+                        Text(store.isCreatingSideChat ? (isZh ? "创建中…" : "Creating…") : (isZh ? "+ 新旁聊" : "+ New"))
+                            .font(.system(size: 11.5, weight: .medium)).foregroundStyle(ChromaticPalette.fgSecondary)
                             .padding(.horizontal, 10).frame(height: 26).background(Capsule().fill(ChromaticPalette.bgWell))
+                            .opacity(store.isCreatingSideChat ? 0.6 : 1)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.plain).disabled(store.isCreatingSideChat)
                 }
                 .padding(.vertical, 2).padding(.trailing, 14)
             }
@@ -111,10 +124,11 @@ public struct SideChatSheetView: View {
     }
 
     private var distillPanel: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let busy = store.isDistillingActiveSide
+        return VStack(alignment: .leading, spacing: 10) {
             Text(isZh ? "将本条旁聊结论沉淀回主对话" : "Distill takeaway back into main dialogue").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(ChromaticPalette.fgPrimary)
             ZStack(alignment: .topLeading) {
-                TextEditor(text: $distillDraft).font(.system(size: 12.5)).foregroundStyle(ChromaticPalette.fgPrimary).scrollContentBackground(.hidden).padding(8).frame(height: 76)
+                TextEditor(text: $distillDraft).font(.system(size: 12.5)).foregroundStyle(ChromaticPalette.fgPrimary).scrollContentBackground(.hidden).padding(8).frame(height: 76).disabled(busy)
                 if distillDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Text(isZh ? "留空由伴侣自动总结旁聊，也可手写微调结论…" : "Leave blank to auto-summarize, or write a takeaway…")
                         .font(.system(size: 12)).foregroundStyle(ChromaticPalette.fgMuted).padding(.horizontal, 13).padding(.vertical, 15).allowsHitTesting(false)
@@ -124,16 +138,27 @@ public struct SideChatSheetView: View {
 
             HStack(spacing: 8) {
                 HStack(spacing: 7) {
-                    CircularCheckbox(isChecked: distillToMemory, accent: store.accent) { distillToMemory.toggle() }
-                    Text(isZh ? "同步写入长期记忆" : "Save to memory").font(.system(size: 11.5)).foregroundStyle(ChromaticPalette.fgSecondary).onTapGesture { distillToMemory.toggle() }
+                    CircularCheckbox(isChecked: distillToMemory, accent: store.accent) { if !busy { distillToMemory.toggle() } }
+                    Text(isZh ? "同步写入长期记忆" : "Save to memory").font(.system(size: 11.5)).foregroundStyle(ChromaticPalette.fgSecondary).onTapGesture { if !busy { distillToMemory.toggle() } }
                 }
+                .opacity(busy ? 0.6 : 1)
                 Spacer()
                 Button(isZh ? "取消" : "Cancel") { withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) { store.isDistillOpen = false } }
                     .font(.system(size: 11.5, weight: .medium)).foregroundStyle(ChromaticPalette.fgSecondary)
                     .padding(.horizontal, 11).frame(height: 27).background(Capsule().fill(ChromaticPalette.bgWell)).buttonStyle(.plain)
-                Button(isZh ? "确认沉淀" : "Distill") { Task { await store.distillActiveSideChat(summary: distillDraft, toMemory: distillToMemory) } }
-                    .font(.system(size: 11.5, weight: .medium)).foregroundStyle(ChromaticPalette.fgOnAccent)
-                    .padding(.horizontal, 12).frame(height: 27).background(Capsule().fill(store.accent.color)).buttonStyle(.plain)
+                    .disabled(busy)
+                Button {
+                    ChromaticHaptics.light()
+                    Task { await store.distillActiveSideChat(summary: distillDraft, toMemory: distillToMemory) }
+                } label: {
+                    HStack(spacing: 5) {
+                        if busy { ProgressView().controlSize(.mini).tint(ChromaticPalette.fgOnAccent) }
+                        Text(busy ? (isZh ? "总结沉淀中…" : "Distilling…") : (isZh ? "确认沉淀" : "Distill"))
+                            .font(.system(size: 11.5, weight: .medium)).foregroundStyle(ChromaticPalette.fgOnAccent)
+                    }
+                    .padding(.horizontal, 12).frame(height: 27).background(Capsule().fill(store.accent.color.opacity(busy ? 0.72 : 1)))
+                }
+                .buttonStyle(.plain).disabled(busy)
             }
         }
         .padding(13).porcelainSurface(.tactile, radius: 18, accent: store.accent).padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 4)
@@ -269,7 +294,7 @@ public struct SideChatSheetView: View {
                 }
                 SystemErrorNoticeView(code: msg.systemErrorCode, detail: msg.systemErrorDetail, providerModel: msg.errorProviderModel, timestamp: msg.displayTime, isZh: isZh, compact: true,
                                       onOpenSettings: { onClose(); store.openHub(section: .settings) },
-                                      onRetry: { Task { await store.retryMessage(msg, isSide: true) } })
+                                      onRetry: store.isSendingSide ? nil : { Task { await store.retryMessage(msg, isSide: true) } })
             }
         } else {
             let traceInfo = store.effectiveTraceSteps(for: msg), reasoningInfo = store.effectiveReasoningSummary(for: msg), msgApprovals = store.inlineApprovals(for: msg)
@@ -291,7 +316,7 @@ public struct SideChatSheetView: View {
                 if !msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Button { NativeClipboard.copy(msg.content) } label: { Label(isZh ? "复制内容" : "Copy", systemImage: "doc.on.doc") }
                 }
-                if msg.canRegenerate {
+                if msg.canRegenerate && !store.isSendingSide {
                     Button { Task { await store.regenerateMessage(msg, isSide: true) } } label: {
                         Label(isZh ? "重新生成" : "Regenerate", systemImage: "arrow.clockwise")
                     }

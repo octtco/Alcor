@@ -214,3 +214,43 @@ describe("conversation revisions", () => {
     expect(db.listMessages(sessionId).filter((m) => m.role === "user")).toEqual([user]);
   });
 });
+
+describe("side-chat instant creation and anti-duplicate distill", () => {
+  test("creating a side chat without a title uses default topic and auto-titles on the first user message", async () => {
+    const { sideChats, runtime, db, sessionId, events } = fixture();
+    const created = sideChats.createSideChat({ parentSessionId: sessionId });
+    expect(created.topic).toBe("新旁聊");
+    await runtime.sendMessage({ sessionId: created.sessionId, content: "帮我对比一下 Redis 和 SQLite 方案" }).completion;
+    const updated = sideChats.getSideChat(created.sessionId)!;
+    expect(updated.topic).toContain("Redis");
+    expect(db.getSession(created.sessionId)?.title).toBe(updated.topic);
+    expect(events.filter((e) => e.type === "side_chat.updated").at(-1)).toMatchObject({ sideChat: { sessionId: created.sessionId, topic: updated.topic } });
+  });
+
+  test("concurrent and repeated distill calls coalesce and stay idempotent until new messages arrive", async () => {
+    const gate = Promise.withResolvers<void>();
+    const { sideChats, db, sessionId, requests, memoryStore } = fixture(gate.promise);
+    const { sessionId: sid } = sideChats.createSideChat({ parentSessionId: sessionId, topic: "防抖测试" });
+    db.insertMessage({ sessionId: sid, role: "user", content: "决定采用纯 IP 中转" });
+
+    // 5 concurrent rapid clicks must coalesce into 1 LLM call, 1 parent card, and 1 memory entry.
+    const calls = Array.from({ length: 5 }, () => sideChats.distillSideChatAuto(sid, { toMemory: true }));
+    gate.resolve();
+    const results = await Promise.all(calls);
+    expect(results.every((r) => r.status === "distilled")).toBe(true);
+    expect(requests).toHaveLength(1);
+    expect(db.listMessages(sessionId).filter((m) => m.metadata.sideChatDistillation)).toHaveLength(1);
+    expect(memoryStore.list()).toHaveLength(1);
+
+    // Repeating distill with no new messages is idempotent.
+    await sideChats.distillSideChatAuto(sid, { toMemory: true });
+    expect(requests).toHaveLength(1);
+    expect(db.listMessages(sessionId).filter((m) => m.metadata.sideChatDistillation)).toHaveLength(1);
+
+    // Sending a new message in the side chat allows a fresh distill.
+    db.insertMessage({ sessionId: sid, role: "user", content: "再补充开启自动证书续签" });
+    await sideChats.distillSideChatAuto(sid, { toMemory: false });
+    expect(requests).toHaveLength(2);
+    expect(db.listMessages(sessionId).filter((m) => m.metadata.sideChatDistillation)).toHaveLength(2);
+  });
+});

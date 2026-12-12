@@ -1,9 +1,12 @@
 import type { KernelDatabase } from "../../kernel/db.ts";
 import type { KernelGateway } from "../../kernel/gateway.ts";
-import type { SideChatRecord } from "../../types.ts";
+import type { SideChatRecord, StoredDataClass } from "../../types.ts";
 import type { MemoryModule } from "../extensions/types.ts";
 import type { IdentityStore } from "../identity/identity_store.ts";
+import { deriveSafeTitle } from "../core/context_builder.ts";
 import { COMPANION_PROTOCOL_PREFIX, type AssistantRuntime } from "../core/turn_loop.ts";
+
+export const DEFAULT_SIDE_CHAT_TOPIC = "新旁聊";
 
 interface RawSide {
   session_id: string; parent_session_id: string; anchor_message_id: string | null; topic: string;
@@ -12,13 +15,21 @@ interface RawSide {
 }
 
 export class SideChatManager {
+  private readonly inFlightDistills = new Map<string, Promise<SideChatRecord>>();
+
   constructor(
     private readonly db: KernelDatabase,
     private readonly runtime: AssistantRuntime,
     private readonly memory: MemoryModule,
     private readonly gateway?: KernelGateway,
     private readonly identity?: IdentityStore
-  ) {}
+  ) {
+    this.runtime.subscribe((event) => {
+      if (event.type === "message.created" && event.message.role === "user") {
+        this.autoTitleFromFirstMessage(event.sessionId, event.message.content, event.message.dataClass);
+      }
+    });
+  }
 
   private map(r: RawSide): SideChatRecord {
     return {
@@ -40,23 +51,49 @@ export class SideChatManager {
     return r ? this.map(r) : null;
   }
 
-  public createSideChat(input: { parentSessionId?: string; anchorMessageId?: string | null; topic: string }): SideChatRecord {
+  public createSideChat(input: { parentSessionId?: string; anchorMessageId?: string | null; topic?: string }): SideChatRecord {
     const parentId = input.parentSessionId ?? this.db.getOrCreatePrimaryBotSession().id;
     const parent = this.db.getSession(parentId);
-    if (!parent || parent.kind !== "bot" || !input.topic?.trim()) throw new Error("Valid bot parent and topic required.");
+    if (!parent || parent.kind !== "bot") throw new Error("Valid bot parent required.");
     if (input.anchorMessageId && this.db.getMessage(input.anchorMessageId)?.sessionId !== parentId) throw new Error("Anchor message does not belong to parent.");
-    const session = this.db.createSession({ kind: "bot", channel: "web_sidechat", title: input.topic.slice(0, 80), dataClass: parent.dataClass });
+    const topic = input.topic?.trim() ? input.topic.trim().slice(0, 200) : DEFAULT_SIDE_CHAT_TOPIC;
+    const session = this.db.createSession({ kind: "bot", channel: "web_sidechat", title: topic.slice(0, 80), dataClass: parent.dataClass });
     const now = new Date().toISOString();
     this.db.raw.query("INSERT INTO side_chats (session_id, parent_session_id, anchor_message_id, topic, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
-      .run(session.id, parentId, input.anchorMessageId ?? null, input.topic.trim().slice(0, 200), now, now);
+      .run(session.id, parentId, input.anchorMessageId ?? null, topic, now, now);
     const side = this.getSideChat(session.id)!;
     this.runtime.emit({ type: "side_chat.updated", sideChat: side });
     return side;
   }
 
+  public autoTitleFromFirstMessage(sessionId: string, userContent: string, dataClass: StoredDataClass): SideChatRecord | null {
+    const trimmed = userContent.trim();
+    if (!trimmed || /^\[系统通知：用户已(?:批准|在对话提权卡片中批准)/.test(trimmed)) return null;
+    const side = this.getSideChat(sessionId);
+    if (!side || side.topic !== DEFAULT_SIDE_CHAT_TOPIC) return null;
+    const session = this.db.getSession(sessionId);
+    const nextTopic = deriveSafeTitle(trimmed, sessionId, dataClass === "restricted" || session?.dataClass === "restricted").slice(0, 80);
+    if (!nextTopic || nextTopic === DEFAULT_SIDE_CHAT_TOPIC) return null;
+    this.db.updateSessionTitle(sessionId, nextTopic);
+    this.db.raw.query("UPDATE side_chats SET topic = ?, updated_at = ? WHERE session_id = ?").run(nextTopic, new Date().toISOString(), sessionId);
+    const updated = this.getSideChat(sessionId)!;
+    this.runtime.emit({ type: "side_chat.updated", sideChat: updated });
+    return updated;
+  }
+
+  private isAlreadyDistilledUpToDate(side: SideChatRecord, manualSummary?: string): boolean {
+    if (side.status !== "distilled") return false;
+    const committedIds = this.db.listMessages(side.sessionId).filter((m) => m.status === "committed").map((m) => m.id);
+    const prevRefs = new Set(side.distilledRefs);
+    if (committedIds.some((mid) => !prevRefs.has(mid))) return false;
+    const manual = manualSummary?.trim() ?? "";
+    return !manual || manual === (side.distilledSummary ?? "");
+  }
+
   public distillSideChat(id: string, input: { summary: string; toMemory?: boolean; parentMessageText?: string }): SideChatRecord {
     const side = this.getSideChat(id), summary = input.summary?.trim();
     if (!side || !summary || summary.length > 5000) throw new Error("Side chat or summary invalid.");
+    if (this.isAlreadyDistilledUpToDate(side, summary)) return side;
     const parent = this.db.getSession(side.parentSessionId);
     if (!parent) throw new Error("Side chat not found.");
     const refs = this.db.listMessages(id).filter((m) => m.status === "committed").map((m) => m.id);
@@ -76,12 +113,23 @@ export class SideChatManager {
     return updated;
   }
 
-  public async distillSideChatAuto(id: string, input: { summary?: string; toMemory?: boolean }): Promise<SideChatRecord> {
+  public distillSideChatAuto(id: string, input: { summary?: string; toMemory?: boolean }): Promise<SideChatRecord> {
+    const existing = this.inFlightDistills.get(id);
+    if (existing) return existing;
+    const task = this.runDistillSideChatAuto(id, input).finally(() => {
+      if (this.inFlightDistills.get(id) === task) this.inFlightDistills.delete(id);
+    });
+    this.inFlightDistills.set(id, task);
+    return task;
+  }
+
+  private async runDistillSideChatAuto(id: string, input: { summary?: string; toMemory?: boolean }): Promise<SideChatRecord> {
     const side = this.getSideChat(id);
     if (!side) throw new Error("Side chat or summary invalid.");
+    const manual = input.summary?.trim() ?? "";
+    if (this.isAlreadyDistilledUpToDate(side, manual)) return side;
     const parent = this.db.getSession(side.parentSessionId);
     if (!parent) throw new Error("Side chat not found.");
-    const manual = input.summary?.trim() ?? "";
     const committed = this.db.listMessages(id).filter((m) => m.status === "committed" && m.content.trim());
 
     let summary = manual, parentMessageText: string | undefined;

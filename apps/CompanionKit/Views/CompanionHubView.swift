@@ -93,9 +93,9 @@ public struct CompanionHubView<CaptureSection: View>: View {
                     Spacer()
                     Button { Task { await store.clearRestorePause() } } label: {
                         Text(isZh ? "解除暂停" : "Resume").font(.system(size: 12, weight: .medium)).foregroundStyle(ChromaticPalette.fgOnAccent)
-                            .padding(.horizontal, 12).frame(height: 28).background(Capsule().fill(store.accent.color))
+                            .padding(.horizontal, 12).frame(height: 28).background(Capsule().fill(store.accent.color.opacity(store.isUpdatingSystemState ? 0.55 : 1)))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.plain).disabled(store.isUpdatingSystemState)
                 }
                 .padding(14).porcelainSurface(.card, radius: ChromaticPalette.radiusCard, accent: store.accent)
             }
@@ -146,12 +146,13 @@ public struct CompanionHubView<CaptureSection: View>: View {
                                     .padding(.vertical, 10).contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                let workBusy = store.busyWorkSessionIds.contains(work.id)
                                 if work.status == "active" {
-                                    miniAction(isZh ? "暂停" : "Pause") { Task { await store.controlWorkSession(work.id, action: "pause") } }
-                                    miniAction(isZh ? "取消" : "Cancel") { Task { await store.controlWorkSession(work.id, action: "cancel") } }
+                                    miniAction(isZh ? "暂停" : "Pause", disabled: workBusy) { Task { await store.controlWorkSession(work.id, action: "pause") } }
+                                    miniAction(isZh ? "取消" : "Cancel", disabled: workBusy) { Task { await store.controlWorkSession(work.id, action: "cancel") } }
                                 } else if work.status == "paused" {
-                                    miniAction(isZh ? "恢复" : "Resume", primary: true) { Task { await store.controlWorkSession(work.id, action: "resume") } }
-                                    miniAction(isZh ? "取消" : "Cancel") { Task { await store.controlWorkSession(work.id, action: "cancel") } }
+                                    miniAction(isZh ? "恢复" : "Resume", primary: true, disabled: workBusy) { Task { await store.controlWorkSession(work.id, action: "resume") } }
+                                    miniAction(isZh ? "取消" : "Cancel", disabled: workBusy) { Task { await store.controlWorkSession(work.id, action: "cancel") } }
                                 }
                             }
                             ForEach(store.workArtifacts.filter { $0.sessionId == work.id }) { artifact in
@@ -197,14 +198,15 @@ public struct CompanionHubView<CaptureSection: View>: View {
         .padding(16).frame(maxWidth: .infinity, alignment: .leading)
         .porcelainSurface(.card, radius: ChromaticPalette.radiusCard, accent: store.accent)
     }
-    private func miniAction(_ title: String, primary: Bool = false, action: @escaping () -> Void) -> some View {
+    private func miniAction(_ title: String, primary: Bool = false, disabled: Bool = false, action: @escaping () -> Void) -> some View {
         Button { ChromaticHaptics.light(); action() } label: {
             Text(title).font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(primary ? ChromaticPalette.fgOnAccent : ChromaticPalette.fgSecondary)
                 .padding(.horizontal, 10).frame(height: 25)
                 .background(Capsule().fill(primary ? store.accent.color : ChromaticPalette.bgWell))
+                .opacity(disabled ? 0.5 : 1)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.plain).disabled(disabled)
     }
 }
 

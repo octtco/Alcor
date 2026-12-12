@@ -310,6 +310,7 @@ public struct DialogueStreamView: View {
                     Button { ChromaticHaptics.light(); store.presentNewSideChat(anchorMessageId: nil, anchorQuote: nil) } label: {
                         Label(isZh ? "开启新旁聊 (⌘B)" : "New Side Chat (⌘B)", systemImage: "arrow.triangle.branch")
                     }
+                    .disabled(store.isCreatingSideChat)
                 } label: {
                     let hasPending = !store.pendingMainAttachments.isEmpty || !store.pendingMainImages.isEmpty
                     Image(systemName: "plus").font(.system(size: 14.5, weight: .medium))
@@ -522,7 +523,7 @@ private struct MessageRowView: View {
                     .equatable()
                     .textSelection(.enabled).frame(maxWidth: 560, alignment: .leading)
             }
-            SystemErrorNoticeView(code: message.systemErrorCode, detail: message.systemErrorDetail, providerModel: message.errorProviderModel, timestamp: message.displayTime, isZh: isZh, compact: false, onOpenSettings: onOpenSettings, onRetry: onRetry)
+            SystemErrorNoticeView(code: message.systemErrorCode, detail: message.systemErrorDetail, providerModel: message.errorProviderModel, timestamp: message.displayTime, isZh: isZh, compact: false, onOpenSettings: onOpenSettings, onRetry: store.isSendingMain ? nil : onRetry)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -636,13 +637,13 @@ private struct MessageRowView: View {
                     Image(systemName: "pencil").font(.system(size: 11)).foregroundStyle(ChromaticPalette.fgMuted)
                         .frame(width: 24, height: 22).background(Circle().fill(ChromaticPalette.bgWell.opacity(isHovered ? 0.85 : 0)))
                 }
-                .buttonStyle(.plain).help(isZh ? "编辑重发" : "Edit and resend").opacity(show ? 1 : 0)
+                .buttonStyle(.plain).help(isZh ? "编辑重发" : "Edit and resend").disabled(store.isSendingMain).opacity(show ? (store.isSendingMain ? 0.4 : 1) : 0)
             } else if canRegen {
                 Button { ChromaticHaptics.light(); Task { await store.regenerateMessage(message, isSide: false) } } label: {
                     Image(systemName: "arrow.clockwise").font(.system(size: 11)).foregroundStyle(ChromaticPalette.fgMuted)
                         .frame(width: 24, height: 22).background(Circle().fill(ChromaticPalette.bgWell.opacity(isHovered ? 0.85 : 0)))
                 }
-                .buttonStyle(.plain).help(isZh ? "重新生成" : "Regenerate").opacity(show ? 1 : 0)
+                .buttonStyle(.plain).help(isZh ? "重新生成" : "Regenerate").disabled(store.isSendingMain).opacity(show ? (store.isSendingMain ? 0.4 : 1) : 0)
             }
             #if os(macOS)
             Button { ChromaticHaptics.light(); onBranch() } label: {

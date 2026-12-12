@@ -259,9 +259,11 @@ public extension CompanionStore {
         }
     }
 
-    func createSideChat(topic raw: String, anchorMessageId: String?) async {
+    func createSideChat(topic raw: String = "", anchorMessageId: String? = nil) async {
+        guard !isCreatingSideChat else { return }
+        isCreatingSideChat = true
+        defer { isCreatingSideChat = false }
         let topic = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !topic.isEmpty else { return }
         do {
             let sc = try await api.createSideChat(baseURL: serverURL, parentSessionId: mainSession?.id, topic: topic, anchorMessageId: anchorMessageId)
             if !sideChats.contains(where: { $0.sessionId == sc.sessionId }) { sideChats.insert(sc, at: 0) }
@@ -272,6 +274,9 @@ public extension CompanionStore {
 
     func distillActiveSideChat(summary raw: String, toMemory: Bool) async {
         guard let sid = activeSideChat?.sessionId else { return }
+        guard !distillingSideSessionIds.contains(sid) else { return }
+        distillingSideSessionIds.insert(sid)
+        defer { distillingSideSessionIds.remove(sid) }
         do {
             let updated = try await api.distillSideChat(baseURL: serverURL, sessionId: sid, summary: raw.trimmingCharacters(in: .whitespacesAndNewlines), toMemory: toMemory)
             if let i = sideChats.firstIndex(where: { $0.sessionId == updated.sessionId }) { sideChats[i] = updated }
@@ -293,7 +298,16 @@ public extension CompanionStore {
     }
 
     func presentNewSideChat(anchorMessageId: String?, anchorQuote: String?, source: String = "composer") {
-        activeModal = .newSideChat(anchorMessageId: anchorMessageId, anchorQuote: anchorQuote)
+        guard !isCreatingSideChat else { return }
+        let derived: String = {
+            guard let quote = anchorQuote?.trimmingCharacters(in: .whitespacesAndNewlines), !quote.isEmpty else { return "" }
+            let firstLine = quote.components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " #*-•>")) }
+                .first { !$0.isEmpty } ?? ""
+            guard !firstLine.isEmpty else { return "" }
+            return firstLine.count <= 18 ? firstLine : String(firstLine.prefix(18)) + "…"
+        }()
+        Task { await createSideChat(topic: derived, anchorMessageId: anchorMessageId) }
     }
 
     func resolveApproval(_ approval: ApprovalDTO, approve: Bool, continueInChat: Bool = false, surface: String = "dialogue") async {
@@ -383,6 +397,9 @@ public extension CompanionStore {
 
     @discardableResult
     func controlWorkSession(_ id: String, action: String, note: String? = nil) async -> WorkControlResultDTO? {
+        guard !busyWorkSessionIds.contains(id) else { return nil }
+        busyWorkSessionIds.insert(id)
+        defer { busyWorkSessionIds.remove(id) }
         do {
             let result = try await api.controlWorkSession(baseURL: serverURL, id: id, action: action, note: note)
             if let result {
@@ -420,6 +437,9 @@ public extension CompanionStore {
     // MARK: - Identity, FileMemory & Model Settings
 
     func saveIdentityDoc(docKey: String, content: String) async {
+        guard !isSavingIdentityDoc else { return }
+        isSavingIdentityDoc = true
+        defer { isSavingIdentityDoc = false }
         do {
             try await api.updateIdentityDoc(baseURL: serverURL, docKey: docKey, content: content)
             if let i = identityDocs.firstIndex(where: { $0.docKey == docKey }) { identityDocs[i].content = content }
@@ -430,6 +450,9 @@ public extension CompanionStore {
 
     @discardableResult
     func correctMemory(_ id: String, correctedTruth: String? = nil) async -> Bool {
+        guard !busyMemoryIds.contains(id) else { return false }
+        busyMemoryIds.insert(id)
+        defer { busyMemoryIds.remove(id) }
         do {
             try await api.correctMemory(baseURL: serverURL, id: id, correctedTruth: correctedTruth)
             if let mems = try? await api.listMemories(baseURL: serverURL) { memories = mems }
@@ -439,6 +462,9 @@ public extension CompanionStore {
     }
 
     func purgeMemory(_ id: String) async {
+        guard !busyMemoryIds.contains(id) else { return }
+        busyMemoryIds.insert(id)
+        defer { busyMemoryIds.remove(id) }
         do {
             try await api.purgeMemory(baseURL: serverURL, id: id)
             memories.removeAll { $0.id == id }
@@ -494,6 +520,9 @@ public extension CompanionStore {
     }
 
     func toggleBackgroundPause() async {
+        guard !isUpdatingSystemState else { return }
+        isUpdatingSystemState = true
+        defer { isUpdatingSystemState = false }
         let next = !backgroundPaused
         backgroundPaused = next
         do {
@@ -503,6 +532,9 @@ public extension CompanionStore {
     }
 
     func clearRestorePause() async {
+        guard !isUpdatingSystemState else { return }
+        isUpdatingSystemState = true
+        defer { isUpdatingSystemState = false }
         do {
             try await api.clearRestorePause(baseURL: serverURL)
             restorePaused = false; restorePausedReason = nil

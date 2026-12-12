@@ -97,6 +97,12 @@ public final class CompanionStore: ObservableObject {
     @Published public var pendingSteerCountBySession: [String: Int] = [:]
     @Published public var resolvedApprovalStatusById: [String: String] = [:]
     @Published public var busyApprovalIds: Set<String> = []
+    @Published public var distillingSideSessionIds: Set<String> = []
+    @Published public var isCreatingSideChat: Bool = false
+    @Published public var busyWorkSessionIds: Set<String> = []
+    @Published public var busyMemoryIds: Set<String> = []
+    @Published public var isSavingIdentityDoc: Bool = false
+    @Published public var isUpdatingSystemState: Bool = false
     @Published public var pendingMainAttachments: [ImportedWorkspaceFileDTO] = []
     @Published public var pendingSideAttachmentsBySession: [String: [ImportedWorkspaceFileDTO]] = [:]
     @Published public var pendingMainImages: [MessageImageAttachmentDTO] = []
@@ -144,6 +150,7 @@ public final class CompanionStore: ObservableObject {
     }
     public var activeSideMessages: [MessageDTO] { activeSideChat.flatMap { sideMessagesBySession[$0.sessionId] } ?? [] }
     public var isSendingSide: Bool { activeSideChat.map { sendingSideSessionIds.contains($0.sessionId) } ?? false }
+    public var isDistillingActiveSide: Bool { activeSideChat.map { distillingSideSessionIds.contains($0.sessionId) } ?? false }
     public var pendingSideAttachments: [ImportedWorkspaceFileDTO] { activeSideChat.flatMap { pendingSideAttachmentsBySession[$0.sessionId] } ?? [] }
     public var pendingSideImages: [MessageImageAttachmentDTO] { activeSideChat.flatMap { pendingSideImagesBySession[$0.sessionId] } ?? [] }
 

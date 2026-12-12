@@ -6,6 +6,7 @@ public struct CustomPromptModalView: View {
     public let onDismiss: () -> Void
 
     @State private var topic: String = ""
+    @State private var submitted: Bool = false
     @FocusState private var focused: Bool
 
     public init(store: CompanionStore, modal: ActiveModal, onDismiss: @escaping () -> Void) {
@@ -70,7 +71,8 @@ public struct CustomPromptModalView: View {
     }
 
     private func submit() {
-        guard canSubmit else { return }
+        guard canSubmit, !submitted else { return }
+        submitted = true
         let v = topic.trimmingCharacters(in: .whitespacesAndNewlines)
         ChromaticHaptics.light(); onDismiss()
         if case .newSideChat(let anchorId, _) = modal { Task { await store.createSideChat(topic: v, anchorMessageId: anchorId) } }

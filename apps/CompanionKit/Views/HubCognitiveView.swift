@@ -67,12 +67,15 @@ struct HubCognitiveView: View {
                     ChromaticHaptics.light()
                     Task { await store.saveIdentityDoc(docKey: store.selectedIdentityDocKey, content: editorContent) }
                 } label: {
-                    Text(isZh ? "保存改动" : "Save").font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(isDirty ? ChromaticPalette.fgOnAccent : ChromaticPalette.fgSecondary)
-                        .padding(.horizontal, 14).frame(height: 28)
-                        .background(Capsule().fill(isDirty ? store.accent.color : ChromaticPalette.bgWell))
+                    HStack(spacing: 5) {
+                        if store.isSavingIdentityDoc { ProgressView().controlSize(.mini).tint(ChromaticPalette.fgOnAccent) }
+                        Text(store.isSavingIdentityDoc ? (isZh ? "保存中…" : "Saving…") : (isZh ? "保存改动" : "Save")).font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(isDirty ? ChromaticPalette.fgOnAccent : ChromaticPalette.fgSecondary)
+                    }
+                    .padding(.horizontal, 14).frame(height: 28)
+                    .background(Capsule().fill(isDirty ? store.accent.color.opacity(store.isSavingIdentityDoc ? 0.72 : 1) : ChromaticPalette.bgWell))
                 }
-                .buttonStyle(.plain).disabled(!isDirty)
+                .buttonStyle(.plain).disabled(!isDirty || store.isSavingIdentityDoc)
             }
         }
         .padding(18).porcelainSurface(.card, radius: ChromaticPalette.radiusCard, accent: store.accent)
@@ -117,22 +120,24 @@ struct HubCognitiveView: View {
                             .buttonStyle(.plain)
 
                             if expanded {
+                                let memBusy = savingTruth || store.busyMemoryIds.contains(mem.id)
                                 HStack(spacing: 8) {
                                     if let kind = mem.kind {
                                         Text(kind).font(.system(size: 10, design: .monospaced)).foregroundStyle(ChromaticPalette.fgMuted)
                                     }
                                     Spacer()
                                     Button(isZh ? "纠正" : "Correct") { correctingId = mem.id; draftTruth = mem.content }
-                                        .buttonStyle(.plain).font(.caption).foregroundStyle(store.accent.color).disabled(savingTruth)
+                                        .buttonStyle(.plain).font(.caption).foregroundStyle(store.accent.color).disabled(memBusy)
                                     Button { Task { await store.correctMemory(mem.id) } } label: {
                                         Text(isZh ? "撤销" : "Revoke").font(.system(size: 11)).foregroundStyle(ChromaticPalette.fgSecondary)
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(.plain).disabled(memBusy)
                                     Button { Task { await store.purgeMemory(mem.id) } } label: {
                                         Text(isZh ? "隐私清除" : "Purge").font(.system(size: 11)).foregroundStyle(ChromaticPalette.diffDelFg)
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(.plain).disabled(memBusy)
                                 }
+                                .opacity(memBusy ? 0.55 : 1)
                                 if correctingId == mem.id {
                                     TextField(isZh ? "正确的事实" : "Corrected fact", text: $draftTruth, axis: .vertical)
                                         .lineLimit(1...5).textFieldStyle(.roundedBorder).disabled(savingTruth)

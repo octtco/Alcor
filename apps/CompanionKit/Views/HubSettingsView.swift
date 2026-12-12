@@ -35,10 +35,11 @@ struct HubSettingsView<CaptureSection: View>: View {
                     HStack(spacing: 6) {
                         serverURLField
                         Button { saveAndConnect() } label: {
-                            Text(isZh ? "连接" : "Connect").font(.system(size: 11.5, weight: .medium)).foregroundStyle(ChromaticPalette.fgOnAccent)
-                                .padding(.horizontal, 11).frame(height: 28).background(Capsule().fill(store.accent.color))
+                            Text(store.connectionState == .connecting ? (isZh ? "连接中…" : "Connecting…") : (isZh ? "连接" : "Connect"))
+                                .font(.system(size: 11.5, weight: .medium)).foregroundStyle(ChromaticPalette.fgOnAccent)
+                                .padding(.horizontal, 11).frame(height: 28).background(Capsule().fill(store.accent.color.opacity(store.connectionState == .connecting ? 0.65 : 1)))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.plain).disabled(store.connectionState == .connecting)
                     }
                 }
                 hairline
@@ -81,6 +82,7 @@ struct HubSettingsView<CaptureSection: View>: View {
                 hairline
                 row(isZh ? "暂停所有后台事务" : "Pause Background Work", subtitle: isZh ? "开启后立即暂停运行中的 Worker 并阻止新任务启动" : "Immediately pauses active workers and blocks new spawns") {
                     toggleSwitch(isOn: store.backgroundPaused) { Task { await store.toggleBackgroundPause() } }
+                        .disabled(store.isUpdatingSystemState).opacity(store.isUpdatingSystemState ? 0.6 : 1)
                 }
             }
 
