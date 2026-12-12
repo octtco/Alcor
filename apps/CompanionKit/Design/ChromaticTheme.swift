@@ -325,28 +325,26 @@ public enum NativeKeyboard {
 }
 
 public extension View {
+    /// Tracks bottom proximity and user scroll interaction so streaming never fights manual scrolling.
     @ViewBuilder
-    func keyboardDismissToolbar(isZh: Bool) -> some View {
-        #if os(iOS)
-        self.toolbar {
-            ToolbarItemGroup(placement: .keyboard) {
-                Spacer()
-                Button {
-                    ChromaticHaptics.light()
-                    NativeKeyboard.dismiss()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "keyboard.chevron.compact.down")
-                            .font(.system(size: 14, weight: .medium))
-                        Text(isZh ? "收起" : "Done")
-                            .font(.system(size: 13, weight: .medium))
-                    }
-                    .foregroundStyle(ChromaticPalette.fgSecondary)
+    func streamingScrollTracking(autoFollow: Binding<Bool>, isUserScrolling: Binding<Bool>) -> some View {
+        if #available(iOS 18.0, macOS 15.0, *) {
+            self
+                .onScrollPhaseChange { _, newPhase in
+                    let active = (newPhase == .interacting || newPhase == .decelerating)
+                    if isUserScrolling.wrappedValue != active { isUserScrolling.wrappedValue = active }
                 }
-            }
+                .onScrollGeometryChange(for: CGFloat.self, of: { geo in
+                    max(0, geo.contentSize.height - geo.visibleRect.maxY)
+                }, action: { _, newDistance in
+                    if newDistance <= 32 {
+                        if !autoFollow.wrappedValue { autoFollow.wrappedValue = true }
+                    } else if isUserScrolling.wrappedValue && newDistance > 40 {
+                        if autoFollow.wrappedValue { autoFollow.wrappedValue = false }
+                    }
+                })
+        } else {
+            self
         }
-        #else
-        self
-        #endif
     }
 }

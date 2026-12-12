@@ -11,7 +11,10 @@ public struct DialogueStreamView: View {
 
     @State private var draftText: String = ""
     @State private var didInitialScroll = false
-    @State private var isNearBottom = true
+    @State private var autoFollowBottom = true
+    @State private var isUserScrolling = false
+    @State private var lastFollowScrollAt: TimeInterval = 0
+    @State private var scrollToBottomTrigger: Int = 0
     @State private var isFileImporterPresented = false
     @State private var isDropTargeted = false
     #if os(iOS)
@@ -33,7 +36,7 @@ public struct DialogueStreamView: View {
             GeometryReader { viewport in
                 ScrollViewReader { proxy in
                     ScrollView(.vertical) {
-                        VStack(alignment: .leading, spacing: 18) {
+                        LazyVStack(alignment: .leading, spacing: 18) {
                             if case .offline(let detail) = store.connectionState { offlineBanner(detail: detail) }
 
                             if store.mainMessages.isEmpty && store.connectionState.isConnected {
@@ -80,8 +83,14 @@ public struct DialogueStreamView: View {
                                 .padding(.top, 4)
                             }
 
-                            Color.clear.frame(height: 136).id("bottom-anchor")
-                                .onAppear { isNearBottom = true }.onDisappear { isNearBottom = false }
+                            Color.clear.frame(height: 116)
+                            Color.clear.frame(height: 1).id("bottom-anchor")
+                                .onAppear {
+                                    if #unavailable(iOS 18.0, macOS 15.0) { autoFollowBottom = true }
+                                }
+                                .onDisappear {
+                                    if #unavailable(iOS 18.0, macOS 15.0) { autoFollowBottom = false }
+                                }
                         }
                         .frame(maxWidth: 650, alignment: .leading).padding(.top, topPadding).padding(.horizontal, horizontalInset)
                         .frame(maxWidth: .infinity, minHeight: viewport.size.height, alignment: .top)
@@ -94,19 +103,29 @@ public struct DialogueStreamView: View {
                         #endif
                     }
                     .scrollDismissesKeyboard(.interactively)
+                    .streamingScrollTracking(autoFollow: $autoFollowBottom, isUserScrolling: $isUserScrolling)
                     .defaultScrollAnchor(.bottom)
                     .onAppear { snapToBottom(proxy: proxy, animated: false) }
+                    .onChange(of: scrollToBottomTrigger) { _, _ in
+                        autoFollowBottom = true
+                        snapToBottom(proxy: proxy, animated: true)
+                    }
                     .onChange(of: store.mainMessages.last?.id) { _, lastId in
                         guard lastId != nil else { return }
                         if !didInitialScroll { snapToBottom(proxy: proxy, animated: false) }
-                        else if isNearBottom || store.mainMessages.last?.isUser == true { snapToBottom(proxy: proxy, animated: true) }
+                        else if store.mainMessages.last?.isUser == true {
+                            autoFollowBottom = true
+                            snapToBottom(proxy: proxy, animated: true)
+                        } else if autoFollowBottom && !isUserScrolling {
+                            followBottomIfNeeded(proxy: proxy)
+                        }
                     }
                     .onChange(of: store.mainMessages.last?.content.count) { _, _ in
-                        if store.mainMessages.last?.status == "streaming", isNearBottom { proxy.scrollTo("bottom-anchor", anchor: .bottom) }
+                        if store.mainMessages.last?.status == "streaming" { followBottomIfNeeded(proxy: proxy) }
                     }
-                    .onChange(of: store.liveActivitiesByMessage) { _, _ in if store.isSendingMain, isNearBottom { proxy.scrollTo("bottom-anchor", anchor: .bottom) } }
-                    .onChange(of: store.liveReasoningByMessage) { _, _ in if store.isSendingMain, isNearBottom { proxy.scrollTo("bottom-anchor", anchor: .bottom) } }
-                    .onChange(of: store.liveApprovalsByMessage) { _, _ in if isNearBottom { proxy.scrollTo("bottom-anchor", anchor: .bottom) } }
+                    .onChange(of: store.liveActivitiesByMessage) { _, _ in if store.isSendingMain { followBottomIfNeeded(proxy: proxy) } }
+                    .onChange(of: store.liveReasoningByMessage) { _, _ in if store.isSendingMain { followBottomIfNeeded(proxy: proxy) } }
+                    .onChange(of: store.liveApprovalsByMessage) { _, _ in followBottomIfNeeded(proxy: proxy) }
                     .onChange(of: store.approvals.count) { _, _ in if !didInitialScroll { snapToBottom(proxy: proxy, animated: false) } }
                 }
                 .id(store.mainSession?.id ?? "main-loading")
@@ -123,13 +142,29 @@ public struct DialogueStreamView: View {
                 Spacer()
             }
 
-            composerDock
+            VStack(spacing: 8) {
+                if !autoFollowBottom && !store.mainMessages.isEmpty {
+                    Button {
+                        ChromaticHaptics.light()
+                        scrollToBottomTrigger &+= 1
+                    } label: {
+                        Image(systemName: "arrow.down")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(ChromaticPalette.fgSecondary)
+                            .frame(width: 32, height: 32)
+                            .porcelainSurface(.floating, radius: 16, accent: store.accent)
+                    }
+                    .buttonStyle(.plain)
+                    .transition(.opacity.combined(with: .scale(scale: 0.85)))
+                }
+                composerDock
+            }
+            .animation(.easeOut(duration: 0.18), value: autoFollowBottom)
         }
         .fileImporter(isPresented: $isFileImporterPresented, allowedContentTypes: [.image, .plainText, .sourceCode, .json, .xml, .html, .data], allowsMultipleSelection: false) { result in
             if case .success(let urls) = result, let url = urls.first { Task { await store.importFileURL(url, forSideChat: false) } }
         }
         #if os(iOS)
-        .keyboardDismissToolbar(isZh: isZh)
         .photosPicker(isPresented: $isPhotoPickerPresented, selection: $selectedPhotoItem, matching: .images)
         .onChange(of: selectedPhotoItem) { _, item in
             guard let item else { return }
@@ -137,6 +172,15 @@ public struct DialogueStreamView: View {
             Task { if let data = try? await item.loadTransferable(type: Data.self) { await store.importImageData(data, filename: "photo-\(Int(Date().timeIntervalSince1970)).jpg", forSideChat: false) } }
         }
         #endif
+    }
+
+    private func followBottomIfNeeded(proxy: ScrollViewProxy) {
+        guard autoFollowBottom && !isUserScrolling else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastFollowScrollAt >= 0.09 else { return }
+        lastFollowScrollAt = now
+        var tx = Transaction(); tx.disablesAnimations = true
+        withTransaction(tx) { proxy.scrollTo("bottom-anchor", anchor: .bottom) }
     }
 
     private func snapToBottom(proxy: ScrollViewProxy, animated: Bool) {
@@ -452,6 +496,7 @@ private struct MessageRowView: View {
             if !traceSteps.isEmpty { FamilyTraceCard(steps: traceSteps, accent: accent, traceId: message.traceId, isLive: isTraceLive) }
             if !message.partialAssistantContent.isEmpty {
                 RichMarkdownView(content: message.partialAssistantContent, accent: accent, isZh: isZh, isStreaming: false, compact: false)
+                    .equatable()
                     .textSelection(.enabled).frame(maxWidth: 560, alignment: .leading)
             }
             SystemErrorNoticeView(code: message.systemErrorCode, detail: message.systemErrorDetail, providerModel: message.errorProviderModel, timestamp: message.displayTime, isZh: isZh, compact: false, onOpenSettings: onOpenSettings)
@@ -470,7 +515,7 @@ private struct MessageRowView: View {
                 }
             }
             .foregroundStyle(accent.color)
-            RichMarkdownView(content: message.content, accent: accent, isZh: isZh, compact: true).textSelection(.enabled)
+            RichMarkdownView(content: message.content, accent: accent, isZh: isZh, compact: true).equatable().textSelection(.enabled)
         }
         .padding(.horizontal, 15).padding(.vertical, 12).frame(maxWidth: ChromaticPalette.desktopColumnMax, alignment: .leading)
         .porcelainSurface(.tactile, radius: ChromaticPalette.radiusCard, accent: accent)
@@ -494,8 +539,11 @@ private struct MessageRowView: View {
             if !traceSteps.isEmpty { FamilyTraceCard(steps: traceSteps, accent: accent, traceId: message.traceId, isLive: isTraceLive) }
             if !reasoningSummary.isEmpty { ThinkingSummaryPill(text: reasoningSummary, isStreaming: isReasoningLive, accent: accent, isZh: isZh, compact: false) }
             if !message.content.isEmpty {
-                RichMarkdownView(content: message.content, accent: accent, isZh: isZh, isStreaming: message.status == "streaming", compact: false)
-                    .textSelection(.enabled).frame(maxWidth: 560, alignment: .leading)
+                let streaming = message.status == "streaming"
+                let md = RichMarkdownView(content: message.content, accent: accent, isZh: isZh, isStreaming: streaming, compact: false)
+                    .equatable()
+                    .frame(maxWidth: 560, alignment: .leading)
+                if streaming { md } else { md.textSelection(.enabled) }
             } else if message.status == "streaming" && traceSteps.isEmpty && reasoningSummary.isEmpty {
                 HStack(spacing: 5) {
                     Circle().fill(accent.color.opacity(0.65)).frame(width: 5, height: 5)

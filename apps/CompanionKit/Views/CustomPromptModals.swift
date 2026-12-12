@@ -66,7 +66,6 @@ public struct CustomPromptModalView: View {
         }
         .padding(22).frame(maxWidth: 420)
         .porcelainSurface(.floating, radius: ChromaticPalette.radiusHub, accent: store.accent)
-        .keyboardDismissToolbar(isZh: isZh)
         .onAppear { DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { focused = true } }
     }
 

@@ -64,7 +64,6 @@ public struct CompanionHubView<CaptureSection: View>: View {
             .scrollDismissesKeyboard(.interactively)
         }
         .background(ChromaticPalette.bgCanvas)
-        .keyboardDismissToolbar(isZh: isZh)
         .onChange(of: store.hubSection) { _, _ in NativeKeyboard.dismiss() }
     }
 

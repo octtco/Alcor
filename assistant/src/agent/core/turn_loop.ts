@@ -308,8 +308,10 @@ export class AssistantRuntime {
     if (checkpoint) items.unshift(checkpointItem(checkpoint.summaryText, checkpoint.dataClass));
     const usedCallIds = new Set(items.filter((i) => i.type === "function_call").map((i) => i.callId));
 
+    // Classify this turn's own output & spawned tools from this turn's active inputs (session, user message, dynamic context),
+    // while historical items retain their own dataClass in `items` for gateway model-egress checks without permanently tainting later casual turns.
     let responseDataClass: StoredDataClass = resolveEffectiveDataClass([
-      ...(scope === "public_only" ? [] : [session.dataClass]), userMessage.dataClass, ...contextDataClasses, ...items.map((i) => i.dataClass),
+      ...(scope === "public_only" ? [] : [session.dataClass]), userMessage.dataClass, ...contextDataClasses,
     ]) as StoredDataClass;
     if (!contextDataClasses.includes(responseDataClass)) contextDataClasses.push(responseDataClass);
     const providerInfo = this.gateway.getSessionProviderInfo(session.id, roleSlot);

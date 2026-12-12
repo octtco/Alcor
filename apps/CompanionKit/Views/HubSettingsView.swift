@@ -352,7 +352,6 @@ private struct ModelConfigSheetView: View {
             .padding(.horizontal, 22).padding(.vertical, 12)
         }
         .background(Color.white)
-        .keyboardDismissToolbar(isZh: isZh)
         #if os(macOS)
         .frame(width: 480, height: 520)
         #endif

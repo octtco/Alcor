@@ -104,6 +104,9 @@ public final class CompanionStore: ObservableObject {
     private var reconnectTask: Task<Void, Never>?
     private var scopeGeneration: Int = 0
     private var reconnectAttempt: Int = 0
+    private var pendingTextDeltas: [String: (sessionId: String, messageId: String, text: String)] = [:]
+    private var pendingReasoningDeltas: [String: (sessionId: String, messageId: String, text: String)] = [:]
+    private var deltaFlushTask: Task<Void, Never>?
     var hasLoadedInbox: Bool = false
     var inboxRefreshSeq: Int = 0
     var turnFinishSeqBySession: [String: Int] = [:]
@@ -143,6 +146,8 @@ public final class CompanionStore: ObservableObject {
         api.setApiToken(token)
         WorkspaceImageCache.shared.setApiToken(token)
         reconnectTask?.cancel(); reconnectTask = nil
+        deltaFlushTask?.cancel(); deltaFlushTask = nil
+        pendingTextDeltas.removeAll(); pendingReasoningDeltas.removeAll()
         connectionState = .connecting
         ws.disconnect()
         do {
@@ -262,12 +267,14 @@ public final class CompanionStore: ObservableObject {
     private func handleStreamEvent(_ event: RuntimeStreamEvent) {
         switch event {
         case .toolStarted(let sid, let mid, let cid, let tn, let summary):
+            flushPendingDeltas()
             ensureStreamingPlaceholder(sessionId: sid, messageId: mid)
             var items = liveActivitiesByMessage[mid] ?? []
             if let i = items.firstIndex(where: { $0.callId == cid }) { items[i].summary = summary; items[i].status = "running" }
             else { items.append(LiveToolActivityItem(callId: cid, toolName: tn, summary: summary, status: "running", detail: nil, approval: nil)) }
             liveActivitiesByMessage[mid] = items
         case .toolCompleted(let sid, let mid, let cid, let tn, let status, let detail, let approval):
+            flushPendingDeltas()
             ensureStreamingPlaceholder(sessionId: sid, messageId: mid)
             var items = liveActivitiesByMessage[mid] ?? []
             if let i = items.firstIndex(where: { $0.callId == cid }) {
@@ -285,26 +292,26 @@ public final class CompanionStore: ObservableObject {
                 if let i = approvals.firstIndex(where: { $0.id == approval.id }) { approvals[i] = approval } else { approvals.insert(approval, at: 0) }
             }
         case .messageCreated(let sid, let msg):
+            flushPendingDeltas()
             upsertMessage(sessionId: sid, message: msg)
             if msg.role == "assistant" && msg.status == "streaming" {
                 if sid == mainSession?.id { isSendingMain = true }
                 else if isTrackedSide(sid) { setSendingSide(true, for: sid) }
             }
         case .messageDelta(let sid, let mid, let delta):
-            appendDelta(sessionId: sid, messageId: mid, delta: delta)
+            enqueueTextDelta(sessionId: sid, messageId: mid, delta: delta)
         case .messageReasoningDelta(let sid, let mid, let delta):
-            ensureStreamingPlaceholder(sessionId: sid, messageId: mid)
-            liveReasoningByMessage[mid, default: ""] += delta
-            if sid == mainSession?.id { isSendingMain = true }
-            else if isTrackedSide(sid) { setSendingSide(true, for: sid) }
+            enqueueReasoningDelta(sessionId: sid, messageId: mid, delta: delta)
         case .turnSteered(let sid, let msg):
             upsertMessage(sessionId: sid, message: msg)
             pendingSteerCountBySession[sid, default: 0] += 1
         case .turnSteerApplied(let sid, _, let ids):
             pendingSteerCountBySession[sid] = max(0, (pendingSteerCountBySession[sid] ?? 0) - max(1, ids.count))
         case .messageCompleted(let sid, let msg), .messageInterrupted(let sid, let msg):
+            flushPendingDeltas()
             finishTurnMessage(sessionId: sid, message: msg)
         case .messageError(let sid, let msg, _):
+            flushPendingDeltas()
             finishTurnMessage(sessionId: sid, message: msg)
             if !((sid == mainSession?.id && !isHubOpen) || (sid == activeSideChat?.sessionId && isSideChatOpen)) {
                 showToast(language == .zh ? "系统报错：请求未能完成" : "System error: request failed")
@@ -455,6 +462,61 @@ public final class CompanionStore: ObservableObject {
             var arr = sideMessagesBySession[sessionId] ?? []
             if let i = arr.firstIndex(where: { $0.id == message.id }) { arr[i] = message } else { arr.append(message) }
             sideMessagesBySession[sessionId] = arr
+        }
+    }
+
+    private func enqueueTextDelta(sessionId: String, messageId: String, delta: String) {
+        guard !delta.isEmpty else { return }
+        let key = "\(sessionId)|\(messageId)"
+        if var existing = pendingTextDeltas[key] {
+            existing.text += delta
+            pendingTextDeltas[key] = existing
+        } else {
+            pendingTextDeltas[key] = (sessionId, messageId, delta)
+        }
+        scheduleDeltaFlush()
+    }
+
+    private func enqueueReasoningDelta(sessionId: String, messageId: String, delta: String) {
+        guard !delta.isEmpty else { return }
+        if var existing = pendingReasoningDeltas[messageId] {
+            existing.text += delta
+            pendingReasoningDeltas[messageId] = existing
+        } else {
+            pendingReasoningDeltas[messageId] = (sessionId, messageId, delta)
+        }
+        scheduleDeltaFlush()
+    }
+
+    private func scheduleDeltaFlush() {
+        guard deltaFlushTask == nil else { return }
+        deltaFlushTask = Task { @MainActor [weak self] in
+            // Coalesce high-frequency token chunks into smooth ~30fps UI batches.
+            try? await Task.sleep(nanoseconds: 33_000_000)
+            guard !Task.isCancelled else { return }
+            self?.flushPendingDeltas()
+        }
+    }
+
+    private func flushPendingDeltas() {
+        deltaFlushTask?.cancel()
+        deltaFlushTask = nil
+        if !pendingTextDeltas.isEmpty {
+            let batch = pendingTextDeltas
+            pendingTextDeltas.removeAll(keepingCapacity: true)
+            for entry in batch.values {
+                appendDelta(sessionId: entry.sessionId, messageId: entry.messageId, delta: entry.text)
+            }
+        }
+        if !pendingReasoningDeltas.isEmpty {
+            let batch = pendingReasoningDeltas
+            pendingReasoningDeltas.removeAll(keepingCapacity: true)
+            for entry in batch.values {
+                ensureStreamingPlaceholder(sessionId: entry.sessionId, messageId: entry.messageId)
+                liveReasoningByMessage[entry.messageId, default: ""] += entry.text
+                if entry.sessionId == mainSession?.id { isSendingMain = true }
+                else if isTrackedSide(entry.sessionId) { setSendingSide(true, for: entry.sessionId) }
+            }
         }
     }
 

@@ -13,6 +13,9 @@ public struct SideChatSheetView: View {
     @State private var distillToMemory = true
     @State private var isFileImporterPresented = false
     @State private var expandedContinuationIds: Set<String> = []
+    @State private var autoFollowBottom = true
+    @State private var isUserScrolling = false
+    @State private var lastFollowScrollAt: TimeInterval = 0
     #if os(iOS)
     @State private var isPhotoPickerPresented = false
     @State private var selectedPhotoItem: PhotosPickerItem?
@@ -134,7 +137,7 @@ public struct SideChatSheetView: View {
         GeometryReader { viewport in
             ScrollViewReader { proxy in
                 ScrollView(.vertical) {
-                    VStack(alignment: .leading, spacing: 14) {
+                    LazyVStack(alignment: .leading, spacing: 14) {
                         if store.activeSideChat == nil {
                             VStack(spacing: 8) {
                                 Spacer().frame(height: 60)
@@ -149,7 +152,14 @@ public struct SideChatSheetView: View {
                         } else {
                             ForEach(store.activeSideMessages) { msg in sideMessageRow(msg) }
                         }
-                        Color.clear.frame(height: 8).id("side-bottom-anchor")
+                        Color.clear.frame(height: 8)
+                        Color.clear.frame(height: 1).id("side-bottom-anchor")
+                            .onAppear {
+                                if #unavailable(iOS 18.0, macOS 15.0) { autoFollowBottom = true }
+                            }
+                            .onDisappear {
+                                if #unavailable(iOS 18.0, macOS 15.0) { autoFollowBottom = false }
+                            }
                     }
                     .padding(16).frame(maxWidth: .infinity, minHeight: viewport.size.height, alignment: .topLeading)
                     .contentShape(Rectangle())
@@ -161,15 +171,32 @@ public struct SideChatSheetView: View {
                     #endif
                 }
                 .scrollDismissesKeyboard(.interactively)
+                .streamingScrollTracking(autoFollow: $autoFollowBottom, isUserScrolling: $isUserScrolling)
                 .defaultScrollAnchor(.bottom)
                 .onAppear { var tx = Transaction(); tx.disablesAnimations = true; withTransaction(tx) { proxy.scrollTo("side-bottom-anchor", anchor: .bottom) } }
-                .onChange(of: store.activeSideMessages.last?.id) { _, _ in DispatchQueue.main.async { proxy.scrollTo("side-bottom-anchor", anchor: .bottom) } }
-                .onChange(of: store.activeSideMessages.last?.content.count) { _, _ in if store.activeSideMessages.last?.status == "streaming" { proxy.scrollTo("side-bottom-anchor", anchor: .bottom) } }
-                .onChange(of: store.liveActivitiesByMessage) { _, _ in if store.isSendingSide { proxy.scrollTo("side-bottom-anchor", anchor: .bottom) } }
-                .onChange(of: store.liveReasoningByMessage) { _, _ in if store.isSendingSide { proxy.scrollTo("side-bottom-anchor", anchor: .bottom) } }
+                .onChange(of: store.activeSideMessages.last?.id) { _, _ in
+                    if store.activeSideMessages.last?.isUser == true {
+                        autoFollowBottom = true
+                        DispatchQueue.main.async { proxy.scrollTo("side-bottom-anchor", anchor: .bottom) }
+                    } else {
+                        followSideBottomIfNeeded(proxy: proxy)
+                    }
+                }
+                .onChange(of: store.activeSideMessages.last?.content.count) { _, _ in if store.activeSideMessages.last?.status == "streaming" { followSideBottomIfNeeded(proxy: proxy) } }
+                .onChange(of: store.liveActivitiesByMessage) { _, _ in if store.isSendingSide { followSideBottomIfNeeded(proxy: proxy) } }
+                .onChange(of: store.liveReasoningByMessage) { _, _ in if store.isSendingSide { followSideBottomIfNeeded(proxy: proxy) } }
             }
             .id(store.activeSideChat?.sessionId ?? "side-none")
         }
+    }
+
+    private func followSideBottomIfNeeded(proxy: ScrollViewProxy) {
+        guard autoFollowBottom && !isUserScrolling else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastFollowScrollAt >= 0.09 else { return }
+        lastFollowScrollAt = now
+        var tx = Transaction(); tx.disablesAnimations = true
+        withTransaction(tx) { proxy.scrollTo("side-bottom-anchor", anchor: .bottom) }
     }
 
     @ViewBuilder
@@ -229,7 +256,7 @@ public struct SideChatSheetView: View {
         } else if msg.isSystemError {
             VStack(alignment: .leading, spacing: 8) {
                 if !msg.partialAssistantContent.isEmpty {
-                    RichMarkdownView(content: msg.partialAssistantContent, accent: store.accent, isZh: isZh, isStreaming: false, compact: true).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    RichMarkdownView(content: msg.partialAssistantContent, accent: store.accent, isZh: isZh, isStreaming: false, compact: true).equatable().textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                 }
                 SystemErrorNoticeView(code: msg.systemErrorCode, detail: msg.systemErrorDetail, providerModel: msg.errorProviderModel, timestamp: msg.displayTime, isZh: isZh, compact: true, onOpenSettings: { onClose(); store.openHub(section: .settings) })
             }
@@ -239,7 +266,11 @@ public struct SideChatSheetView: View {
                 if !traceInfo.steps.isEmpty { FamilyTraceCard(steps: traceInfo.steps, accent: store.accent, traceId: msg.traceId, isLive: traceInfo.isLive) }
                 if !reasoningInfo.text.isEmpty { ThinkingSummaryPill(text: reasoningInfo.text, isStreaming: reasoningInfo.isLive, accent: store.accent, isZh: isZh, compact: true) }
                 if !msg.content.isEmpty {
-                    RichMarkdownView(content: msg.content, accent: store.accent, isZh: isZh, isStreaming: msg.status == "streaming", compact: true).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    let streaming = msg.status == "streaming"
+                    let md = RichMarkdownView(content: msg.content, accent: store.accent, isZh: isZh, isStreaming: streaming, compact: true)
+                        .equatable()
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if streaming { md } else { md.textSelection(.enabled) }
                 } else if msg.status == "streaming" && traceInfo.steps.isEmpty && reasoningInfo.text.isEmpty {
                     HStack(spacing: 5) { Circle().fill(store.accent.color.opacity(0.65)).frame(width: 5, height: 5); Text(isZh ? "思考中…" : "Thinking…").font(.system(size: 11.5)).foregroundStyle(ChromaticPalette.fgMuted) }
                 }
@@ -334,7 +365,6 @@ public struct SideChatSheetView: View {
         .porcelainSurface(.tactile, radius: 20, accent: store.accent)
         .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(composerFocused ? store.accent.color.opacity(0.32) : .clear, lineWidth: 1.25))
         .padding(.horizontal, 14).padding(.bottom, 14).padding(.top, 4)
-        .keyboardDismissToolbar(isZh: isZh)
     }
 
     private func sendSide() {

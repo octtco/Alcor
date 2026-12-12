@@ -671,4 +671,73 @@ describe("Wave 2 ChatGPT Review Regressions (P0 / P1 / P2)", () => {
     expect(payload.turnTraces.length).toBeGreaterThanOrEqual(1);
     expect(payload.systemFlags.pauseAllBackground).toBe(false);
   });
+
+  test("Historical restricted chat messages do not taint later casual turns or block workspace file creation via Worker", async () => {
+    const dir = makeTempDir("pa-casual-workspace-after-restricted-");
+    let callSeq = 0;
+    const primaryProvider: ModelProvider = {
+      name: "openai",
+      model: "primary-test",
+      isMock: true,
+      async *stream(req) {
+        const items = req.items ?? [];
+        const hasToolOutput = items.some((i) => i.type === "function_call_output");
+        if (req.instructions.includes("[WORK SESSION MODE")) {
+          if (!hasToolOutput) {
+            callSeq += 1;
+            const call = {
+              callId: `wc_${callSeq}`,
+              name: "workspace_write",
+              argumentsJson: JSON.stringify({ action: "write", path: "问题记录.md", content: "# 问题记录\n\n- 模板已创建\n" }),
+            };
+            yield { type: "tool_call", call };
+            yield { type: "completed", text: "", toolCalls: [call], usage: { inputTokens: 20, cachedTokens: 0, outputTokens: 15, estimatedCostUsd: 0 } };
+            return;
+          }
+          yield { type: "delta", text: "已创建 问题记录.md" };
+          yield { type: "completed", text: "已创建 问题记录.md", usage: { inputTokens: 20, cachedTokens: 0, outputTokens: 10, estimatedCostUsd: 0 } };
+          return;
+        }
+        if (!hasToolOutput && req.tools?.some((t) => t.name === "work_session")) {
+          callSeq += 1;
+          const call = {
+            callId: `sp_${callSeq}`,
+            name: "work_session",
+            argumentsJson: JSON.stringify({ action: "spawn", title: "创建问题记录", goal: "在专属工作区根目录创建 问题记录.md" }),
+          };
+          yield { type: "tool_call", call };
+          yield { type: "completed", text: "", toolCalls: [call], usage: { inputTokens: 20, cachedTokens: 0, outputTokens: 15, estimatedCostUsd: 0 } };
+          return;
+        }
+        yield { type: "delta", text: "已创建 问题记录.md" };
+        yield { type: "completed", text: "已创建 问题记录.md", usage: { inputTokens: 20, cachedTokens: 0, outputTokens: 10, estimatedCostUsd: 0 } };
+      },
+    };
+
+    const app = bootstrapAssistant(
+      { ...loadConfig([], {}), dataDir: dir, migrationsDir: MIGRATIONS_DIR, port: 0, providerMode: "mock" },
+      { provider: primaryProvider, pimBackend: new InMemoryPimBackend(), disableBackgroundTimers: true, disableHttpServer: true }
+    );
+    cleanups.push(() => app.shutdown());
+    const primary = app.db.getOrCreatePrimaryBotSession();
+    // Seed an older restricted historical message in the primary bot session
+    app.db.insertMessage({ sessionId: primary.id, role: "assistant", content: "历史受限记录", status: "committed", dataClass: "restricted" });
+
+    // A later casual personal turn spawning a background Worker to write workspace must NOT be falsely tainted as restricted
+    const turn = await app.runtime.sendMessage({ sessionId: primary.id, content: "帮我在专属工作区创建问题记录" }).completion;
+    expect(turn.error).toBeUndefined();
+    expect(turn.assistantMessage.dataClass).toBe("personal");
+    const workers = app.db.listSessions("work");
+    expect(workers).toHaveLength(1);
+    const worker = workers[0]!;
+    expect(worker.dataClass).toBe("personal");
+    expect(worker.title).toBe("创建问题记录");
+    await app.runtime.waitForSessionIdle(worker.id);
+    // Allow digest handoff microtask to settle
+    for (let i = 0; i < 20 && app.db.getSession(worker.id)?.status === "active"; i += 1) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(app.db.getSession(worker.id)?.status).toBe("completed");
+    expect(app.workspace.readFile("问题记录.md").content).toContain("模板已创建");
+  });
 });

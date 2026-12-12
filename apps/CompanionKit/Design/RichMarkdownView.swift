@@ -41,7 +41,27 @@ public enum RichMarkdownBlock: Identifiable, Equatable, Sendable {
     }
 }
 
+private final class MarkdownCacheBox<T>: NSObject {
+    let value: T
+    init(_ value: T) { self.value = value }
+}
+
 public enum RichMarkdownParser {
+    private static let blockCache: NSCache<NSString, MarkdownCacheBox<[RichMarkdownBlock]>> = {
+        let c = NSCache<NSString, MarkdownCacheBox<[RichMarkdownBlock]>>()
+        c.countLimit = 160
+        return c
+    }()
+
+    public static func parseCached(_ raw: String, cacheable: Bool) -> [RichMarkdownBlock] {
+        guard cacheable else { return parse(raw) }
+        let key = raw as NSString
+        if let hit = blockCache.object(forKey: key) { return hit.value }
+        let parsed = parse(raw)
+        blockCache.setObject(MarkdownCacheBox(parsed), forKey: key)
+        return parsed
+    }
+
     public static func parse(_ raw: String) -> [RichMarkdownBlock] {
         let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n")
         let lines = normalized.components(separatedBy: "\n")
@@ -348,7 +368,7 @@ public enum RichMarkdownParser {
 
 // MARK: - Native SwiftUI Rich Markdown + Table + Code + H5 Renderer
 
-public struct RichMarkdownView: View {
+public struct RichMarkdownView: View, Equatable {
     public let content: String
     public let accent: ChromaticAccent
     public let isZh: Bool
@@ -359,8 +379,12 @@ public struct RichMarkdownView: View {
         self.content = content; self.accent = accent; self.isZh = isZh; self.isStreaming = isStreaming; self.compact = compact
     }
 
+    public static func == (lhs: RichMarkdownView, rhs: RichMarkdownView) -> Bool {
+        lhs.content == rhs.content && lhs.accent == rhs.accent && lhs.isZh == rhs.isZh && lhs.isStreaming == rhs.isStreaming && lhs.compact == rhs.compact
+    }
+
     public var body: some View {
-        let blocks = RichMarkdownParser.parse(content)
+        let blocks = RichMarkdownParser.parseCached(content, cacheable: !isStreaming)
         VStack(alignment: .leading, spacing: compact ? 8 : 10) {
             ForEach(blocks) { block in
                 renderBlock(block)
@@ -491,6 +515,12 @@ public struct RichMarkdownView: View {
 // MARK: - CJK-Safe Inline Markdown Renderer (Immune to CommonMark Punctuation Boundary Bugs)
 
 public enum RichInlineMarkdown {
+    private static let inlineCache: NSCache<NSString, MarkdownCacheBox<AttributedString>> = {
+        let c = NSCache<NSString, MarkdownCacheBox<AttributedString>>()
+        c.countLimit = 600
+        return c
+    }()
+
     private struct InlineStyle {
         var size: CGFloat
         var baseWeight: Font.Weight
@@ -509,6 +539,10 @@ public enum RichInlineMarkdown {
         color: Color,
         accent: Color
     ) -> AttributedString {
+        let cacheKey = "\(size)|\(weight)|\(color.description)|\(accent.description)|\(raw)" as NSString
+        if let cached = inlineCache.object(forKey: cacheKey) {
+            return cached.value
+        }
         let chars = Array(raw)
         var result = AttributedString()
         let baseStyle = InlineStyle(
@@ -518,6 +552,7 @@ public enum RichInlineMarkdown {
             accentColor: accent
         )
         parseSegment(chars, from: 0, to: chars.count, style: baseStyle, into: &result)
+        inlineCache.setObject(MarkdownCacheBox(result), forKey: cacheKey)
         return result
     }
 
