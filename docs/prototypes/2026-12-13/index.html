@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Personal Agent · UI 三风格双端原型对比画廊</title>
+  <style>
+    :root {
+      --bg: #111215;
+      --panel: #191b20;
+      --border: rgba(255,255,255,0.09);
+      --fg: #f3f4f6;
+      --muted: #9ca3af;
+      --accent: #3b6bff;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(17,18,21,0.88);
+      backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .title h1 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
+    .title p { margin: 3px 0 0; font-size: 12px; color: var(--muted); }
+    .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    .seg {
+      display: inline-flex;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 3px;
+      gap: 2px;
+    }
+    .seg button {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font-size: 12.5px;
+      font-weight: 500;
+      padding: 6px 14px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: all 0.16s ease;
+    }
+    .seg button.active {
+      background: #fff;
+      color: #111215;
+    }
+    main {
+      flex: 1;
+      padding: 24px;
+      max-width: 1760px;
+      width: 100%;
+      margin: 0 auto;
+    }
+    .style-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 18px;
+      padding: 14px 18px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+    }
+    .style-meta h2 { margin: 0; font-size: 15px; }
+    .style-meta p { margin: 4px 0 0; font-size: 12.5px; color: var(--muted); }
+    .stitch-link {
+      color: #93c5fd;
+      font-size: 12.5px;
+      text-decoration: none;
+      padding: 6px 12px;
+      border: 1px solid rgba(147,197,253,0.3);
+      border-radius: 999px;
+    }
+    .stitch-link:hover { background: rgba(147,197,253,0.12); }
+    .stage {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 410px;
+      gap: 24px;
+      align-items: start;
+    }
+    .stage.single-mac { grid-template-columns: minmax(0, 1fr); }
+    .stage.single-iphone { grid-template-columns: 430px; justify-content: center; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      overflow: hidden;
+    }
+    .card-bar {
+      padding: 10px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .card-bar a { color: #d1d5db; text-decoration: none; }
+    .card-bar a:hover { text-decoration: underline; }
+    .viewport-mac {
+      width: 100%;
+      aspect-ratio: 1280 / 1024;
+      background: #0b0c0e;
+      position: relative;
+    }
+    .viewport-iphone {
+      width: 390px;
+      height: 844px;
+      margin: 10px auto;
+      border-radius: 38px;
+      overflow: hidden;
+      border: 6px solid #2b2e36;
+      background: #0b0c0e;
+    }
+    iframe, img.preview {
+      width: 100%;
+      height: 100%;
+      border: 0;
+      display: block;
+      object-fit: contain;
+    }
+    @media (max-width: 1180px) {
+      .stage { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="title">
+      <h1>Personal Agent · 三风格 × Mac / iPhone 原型对比</h1>
+      <p>Generated with Google Stitch · 预留可替换「形象锚点」舞台 · 2026-12-13</p>
+    </div>
+    <div class="controls">
+      <div class="seg" id="styleTabs">
+        <button data-style="style1" class="active">风格一 · 简约微交互</button>
+        <button data-style="style2">风格二 · 大面积色块</button>
+        <button data-style="style3">风格三 · 色块 × 微交互融合</button>
+      </div>
+      <div class="seg" id="modeTabs">
+        <button data-mode="png" class="active">高清截图</button>
+        <button data-mode="html">实时 HTML</button>
+      </div>
+      <div class="seg" id="layoutTabs">
+        <button data-layout="both" class="active">双端并排</button>
+        <button data-layout="mac">仅 Mac</button>
+        <button data-layout="iphone">仅 iPhone</button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <div class="style-meta">
+      <div>
+        <h2 id="metaTitle"></h2>
+        <p id="metaDesc"></p>
+      </div>
+      <a id="stitchUrl" class="stitch-link" target="_blank" rel="noreferrer">在 Google Stitch 画布中打开 →</a>
+    </div>
+    <div class="stage" id="stage"></div>
+  </main>
+
+  <script>
+    const STYLES = {
+      style1: {
+        title: "风格一 · 简约界面 + 惊喜微交互（Minimal Precision + Tactile Micro-Surprises）",
+        desc: "90% 温润雪花石膏纸面极简留白 + 10% 惊喜组件：CSS Anchor 导航圆点、思考胶囊微光边框、磨砂扇形文件夹产物卡、底部折叠工具栏与思考深度刻度滑块。",
+        stitch: "https://stitch.withgoogle.com/projects/9358367167031237235",
+        macPng: "./style1-minimal-mac.png",
+        macHtml: "./style1-minimal-mac.html",
+        iphonePng: "./style1-minimal-iphone.png",
+        iphoneHtml: "./style1-minimal-iphone.html",
+      },
+      style2: {
+        title: "风格二 · 大面积色块画布（Bold Editorial Color-Block Canvas）",
+        desc: "高辨识度瑞士/刊物感色块分区：暖米纸面主画布 + 深钴蓝伴侣身份块 + 琥珀黄内联审批块 + 暖沙色旁聊抽屉 + 曜石黑底部输入栏，零模糊玻璃。",
+        stitch: "https://stitch.withgoogle.com/projects/8560544163467379587",
+        macPng: "./style2-colorblock-mac.png",
+        macHtml: "./style2-colorblock-mac.html",
+        iphonePng: "./style2-colorblock-iphone.png",
+        iphoneHtml: "./style2-colorblock-iphone.html",
+      },
+      style3: {
+        title: "风格三 · 色块与惊喜微交互融合（Hybrid: Color-Block Framing × Calm Reading + Tactile Jewels）",
+        desc: "宏观用圆角悬浮深群青色块锚定「可替换形象锚点」与主题色联动、用琥珀黄/鼠尾草绿区隔审批与产物；中栏阅读区保持温润石象牙留白，并在核心组件植入边框光束、扇形文件夹、折叠工具栏与思考深度滑块。",
+        stitch: "https://stitch.withgoogle.com/projects/15700824172537741948",
+        macPng: "./style3-hybrid-mac.png",
+        macHtml: "./style3-hybrid-mac.html",
+        iphonePng: "./style3-hybrid-iphone.png",
+        iphoneHtml: "./style3-hybrid-iphone.html",
+      },
+    };
+
+    let currentStyle = "style1";
+    let currentMode = "png";
+    let currentLayout = "both";
+
+    function render() {
+      const s = STYLES[currentStyle];
+      document.getElementById("metaTitle").textContent = s.title;
+      document.getElementById("metaDesc").textContent = s.desc;
+      document.getElementById("stitchUrl").href = s.stitch;
+
+      const stage = document.getElementById("stage");
+      stage.className = "stage" + (currentLayout === "mac" ? " single-mac" : currentLayout === "iphone" ? " single-iphone" : "");
+      stage.innerHTML = "";
+
+      if (currentLayout === "both" || currentLayout === "mac") {
+        const macSrc = currentMode === "png" ? s.macPng : s.macHtml;
+        const card = document.createElement("div");
+        card.className = "card";
+        card.innerHTML = `
+          <div class="card-bar">
+            <span>macOS 桌面端（Desktop）</span>
+            <a href="${s.macHtml}" target="_blank">单独打开 HTML ↗</a>
+          </div>
+          <div class="viewport-mac">
+            ${currentMode === "png" ? `<img class="preview" src="${macSrc}" alt="Mac preview" />` : `<iframe src="${macSrc}"></iframe>`}
+          </div>`;
+        stage.appendChild(card);
+      }
+
+      if (currentLayout === "both" || currentLayout === "iphone") {
+        const iosSrc = currentMode === "png" ? s.iphonePng : s.iphoneHtml;
+        const card = document.createElement("div");
+        card.className = "card";
+        card.innerHTML = `
+          <div class="card-bar">
+            <span>iPhone 移动端（iOS · 390×844）</span>
+            <a href="${s.iphoneHtml}" target="_blank">单独打开 HTML ↗</a>
+          </div>
+          <div class="viewport-iphone">
+            ${currentMode === "png" ? `<img class="preview" src="${iosSrc}" alt="iPhone preview" />` : `<iframe src="${iosSrc}"></iframe>`}
+          </div>`;
+        stage.appendChild(card);
+      }
+    }
+
+    function bindGroup(id, key, setter) {
+      document.getElementById(id).addEventListener("click", (e) => {
+        const btn = e.target.closest("button");
+        if (!btn) return;
+        document.querySelectorAll(`#${id} button`).forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        setter(btn.dataset[key]);
+        render();
+      });
+    }
+
+    bindGroup("styleTabs", "style", (v) => (currentStyle = v));
+    bindGroup("modeTabs", "mode", (v) => (currentMode = v));
+    bindGroup("layoutTabs", "layout", (v) => (currentLayout = v));
+    render();
+  </script>
+</body>
+</html>

@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>AI 伴侣 · Personal Agent</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;600;700;800&amp;family=Noto+Sans:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "surface-tint": "#2a4ede",
+            "on-tertiary-container": "#ffc2b4",
+            "primary-container": "#2248d8",
+            "surface-container-highest": "#e8e2d6",
+            "on-error": "#ffffff",
+            "on-background": "#1d1c14",
+            "tertiary-fixed": "#ffdad2",
+            "on-tertiary-fixed-variant": "#8c1900",
+            "on-primary-container": "#c5cdff",
+            "inverse-on-surface": "#f6f0e4",
+            "on-primary": "#ffffff",
+            "surface-bright": "#fff9ed",
+            "surface-variant": "#e8e2d6",
+            "on-surface-variant": "#444655",
+            "on-secondary-fixed": "#241a00",
+            "surface-dim": "#dfd9ce",
+            "on-primary-fixed-variant": "#0033c1",
+            "error-container": "#ffdad6",
+            "surface-container": "#f3ede1",
+            "on-secondary-fixed-variant": "#594400",
+            "secondary-container": "#fdcf4d",
+            "primary-fixed-dim": "#b9c3ff",
+            "secondary-fixed-dim": "#eec140",
+            "surface-container-low": "#f9f3e7",
+            "on-tertiary-fixed": "#3d0600",
+            "secondary-fixed": "#ffdf92",
+            "tertiary": "#821700",
+            "on-surface": "#1d1c14",
+            "background": "#fff9ed",
+            "on-primary-fixed": "#001257",
+            "error": "#ba1a1a",
+            "secondary": "#765b00",
+            "surface-container-high": "#ede8dc",
+            "on-error-container": "#93000a",
+            "on-tertiary": "#ffffff",
+            "tertiary-fixed-dim": "#ffb4a3",
+            "on-secondary": "#ffffff",
+            "inverse-primary": "#b9c3ff",
+            "surface": "#fff9ed",
+            "outline-variant": "#c4c5d7",
+            "on-secondary-container": "#725800",
+            "primary-fixed": "#dde1ff",
+            "outline": "#747686",
+            "tertiary-container": "#ad2100",
+            "inverse-surface": "#333028",
+            "primary": "#002fb4",
+            "surface-container-lowest": "#ffffff"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.25rem",
+            "lg": "0.5rem",
+            "xl": "0.75rem",
+            "full": "9999px"
+          },
+          "spacing": {
+            "space-sm": "0.5rem",
+            "space-lg": "1.5rem",
+            "gutter": "1rem",
+            "space-xl": "2rem",
+            "space-md": "1rem",
+            "margin": "1.5rem",
+            "space-xs": "0.25rem"
+          },
+          "fontFamily": {
+            "body-md": ["Noto Sans", "Noto Sans SC"],
+            "title-md": ["Noto Sans", "Noto Sans SC"],
+            "body-sm": ["Noto Sans", "Noto Sans SC"],
+            "headline-lg": ["Noto Sans", "Noto Sans SC"],
+            "headline-md": ["Noto Sans", "Noto Sans SC"],
+            "label-lg": ["Noto Sans", "Noto Sans SC"],
+            "label-md": ["Noto Sans", "Noto Sans SC"],
+            "headline-sm": ["Noto Sans", "Noto Sans SC"],
+            "label-sm": ["Noto Sans", "Noto Sans SC"],
+            "body-lg": ["Noto Sans", "Noto Sans SC"],
+            "title-lg": ["Noto Sans", "Noto Sans SC"]
+          },
+          "fontSize": {
+            "body-md": ["14px", { "lineHeight": "22px", "fontWeight": "400" }],
+            "title-md": ["16px", { "lineHeight": "24px", "fontWeight": "600" }],
+            "body-sm": ["13px", { "lineHeight": "20px", "fontWeight": "400" }],
+            "headline-lg": ["32px", { "lineHeight": "42px", "letterSpacing": "-0.02em", "fontWeight": "700" }],
+            "headline-md": ["24px", { "lineHeight": "34px", "letterSpacing": "-0.015em", "fontWeight": "700" }],
+            "label-lg": ["14px", { "lineHeight": "20px", "letterSpacing": "0.01em", "fontWeight": "600" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.02em", "fontWeight": "600" }],
+            "headline-sm": ["20px", { "lineHeight": "28px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.03em", "fontWeight": "500" }],
+            "body-lg": ["16px", { "lineHeight": "26px", "fontWeight": "400" }],
+            "title-lg": ["18px", { "lineHeight": "26px", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 500, 'GRAD' 0, 'opsz' 20;
+    }
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: rgba(29, 28, 20, 0.16);
+      border-radius: 9999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: rgba(29, 28, 20, 0.28);
+    }
+  </style>
+</head>
+<body class="bg-inverse-on-surface text-on-surface font-body-md text-body-md antialiased selection:bg-secondary-container selection:text-on-secondary-fixed overflow-hidden">
+<div class="flex h-screen w-screen overflow-hidden">
+<!-- 1. LEFT COMPANION IDENTITY & NAVIGATION COLUMN -->
+<aside class="w-[250px] shrink-0 h-full bg-primary-container flex flex-col justify-between p-4 select-none">
+<div class="flex flex-col gap-5">
+<!-- macOS Window Traffic Lights -->
+<div class="flex items-center gap-2 px-1 pt-1">
+<span class="w-3 h-3 rounded-full bg-tertiary-container inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-secondary-container inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-primary-fixed inline-block"></span>
+</div>
+<!-- Visual Anchor / Persona Stage -->
+<div class="bg-secondary-container rounded-[20px] p-4 flex flex-col gap-3">
+<div class="w-full h-32 rounded-xl overflow-hidden bg-surface-bright flex items-center justify-center">
+<img class="w-full h-full object-cover" data-alt="A bold flat geometric illustrated AI mascot character in Swiss Bauhaus editorial style. The friendly abstract companion features clean circles, arches, and crisp triangles in electric cobalt blue, warm butter yellow, and coral vermilion against a warm cream-linen background. Flat opaque matte surfaces, high contrast, zero gradients, cheerful and intellectually engaging studio desk toy aesthetic." src="https://lh3.googleusercontent.com/aida-public/AB6AXuDrjVxIoIHvY2M-1yjHOzMK_HhfSDS9dCvi9fWRlTpJyyFFmzS4j2LEJ_YZ7kH1NY8cO_qgnxTGnsNk7Vyr7P0oYrfb1bylzMnzXNzLHbX_Ug8JDxd6Go7ZhYy0lYOI3nNdHhGBS7c3B8dsGtLRT5gDKgF-xRm8dRsjoDD2x6jEV44WtiKXT9g01Nv3Su-0mSMMotHA4aFx8Q4I1K5jprGBMBgZ6vtT4pBX6GQR8nfinVDrVFV3e7XeZv5QyKrp2A"/>
+</div>
+<div>
+<div class="font-title-md text-title-md text-on-secondary-fixed">Aura · 形象锚点</div>
+<div class="font-label-md text-label-md text-on-secondary-fixed-variant mt-0.5">主题色可随新形象联动</div>
+</div>
+</div>
+<!-- Navigation Pills -->
+<nav aria-label="主导航" class="flex flex-col gap-2">
+<a class="flex items-center justify-between px-4 py-2.5 rounded-full bg-on-primary text-primary-container font-label-lg text-label-lg transition-all duration-150 active:scale-[0.98]" href="#">
+<span class="flex items-center gap-3">
+<span class="material-symbols-outlined text-[20px]" data-icon="chat_bubble" data-weight="fill" style="font-variation-settings: 'FILL' 1;">chat_bubble</span>
+<span>对话</span>
+</span>
+</a>
+<a class="flex items-center justify-between px-4 py-2.5 rounded-full bg-primary/40 text-on-primary hover:bg-primary hover:text-on-primary font-label-lg text-label-lg transition-all duration-150 active:scale-[0.98]" href="#">
+<span class="flex items-center gap-3">
+<span class="material-symbols-outlined text-[20px]" data-icon="bolt">bolt</span>
+<span>事务</span>
+</span>
+<span class="px-2 py-0.5 rounded-full bg-tertiary-container text-on-tertiary font-label-sm text-label-sm">2</span>
+</a>
+<a class="flex items-center justify-between px-4 py-2.5 rounded-full bg-primary/40 text-on-primary hover:bg-primary hover:text-on-primary font-label-lg text-label-lg transition-all duration-150 active:scale-[0.98]" href="#">
+<span class="flex items-center gap-3">
+<span class="material-symbols-outlined text-[20px]" data-icon="folder_special">folder_special</span>
+<span>文件</span>
+</span>
+</a>
+<a class="flex items-center justify-between px-4 py-2.5 rounded-full bg-primary/40 text-on-primary hover:bg-primary hover:text-on-primary font-label-lg text-label-lg transition-all duration-150 active:scale-[0.98]" href="#">
+<span class="flex items-center gap-3">
+<span class="material-symbols-outlined text-[20px]" data-icon="memory">memory</span>
+<span>记忆</span>
+</span>
+</a>
+<a class="flex items-center justify-between px-4 py-2.5 rounded-full bg-primary/40 text-on-primary hover:bg-primary hover:text-on-primary font-label-lg text-label-lg transition-all duration-150 active:scale-[0.98]" href="#">
+<span class="flex items-center gap-3">
+<span class="material-symbols-outlined text-[20px]" data-icon="settings">settings</span>
+<span>设置</span>
+</span>
+</a>
+</nav>
+</div>
+<!-- Bottom Local Connection Status -->
+<div class="pt-3">
+<div class="flex items-center gap-2.5 px-3.5 py-2 rounded-full bg-primary/50 text-on-primary-container font-label-md text-label-md">
+<span class="w-2 h-2 rounded-full bg-secondary-container shrink-0"></span>
+<span class="truncate">本地运行 · 127.0.0.1</span>
+</div>
+</div>
+</aside>
+<!-- 2. CENTER MAIN DIALOGUE STREAM -->
+<main class="flex-1 h-full bg-inverse-on-surface flex flex-col min-w-0 relative">
+<!-- Top Bar Minimal (No border-b per Shell Border Ban) -->
+<header class="flex items-center justify-between px-8 py-4 bg-inverse-on-surface shrink-0">
+<h1 class="font-headline-sm text-headline-sm text-on-surface tracking-tight font-bold">主对话</h1>
+<div class="flex items-center gap-3">
+<button aria-label="搜索对话" class="w-9 h-9 rounded-full border-[1.5px] border-on-surface flex items-center justify-center text-on-surface hover:bg-on-surface hover:text-inverse-on-surface transition-all duration-150 active:scale-[0.98]" type="button">
+<span class="material-symbols-outlined text-[18px]" data-icon="search">search</span>
+</button>
+<button class="px-4 py-1.5 rounded-full bg-tertiary-container text-on-tertiary font-label-md text-label-md flex items-center gap-1.5 hover:opacity-90 transition-all duration-150 active:scale-[0.98]" id="toggle-side-chat-btn" type="button">
+<span>旁聊</span>
+<span class="px-1.5 py-0.2 rounded-full bg-on-tertiary text-tertiary-container font-label-sm text-label-sm">2</span>
+</button>
+</div>
+</header>
+<!-- Scrollable Dialogue Stream -->
+<div class="flex-1 overflow-y-auto px-8 pb-32 pt-2">
+<div class="max-w-[720px] mx-auto flex flex-col gap-6">
+<!-- User Message Bubble (Right) -->
+<div class="flex justify-end">
+<div class="max-w-[82%] bg-on-surface text-inverse-on-surface rounded-[22px] px-5 py-4 flex flex-col gap-3">
+<p class="font-body-lg text-body-lg leading-relaxed">
+                帮我整理明天日程，顺便把这次 UI 重构的方案落一版文档放到工作区
+              </p>
+<div class="flex items-center gap-2">
+<span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full border border-inverse-on-surface/50 text-inverse-on-surface font-label-md text-label-md">
+<span class="material-symbols-outlined text-[15px]" data-icon="image">image</span>
+<span>ref-moodboard.png</span>
+</span>
+</div>
+</div>
+</div>
+<!-- Thinking & Trace Status Bar -->
+<div class="flex items-center">
+<div class="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-primary-fixed text-primary font-label-md text-label-md">
+<span class="material-symbols-outlined text-[16px]" data-icon="check_circle" data-weight="fill" style="font-variation-settings: 'FILL' 1;">check_circle</span>
+<span>已完成 3 步核查 · 日历与 SOUL.md</span>
+</div>
+</div>
+<!-- Companion Reply (Direct Editorial Typography on Cream-Linen) -->
+<div class="flex flex-col gap-4 text-on-surface">
+<p class="font-body-lg text-body-lg">
+              好的，我已经结合你明天的工作重心和 <code class="px-1.5 py-0.5 rounded bg-surface-container-highest font-label-md text-label-md">SOUL.md</code> 中的节奏偏好，梳理好时间块；同时在后台生成了 UI 重构方案文档。
+            </p>
+<div class="flex flex-col gap-2.5 pl-1">
+<div class="font-title-md text-title-md text-on-surface">明天日程概览</div>
+<div class="flex items-baseline gap-4">
+<span class="font-label-lg text-label-lg text-primary-container w-28 shrink-0">09:30 – 11:00</span>
+<span class="font-body-md text-body-md text-on-surface">核心视觉走查与色块层级定稿（深度专注块）</span>
+</div>
+<div class="flex items-baseline gap-4">
+<span class="font-label-lg text-label-lg text-primary-container w-28 shrink-0">14:00 – 15:00</span>
+<span class="font-body-md text-body-md text-on-surface">同步 macOS 原生窗口交互与动效边界</span>
+</div>
+<div class="flex items-baseline gap-4">
+<span class="font-label-lg text-label-lg text-primary-container w-28 shrink-0">16:30 – 17:15</span>
+<span class="font-body-md text-body-md text-on-surface">工作区文档归档与本周记忆摘要沉淀</span>
+</div>
+</div>
+</div>
+<!-- Background Work Artifact Card -->
+<div class="bg-surface-container-highest rounded-[22px] p-6 flex items-center justify-between gap-4">
+<div class="flex items-center gap-5 min-w-0">
+<div class="font-headline-lg text-headline-lg text-on-surface/80 shrink-0 select-none">v2</div>
+<div class="min-w-0">
+<div class="font-label-md text-label-md text-on-surface-variant">工作区产物 · Markdown</div>
+<div class="font-title-lg text-title-lg text-on-surface truncate mt-0.5">后台事务完成 · UI 重构视觉方案.md</div>
+</div>
+</div>
+<button class="shrink-0 px-5 py-2.5 rounded-full bg-on-surface text-inverse-on-surface font-label-lg text-label-lg hover:bg-primary-container hover:text-on-primary transition-all duration-150 active:scale-[0.98]" type="button">
+              查看完整产物
+            </button>
+</div>
+<!-- Inline Approval Card -->
+<div class="bg-secondary-container rounded-[22px] p-6 flex flex-col gap-4 text-on-secondary-fixed">
+<div class="flex items-center justify-between gap-3 flex-wrap">
+<div class="flex items-center gap-2.5">
+<span class="material-symbols-outlined text-[22px]" data-icon="rule">rule</span>
+<span class="font-title-lg text-title-lg">待确认操作 · 更新 STYLE.md</span>
+</div>
+<!-- Chunky High-Contrast Switcher -->
+<div class="inline-flex p-1 rounded-full bg-on-secondary-fixed/10" role="tablist">
+<button class="px-3.5 py-1 rounded-full bg-on-secondary-fixed text-secondary-container font-label-md text-label-md transition-all duration-150" id="tab-summary" type="button">
+                  摘要
+                </button>
+<button class="px-3.5 py-1 rounded-full text-on-secondary-fixed font-label-md text-label-md hover:bg-on-secondary-fixed/10 transition-all duration-150" id="tab-diff" type="button">
+                  Diff
+                </button>
+</div>
+</div>
+<!-- Preview Strip -->
+<div class="bg-surface-bright rounded-xl p-4 font-body-sm text-body-sm text-on-surface" id="approval-preview">
+<div class="flex flex-col gap-1" id="preview-summary">
+<span class="font-label-md text-label-md text-on-surface-variant">变更摘要</span>
+<span>将主画布色块圆角规范统一为 20px–24px，并移除所有模糊玻璃拟态与弥散投影规则。</span>
+</div>
+<div class="hidden font-mono text-[12px] leading-5 flex-col gap-1" id="preview-diff">
+<div class="text-tertiary-container">- backdrop-filter: blur(16px); box-shadow: 0 12px 32px rgba(0,0,0,0.08);</div>
+<div class="text-primary">+ border-radius: 22px; background-color: solid-surface; box-shadow: none;</div>
+</div>
+</div>
+<!-- Action Buttons -->
+<div class="flex items-center gap-3 pt-1">
+<button class="px-5 py-2.5 rounded-full bg-on-secondary-fixed text-secondary-container font-label-lg text-label-lg hover:bg-primary-container hover:text-on-primary transition-all duration-150 active:scale-[0.98]" type="button">
+                批准并继续
+              </button>
+<button class="px-5 py-2.5 rounded-full border-[1.5px] border-on-secondary-fixed text-on-secondary-fixed font-label-lg text-label-lg hover:bg-on-secondary-fixed/10 transition-all duration-150 active:scale-[0.98]" type="button">
+                拒绝
+              </button>
+</div>
+</div>
+</div>
+</div>
+<!-- Bottom Composer Dock -->
+<div class="absolute bottom-6 left-0 right-0 px-8 pointer-events-none">
+<div class="max-w-[720px] mx-auto bg-on-surface rounded-full p-2 pl-3 flex items-center gap-3 pointer-events-auto">
+<button aria-label="添加附件或上下文" class="w-9 h-9 rounded-full bg-inverse-on-surface text-on-surface flex items-center justify-center shrink-0 hover:bg-secondary-container transition-all duration-150 active:scale-[0.98]" type="button">
+<span class="material-symbols-outlined text-[20px]" data-icon="add">add</span>
+</button>
+<input class="flex-1 bg-transparent border-none text-inverse-on-surface placeholder:text-inverse-on-surface/60 font-body-md text-body-md focus:ring-0 focus:outline-none px-1" placeholder="和伴侣对话…（回复中可直接插话转向）" type="text"/>
+<button aria-label="发送" class="w-10 h-10 rounded-full bg-tertiary-container text-on-tertiary flex items-center justify-center shrink-0 hover:opacity-90 transition-all duration-150 active:scale-[0.98]" type="button">
+<span class="material-symbols-outlined text-[20px]" data-icon="arrow_upward">arrow_upward</span>
+</button>
+</div>
+</div>
+</main>
+<!-- 3. RIGHT FULL-HEIGHT SIDE CHAT DRAWER -->
+<aside class="w-[340px] shrink-0 h-full bg-surface-container-high flex flex-col justify-between p-5" id="side-chat-drawer">
+<div class="flex flex-col gap-5 overflow-y-auto">
+<!-- Header -->
+<div class="flex items-center justify-between gap-2">
+<h2 class="font-title-md text-title-md text-on-surface font-bold">旁聊 · 交互细节拆解</h2>
+<button class="px-3.5 py-1.5 rounded-full bg-tertiary-container text-on-tertiary font-label-md text-label-md shrink-0 hover:opacity-90 transition-all duration-150 active:scale-[0.98]" type="button">
+            沉淀回主聊
+          </button>
+</div>
+<!-- Discussion Cards -->
+<div class="flex flex-col gap-3.5">
+<div class="bg-surface-container-lowest rounded-[20px] p-4 flex flex-col gap-2">
+<div class="flex items-center justify-between">
+<span class="font-label-md text-label-md text-primary-container">色块层级</span>
+<span class="font-label-sm text-label-sm text-on-surface-variant">刚刚</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface">
+              主画布保持暖米白纸感，把高饱和电光钴蓝与琥珀黄留给导航锚点和审批操作，视觉重心会非常稳。
+            </p>
+</div>
+<div class="bg-on-surface text-inverse-on-surface rounded-[20px] p-4 flex flex-col gap-2">
+<div class="flex items-center justify-between">
+<span class="font-label-md text-label-md text-secondary-container">审批卡片交互</span>
+<span class="font-label-sm text-label-sm text-inverse-on-surface/60">1 分钟前</span>
+</div>
+<p class="font-body-sm text-body-sm text-inverse-on-surface">
+              摘要与 Diff 切换做成高对比胶囊开关，用户不用离开主对话流就能直接确认写入 STYLE.md。
+            </p>
+</div>
+</div>
+</div>
+<!-- Compact Reply Input -->
+<div class="pt-4">
+<div class="bg-surface-container-lowest rounded-full p-1.5 pl-4 flex items-center gap-2 border-[1.5px] border-outline-variant focus-within:border-primary-container transition-colors">
+<input class="flex-1 bg-transparent border-none text-on-surface placeholder:text-on-surface-variant font-body-sm text-body-sm focus:ring-0 focus:outline-none p-0" placeholder="在旁聊中继续拆解…" type="text"/>
+<button aria-label="发送旁聊" class="w-8 h-8 rounded-full bg-on-surface text-inverse-on-surface flex items-center justify-center shrink-0 hover:bg-primary-container transition-all duration-150 active:scale-[0.98]" type="button">
+<span class="material-symbols-outlined text-[16px]" data-icon="arrow_upward">arrow_upward</span>
+</button>
+</div>
+</div>
+</aside>
+</div>
+<script>
+    const tabSummary = document.getElementById('tab-summary');
+    const tabDiff = document.getElementById('tab-diff');
+    const previewSummary = document.getElementById('preview-summary');
+    const previewDiff = document.getElementById('preview-diff');
+
+    tabSummary.addEventListener('click', () => {
+      tabSummary.classList.add('bg-on-secondary-fixed', 'text-secondary-container');
+      tabSummary.classList.remove('text-on-secondary-fixed');
+      tabDiff.classList.remove('bg-on-secondary-fixed', 'text-secondary-container');
+      tabDiff.classList.add('text-on-secondary-fixed');
+      previewSummary.classList.remove('hidden');
+      previewSummary.classList.add('flex');
+      previewDiff.classList.add('hidden');
+      previewDiff.classList.remove('flex');
+    });
+
+    tabDiff.addEventListener('click', () => {
+      tabDiff.classList.add('bg-on-secondary-fixed', 'text-secondary-container');
+      tabDiff.classList.remove('text-on-secondary-fixed');
+      tabSummary.classList.remove('bg-on-secondary-fixed', 'text-secondary-container');
+      tabSummary.classList.add('text-on-secondary-fixed');
+      previewDiff.classList.remove('hidden');
+      previewDiff.classList.add('flex');
+      previewSummary.classList.add('hidden');
+      previewSummary.classList.remove('flex');
+    });
+  </script>
+</body></html>

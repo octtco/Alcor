@@ -2,6 +2,8 @@
 
 > 本地优先、单用户常驻、零第三方 npm 运行时依赖的个人伴侣与后台事务助理：Bun 后端（~6.5k 行、6 张 SQLite 核心表、4 文件不可自改 Kernel）+ 原生 macOS SwiftUI 客户端（`CompanionKit` + `MacApp`，~6.4k 行）。
 
+[Mori 双端设计规范 · 第一阶段](docs/MORI_DESIGN_SYSTEM.md) — Mac 59 / iPhone 05 的视觉、交互、动效参数与验收清单。仅说明设计目标，不代表功能已上线。
+
 ---
 
 ## 1. 快速启动与一键验证

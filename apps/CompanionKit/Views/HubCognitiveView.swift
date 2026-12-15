@@ -2,6 +2,7 @@ import SwiftUI
 
 struct HubCognitiveView: View {
     @ObservedObject var store: CompanionStore
+    @Environment(\.recordMoriVisit) private var recordVisit
     @State private var editorContent: String = ""
     @State private var loadedSavedContent: String = ""
     @State private var memoryQuery = ""
@@ -43,7 +44,7 @@ struct HubCognitiveView: View {
                                 .font(.system(size: 11, weight: active ? .semibold : .medium, design: .monospaced))
                                 .foregroundStyle(active ? ChromaticPalette.fgPrimary : ChromaticPalette.fgSecondary)
                                 .padding(.horizontal, 9).frame(height: 24)
-                                .background(Capsule().fill(active ? Color.white : .clear).shadow(color: active ? Color(hex: 0x141822).opacity(0.07) : .clear, radius: 2, x: 0, y: 1))
+                                .background(Capsule().fill(active ? ChromaticPalette.bgWhite : .clear).shadow(color: active ? Color(hex: 0x141822).opacity(0.07) : .clear, radius: 2, x: 0, y: 1))
                         }
                         .buttonStyle(.plain)
                     }
@@ -111,7 +112,8 @@ struct HubCognitiveView: View {
                         VStack(alignment: .leading, spacing: 6) {
                             Button {
                                 withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                                    if expanded { expandedMemoryIds.remove(mem.id) } else { expandedMemoryIds.insert(mem.id) }
+                                    if expanded { expandedMemoryIds.remove(mem.id) }
+                                    else { expandedMemoryIds.insert(mem.id); recordVisit(.memory(mem.id)) }
                                 }
                             } label: {
                                 Text(mem.content).font(.system(size: 12)).lineSpacing(3).foregroundStyle(ChromaticPalette.fgSecondary)

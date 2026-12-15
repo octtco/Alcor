@@ -7,6 +7,7 @@ import UIKit
 
 public struct CompanionHubView<CaptureSection: View>: View {
     @ObservedObject public var store: CompanionStore
+    @Environment(\.recordMoriVisit) private var recordVisit
     @State private var selectedFile: WorkspaceFileItemDTO?
     @State private var fileQuery = ""
     @State private var selectedWork: SessionDTO?
@@ -23,6 +24,7 @@ public struct CompanionHubView<CaptureSection: View>: View {
 
     public var body: some View {
         VStack(spacing: 0) {
+            #if os(iOS)
             // Top bar + Hero identity + Hub tabs
             VStack(spacing: 14) {
                 HStack(alignment: .center, spacing: 12) {
@@ -57,6 +59,8 @@ public struct CompanionHubView<CaptureSection: View>: View {
             .padding(.horizontal, 24).padding(.top, 20).padding(.bottom, 14)
 
             Rectangle().fill(ChromaticPalette.hairline).frame(height: 1)
+
+            #endif
 
             ScrollView(.vertical) {
                 Group {
@@ -126,7 +130,7 @@ public struct CompanionHubView<CaptureSection: View>: View {
                 } else {
                     ForEach(pending) { app in
                         InlineApprovalCard(
-                            approval: app,
+                            store: store, approval: app,
                             layer: store.approvalLayer(for: app.id),
                             accent: store.accent, isZh: isZh, isBusy: store.busyApprovalIds.contains(app.id),
                             onSelectLayer: { store.setApprovalLayer($0, for: app.id, surface: "hub") },
@@ -149,7 +153,7 @@ public struct CompanionHubView<CaptureSection: View>: View {
                         let visible = store.workSessions
                         ForEach(Array(visible.enumerated()), id: \.element.id) { idx, work in
                             HStack(spacing: 10) {
-                                Button { selectedWork = work } label: {
+                                Button { recordVisit(.work(work.id)); selectedWork = work } label: {
                                     HStack(spacing: 10) {
                                         Circle().fill(work.status == "active" ? store.accent.color : ChromaticPalette.fgMuted.opacity(0.45)).frame(width: 7, height: 7)
                                         VStack(alignment: .leading, spacing: 2) {
@@ -250,7 +254,7 @@ public struct CompanionHubView<CaptureSection: View>: View {
                 emptyCard(isZh ? "未找到文件" : "No files found", desc: isZh ? "工作区中的文件会显示在这里。" : "Workspace files appear here.")
             }
             ForEach(store.workspaceFiles) { file in
-                Button { selectedFile = file } label: {
+                Button { recordVisit(.file(file.path)); selectedFile = file } label: {
                     HStack(spacing: 12) {
                         Image(systemName: file.isImage ? "photo" : (file.isText ? "doc.text" : "doc"))
                             .foregroundStyle(store.accent.color).frame(width: 22)
@@ -310,7 +314,7 @@ public struct CompanionHubView<CaptureSection: View>: View {
     }
 }
 
-private func workStatus(_ status: String, _ isZh: Bool) -> String {
+func workStatus(_ status: String, _ isZh: Bool) -> String {
     switch status {
     case "active", "running": return isZh ? "执行中" : "Running"
     case "pending": return isZh ? "执行结果待定" : "Pending"
@@ -325,7 +329,7 @@ private func workStatus(_ status: String, _ isZh: Bool) -> String {
     }
 }
 
-private struct WorkSessionDetailSheet: View {
+struct WorkSessionDetailSheet: View {
     @ObservedObject var store: CompanionStore
     let work: SessionDTO
     @Environment(\.dismiss) private var dismiss
@@ -511,7 +515,7 @@ struct WorkArtifactSheet: View {
     }
 }
 
-private struct WorkspaceFilePreviewSheet: View {
+struct WorkspaceFilePreviewSheet: View {
     @ObservedObject var store: CompanionStore
     let file: WorkspaceFileItemDTO
     @Environment(\.dismiss) private var dismiss
@@ -630,7 +634,7 @@ private struct WorkspaceFilePreviewSheet: View {
     }
 }
 
-private struct ExportFileButton: View {
+struct ExportFileButton: View {
     let filename: String
     let isArtifact: Bool
     let isZh: Bool
@@ -708,7 +712,7 @@ private func weekdayLabels(_ isZh: Bool) -> [String] {
     isZh ? ["周日", "周一", "周二", "周三", "周四", "周五", "周六"] : ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
 }
 
-private extension RoutineScheduleDTO {
+extension RoutineScheduleDTO {
     func summary(_ isZh: Bool) -> String {
         switch kind {
         case "weekly":
@@ -720,7 +724,7 @@ private extension RoutineScheduleDTO {
     }
 }
 
-private extension RoutineDTO {
+extension RoutineDTO {
     func runSummary(_ isZh: Bool) -> String {
         let label: String
         switch lastStatus {
@@ -734,12 +738,12 @@ private extension RoutineDTO {
     }
 }
 
-private struct RoutineEditorTarget: Identifiable {
+struct RoutineEditorTarget: Identifiable {
     let routine: RoutineDTO?
     var id: String { routine?.id ?? "new" }
 }
 
-private struct RoutineEditorSheet: View {
+struct RoutineEditorSheet: View {
     @ObservedObject var store: CompanionStore
     let routine: RoutineDTO?
     @Environment(\.dismiss) private var dismiss

@@ -1,3 +1,4 @@
+import { cancelReminder, chatOptions, confirmReminder, proposeReminder, reminderReceipt } from "../core/chat_controls.ts";
 import { randomUUID } from "node:crypto";
 import type { CredentialBroker, ProviderSecretName } from "../../kernel/cred_broker.ts";
 import type { BackupService, KernelDatabase } from "../../kernel/db.ts";
@@ -60,15 +61,22 @@ function importWorkspaceUpload(workspace: ReversibleWorkspace, filename: string,
 }
 
 function chatResponse(deps: ApiRouterDeps, session: SessionRecord, params: URLSearchParams) {
+  const hydrate = (messages: import("../../types.ts").MessageRecord[]) => {
+    for (const m of messages) if (m.metadata.inlineApprovals?.length) {
+      m.metadata.inlineApprovals = m.metadata.inlineApprovals.map(a => reminderReceipt(deps.toolGateway, a));
+    }
+  };
   const active = deps.runtime.isSessionActive(session.id), activeTurn = deps.runtime.getActiveTurnSnapshot(session.id);
   if (!["limit", "beforeId", "fromId"].some((key) => params.has(key))) {
     const messages = deps.db.listMessages(session.id);
+    hydrate(messages);
     return json({ session, messages, hasMore: false, oldestMessageId: messages[0]?.id ?? null, totalCount: messages.length, active, activeTurn });
   }
   const page = deps.db.listMessagesPage(session.id, {
     limit: Number(params.get("limit") ?? 50), beforeId: params.get("beforeId") ?? undefined,
     fromId: params.get("fromId") ?? undefined, contextBefore: Number(params.get("contextBefore") ?? 10),
   });
+  hydrate(page.messages);
   return json({ session, ...page, active, activeTurn });
 }
 
@@ -114,6 +122,14 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
   }
   if (p === "/api/side-chats" && m === "GET") return json({ sideChats: deps.sideChats.listSideChats(url.searchParams.get("parentSessionId") ?? undefined) });
   if (p === "/api/side-chats" && m === "POST") return json({ sideChat: deps.sideChats.createSideChat(await readJson(req)) }, 201);
+  const takeaway = /^\/api\/side-chats\/([^/]+)\/(preview|bring-back)$/.exec(p);
+  if (takeaway && m === "POST") {
+    const id = decodeURIComponent(takeaway[1]!);
+    if (takeaway[2] === "preview") return json(await deps.sideChats.previewSummary(id));
+    const { summary } = await readJson<{ summary?: string }>(req);
+    if (typeof summary !== "string" || !summary.trim() || classifyLocalSensitivity(summary).level === "secret") return err("请检查带回的内容。");
+    return json({ sideChat: deps.sideChats.distillSideChat(id, { summary, parentMessageText: summary.trim(), toMemory: false }) });
+  }
   const distill = /^\/api\/side-chats\/([^/]+)\/distill$/.exec(p);
   if (distill && m === "POST") return json({ sideChat: await deps.sideChats.distillSideChatAuto(distill[1]!, await readJson(req)) });
   if (p === "/api/traces" && m === "GET") return json({ turnTraces: deps.db.listTurnTraces(Number(url.searchParams.get("limit") ?? "50")), budget: deps.gateway.getBudgetSummary() });
@@ -137,6 +153,11 @@ function checkMessageSensitivity(db: KernelDatabase, sessionId: string, content:
 function expireSupersededApprovals(deps: ApiRouterDeps, sessionId: string, messageIds: string[]): void {
   const ids = new Set(messageIds), { ledger } = deps.toolGateway;
   for (const approval of ledger.listApprovals("pending")) {
+    if (approval.sessionId === sessionId && approval.details.reminderDraft && ids.has(String(approval.details.messageId))) {
+      ledger.resolveApproval(approval.id, "expired", "Message superseded");
+      deps.runtime.emit({ type: "inbox.updated", approvalId: approval.id });
+      continue;
+    }
     if (approval.sessionId !== sessionId || approval.kind === "unknown_side_effect" || !approval.toolExecutionId) continue;
     const execution = ledger.getExecution(approval.toolExecutionId);
     if (!execution?.messageId || !ids.has(execution.messageId)) continue;
@@ -170,13 +191,14 @@ async function reviseMessage(req: Request, url: URL, deps: ApiRouterDeps, sessio
     if (images.length && !deps.workspace) return err("Workspace unavailable.", 503);
     for (const image of images) readWorkspaceImage(deps.workspace!.workspaceDir, image.workspacePath, false);
     edit = {
-      sessionId, content: b.content, images, revisedFromMessageId: target.id, allowRestrictedModelEgress,
+      sessionId, content: b.content, images, chat: chatOptions(target.metadata.chat, session, deps.gateway), revisedFromMessageId: target.id, allowRestrictedModelEgress,
       dataClass: scan.level === "restricted" ? "restricted" : (target.dataClass === "public" ? "public" : "personal"),
     };
   } else {
     while (trigger >= 0 && messages[trigger]!.role !== "user") trigger--;
     if (trigger < 0) return err("No preceding user message.");
   }
+  if (!edit) chatOptions(messages[trigger]!.metadata.chat, session, deps.gateway);
   const start = edit ? target : messages[trigger + 1];
   const supersededIds = start ? db.supersedeMessagesFrom(sessionId, start.id, b.action) : [];
   if (supersededIds.length) expireSupersededApprovals(deps, sessionId, supersededIds);
@@ -198,7 +220,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   if (m === "GET" && p === "/api/status") {
     const cred = deps.credBroker.getOpenAIStatus();
     return json({
-      online: true, slice: "core", startedAt: deps.startedAt, provider: deps.gateway.getProviderInfo(),
+      online: true, chatControls: true, slice: "core", startedAt: deps.startedAt, provider: deps.gateway.getProviderInfo(),
       credentialSource: cred.source, credentialPresent: cred.present, budget: deps.gateway.getBudgetSummary(),
       concurrency: deps.runtime.getConcurrencyStats(), recovery: deps.recoveryReport,
       restorePaused: deps.db.getState("restore_paused") === "true", restorePausedReason: deps.db.getState("restore_paused_reason") || null,
@@ -321,6 +343,12 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     const sessionId = decodeURIComponent(search[1]!);
     if (!deps.db.getSession(sessionId)) return err("Session not found", 404);
     const query = url.searchParams.get("q") ?? "";
+    if (url.searchParams.get("scope") === "side") {
+      if (!query.trim()) return json({ query, results: [] });
+      const results = deps.sideChats.listSideChats(sessionId).flatMap(side =>
+        deps.db.searchMessages(side.sessionId, query, { limit: 30, includeSideChats: false }));
+      return json({ query, results: results.sort((a, b) => b.message.createdAt.localeCompare(a.message.createdAt)).slice(0, 50) });
+    }
     const results = deps.db.searchMessages(sessionId, query, {
       limit: Number(url.searchParams.get("limit") ?? 30), includeSideChats: url.searchParams.get("includeSideChats") !== "false",
     });
@@ -336,7 +364,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       return chatResponse(deps, session, url.searchParams);
     }
     if (m === "POST") {
-      const b = await readJson<{ content?: unknown; images?: unknown; dataClass?: string; allowRestrictedModelEgress?: boolean; autoClassify?: boolean; steerIfActive?: boolean } | null>(req);
+      const b = await readJson<{ content?: unknown; images?: unknown; dataClass?: string; allowRestrictedModelEgress?: boolean; autoClassify?: boolean; steerIfActive?: boolean; chat?: unknown } | null>(req);
       if (!b || (b.content !== undefined && typeof b.content !== "string")) return err("`content` must be a string.");
       const content = typeof b.content === "string" ? b.content : "";
       const images = [];
@@ -352,7 +380,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       if (!content.trim() && !images.length) return err("Message content cannot be empty.");
       const scan = checkMessageSensitivity(deps.db, sessionId, content, images, b);
       if (scan instanceof Response) return scan;
-      const input = { sessionId, content, images, dataClass: scan.level === "restricted" ? ("restricted" as const) : parseClass(b.dataClass), allowRestrictedModelEgress: b.allowRestrictedModelEgress === true };
+      const input = { sessionId, content, images, chat: chatOptions(b.chat, session, deps.gateway), dataClass: scan.level === "restricted" ? ("restricted" as const) : parseClass(b.dataClass), allowRestrictedModelEgress: b.allowRestrictedModelEgress === true };
       if (isSteer || (b.steerIfActive === true && deps.runtime.isSessionActive(sessionId))) {
         const { mode, session: steeredSession, userMessage, completion } = deps.runtime.steerSession(input);
         completion?.catch(() => undefined);
@@ -401,10 +429,34 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   }
 
   // --- Inbox Approvals ---
+  if (m === "POST" && p === "/api/chat/reminder-draft") {
+    const b = await readJson<{ title: string; dueIso: string }>(req);
+    const session = deps.db.getOrCreatePrimaryBotSession();
+    const approval = proposeReminder(deps.toolGateway, session, { title: b.title, dueIso: b.dueIso }, session.dataClass);
+    const message = deps.db.insertMessage({ sessionId: session.id, role: "assistant", status: "committed", dataClass: session.dataClass,
+      content: "确认提醒时间", metadata: { inlineApprovals: [approval], manualReminder: true } });
+    deps.toolGateway.ledger.updateApprovalDetails(approval.id, { ...approval.details, messageId: message.id });
+    deps.runtime.emit({ type: "message.created", sessionId: session.id, message });
+    deps.runtime.emit({ type: "inbox.updated", approvalId: approval.id });
+    return json(message, 201);
+  }
   if (m === "GET" && p === "/api/inbox") {
     const s = url.searchParams.get("status");
     const valid = s === "pending" || s === "approved" || s === "rejected" || s === "resolved" ? s : undefined;
-    return json({ approvals: deps.toolGateway.ledger.listApprovals(valid), unknownExecutions: deps.toolGateway.ledger.listUnknownExecutions() });
+    const approvals = deps.toolGateway.ledger.listApprovals(valid);
+    if (!valid) {
+      const seen = new Set(approvals.map(a => a.id));
+      for (const a of deps.toolGateway.ledger.listApprovals("pending")) if (!seen.has(a.id)) approvals.push(a);
+    }
+    return json({ approvals: approvals.map(a => reminderReceipt(deps.toolGateway, a)), unknownExecutions: deps.toolGateway.ledger.listUnknownExecutions() });
+  }
+  const cancel = /^\/api\/inbox\/([^/]+)\/cancel-reminder$/.exec(p);
+  if (m === "POST" && cancel) {
+    const approval = deps.toolGateway.ledger.getApproval(cancel[1]!);
+    const session = approval && deps.db.getSession(approval.sessionId);
+    if (!approval?.details.reminderDraft || !session) return err("未找到提醒。", 404);
+    try { return json(await cancelReminder(deps.toolGateway, session, approval)); }
+    finally { deps.runtime.emit({ type: "inbox.updated", approvalId: approval.id }); }
   }
   const apprM = /^\/api\/inbox\/([^/]+)\/(approve|reject|resolve-unknown)$/.exec(p);
   if (m === "POST" && apprM) {
@@ -424,7 +476,13 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       deps.runtime.emit({ type: "inbox.updated", approvalId: id });
       return json(res);
     }
-    const b = await readJson<{ note?: string; continueInChat?: boolean } | null>(req).catch(() => null) ?? {};
+    const b = await readJson<{ note?: string; continueInChat?: boolean; dueIso?: string } | null>(req) ?? {};
+    if (pending.details.reminderDraft) {
+      const session = deps.db.getSession(pending.sessionId);
+      if (!session || pending.status !== "pending") return err("提醒已处理或失效。", 409);
+      try { return json(await confirmReminder(deps.toolGateway, session, pending, b.dueIso)); }
+      finally { deps.runtime.emit({ type: "inbox.updated", approvalId: id }); }
+    }
     if (pending.details?.docKey) return err("Identity proposals must be approved via /api/identity/proposals/:id/approve");
     if (pending.kind === "confirmation" && !pending.toolExecutionId) {
       const approval = deps.toolGateway.ledger.resolveApproval(id, "approved", b.note);

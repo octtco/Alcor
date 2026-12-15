@@ -52,6 +52,10 @@ public extension CompanionStore {
                 guard seq == historySeq, let side = sides?.first(where: { $0.sessionId == hit.sessionId }) else { return }
                 if !sideChats.contains(where: { $0.sessionId == hit.sessionId }) { sideChats.append(side) }
             }
+            #if os(macOS)
+            sideSearchTarget = hit.message.id
+            sideHistoryVisible = false
+            #endif
             openSideChat(id: hit.sessionId)
             return
         }
@@ -280,7 +284,16 @@ public extension CompanionStore {
         for item in items.reversed() where !target.contains(where: { key($0) == key(item) }) { target.insert(item, at: 0) }
     }
 
+    private func optionsForTurn(_ sessionId: String) -> [String: String]? {
+        #if os(macOS)
+        return status?.chatControls == true ? (conversationOptions[sessionId] ?? [:]) : nil
+        #else
+        return nil
+        #endif
+    }
+
     private func dispatchMessage(_ raw: String, sessionId: String, isSide: Bool) async -> Bool {
+        let chat = optionsForTurn(sessionId)
         let attachments = isSide ? (pendingSideAttachmentsBySession[sessionId] ?? []) : pendingMainAttachments
         let images = isSide ? (pendingSideImagesBySession[sessionId] ?? []) : pendingMainImages
         let text = composeWithAttachments(raw, attachments: attachments)
@@ -292,8 +305,8 @@ public extension CompanionStore {
         if !active { if isSide { setSendingSide(true, for: sessionId) } else { isSendingMain = true } }
         do {
             let res = active
-                ? try await api.steerSession(baseURL: serverURL, sessionId: sessionId, content: text, images: images)
-                : try await api.sendMessage(baseURL: serverURL, sessionId: sessionId, content: text, images: images)
+                ? try await api.steerSession(baseURL: serverURL, sessionId: sessionId, content: text, images: images, chat: chat)
+                : try await api.sendMessage(baseURL: serverURL, sessionId: sessionId, content: text, images: images, chat: chat)
             if let userMsg = res.userMessage { upsertMessage(sessionId: sessionId, message: userMsg) }
             if active {
                 if res.mode == "steered" { showToast(language == .zh ? "已插话排队，当前步骤完成后立即切入" : "Steer queued for next step") }
@@ -366,7 +379,7 @@ public extension CompanionStore {
                     return false
                 }
                 let images = failed?.images ?? previous?.attachedImages ?? []
-                res = try await api.sendMessage(baseURL: serverURL, sessionId: sid, content: text, images: images)
+                res = try await api.sendMessage(baseURL: serverURL, sessionId: sid, content: text, images: images, chat: optionsForTurn(sid))
                 removeMessages(sessionId: sid, ids: [message.id])
                 if let failed {
                     let paths = Set(images.map(\.workspacePath))
@@ -412,21 +425,43 @@ public extension CompanionStore {
     }
 
     func openSideChat(id: String? = nil, source: String = "pill") {
-        if let id { activeSideChatId = id }
+        #if os(macOS)
+        sideHistoryVisible = id == nil
+        isDistillOpen = false
+        inspectorPath = nil; inspectorMemory = nil
+        #endif
+        if let id {
+            guard sideChats.contains(where: { $0.id == id }) else {
+                showToast(language == .zh ? "未找到原旁聊，已保留结论。" : "The original side chat is unavailable.")
+                return
+            }
+            activeSideChatId = id
+        }
         isSideChatOpen = true
+        #if os(macOS)
+        if sideHistoryVisible { return }
+        #endif
         if let targetId = activeSideChat?.sessionId { Task { await loadSideChatMessages(sessionId: targetId) } }
     }
 
     func selectSideChat(_ sessionId: String) {
+        #if os(macOS)
+        sideHistoryVisible = false
+        #endif
         activeSideChatId = sessionId; isDistillOpen = false
         Task { await loadSideChatMessages(sessionId: sessionId) }
     }
 
     func loadSideChatMessages(sessionId: String) async {
-        if let res = try? await api.getSessionMessages(baseURL: serverURL, sessionId: sessionId) {
+        let base = serverURL
+        do {
+            let res = try await api.getSessionMessages(baseURL: base, sessionId: sessionId)
+            guard base == serverURL else { return }
             for message in sideMessagesBySession[sessionId] ?? [] where message.systemErrorCode == "CLIENT_ERROR" { failedSends[message.id] = nil }
             sideMessagesBySession[sessionId] = res.messages
             applyActiveTurnSnapshot(sessionId: sessionId, active: res.active, snapshot: res.activeTurn)
+        } catch {
+            if !Task.isCancelled && base == serverURL && activeSideChatId == sessionId { showToast(error.localizedDescription) }
         }
     }
 
@@ -438,6 +473,9 @@ public extension CompanionStore {
         do {
             let sc = try await api.createSideChat(baseURL: serverURL, parentSessionId: mainSession?.id, topic: topic, anchorMessageId: anchorMessageId)
             if !sideChats.contains(where: { $0.sessionId == sc.sessionId }) { sideChats.insert(sc, at: 0) }
+            #if os(macOS)
+            sideHistoryVisible = false; inspectorPath = nil
+            #endif
             activeSideChatId = sc.sessionId; isHubOpen = false; isSideChatOpen = true; isDistillOpen = false
             await loadSideChatMessages(sessionId: sc.sessionId)
         } catch { showToast(error.localizedDescription) }
@@ -486,9 +524,20 @@ public extension CompanionStore {
         guard !busyApprovalIds.contains(approval.id) else { return }
         busyApprovalIds.insert(approval.id)
         defer { busyApprovalIds.remove(approval.id) }
+        let source = serverURL
         let preFinishSeq = approval.sessionId.map { turnFinishSeqBySession[$0] ?? 0 } ?? 0
         do {
-            let res = try await api.resolveApproval(baseURL: serverURL, approval: approval, approve: approve, continueInChat: continueInChat)
+            let res = try await api.resolveApproval(baseURL: serverURL, approval: approval, approve: approve, continueInChat: continueInChat, due: reminderDates[approval.id])
+            guard source == serverURL else { return }
+            if approval.reminderDraft != nil {
+                if let updated = res?.approval {
+                    if let index = approvals.firstIndex(where: { $0.id == approval.id }) { approvals[index] = updated }
+                    else { approvals.insert(updated, at: 0) }
+                }
+                await refreshInbox()
+                if !approve || res?.outcome?.execution?.status == "completed" { reminderDates[approval.id] = nil }
+                return
+            }
             let execStatus = res?.outcome?.execution?.status
             let execError = res?.outcome?.execution?.errorText?.trimmingCharacters(in: .whitespacesAndNewlines)
             let nextStatus = !approve ? "rejected"
@@ -575,8 +624,25 @@ public extension CompanionStore {
         do {
             let result = try await api.controlWorkSession(baseURL: serverURL, id: id, action: action, note: note)
             if let result {
+                #if os(macOS)
+                let zh = language == .zh
+                let name = result.session?.title ?? (zh ? "任务" : "Task")
+                let notice: String
+                switch action {
+                case "pause": notice = zh ? "已暂停「\(name)」" : "Paused “\(name)”"
+                case "resume": notice = zh ? "已继续「\(name)」" : "Resumed “\(name)”"
+                case "cancel": notice = zh ? "已取消「\(name)」" : "Cancelled “\(name)”"
+                default: notice = zh ? "已收到补充，下一步处理" : "Your note is queued for the next step."
+                }
+                let effects = (result.disclosedSideEffects ?? []).map { effect in
+                    let tool = effect.toolName ?? "—"
+                    return (zh ? ToolDisplayHelper.friendlyTitle(for: tool) : tool) + " · " + workStatus(effect.status ?? "unknown", zh)
+                }
+                showToast(([notice] + effects).joined(separator: "\n"))
+                #else
                 let text = action == "cancel" || action == "pause" ? result.disclosure : result.effectTiming
                 if let text, !text.isEmpty { showToast(text) }
+                #endif
             }
             await refreshWork(id)
             await refreshInbox()

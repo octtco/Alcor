@@ -1,3 +1,4 @@
+import { chatOptions, type ChatOptions } from "./chat_controls.ts";
 import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import { BudgetExceededError, EgressBlockedError, resolveEffectiveDataClass, type KernelGateway } from "../../kernel/gateway.ts";
@@ -117,6 +118,7 @@ export interface RuntimeOptions {
 }
 
 export interface SendMessageInput {
+  chat?: ChatOptions;
   sessionId: string; content: string; images?: MessageImageAttachment[]; revisedFromMessageId?: string; untrustedToolResult?: boolean;
   dataClass?: StoredDataClass; allowRestrictedModelEgress?: boolean;
 }
@@ -232,7 +234,7 @@ export class AssistantRuntime {
     const { session, images, content, dataClass } = this.prepareMessage(input);
     const userMessage = this.db.insertMessage({
       sessionId: session.id, role: "user", content, status: "committed", dataClass,
-      metadata: { steered: true, ...(images.length ? { images } : {}) },
+      metadata: { steered: true, ...(input.chat && { chat: input.chat }), ...(images.length ? { images } : {}) },
     });
     const queue = this.pendingSteers.get(session.id) ?? [];
     queue.push({ message: userMessage, images, allowRestrictedModelEgress: input.allowRestrictedModelEgress });
@@ -255,6 +257,7 @@ export class AssistantRuntime {
       sessionId: session.id, role: "user", content, status: "committed", dataClass,
       metadata: {
         ...(images.length ? { images } : {}),
+        ...(input.chat && { chat: input.chat }),
         ...(input.untrustedToolResult && { untrustedToolResult: true }),
         ...(input.revisedFromMessageId ? { revisedFromMessageId: input.revisedFromMessageId } : {}),
       },
@@ -288,7 +291,8 @@ export class AssistantRuntime {
     session = fresh;
     const startedAt = Date.now(), { opts } = this;
     const taskKind: TelemetryTaskKind = session.kind === "work" ? "work_session" : session.channel === "web_sidechat" ? "side_chat" : "main_chat";
-    const roleSlot = session.kind === "work" ? "worker" : "companion";
+    const chat = chatOptions(userMessage.metadata.chat, session, this.gateway);
+    const roleSlot = session.kind === "work" ? "worker" : chat?.slot ?? "companion";
     const scope = this.gateway.getChannelDataScope(roleSlot);
     const maxOutputTokens = opts.maxOutputTokens ?? 2048;
     const maxContextMessages = opts.maxContextMessages ?? 200;
@@ -429,6 +433,8 @@ export class AssistantRuntime {
           const turnStart = currentItem ? items.indexOf(currentItem) : -1;
           request.currentTurnItemStart = turnStart >= 0 ? turnStart : undefined;
           request.messages = modelMessagesFromItems(wireItems);
+          if (chat?.effort) { request.reasoningEffort = chat.effort; request.reasoningSummary = chat.effort !== "off"; }
+          if (chat?.slot) chatOptions(chat, session, this.gateway);
           if (reasoningDisabled) { request.reasoningEffort = "off"; request.reasoningSummary = false; request.omitReasoningParameters = true; }
           request.metadata = { ...request.metadata, compaction };
           try {
@@ -466,7 +472,7 @@ export class AssistantRuntime {
               this.db.appendAuditEvent({ eventType: "runtime.images_stripped_fallback", sessionId: session.id, actor: "agent", dataClass: responseDataClass, payload: { messageId: assistantMessage.id, stepIndex: step + 1 } });
               continue;
             }
-            if (!reasoningDisabled && providerInfo.reasoningEffort !== undefined && isReasoningRejection(error)) {
+            if (!reasoningDisabled && (chat?.effort ?? providerInfo.reasoningEffort) !== undefined && isReasoningRejection(error)) {
               reasoningDisabled = true;
               this.db.appendAuditEvent({ eventType: "runtime.reasoning_effort_fallback", sessionId: session.id, actor: "agent", dataClass: responseDataClass, payload: { messageId: assistantMessage.id, stepIndex: step + 1 } });
               continue;
@@ -486,7 +492,7 @@ export class AssistantRuntime {
           db: this.db, toolGateway: opts.toolGateway, rwLock, session, assistantMessageId: assistantMessage.id,
           userDataClass: userMessage.dataClass, contextDataClasses, responseDataClass, scope, pendingCalls, usedCallIds,
           stepIndex: step + 1, effectiveMaxSteps, startedAt, aggregateUsage, getBudgetSummary: opts.getBudgetSummary,
-          signal: controller.signal, emit: (e) => this.emit(e), items, executedTools, turnApprovals, turnToolTrace,
+          interactive: !!chat, signal: controller.signal, emit: (e) => this.emit(e), items, executedTools, turnApprovals, turnToolTrace,
         });
         const nextDc = resolveEffectiveDataClass([responseDataClass, ...executedTools.slice(beforeTools).map((e) => e.dataClass)]) as StoredDataClass;
         if (nextDc !== responseDataClass) {
@@ -495,7 +501,7 @@ export class AssistantRuntime {
           assistantMessage = this.db.updateMessage(assistantMessage.id, { dataClass: responseDataClass });
         }
         handedOff = executedTools.slice(beforeTools).some(e => e.toolName === "browser_read" && e.status === "completed" && e.args.action === "hand_off");
-        if (handedOff || executedTools.slice(beforeTools).some(e => (e.toolName === "browser_read" || e.toolName === "browser_act")
+        if (turnApprovals.some(a => a.details.reminderDraft) || handedOff || executedTools.slice(beforeTools).some(e => (e.toolName === "browser_read" || e.toolName === "browser_act")
           && (e.status === "awaiting_approval" || e.status === "unknown"))) {
           exhaustedSteps = false;
           break;
@@ -509,7 +515,7 @@ export class AssistantRuntime {
         accumulated += `${accumulated ? "\n\n" : ""}已达到本轮操作步数上限（${effectiveMaxSteps} 步），任务尚未完成。进度已保存，可以继续。`;
         if (factCard?.status === "completed") factCard.status = "paused";
       }
-      const toolSummary = !factCard ? ""
+      const toolSummary = turnApprovals.some(a => a.details.reminderDraft) ? "请确认提醒时间。" : !factCard ? ""
         : factCard.unknownCount > 0 ? "外部操作结果未知，请先核实，不要重复执行。"
         : handedOff ? "已将浏览器交给你，请在浏览器中完成人工操作后告诉我。"
         : factCard.pendingCount > 0 ? "请核对审批卡。选择「批准并继续」后，我会根据执行结果接着处理。"

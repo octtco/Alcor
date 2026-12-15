@@ -1,0 +1,545 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>灵犀 · Aura — 本地个人 AI 伴侣</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-error-container": "#93000a",
+            "on-background": "#1a1c1b",
+            "on-tertiary-fixed": "#002109",
+            "surface-tint": "#2448ef",
+            "outline-variant": "#c4c5d9",
+            "on-error": "#ffffff",
+            "on-secondary-fixed-variant": "#46464a",
+            "tertiary": "#00642a",
+            "surface-container-high": "#e8e8e5",
+            "error-container": "#ffdad6",
+            "surface-container-lowest": "#ffffff",
+            "on-secondary": "#ffffff",
+            "surface-bright": "#f9f9f6",
+            "on-tertiary-fixed-variant": "#005321",
+            "primary-fixed": "#dee0ff",
+            "tertiary-container": "#008038",
+            "on-secondary-fixed": "#1a1b1f",
+            "primary-fixed-dim": "#bac3ff",
+            "secondary-container": "#e3e2e6",
+            "background": "#f9f9f6",
+            "error": "#ba1a1a",
+            "surface-dim": "#dadad7",
+            "primary": "#143de7",
+            "on-primary-container": "#f2f1ff",
+            "inverse-primary": "#bac3ff",
+            "secondary-fixed-dim": "#c7c6ca",
+            "inverse-on-surface": "#f1f1ee",
+            "surface-container-highest": "#e2e3e0",
+            "inverse-surface": "#2f312f",
+            "secondary-fixed": "#e3e2e6",
+            "on-secondary-container": "#646468",
+            "on-primary": "#ffffff",
+            "surface-container-low": "#f4f4f1",
+            "on-tertiary-container": "#ceffd0",
+            "on-surface": "#1a1c1b",
+            "secondary": "#5e5e62",
+            "surface": "#f9f9f6",
+            "on-tertiary": "#ffffff",
+            "tertiary-fixed": "#6bff8f",
+            "primary-container": "#3b5bff",
+            "on-primary-fixed-variant": "#002eca",
+            "on-surface-variant": "#444656",
+            "tertiary-fixed-dim": "#4ae176",
+            "on-primary-fixed": "#00105b",
+            "surface-container": "#eeeeeb",
+            "surface-variant": "#e2e3e0",
+            "outline": "#747688"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.25rem",
+            "lg": "0.5rem",
+            "xl": "0.75rem",
+            "full": "9999px"
+          },
+          "spacing": {
+            "space-lg": "1.5rem",
+            "space-xl": "2rem",
+            "space-xs": "0.25rem",
+            "margin": "1.5rem",
+            "space-sm": "0.5rem",
+            "gutter": "1rem",
+            "space-md": "1rem"
+          },
+          "fontFamily": {
+            "label-md": ["SF Pro Text", "-apple-system", "BlinkMacSystemFont", "PingFang SC", "sans-serif"],
+            "label-lg": ["SF Pro Text", "-apple-system", "BlinkMacSystemFont", "PingFang SC", "sans-serif"],
+            "body-md": ["SF Pro Text", "-apple-system", "BlinkMacSystemFont", "PingFang SC", "sans-serif"],
+            "headline-md": ["SF Pro Display", "-apple-system", "BlinkMacSystemFont", "PingFang SC", "sans-serif"],
+            "headline-sm": ["SF Pro Display", "-apple-system", "BlinkMacSystemFont", "PingFang SC", "sans-serif"],
+            "body-sm": ["SF Pro Text", "-apple-system", "BlinkMacSystemFont", "PingFang SC", "sans-serif"],
+            "label-sm": ["SF Pro Text", "-apple-system", "BlinkMacSystemFont", "PingFang SC", "sans-serif"],
+            "body-lg": ["SF Pro Text", "-apple-system", "BlinkMacSystemFont", "PingFang SC", "sans-serif"],
+            "headline-lg": ["SF Pro Display", "-apple-system", "BlinkMacSystemFont", "PingFang SC", "sans-serif"]
+          },
+          "fontSize": {
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "label-lg": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "body-md": ["14px", { "lineHeight": "21px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-md": ["20px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "headline-sm": ["16px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "body-sm": ["13px", { "lineHeight": "19px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "body-lg": ["15px", { "lineHeight": "24px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-lg": ["28px", { "lineHeight": "34px", "letterSpacing": "-0.02em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 300, 'GRAD' 0, 'opsz' 20;
+      user-select: none;
+    }
+
+    /* Custom subtle scrollbar */
+    ::-webkit-scrollbar {
+      width: 5px;
+      height: 5px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: rgba(116, 118, 136, 0.2);
+      border-radius: 9999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: rgba(116, 118, 136, 0.35);
+    }
+
+    /* Luminous 3D Frosted-Glass Refraction Orb */
+    .aura-orb {
+      background: radial-gradient(circle at 32% 28%, rgba(255, 255, 255, 0.95) 0%, rgba(222, 224, 255, 0.78) 28%, rgba(59, 91, 255, 0.42) 64%, rgba(20, 61, 231, 0.22) 100%);
+      box-shadow:
+        inset 0 2px 6px rgba(255, 255, 255, 0.9),
+        inset 0 -6px 12px rgba(20, 61, 231, 0.28),
+        0 6px 18px rgba(59, 91, 255, 0.16);
+    }
+
+    /* Mood-Reactive Pixel-Dither Gradient Border Beam */
+    .dither-beam-wrap {
+      position: relative;
+      padding: 1.5px;
+      border-radius: 9999px;
+      background: linear-gradient(90deg, rgba(59, 91, 255, 0.55), rgba(186, 195, 255, 0.8), rgba(20, 61, 231, 0.55));
+      background-size: 200% 100%;
+      animation: beam-shift 4s ease infinite;
+    }
+    @keyframes beam-shift {
+      0%, 100% { background-position: 0% 50%; }
+      50% { background-position: 100% 50%; }
+    }
+
+    /* Folder Open Interaction: Fanning cards */
+    .folder-card-fan-1 {
+      transform: translateX(-28px) translateY(6px) rotate(-8deg);
+      transition: transform 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .folder-card-fan-2 {
+      transform: translateY(0px) rotate(0deg);
+      transition: transform 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .folder-card-fan-3 {
+      transform: translateX(28px) translateY(6px) rotate(8deg);
+      transition: transform 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .folder-pocket:hover .folder-card-fan-1 {
+      transform: translateX(-34px) translateY(-4px) rotate(-11deg);
+    }
+    .folder-pocket:hover .folder-card-fan-2 {
+      transform: translateY(-8px) rotate(0deg);
+    }
+    .folder-pocket:hover .folder-card-fan-3 {
+      transform: translateX(34px) translateY(-4px) rotate(11deg);
+    }
+
+    /* Ambient shadow for floating dock */
+    .ambient-dock-shadow {
+      box-shadow: 0 8px 24px rgba(26, 28, 27, 0.06);
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body-md text-body-md antialiased h-screen w-screen overflow-hidden flex select-none">
+<!-- 1. LEFT MINIMAL RAIL (~220px, transparent on #F9F9F6) -->
+<aside class="w-[220px] shrink-0 h-full flex flex-col justify-between px-space-sm py-space-md bg-surface">
+<div>
+<!-- macOS Hidden-Titlebar Traffic Lights -->
+<div class="flex items-center gap-2 px-space-sm pt-1 pb-space-md">
+<span class="w-3 h-3 rounded-full bg-error/80 border border-error/20 inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-secondary-fixed-dim border border-outline-variant/40 inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-tertiary-fixed-dim border border-tertiary/20 inline-block"></span>
+</div>
+<!-- Visual Anchor / Persona Slot (形象锚点占位) -->
+<div class="mx-1 mb-space-md p-3 rounded-xl bg-surface-container-lowest/90 border border-outline-variant/60 backdrop-blur-md flex items-center gap-3 shadow-sm">
+<div class="relative w-10 h-10 shrink-0 rounded-full aura-orb flex items-center justify-center">
+<div class="w-4 h-4 rounded-full bg-surface-container-lowest/60 blur-[2px]"></div>
+</div>
+<div class="min-w-0 flex-1">
+<div class="flex items-center gap-1.5">
+<span class="font-headline-sm text-headline-sm text-on-surface truncate">Aura</span>
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary shrink-0" title="在线"></span>
+</div>
+<p class="font-label-sm text-label-sm text-on-surface-variant truncate">本地个人伴侣 · 形象可替换</p>
+</div>
+</div>
+<!-- New Chat CTA -->
+<div class="px-1 mb-space-md">
+<button class="w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg bg-surface-container-lowest border border-outline-variant/70 text-on-surface font-label-md text-label-md hover:bg-surface-container-low active:scale-97 transition-all duration-150">
+<span class="material-symbols-outlined text-[16px]">add</span>
+<span>新对话</span>
+</button>
+</div>
+<!-- Ultra-minimal Vertical Navigation -->
+<nav aria-label="主导航" class="space-y-1 px-1">
+<!-- Active: 对话 with CSS Anchor Filter Dot -->
+<a class="group flex items-center justify-between px-3 py-2 rounded-lg bg-surface-container-low text-on-surface font-semibold font-label-lg text-label-lg transition-all duration-150" href="#">
+<div class="flex items-center gap-2.5">
+<span class="material-symbols-outlined text-[18px]">chat_bubble</span>
+<span>对话</span>
+</div>
+<span class="w-1.5 h-1.5 rounded-full bg-on-surface"></span>
+</a>
+<!-- 后台任务 with count badge 2 -->
+<a class="group flex items-center justify-between px-3 py-2 rounded-lg text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface font-label-lg text-label-lg transition-all duration-150" href="#">
+<div class="flex items-center gap-2.5">
+<span class="material-symbols-outlined text-[18px]">bolt</span>
+<span>后台任务</span>
+</div>
+<span class="px-1.5 py-0.5 rounded-full bg-surface-container text-on-surface-variant font-label-sm text-label-sm">2</span>
+</a>
+<!-- 文件夹 -->
+<a class="group flex items-center justify-between px-3 py-2 rounded-lg text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface font-label-lg text-label-lg transition-all duration-150" href="#">
+<div class="flex items-center gap-2.5">
+<span class="material-symbols-outlined text-[18px]">folder</span>
+<span>文件夹</span>
+</div>
+</a>
+<!-- 记忆库 -->
+<a class="group flex items-center justify-between px-3 py-2 rounded-lg text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface font-label-lg text-label-lg transition-all duration-150" href="#">
+<div class="flex items-center gap-2.5">
+<span class="material-symbols-outlined text-[18px]">psychology</span>
+<span>记忆库</span>
+</div>
+</a>
+</nav>
+</div>
+<!-- Footer Navigation: 设置 -->
+<div class="px-1 pt-space-sm">
+<a class="flex items-center gap-2.5 px-3 py-2 rounded-lg text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface font-label-lg text-label-lg transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]">settings</span>
+<span>设置</span>
+</a>
+</div>
+</aside>
+<!-- 2. CENTER MAIN DIALOGUE STREAM -->
+<main class="flex-1 h-full flex flex-col relative min-w-0 bg-surface">
+<!-- Top Right Subtle Circular Icon-Only Actions -->
+<header class="w-full flex items-center justify-end px-space-lg py-space-sm shrink-0">
+<div class="flex items-center gap-2">
+<button class="w-8 h-8 rounded-full bg-surface-container-lowest/80 border border-outline-variant/60 flex items-center justify-center text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low active:scale-97 transition-all duration-150" title="搜索对话">
+<span class="material-symbols-outlined text-[17px]">search</span>
+</button>
+<button class="relative w-8 h-8 rounded-full bg-surface-container-lowest/80 border border-outline-variant/60 flex items-center justify-center text-on-surface hover:bg-surface-container-low active:scale-97 transition-all duration-150" id="toggle-drawer-btn" title="旁聊分支">
+<span class="material-symbols-outlined text-[17px]">fork_right</span>
+<span class="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-primary-container text-on-primary-container font-label-sm text-label-sm flex items-center justify-center">2</span>
+</button>
+</div>
+</header>
+<!-- Scrollable Centered Reading Column (~640px) -->
+<div class="flex-1 overflow-y-auto px-space-lg pb-36">
+<div class="max-w-[640px] mx-auto space-y-6 pt-2">
+<!-- User Message Bubble (Right-aligned charcoal pill) -->
+<div class="flex flex-col items-end gap-2">
+<div class="max-w-[85%] bg-on-surface text-surface-container-lowest px-4 py-3 rounded-2xl rounded-tr-sm font-body-md text-body-md shadow-sm">
+            帮我整理明天日程，顺便把这次 UI 重构的方案落一版文档放到工作区
+          </div>
+<!-- Compact Frosted Image Attachment Chip -->
+<div class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-surface-container-lowest/80 border border-outline-variant/70 backdrop-blur-sm text-on-surface-variant font-label-sm text-label-sm">
+<span class="material-symbols-outlined text-[14px] text-primary">image</span>
+<span>ref-moodboard.png</span>
+</div>
+</div>
+<!-- Active Thinking & Trace Pill (Mood-Reactive Border Beam) -->
+<div class="flex items-center">
+<div class="dither-beam-wrap inline-block">
+<div class="bg-surface-container-lowest px-3.5 py-1.5 rounded-full flex items-center gap-2.5">
+<div class="flex items-center gap-1">
+<span class="w-2 h-2 rounded-full bg-primary-container"></span>
+<span class="w-1.5 h-1.5 rounded-full border border-outline-variant"></span>
+<span class="w-1.5 h-1.5 rounded-full border border-outline-variant"></span>
+</div>
+<span class="font-label-md text-label-md text-on-surface">已核查日历与 SOUL.md · 3 步</span>
+</div>
+</div>
+</div>
+<!-- Companion's Clean Reply directly on Alabaster Canvas -->
+<div class="space-y-4 select-text">
+<p class="font-body-lg text-body-lg text-on-surface">
+            已为你梳理好明天的核心日程，并同步将本次界面重构的视觉规范整理成文档写入工作区：
+          </p>
+<ul class="space-y-2.5 pl-1">
+<li class="flex items-baseline gap-3">
+<span class="font-label-md text-label-md text-primary shrink-0 tabular-nums">09:30</span>
+<span class="font-body-md text-body-md text-on-surface">晨间同步与设计评审（重点确认侧边抽屉与微动效曲线）</span>
+</li>
+<li class="flex items-baseline gap-3">
+<span class="font-label-md text-label-md text-primary shrink-0 tabular-nums">14:00</span>
+<span class="font-body-md text-body-md text-on-surface">UI 重构方案终稿确认与组件 Token 对齐</span>
+</li>
+<li class="flex items-baseline gap-3">
+<span class="font-label-md text-label-md text-primary shrink-0 tabular-nums">17:00</span>
+<span class="font-body-md text-body-md text-on-surface">本地模型记忆库归档与增量索引</span>
+</li>
+</ul>
+</div>
+<!-- Background Work Artifact Component ("Folder Open Interaction") -->
+<div class="pt-6">
+<div class="folder-pocket relative rounded-2xl bg-surface-container-lowest/70 border border-outline-variant/70 backdrop-blur-md p-4 pt-12 overflow-visible">
+<!-- 3 Miniature Angled Preview Cards Fanning Out -->
+<div class="absolute -top-6 left-1/2 -translate-x-1/2 flex items-end justify-center pointer-events-none">
+<div class="folder-card-fan-1 w-20 h-14 rounded-lg bg-surface-container-lowest border border-outline-variant/80 shadow-sm p-2 flex flex-col justify-between">
+<div class="w-8 h-1 rounded-full bg-surface-container-high"></div>
+<div class="space-y-1">
+<div class="w-full h-1 rounded-full bg-surface-container"></div>
+<div class="w-2/3 h-1 rounded-full bg-surface-container"></div>
+</div>
+</div>
+<div class="folder-card-fan-2 w-22 h-16 rounded-lg bg-surface-container-lowest border border-outline-variant/80 shadow-sm p-2 flex flex-col justify-between z-10">
+<div class="w-10 h-1.5 rounded-full bg-primary-fixed"></div>
+<div class="space-y-1">
+<div class="w-full h-1 rounded-full bg-surface-container"></div>
+<div class="w-4/5 h-1 rounded-full bg-surface-container"></div>
+</div>
+</div>
+<div class="folder-card-fan-3 w-20 h-14 rounded-lg bg-surface-container-lowest border border-outline-variant/80 shadow-sm p-2 flex flex-col justify-between">
+<div class="w-6 h-1 rounded-full bg-surface-container-high"></div>
+<div class="space-y-1">
+<div class="w-full h-1 rounded-full bg-surface-container"></div>
+<div class="w-1/2 h-1 rounded-full bg-surface-container"></div>
+</div>
+</div>
+</div>
+<!-- Frosted Folder Rim Content -->
+<div class="flex items-center justify-between gap-4 relative z-20">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="material-symbols-outlined text-[20px] text-primary">folder_open</span>
+<span class="font-label-lg text-label-lg text-on-surface truncate">后台事务产物 · UI 重构视觉方案 v2.md</span>
+</div>
+<button class="shrink-0 px-3.5 py-1.5 rounded-full bg-surface-container-lowest border border-outline-variant/80 text-on-surface font-label-md text-label-md hover:bg-surface-container-low active:scale-97 transition-all duration-150">
+                查看产物
+              </button>
+</div>
+</div>
+</div>
+<!-- Inline Approval Card -->
+<div class="rounded-2xl bg-surface-container-lowest border border-outline-variant/70 p-4 space-y-3">
+<div class="flex items-center justify-between gap-3">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-primary-container"></span>
+<h3 class="font-headline-sm text-headline-sm text-on-surface">待确认操作 · 更新 STYLE.md</h3>
+</div>
+<!-- Silky Tactile Pill Segmented Toggle -->
+<div class="inline-flex items-center p-0.5 rounded-full bg-surface-container-low border border-outline-variant/50" role="tablist">
+<button class="px-3 py-1 rounded-full bg-surface-container-lowest text-on-surface font-label-sm text-label-sm shadow-sm flex items-center gap-1.5 transition-all" id="tab-summary" onclick="switchApprovalTab('summary')">
+<span class="w-1.5 h-1.5 rounded-full bg-primary-container" id="dot-summary"></span>
+<span>摘要</span>
+</button>
+<button class="px-3 py-1 rounded-full text-on-surface-variant font-label-sm text-label-sm flex items-center gap-1.5 transition-all" id="tab-diff" onclick="switchApprovalTab('diff')">
+<span class="w-1.5 h-1.5 rounded-full bg-primary-container hidden" id="dot-diff"></span>
+<span>Diff</span>
+</button>
+</div>
+</div>
+<!-- Concise 2-line Preview -->
+<div class="font-body-sm text-body-sm text-on-surface-variant bg-surface-container-low/60 rounded-lg px-3 py-2 border border-outline-variant/40" id="approval-preview-summary">
+            新增「思考深度」物理刻度滑块规范与 1px 极细发丝边框色彩变量，同步修正暗色模式下的对比度阈值。
+          </div>
+<div class="hidden font-body-sm text-body-sm text-on-surface-variant bg-surface-container-low/60 rounded-lg px-3 py-2 border border-outline-variant/40 font-mono" id="approval-preview-diff">
+<div class="text-tertiary">+ effort-slider-detent: 4 steps (轻 / 衡 / 深 / 极)</div>
+<div class="text-error">- border-hairline: rgba(0, 0, 0, 0.12)</div>
+</div>
+<!-- Crisp Tactile Buttons -->
+<div class="flex items-center justify-end gap-2 pt-1">
+<button class="px-3.5 py-1.5 rounded-full bg-surface-container-low text-on-surface-variant font-label-md text-label-md hover:bg-surface-container active:scale-97 transition-all duration-150">
+              拒绝
+            </button>
+<button class="px-4 py-1.5 rounded-full bg-on-surface text-surface-container-lowest font-label-md text-label-md hover:opacity-90 active:scale-97 transition-all duration-150">
+              批准并继续
+            </button>
+</div>
+</div>
+<!-- Anchored Side Chat Chip below message -->
+<div class="flex items-center">
+<button class="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-surface-container-lowest border border-outline-variant/70 text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low font-label-md text-label-md transition-all duration-150" onclick="toggleDrawer()">
+<span class="material-symbols-outlined text-[15px] text-primary">forum</span>
+<span>旁聊分支 · 交互细节拆解 · 4 条 →</span>
+</button>
+</div>
+</div>
+</div>
+<!-- 3. BOTTOM FLOATING FOLD COMPOSER DOCK -->
+<div class="absolute bottom-5 left-0 right-0 px-space-lg pointer-events-none">
+<div class="max-w-[640px] mx-auto pointer-events-auto">
+<div class="rounded-2xl bg-surface-container-lowest/95 backdrop-blur-md border border-outline-variant/80 ambient-dock-shadow p-2.5 space-y-2.5">
+<!-- Top Row: Input + Send -->
+<div class="flex items-center gap-2 px-1">
+<input class="flex-1 bg-transparent border-none focus:ring-0 p-1 font-body-md text-body-md text-on-surface placeholder:text-on-surface-variant/60" placeholder="和伴侣对话…（回复中可直接插话转向）" type="text"/>
+<button class="w-8 h-8 rounded-full bg-on-surface text-surface-container-lowest flex items-center justify-center hover:opacity-90 active:scale-97 transition-all duration-150 shrink-0" title="发送">
+<span class="material-symbols-outlined text-[18px]">arrow_upward</span>
+</button>
+</div>
+<!-- Bottom Row: Fold Toolbar + Effort Slider -->
+<div class="flex items-center justify-between gap-3 pt-1 border-t border-outline-variant/40">
+<!-- Expanded Inline Fold Toolbar -->
+<div class="inline-flex items-center gap-1 p-0.5 rounded-full bg-surface-container-low border border-outline-variant/50">
+<button class="w-6 h-6 rounded-full bg-surface-container-lowest border border-outline-variant/60 flex items-center justify-center text-on-surface hover:bg-surface-container transition-all" id="fold-toggle" onclick="toggleFoldChips()">
+<span class="material-symbols-outlined text-[15px]">add</span>
+</button>
+<div class="flex items-center gap-1 pr-1" id="fold-chips">
+<button class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full hover:bg-surface-container-lowest text-on-surface-variant hover:text-on-surface font-label-sm text-label-sm transition-all">
+<span class="material-symbols-outlined text-[13px]">image</span>
+<span>图片</span>
+</button>
+<button class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full hover:bg-surface-container-lowest text-on-surface-variant hover:text-on-surface font-label-sm text-label-sm transition-all">
+<span class="material-symbols-outlined text-[13px]">description</span>
+<span>文件</span>
+</button>
+<button class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-surface-container-lowest text-on-surface font-label-sm text-label-sm shadow-sm transition-all">
+<span class="w-1.5 h-1.5 rounded-full bg-primary-container"></span>
+<span>旁聊</span>
+</button>
+</div>
+</div>
+<!-- Embedded Miniature Tactile Effort Slider (思考深度) -->
+<div class="flex items-center gap-2.5 pr-1">
+<span class="font-label-sm text-label-sm text-on-surface-variant">思考深度</span>
+<div class="relative flex items-center gap-3 px-2 py-1 rounded-full bg-surface-container-low border border-outline-variant/50">
+<!-- Active Indigo-Violet Trail -->
+<div class="absolute left-2 top-1/2 -translate-y-1/2 h-1 rounded-full bg-gradient-to-r from-primary-container to-primary pointer-events-none transition-all duration-200" id="effort-trail" style="width: 66%;"></div>
+<button class="effort-step relative z-10 font-label-sm text-label-sm text-on-surface-variant hover:text-on-surface transition-colors" onclick="setEffort(0, '0%')">轻</button>
+<button class="effort-step relative z-10 font-label-sm text-label-sm text-on-surface-variant hover:text-on-surface transition-colors" onclick="setEffort(1, '33%')">衡</button>
+<button class="effort-step relative z-10 font-label-sm text-label-sm text-on-surface font-semibold bg-surface-container-lowest px-1.5 rounded-full border border-outline-variant shadow-sm transition-all" onclick="setEffort(2, '66%')">深</button>
+<button class="effort-step relative z-10 font-label-sm text-label-sm text-on-surface-variant hover:text-on-surface transition-colors" onclick="setEffort(3, '92%')">极</button>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+</main>
+<!-- 4. RIGHT SLIDE-OUT SIDE CHAT DRAWER (~340px, pure white #FFFFFF, 1px hairline border) -->
+<aside class="w-[340px] shrink-0 h-full bg-surface-container-lowest border-l border-outline-variant/70 flex flex-col justify-between transition-all duration-300" id="side-chat-drawer">
+<!-- Header -->
+<div class="px-space-md py-space-md border-b border-outline-variant/50 flex items-center justify-between gap-2">
+<div class="flex items-center gap-2 min-w-0">
+<span class="w-2 h-2 rounded-full bg-primary-container shrink-0"></span>
+<h2 class="font-headline-sm text-headline-sm text-on-surface truncate">旁聊 · 交互细节拆解</h2>
+</div>
+<button class="shrink-0 px-2.5 py-1 rounded-full bg-surface-container-low border border-outline-variant/60 text-on-surface font-label-sm text-label-sm hover:bg-surface-container active:scale-97 transition-all duration-150">
+        沉淀回主聊
+      </button>
+</div>
+<!-- Body: 2 Short Side-Discussion Messages -->
+<div class="flex-1 overflow-y-auto p-space-md space-y-4">
+<div class="space-y-1.5">
+<div class="flex items-center justify-between">
+<span class="font-label-sm text-label-sm text-on-surface-variant">你</span>
+<span class="font-label-sm text-label-sm text-on-surface-variant/60">14:18</span>
+</div>
+<div class="p-3 rounded-xl bg-surface-container-low text-on-surface font-body-sm text-body-sm">
+          左侧导航的黑色锚点圆点（CSS Anchor Dot）切换时，阻尼曲线用多少比较自然？
+        </div>
+</div>
+<div class="space-y-1.5">
+<div class="flex items-center justify-between">
+<span class="font-label-sm text-label-sm text-primary">Aura</span>
+<span class="font-label-sm text-label-sm text-on-surface-variant/60">14:18</span>
+</div>
+<div class="p-3 rounded-xl bg-surface-container-lowest border border-outline-variant/60 text-on-surface font-body-sm text-body-sm space-y-2">
+<p>建议使用 <code class="px-1 py-0.5 rounded bg-surface-container-low font-mono text-[12px]">cubic-bezier(0.22, 1, 0.36, 1)</code> 配合 <code class="px-1 py-0.5 rounded bg-surface-container-low font-mono text-[12px]">180ms</code> 位移。</p>
+<p class="text-on-surface-variant">这样既有 macOS 原生弹簧的跟手质感，又不会在高频切换时产生多余的过冲晃动。</p>
+</div>
+</div>
+</div>
+<!-- Bottom: Compact Side-Chat Input Bar -->
+<div class="p-space-md border-t border-outline-variant/50">
+<div class="flex items-center gap-2 px-3 py-1.5 rounded-full bg-surface-container-low border border-outline-variant/60 focus-within:border-primary-container focus-within:ring-2 focus-within:ring-primary-container/20 transition-all">
+<input class="flex-1 bg-transparent border-none focus:ring-0 p-0.5 font-body-sm text-body-sm text-on-surface placeholder:text-on-surface-variant/60" placeholder="在旁聊中继续追问…" type="text"/>
+<button class="w-6 h-6 rounded-full bg-on-surface text-surface-container-lowest flex items-center justify-center hover:opacity-90 active:scale-97 transition-all shrink-0">
+<span class="material-symbols-outlined text-[14px]">arrow_upward</span>
+</button>
+</div>
+</div>
+</aside>
+<script>
+    function switchApprovalTab(tab) {
+      const isSummary = tab === 'summary';
+      document.getElementById('approval-preview-summary').classList.toggle('hidden', !isSummary);
+      document.getElementById('approval-preview-diff').classList.toggle('hidden', isSummary);
+
+      const tabSummary = document.getElementById('tab-summary');
+      const tabDiff = document.getElementById('tab-diff');
+      const dotSummary = document.getElementById('dot-summary');
+      const dotDiff = document.getElementById('dot-diff');
+
+      if (isSummary) {
+        tabSummary.classList.add('bg-surface-container-lowest', 'text-on-surface', 'shadow-sm');
+        tabSummary.classList.remove('text-on-surface-variant');
+        tabDiff.classList.remove('bg-surface-container-lowest', 'text-on-surface', 'shadow-sm');
+        tabDiff.classList.add('text-on-surface-variant');
+        dotSummary.classList.remove('hidden');
+        dotDiff.classList.add('hidden');
+      } else {
+        tabDiff.classList.add('bg-surface-container-lowest', 'text-on-surface', 'shadow-sm');
+        tabDiff.classList.remove('text-on-surface-variant');
+        tabSummary.classList.remove('bg-surface-container-lowest', 'text-on-surface', 'shadow-sm');
+        tabSummary.classList.add('text-on-surface-variant');
+        dotDiff.classList.remove('hidden');
+        dotSummary.classList.add('hidden');
+      }
+    }
+
+    function setEffort(index, width) {
+      document.getElementById('effort-trail').style.width = width;
+      const steps = document.querySelectorAll('.effort-step');
+      steps.forEach((btn, i) => {
+        if (i === index) {
+          btn.classList.add('text-on-surface', 'font-semibold', 'bg-surface-container-lowest', 'px-1.5', 'rounded-full', 'border', 'border-outline-variant', 'shadow-sm');
+          btn.classList.remove('text-on-surface-variant');
+        } else {
+          btn.classList.remove('text-on-surface', 'font-semibold', 'bg-surface-container-lowest', 'px-1.5', 'rounded-full', 'border', 'border-outline-variant', 'shadow-sm');
+          btn.classList.add('text-on-surface-variant');
+        }
+      });
+    }
+
+    function toggleFoldChips() {
+      const chips = document.getElementById('fold-chips');
+      chips.classList.toggle('hidden');
+    }
+
+    function toggleDrawer() {
+      const drawer = document.getElementById('side-chat-drawer');
+      drawer.classList.toggle('hidden');
+    }
+
+    document.getElementById('toggle-drawer-btn').addEventListener('click', toggleDrawer);
+  </script>
+</body></html>

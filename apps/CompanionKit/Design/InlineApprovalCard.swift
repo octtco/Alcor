@@ -2,6 +2,8 @@ import SwiftUI
 
 /// Approval Card — Defaults to Summary with in-place Diff toggle; switches to 「未生效 / 已生效」 for unknown_side_effect.
 public struct InlineApprovalCard: View {
+    private let store: CompanionStore?
+    private let inInspector: Bool
     public let approval: ApprovalDTO
     public let layer: ApprovalLayer
     public let accent: ChromaticAccent
@@ -16,6 +18,7 @@ public struct InlineApprovalCard: View {
     @State private var isHovered = false
 
     public init(
+        store: CompanionStore? = nil,
         approval: ApprovalDTO,
         layer: ApprovalLayer,
         accent: ChromaticAccent,
@@ -25,14 +28,49 @@ public struct InlineApprovalCard: View {
         onApprove: @escaping () -> Void,
         onApproveAndContinue: (() -> Void)? = nil,
         onReject: @escaping () -> Void,
-        onResolveUnknown: ((String) -> Void)? = nil
+        onResolveUnknown: ((String) -> Void)? = nil,
+        inInspector: Bool = false
     ) {
+        self.store = store
+        self.inInspector = inInspector
         self.approval = approval; self.layer = layer; self.accent = accent; self.isZh = isZh; self.isBusy = isBusy
         self.onSelectLayer = onSelectLayer; self.onApprove = onApprove
         self.onApproveAndContinue = onApproveAndContinue; self.onReject = onReject; self.onResolveUnknown = onResolveUnknown
     }
 
     public var body: some View {
+        #if os(macOS)
+        if let store, approval.reminderDraft != nil {
+            MoriReminderCard(store: store, approval: approval).id(approval.id)
+        } else if inInspector { inspector }
+        else { standard }
+        #else
+        standard
+        #endif
+    }
+
+    #if os(macOS)
+    private var inspector: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            if let action = approval.browserActionSummary {
+                Text(verbatim: action).font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
+            }
+            Text(approval.summary).font(.system(size: 13.5)).lineSpacing(5).textSelection(.enabled)
+            DisclosureGroup(isZh ? "改动明细" : "Details", isExpanded: Binding(
+                get: { layer == .diff }, set: { onSelectLayer($0 ? .diff : .summary) }
+            )) {
+                Text(verbatim: approval.diffText).font(.system(size: 11.5, design: .monospaced))
+                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.top, 6)
+            }.font(.system(size: 12)).foregroundStyle(MoriStyle.secondary)
+            if approval.status == "pending" {
+                Text(isZh ? approval.scopeHintZh : approval.scopeHintEn).font(.system(size: 12)).foregroundStyle(MoriStyle.quiet)
+                approvalControls
+            }
+        }
+    }
+    #endif
+
+    private var standard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 10) {
                 DiaMiniStack(
@@ -132,13 +170,14 @@ public struct InlineApprovalCard: View {
     }
 
     private func pillButton(_ label: String, primary: Bool, action: @escaping () -> Void) -> some View {
-        Button { ChromaticHaptics.light(); action() } label: {
+        let fill = inInspector ? (primary ? MoriStyle.ink : Color.clear) : (primary ? accent.color : ChromaticPalette.bgWell)
+        return Button { ChromaticHaptics.light(); action() } label: {
             HStack(spacing: 5) {
                 if primary && isBusy { ProgressView().controlSize(.mini).tint(ChromaticPalette.fgOnAccent) }
                 Text(label).font(.system(size: 12, weight: .medium)).foregroundStyle(primary ? ChromaticPalette.fgOnAccent : ChromaticPalette.fgSecondary)
             }
-            .padding(.horizontal, primary ? 13 : 11).frame(height: 28)
-            .background(Capsule().fill(primary ? accent.color : ChromaticPalette.bgWell))
+            .padding(.horizontal, primary ? 13 : inInspector ? 5 : 11).frame(height: 28)
+            .background(fill, in: Capsule()).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(isBusy)

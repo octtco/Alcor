@@ -82,7 +82,7 @@ public struct HTMLArtifactCard: View {
                     .buttonStyle(.plain).help(isZh ? "放大预览" : "Expand Preview")
                 }
             }
-            .padding(.horizontal, 12).padding(.vertical, 9).background(Color.white)
+            .padding(.horizontal, 12).padding(.vertical, 9).background(ChromaticPalette.bgWhite)
             .overlay(alignment: .bottom) { Rectangle().fill(ChromaticPalette.hairline).frame(height: 1) }
 
             if (isStreaming ? .source : mode) == .preview {
@@ -130,7 +130,7 @@ public struct HTMLArtifactCard: View {
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.horizontal, 18).padding(.vertical, 12).background(Color.white)
+            .padding(.horizontal, 18).padding(.vertical, 12).background(ChromaticPalette.bgWhite)
             .overlay(alignment: .bottom) { Rectangle().fill(ChromaticPalette.hairline).frame(height: 1) }
 
             SandboxedHTMLWebView(html: Self.wrapHTMLForPreview(rawHTML, isSVG: isSVG), allowVerticalScroll: true, onHeightChange: { _ in })

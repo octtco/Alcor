@@ -5,11 +5,14 @@ import SwiftUI
 struct PersonalAgentMacApp: App {
     @StateObject private var store = CompanionStore()
 
+    @AppStorage("mori.appearance") private var appearance = "system"
+    private var scheme: ColorScheme? { appearance == "dark" ? .dark : appearance == "light" ? .light : nil }
+
     var body: some Scene {
         WindowGroup {
             CompanionRootView(store: store, captureSection: { EmptyView() })
+                .preferredColorScheme(scheme)
                 .frame(minWidth: 680, minHeight: 560)
-                .preferredColorScheme(.light)
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                     if !store.connectionState.isConnected {
                         Task { await store.bootstrapAndConnect() }
@@ -20,21 +23,24 @@ struct PersonalAgentMacApp: App {
         .defaultSize(width: 1280, height: 840)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("开启新旁聊") {
-                    store.presentNewSideChat(anchorMessageId: nil, anchorQuote: nil)
-                }
-                .keyboardShortcut("b", modifiers: [.command])
+                Button(store.language == .zh ? "旁聊历史" : "Side Chats") { store.openSideChat() }
+                    .keyboardShortcut("b", modifiers: [.command])
+                Button(store.language == .zh ? "搜索对话" : "Search Chats") { store.isSearchOpen = true }
+                    .keyboardShortcut("k", modifiers: [.command])
+                    .disabled(store.mainSession == nil)
 
-                Button("打开伴侣主页") {
-                    store.openHub()
-                }
-                .keyboardShortcut("k", modifiers: [.command])
-
+                Button(store.language == .zh ? "新提醒" : "New Reminder") { store.showReminderPrompt = true }
+                    .keyboardShortcut("r", modifiers: [.command, .shift])
+                    .disabled(store.status?.chatControls != true || !store.connectionState.isConnected)
                 Button("重新连接本地服务") {
                     Task { await store.bootstrapAndConnect() }
                 }
                 .keyboardShortcut("r", modifiers: [.command])
             }
+        }
+
+        Settings {
+            MoriSettings(store: store).preferredColorScheme(scheme)
         }
     }
 }

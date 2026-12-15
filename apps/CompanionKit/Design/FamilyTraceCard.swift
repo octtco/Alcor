@@ -103,7 +103,7 @@ public struct FamilyTraceCard: View {
                             }
                             .padding(.horizontal, 10).padding(.vertical, 7)
                             .background(
-                                RoundedRectangle(cornerRadius: ChromaticPalette.radiusInner, style: .continuous).fill(focused ? Color.white : ChromaticPalette.bgCanvas)
+                                RoundedRectangle(cornerRadius: ChromaticPalette.radiusInner, style: .continuous).fill(focused ? ChromaticPalette.bgWhite : ChromaticPalette.bgCanvas)
                                     .shadow(color: focused ? Color(hex: 0x141822).opacity(0.06) : .clear, radius: focused ? 2 : 0, x: 0, y: 1)
                             )
                         }

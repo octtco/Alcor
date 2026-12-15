@@ -4,6 +4,10 @@ struct HubSettingsView<CaptureSection: View>: View {
     @ObservedObject var store: CompanionStore
     @ViewBuilder let captureSection: () -> CaptureSection
 
+    #if os(macOS)
+    @AppStorage("mori.minimal") private var minimal = false
+    @AppStorage("mori.multi") private var multi = true
+    #endif
     @State private var serverDraft: String = ""
     @State private var tokenDraft: String = ""
     @State private var isModelConfigPresented: Bool = false
@@ -91,6 +95,12 @@ struct HubSettingsView<CaptureSection: View>: View {
                     }
                 }
                 hairline
+                #if os(macOS)
+                row(isZh ? "简约卡片" : "Minimal cards", subtitle: nil) { Toggle("", isOn: $minimal).labelsHidden().toggleStyle(.switch) }
+                hairline
+                row(isZh ? "多色细节" : "Multicolor details", subtitle: nil) { Toggle("", isOn: $multi).labelsHidden().toggleStyle(.switch) }
+                hairline
+                #endif
                 row(isZh ? "界面语言" : "Language", subtitle: nil) {
                     segmented(store.language.rawValue, [("zh", "中文"), ("en", "EN")]) { next in
                         if let lang = AppLanguage(rawValue: next) { store.language = lang }
@@ -266,7 +276,7 @@ struct HubSettingsView<CaptureSection: View>: View {
                     Text(label).font(.system(size: 11, weight: active ? .semibold : .medium))
                         .foregroundStyle(active ? ChromaticPalette.fgPrimary : ChromaticPalette.fgSecondary)
                         .padding(.horizontal, 9).frame(height: 24)
-                        .background(Capsule().fill(active ? Color.white : .clear).shadow(color: active ? Color(hex: 0x141822).opacity(0.08) : .clear, radius: 2, x: 0, y: 1))
+                        .background(Capsule().fill(active ? ChromaticPalette.bgWhite : .clear).shadow(color: active ? Color(hex: 0x141822).opacity(0.08) : .clear, radius: 2, x: 0, y: 1))
                 }
                 .buttonStyle(.plain)
             }
@@ -288,7 +298,7 @@ struct HubSettingsView<CaptureSection: View>: View {
 
 // MARK: - Model Slot, Base URL & Keychain API Key Sheet
 
-private struct ModelConfigSheetView: View {
+struct ModelConfigSheetView: View {
     @ObservedObject var store: CompanionStore
     @Environment(\.dismiss) private var dismiss
 
@@ -305,14 +315,42 @@ private struct ModelConfigSheetView: View {
 
     private var isZh: Bool { store.language == .zh }
     private var currentSlot: ModelSlotInfoDTO? { store.modelSlots[selectedSlot] }
-    private var canSave: Bool { (selectedSlot != "companion" && inheritCompanion) || !modelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    #if os(macOS)
+    @State private var custom = false
+    @State private var confirmRemoval = false
+    private var officialKey: String {
+        if protocolName == "anthropic" { return "ANTHROPIC_API_KEY" }
+        if protocolName == "chat_completions" {
+            if vendor == "gemini" { return "GEMINI_API_KEY" }
+            if vendor != "openai" { return "CUSTOM_RELAY_API_KEY" }
+        }
+        return "OPENAI_API_KEY"
+    }
+    private func changeProvider() {
+        secretName = custom ? "CUSTOM_RELAY_API_KEY" : officialKey
+        apiKeyDraft = ""; revealKey = false
+    }
+    #endif
+    private var canSave: Bool {
+        if selectedSlot != "companion" && inheritCompanion { return true }
+        #if os(macOS)
+        if custom {
+            guard let url = URL(string: baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  let host = url.host, !host.isEmpty, url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+                  url.scheme == "https" || (url.scheme == "http" && ["localhost", "127.0.0.1"].contains(host)) else { return false }
+        }
+        #endif
+        return !modelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(isZh ? "模型与 API 凭证" : "Model & API Credentials").font(.system(size: 15.5, weight: .semibold)).foregroundStyle(ChromaticPalette.fgPrimary)
+                    #if os(iOS)
                     Text(isZh ? "API Key 写入本机钥匙串（Keychain），永不落盘明文" : "API keys stored in macOS Keychain").font(.system(size: 11.5)).foregroundStyle(ChromaticPalette.fgMuted)
+                    #endif
                 }
                 Spacer()
                 Button { dismiss() } label: {
@@ -336,33 +374,73 @@ private struct ModelConfigSheetView: View {
                             .font(.system(size: 13, weight: .medium)).tint(store.accent.color)
                     }
                     if !inheritCompanion || selectedSlot == "companion" {
+                        #if os(macOS)
+                        labeled(isZh ? "接入方式" : "Connection") {
+                            pillTabs(custom ? "custom" : "official", [("official", isZh ? "官方 API Key" : "Official API key"), ("custom", isZh ? "自定义地址" : "Custom URL")]) { id in
+                                guard custom != (id == "custom") else { return }
+                                custom = id == "custom"; baseUrl = ""
+                                if !custom && vendor == "custom_relay" { vendor = "openai" }
+                                changeProvider()
+                            }
+                        }
+                        #endif
                         labeled(isZh ? "接口协议" : "Protocol") {
                             pillTabs(protocolName, [("openai_responses", "Responses"), ("chat_completions", "Chat Completions"), ("anthropic", "Anthropic")]) { id in
                                 protocolName = id
+                                #if os(macOS)
+                                changeProvider()
+                                #else
                                 if id == "anthropic" && secretName == "OPENAI_API_KEY" { secretName = "ANTHROPIC_API_KEY" }
+                                #endif
                             }
                         }
                         if protocolName == "chat_completions" {
                             labeled(isZh ? "供应商适配" : "Vendor") {
+                                #if os(macOS)
+                                let vendors = [("openai", "OpenAI"), ("deepseek", "DeepSeek"), ("gemini", "Gemini"), ("openrouter", "OpenRouter")]
+                                pillTabs(vendor, custom ? vendors + [("custom_relay", isZh ? "中转" : "Relay")] : vendors) { vendor = $0; changeProvider() }
+                                #else
                                 pillTabs(vendor, [("openai", "OpenAI"), ("deepseek", "DeepSeek"), ("gemini", "Gemini"), ("openrouter", "OpenRouter"), ("custom_relay", isZh ? "中转" : "Relay")]) { vendor = $0 }
+                                #endif
                             }
                         }
+                        #if os(macOS)
+                        if custom {
+                            labeled("Base URL") { monoField("https://…", text: $baseUrl) }
+                                .onChange(of: baseUrl) { _, url in
+                                    if url != currentSlot?.baseUrl && secretName != "CUSTOM_RELAY_API_KEY" { changeProvider() }
+                                }
+                        }
+                        #else
                         labeled("Base URL") { monoField("https://api.openai.com/v1", text: $baseUrl) }
+                        #endif
                         labeled(isZh ? "模型名称 (Model)" : "Model Name") { monoField("gpt-5 / claude-sonnet-4-6", text: $modelName) }
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
+                                #if os(macOS)
+                                Text(secretName == "CUSTOM_RELAY_API_KEY" ? (isZh ? "第三方共用 API Key" : "Shared third-party API key") : "API Key").font(.system(size: 12)).foregroundStyle(MoriStyle.secondary)
+                                #else
                                 Text(isZh ? "钥匙串凭证槽位" : "Keychain Slot").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(ChromaticPalette.fgSecondary)
+                                #endif
                                 Spacer()
                                 if currentSlot?.secretName == secretName && currentSlot?.secretPresent == true {
                                     HStack(spacing: 6) {
                                         Circle().fill(store.accent.color).frame(width: 5.5, height: 5.5)
                                         Text(isZh ? "已存凭证" : "Saved").font(.system(size: 11)).foregroundStyle(ChromaticPalette.fgSecondary)
-                                        Button(isZh ? "清除" : "Clear") { Task { await store.clearModelSecret(key: secretName) } }
+                                        Button(isZh ? "清除" : "Clear") {
+                                            #if os(macOS)
+                                            confirmRemoval = true
+                                            #else
+                                            Task { await store.clearModelSecret(key: secretName) }
+                                            #endif
+                                        }
                                             .font(.system(size: 11)).foregroundStyle(ChromaticPalette.fgMuted).buttonStyle(.plain)
                                     }
                                 }
                             }
+                            #if os(iOS)
                             pillTabs(secretName, [("OPENAI_API_KEY", "OpenAI"), ("ANTHROPIC_API_KEY", "Anthropic"), ("GEMINI_API_KEY", "Gemini"), ("CUSTOM_RELAY_API_KEY", isZh ? "中转站" : "Relay")]) { secretName = $0 }
+                            #endif
                             HStack(spacing: 6) {
                                 Group {
                                     if revealKey { TextField(isZh ? "输入新 Key（留空沿用现有）" : "New API key (blank keeps current)", text: $apiKeyDraft) }
@@ -413,9 +491,13 @@ private struct ModelConfigSheetView: View {
             }
             .padding(.horizontal, 22).padding(.vertical, 12)
         }
-        .background(Color.white)
+        .background(ChromaticPalette.bgWhite)
         #if os(macOS)
-        .frame(width: 480, height: 520)
+        .frame(width: 502, height: 594).disabled(isSaving).interactiveDismissDisabled(isSaving)
+        .alert(isZh ? "清除共用此密钥的所有模型的凭证？" : "Clear this key for all models using it?", isPresented: $confirmRemoval) {
+            Button(isZh ? "取消" : "Cancel", role: .cancel) {}
+            Button(isZh ? "清除" : "Clear", role: .destructive) { Task { await store.clearModelSecret(key: secretName) } }
+        }
         #endif
         .onAppear { loadSlot(selectedSlot) }
     }
@@ -433,6 +515,16 @@ private struct ModelConfigSheetView: View {
     }
 
     private func pillTabs(_ selection: String, _ items: [(String, String)], onSelect: @escaping (String) -> Void) -> some View {
+        #if os(macOS)
+        HStack(spacing: 16) {
+            ForEach(items, id: \.0) { id, label in
+                Button { if id != selection { onSelect(id) } } label: {
+                    Text(label).font(.system(size: 12.5, weight: id == selection ? .medium : .regular))
+                        .foregroundStyle(id == selection ? store.accent.color : MoriStyle.secondary).frame(height: 28)
+                }.buttonStyle(.plain).accessibilityAddTraits(id == selection ? .isSelected : [])
+            }
+        }
+        #else
         HStack(spacing: 2) {
             ForEach(items, id: \.0) { id, label in
                 let active = selection == id
@@ -440,12 +532,13 @@ private struct ModelConfigSheetView: View {
                     Text(label).font(.system(size: 11, weight: active ? .semibold : .medium))
                         .foregroundStyle(active ? ChromaticPalette.fgPrimary : ChromaticPalette.fgSecondary)
                         .frame(maxWidth: .infinity).frame(height: 26)
-                        .background(Capsule().fill(active ? Color.white : .clear).shadow(color: active ? Color(hex: 0x141822).opacity(0.08) : .clear, radius: 2, x: 0, y: 1))
+                        .background(Capsule().fill(active ? ChromaticPalette.bgWhite : .clear).shadow(color: active ? Color(hex: 0x141822).opacity(0.08) : .clear, radius: 2, x: 0, y: 1))
                 }
                 .buttonStyle(.plain)
             }
         }
         .padding(2.5).background(Capsule().fill(ChromaticPalette.bgWell))
+        #endif
     }
 
     private var inputWell: some View {
@@ -460,12 +553,18 @@ private struct ModelConfigSheetView: View {
         protocolName = info?.protocolName ?? (store.modelSlots["companion"]?.protocolName ?? "openai_responses")
         if protocolName == "mock" { protocolName = "openai_responses" }
         vendor = info?.vendor ?? "openai"; modelName = info?.model ?? ""; baseUrl = info?.baseUrl ?? ""
+        #if os(macOS)
+        custom = !baseUrl.isEmpty || vendor == "custom_relay"
+        changeProvider()
+        if let savedKey = info?.secretName { secretName = savedKey }
+        #else
         secretName = info?.secretName ?? (protocolName == "anthropic" ? "ANTHROPIC_API_KEY" : vendor == "gemini" ? "GEMINI_API_KEY" : vendor == "openai" ? "OPENAI_API_KEY" : "CUSTOM_RELAY_API_KEY")
+        #endif
     }
 }
 
 
-private struct BarkSettingsForm: View {
+struct BarkSettingsForm: View {
     @ObservedObject var store: CompanionStore
     @State var draft: BarkSettingsDTO
     @State private var deviceKey = ""

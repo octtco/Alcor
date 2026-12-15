@@ -1,0 +1,446 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport"/>
+<title>个人助手 · Aura</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-error-container": "#93000a",
+            "on-tertiary-fixed": "#241a00",
+            "on-surface-variant": "#444654",
+            "on-secondary-container": "#570c00",
+            "inverse-surface": "#31312c",
+            "surface-container": "#f1eee7",
+            "on-primary-fixed-variant": "#0d35bc",
+            "on-primary-container": "#bbc4ff",
+            "surface-container-lowest": "#ffffff",
+            "error": "#ba1a1a",
+            "secondary-container": "#fd5835",
+            "error-container": "#ffdad6",
+            "tertiary-fixed-dim": "#edc146",
+            "surface-container-highest": "#e5e2db",
+            "secondary-fixed-dim": "#ffb4a3",
+            "on-primary": "#ffffff",
+            "tertiary-fixed": "#ffdf93",
+            "tertiary": "#765b00",
+            "on-tertiary-fixed-variant": "#594400",
+            "on-tertiary": "#ffffff",
+            "surface-bright": "#fcf9f2",
+            "outline": "#757686",
+            "outline-variant": "#c5c5d7",
+            "on-secondary-fixed-variant": "#8c1900",
+            "primary-fixed-dim": "#b9c3ff",
+            "background": "#fcf9f2",
+            "surface-container-low": "#f6f3ec",
+            "on-background": "#1c1c18",
+            "primary-container": "#2444c8",
+            "on-tertiary-container": "#503d00",
+            "secondary": "#b52603",
+            "surface-variant": "#e5e2db",
+            "primary-fixed": "#dee1ff",
+            "secondary-fixed": "#ffdad2",
+            "tertiary-container": "#d0a62c",
+            "primary": "#002aa9",
+            "on-primary-fixed": "#001258",
+            "on-secondary": "#ffffff",
+            "surface-container-high": "#ebe8e1",
+            "surface-dim": "#dcdad3",
+            "inverse-primary": "#b9c3ff",
+            "on-surface": "#1c1c18",
+            "surface": "#fcf9f2",
+            "on-secondary-fixed": "#3d0600",
+            "surface-tint": "#3351d4",
+            "on-error": "#ffffff",
+            "inverse-on-surface": "#f3f0e9"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.25rem",
+            "lg": "0.5rem",
+            "xl": "0.75rem",
+            "full": "9999px"
+          },
+          "spacing": {
+            "margin": "1.5rem",
+            "space-md": "1rem",
+            "space-lg": "1.5rem",
+            "space-xl": "2rem",
+            "gutter": "1rem",
+            "space-xs": "0.25rem",
+            "space-sm": "0.5rem"
+          },
+          "fontFamily": {
+            "body-sm": ["Inter"],
+            "label-lg": ["Inter"],
+            "title-lg": ["Inter"],
+            "label-md": ["Inter"],
+            "body-md": ["Inter"],
+            "label-sm": ["Inter"],
+            "title-md": ["Inter"],
+            "headline-md": ["Inter"],
+            "headline-lg": ["Inter"],
+            "headline-sm": ["Inter"],
+            "body-lg": ["Inter"]
+          },
+          "fontSize": {
+            "body-sm": ["13px", { "lineHeight": "20px", "letterSpacing": "0.01em", "fontWeight": "400" }],
+            "label-lg": ["13px", { "lineHeight": "18px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "title-lg": ["16px", { "lineHeight": "24px", "letterSpacing": "0em", "fontWeight": "600" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "body-md": ["14px", { "lineHeight": "22px", "letterSpacing": "0.01em", "fontWeight": "400" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "title-md": ["15px", { "lineHeight": "22px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "headline-md": ["22px", { "lineHeight": "30px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "headline-lg": ["28px", { "lineHeight": "38px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "headline-sm": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "body-lg": ["16px", { "lineHeight": "26px", "letterSpacing": "0.01em", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Mood-Reactive Border Beam for Thinking & Trace Pill */
+    @keyframes beamRotate {
+      0% { background-position: 0% 50%; }
+      50% { background-position: 100% 50%; }
+      100% { background-position: 0% 50%; }
+    }
+    .border-beam-wrap {
+      position: relative;
+      padding: 1.5px;
+      border-radius: 9999px;
+      background: linear-gradient(90deg, #2444c8, #b9c3ff, #fd5835, #edc146, #2444c8);
+      background-size: 300% 300%;
+      animation: beamRotate 4s ease infinite;
+    }
+
+    /* Sage-mint artifact pocket */
+    .sage-pocket {
+      background-color: #CBE5D0;
+    }
+    .sage-pocket-lip {
+      background-color: rgba(255, 255, 255, 0.55);
+      backdrop-filter: blur(8px);
+    }
+
+    /* Tactile 3D Pill Switch */
+    .tactile-switch-dot {
+      transition: transform 0.25s cubic-bezier(0.2, 0.8, 0.2, 1);
+    }
+
+    /* Effort Slider Active Track */
+    .effort-track-fill {
+      background: linear-gradient(90deg, #fd5835, #edc146);
+      box-shadow: 0 0 8px rgba(253, 88, 53, 0.55);
+    }
+
+    /* Hide scrollbar for clean mobile feel */
+    .no-scrollbar::-webkit-scrollbar {
+      display: none;
+    }
+    .no-scrollbar {
+      -ms-overflow-style: none;
+      scrollbar-width: none;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+  </head>
+<body class="bg-surface-container-high min-h-screen flex justify-center items-start sm:py-6">
+<!-- iPhone Mobile Frame -->
+<div class="w-full max-w-[402px] min-h-screen sm:min-h-[844px] sm:rounded-[44px] bg-surface-container-low text-on-surface relative flex flex-col overflow-hidden shadow-2xl">
+<!-- iOS Status Bar -->
+<header class="w-full px-6 pt-3.5 pb-2 flex justify-between items-center select-none z-30 bg-surface-container-low">
+<span class="font-label-lg text-label-lg font-semibold text-on-surface tracking-tight">9:41</span>
+<div class="flex items-center gap-1.5 text-on-surface">
+<span class="material-symbols-outlined text-[16px]">signal_cellular_alt</span>
+<span class="material-symbols-outlined text-[16px]">wifi</span>
+<span class="material-symbols-outlined text-[18px]">battery_full</span>
+</div>
+</header>
+<!-- 1. TOP FLOATING ARCHITECTURAL COMPANION HEADER CARD -->
+<section class="px-3 pt-1 pb-2 z-20">
+<div class="bg-primary-container text-on-primary-container rounded-[22px] shadow-md overflow-hidden">
+<!-- Main TopAppBar Row -->
+<div class="flex justify-between items-center w-full px-4 py-3">
+<div class="flex items-center gap-3">
+<!-- Swappable Persona Visual Anchor Square -->
+<div class="w-11 h-11 rounded-xl bg-surface flex items-center justify-center shadow-sm shrink-0 relative overflow-hidden">
+<img class="w-full h-full object-cover" data-alt="A minimalist, playful stylized geometric character avatar in deep ultramarine-indigo, warm marigold-amber, and vermilion-coral accents on a warm cream paper background, flat architectural illustration style with clean vector shapes and friendly expressive eyes." src="https://lh3.googleusercontent.com/aida-public/AB6AXuC9not4R192mytT3dvF0DaFUJop96kkJ-wNeV2gEpNFdpxhnT1uQ-jaPr4A9uLgRKKXmJ3lACkWmB-1QH_7OkSFBKWvz-MsrNqHyxkrfahFFwvmmhhRq7_auR7eb_ep15APm8pI_-y4TZ6JHNutF0S9wr6YUVz95QQmXszcd3fbTTJgknAVCdgaEsA4vY1fCO0ejl02LTXCJefqKgm2IadHY1iqWhP6o8mNOAKOuSohw8iq_MI-2jiwyQMH7AmUSyQ"/>
+</div>
+<div class="flex flex-col">
+<div class="flex items-center gap-2">
+<h1 class="font-headline-sm text-headline-sm text-on-primary font-bold tracking-tight">Aura</h1>
+<span class="font-label-sm text-label-sm bg-on-primary/15 text-on-primary px-2 py-0.5 rounded-full">个人助手</span>
+</div>
+<span class="font-label-sm text-label-sm text-on-primary-container">形象锚点 · Watch 已同步</span>
+</div>
+</div>
+<!-- Right Actions: Search + Side Chat Branch -->
+<div class="flex items-center gap-2">
+<button aria-label="搜索" class="w-9 h-9 rounded-full bg-on-primary/15 hover:bg-primary text-on-primary flex items-center justify-center transition-all duration-200 active:scale-95">
+<span class="material-symbols-outlined text-[20px]">search</span>
+</button>
+<button aria-label="旁聊分支" class="relative w-9 h-9 rounded-full bg-on-primary/15 hover:bg-primary text-on-primary flex items-center justify-center transition-all duration-200 active:scale-95">
+<span class="material-symbols-outlined text-[20px]">forum</span>
+<span class="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-secondary-container text-on-secondary font-label-sm text-label-sm font-bold flex items-center justify-center shadow-sm">2</span>
+</button>
+</div>
+</div>
+<!-- Compact Bottom Strip: Minimal Hub Tabs -->
+<nav aria-label="主导航" class="px-3 pb-2.5 pt-1 flex items-center justify-between gap-1">
+<button class="hub-tab relative flex-1 py-1.5 rounded-full flex items-center justify-center gap-1.5 text-on-primary font-label-md text-label-md font-semibold bg-on-primary/15 transition-all duration-200" onclick="switchHubTab(this, 0)">
+<span class="material-symbols-outlined text-[16px]" style="font-variation-settings: 'FILL' 1;">chat_bubble</span>
+<span>对话</span>
+<span class="hub-dot absolute -bottom-1 w-1.5 h-1.5 rounded-full bg-tertiary-fixed-dim shadow-[0_0_6px_#edc146]"></span>
+</button>
+<button class="hub-tab relative flex-1 py-1.5 rounded-full flex items-center justify-center gap-1.5 text-on-primary-container hover:text-on-primary font-label-md text-label-md transition-all duration-200" onclick="switchHubTab(this, 1)">
+<span class="material-symbols-outlined text-[16px]">assignment</span>
+<span>事务 2</span>
+</button>
+<button class="hub-tab relative flex-1 py-1.5 rounded-full flex items-center justify-center gap-1.5 text-on-primary-container hover:text-on-primary font-label-md text-label-md transition-all duration-200" onclick="switchHubTab(this, 2)">
+<span class="material-symbols-outlined text-[16px]">folder</span>
+<span>文件</span>
+</button>
+<button class="hub-tab relative flex-1 py-1.5 rounded-full flex items-center justify-center gap-1.5 text-on-primary-container hover:text-on-primary font-label-md text-label-md transition-all duration-200" onclick="switchHubTab(this, 3)">
+<span class="material-symbols-outlined text-[16px]">psychology</span>
+<span>记忆</span>
+</button>
+</nav>
+</div>
+</section>
+<!-- 2. CALM MAIN DIALOGUE STREAM -->
+<main class="flex-1 overflow-y-auto no-scrollbar px-4 pt-3 pb-44 space-y-5">
+<!-- User Message Bubble (Aligned Right) -->
+<div class="flex flex-col items-end gap-1.5">
+<div class="max-w-[85%] bg-inverse-surface text-inverse-on-surface rounded-2xl rounded-tr-sm px-4 py-3 shadow-sm">
+<p class="font-body-md text-body-md">整理明天日程，并把 UI 重构方案存到工作区</p>
+</div>
+<!-- Tiny Frosted Attachment Chip -->
+<div class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-surface-container-highest text-on-surface-variant font-label-sm text-label-sm">
+<span class="material-symbols-outlined text-[14px]">image</span>
+<span>ref-moodboard.png</span>
+</div>
+</div>
+<!-- Thinking & Trace Pill (Microinteraction Jewel #1: Mood-Reactive Border Beam) -->
+<div class="flex justify-start">
+<div class="border-beam-wrap inline-block shadow-sm">
+<div class="bg-surface-container-lowest rounded-full px-3.5 py-1.5 flex items-center gap-2">
+<span class="flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-primary-container animate-pulse"></span>
+<span class="w-1.5 h-1.5 rounded-full bg-secondary-container animate-pulse" style="animation-delay: 0.2s;"></span>
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary-fixed-dim animate-pulse" style="animation-delay: 0.4s;"></span>
+</span>
+<span class="font-label-md text-label-md text-on-surface">已核查日历与 SOUL.md · 3 步</span>
+<span class="material-symbols-outlined text-[15px] text-on-surface-variant">chevron_right</span>
+</div>
+</div>
+</div>
+<!-- Companion Reply (Calm, crisp Simplified Chinese directly on warm stone paper) -->
+<div class="pr-2">
+<p class="font-body-lg text-body-lg text-on-surface leading-relaxed">
+          好的，已为你整理好明天的核心日程，并将重构方案同步至工作区：09:30 产品设计评审、14:00 本地模型性能调优。
+        </p>
+</div>
+<!-- Background Work Artifact Card (Hybrid Jewel #2: Color Block × Folder Open Fan) -->
+<div class="pt-4">
+<div class="relative sage-pocket rounded-3xl p-4 shadow-sm">
+<!-- 3 Miniature Angled Document Cards Fanning Above the Edge -->
+<div class="absolute -top-3.5 left-6 flex items-end pointer-events-none">
+<div class="w-11 h-7 bg-surface-container-lowest rounded-t-lg border border-outline-variant/40 shadow-sm -rotate-12 origin-bottom-left"></div>
+<div class="w-12 h-8 bg-surface-container-lowest rounded-t-lg border border-outline-variant/40 shadow-sm -ml-6 -rotate-3"></div>
+<div class="w-11 h-7 bg-surface-container-lowest rounded-t-lg border border-outline-variant/40 shadow-sm -ml-5 rotate-6"></div>
+</div>
+<!-- Frosted Translucent Lip -->
+<div class="sage-pocket-lip rounded-2xl px-3.5 py-3 flex items-center justify-between gap-3 relative z-10">
+<div class="flex items-center gap-3 min-w-0">
+<div class="w-9 h-9 rounded-xl bg-on-surface/10 flex items-center justify-center shrink-0 text-on-surface">
+<span class="material-symbols-outlined text-[20px]">description</span>
+</div>
+<div class="min-w-0">
+<p class="font-title-md text-title-md text-on-surface truncate">UI 重构方案 v2.md</p>
+<p class="font-label-sm text-label-sm text-on-surface-variant">工作区 · 刚刚更新</p>
+</div>
+</div>
+<button class="px-3.5 py-1.5 rounded-full bg-inverse-surface text-inverse-on-surface font-label-md text-label-md font-medium shrink-0 transition-transform duration-150 active:scale-95">
+              查看
+            </button>
+</div>
+</div>
+</div>
+<!-- Inline Approval Card (Hybrid Jewel #3: Bold Color Block × Tactile Switch) -->
+<div class="bg-tertiary-fixed-dim text-on-tertiary-fixed rounded-3xl p-5 shadow-sm space-y-3.5">
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[20px] text-on-tertiary-fixed">verified_user</span>
+<h2 class="font-title-md text-title-md font-semibold text-on-tertiary-fixed">待确认 · 更新 STYLE.md</h2>
+</div>
+<!-- Silky Tactile 3D Pill Switch ("摘要" / "Diff") -->
+<div class="relative bg-on-tertiary-fixed/15 rounded-full p-0.5 flex items-center cursor-pointer select-none" onclick="toggleApprovalMode(this)">
+<div class="tactile-switch-dot absolute left-0.5 w-[44px] h-[24px] bg-surface-container-lowest rounded-full shadow-sm" id="switch-pill"></div>
+<span class="relative z-10 w-[44px] text-center font-label-sm text-label-sm font-semibold text-on-surface py-1" id="label-summary">摘要</span>
+<span class="relative z-10 w-[44px] text-center font-label-sm text-label-sm font-medium text-on-tertiary-fixed py-1" id="label-diff">Diff</span>
+</div>
+</div>
+<p class="font-body-md text-body-md text-on-tertiary-fixed/90" id="approval-summary-text">
+          将新增的「石象牙纸面」与「深群青色块」语义 Token 同步写入 STYLE.md。
+        </p>
+<div class="hidden font-label-sm text-label-sm bg-on-tertiary-fixed/10 rounded-xl p-2.5 text-on-tertiary-fixed space-y-1" id="approval-diff-text">
+<div class="text-on-tertiary-fixed">+ surface-stone-ivory: #F4F1EA</div>
+<div class="text-on-tertiary-fixed">+ anchor-ultramarine: #2444C8</div>
+</div>
+<div class="flex items-center gap-2.5 pt-1">
+<button class="flex-1 py-2.5 px-4 rounded-full bg-inverse-surface text-inverse-on-surface font-label-lg text-label-lg font-semibold transition-transform duration-150 active:scale-95" onclick="handleApprove(this)">
+            批准并继续
+          </button>
+<button class="py-2.5 px-5 rounded-full border border-on-tertiary-fixed/30 text-on-tertiary-fixed font-label-lg text-label-lg font-medium hover:bg-on-tertiary-fixed/10 transition-all duration-150 active:scale-95">
+            拒绝
+          </button>
+</div>
+</div>
+</main>
+<!-- 3. BOTTOM FLOATING FOLD COMPOSER DOCK + iOS HOME INDICATOR -->
+<div class="absolute bottom-0 left-0 right-0 z-30 px-3 pb-2 pt-2 bg-gradient-to-t from-surface-container-low via-surface-container-low/95 to-transparent">
+<div class="bg-inverse-surface text-inverse-on-surface rounded-[26px] p-3 shadow-xl space-y-3">
+<!-- Top Mini-Drawer inside Capsule: Fold Toolbar + Effort Slider -->
+<div class="space-y-2.5 pb-1 border-b border-inverse-on-surface/10" id="fold-drawer">
+<!-- Fold Toolbar Chips -->
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-1.5">
+<button class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-inverse-on-surface/10 hover:bg-inverse-on-surface/20 text-inverse-on-surface font-label-sm text-label-sm transition-colors">
+<span class="material-symbols-outlined text-[14px]">image</span>
+<span>图片</span>
+</button>
+<button class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-inverse-on-surface/10 hover:bg-inverse-on-surface/20 text-inverse-on-surface font-label-sm text-label-sm transition-colors">
+<span class="material-symbols-outlined text-[14px]">attach_file</span>
+<span>文件</span>
+</button>
+<button class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-inverse-on-surface/10 hover:bg-inverse-on-surface/20 text-inverse-on-surface font-label-sm text-label-sm transition-colors">
+<span class="material-symbols-outlined text-[14px]">call_split</span>
+<span>旁聊</span>
+</button>
+</div>
+<!-- Compact Tactile Effort Slider ("轻 · 衡 · 深 · 极") -->
+<div class="flex items-center gap-2 bg-inverse-on-surface/5 px-2.5 py-1 rounded-full">
+<div class="flex items-center gap-1.5 font-label-sm text-label-sm">
+<button class="effort-step text-inverse-on-surface/50 hover:text-inverse-on-surface transition-colors" onclick="setEffort(0)">轻</button>
+<span class="text-inverse-on-surface/25">·</span>
+<button class="effort-step text-inverse-on-surface/50 hover:text-inverse-on-surface transition-colors" onclick="setEffort(1)">衡</button>
+<span class="text-inverse-on-surface/25">·</span>
+<button class="effort-step text-tertiary-fixed-dim font-semibold transition-colors" onclick="setEffort(2)">深</button>
+<span class="text-inverse-on-surface/25">·</span>
+<button class="effort-step text-inverse-on-surface/50 hover:text-inverse-on-surface transition-colors" onclick="setEffort(3)">极</button>
+</div>
+<div class="w-10 h-1.5 rounded-full bg-inverse-on-surface/15 overflow-hidden">
+<div class="h-full w-3/4 rounded-full effort-track-fill transition-all duration-200" id="effort-bar"></div>
+</div>
+</div>
+</div>
+</div>
+<!-- Main Composer Row -->
+<div class="flex items-center gap-2.5">
+<button aria-label="展开工具栏" class="w-9 h-9 rounded-full bg-inverse-on-surface/10 hover:bg-inverse-on-surface/20 text-inverse-on-surface flex items-center justify-center shrink-0 transition-transform duration-200 active:scale-95" onclick="toggleFoldDrawer()">
+<span class="material-symbols-outlined text-[20px] transition-transform duration-200 rotate-45" id="fold-plus-icon">add</span>
+</button>
+<input class="flex-1 bg-transparent border-0 focus:ring-0 text-inverse-on-surface placeholder:text-inverse-on-surface/50 font-body-md text-body-md px-1 py-1.5" placeholder="和伴侣对话…" type="text"/>
+<!-- Vivid Vermilion-Coral Circular Send Orb -->
+<button aria-label="发送" class="w-9 h-9 rounded-full bg-secondary-container text-on-secondary flex items-center justify-center shrink-0 shadow-md transition-transform duration-150 active:scale-90">
+<span class="material-symbols-outlined text-[19px]">arrow_upward</span>
+</button>
+</div>
+</div>
+<!-- iOS Home Indicator -->
+<div class="w-full flex justify-center pt-2.5 pb-0.5">
+<div class="w-32 h-1 rounded-full bg-on-surface/25"></div>
+</div>
+</div>
+</div>
+<script>
+    function switchHubTab(btn, index) {
+      document.querySelectorAll('.hub-tab').forEach(tab => {
+        tab.classList.remove('text-on-primary', 'font-semibold', 'bg-on-primary/15');
+        tab.classList.add('text-on-primary-container');
+        const dot = tab.querySelector('.hub-dot');
+        if (dot) dot.remove();
+      });
+      btn.classList.remove('text-on-primary-container');
+      btn.classList.add('text-on-primary', 'font-semibold', 'bg-on-primary/15');
+      const dot = document.createElement('span');
+      dot.className = 'hub-dot absolute -bottom-1 w-1.5 h-1.5 rounded-full bg-tertiary-fixed-dim shadow-[0_0_6px_#edc146]';
+      btn.appendChild(dot);
+    }
+
+    let isDiff = false;
+    function toggleApprovalMode(container) {
+      isDiff = !isDiff;
+      const pill = document.getElementById('switch-pill');
+      const summaryText = document.getElementById('approval-summary-text');
+      const diffText = document.getElementById('approval-diff-text');
+      const labelSummary = document.getElementById('label-summary');
+      const labelDiff = document.getElementById('label-diff');
+
+      if (isDiff) {
+        pill.style.transform = 'translateX(44px)';
+        summaryText.classList.add('hidden');
+        diffText.classList.remove('hidden');
+        labelSummary.classList.remove('font-semibold', 'text-on-surface');
+        labelSummary.classList.add('font-medium', 'text-on-tertiary-fixed');
+        labelDiff.classList.add('font-semibold', 'text-on-surface');
+        labelDiff.classList.remove('font-medium', 'text-on-tertiary-fixed');
+      } else {
+        pill.style.transform = 'translateX(0px)';
+        summaryText.classList.remove('hidden');
+        diffText.classList.add('hidden');
+        labelDiff.classList.remove('font-semibold', 'text-on-surface');
+        labelDiff.classList.add('font-medium', 'text-on-tertiary-fixed');
+        labelSummary.classList.add('font-semibold', 'text-on-surface');
+        labelSummary.classList.remove('font-medium', 'text-on-tertiary-fixed');
+      }
+    }
+
+    function handleApprove(btn) {
+      btn.textContent = '已批准 · 正在同步';
+      btn.classList.add('opacity-80');
+    }
+
+    function toggleFoldDrawer() {
+      const drawer = document.getElementById('fold-drawer');
+      const icon = document.getElementById('fold-plus-icon');
+      drawer.classList.toggle('hidden');
+      icon.classList.toggle('rotate-45');
+    }
+
+    function setEffort(level) {
+      const steps = document.querySelectorAll('.effort-step');
+      const bar = document.getElementById('effort-bar');
+      const widths = ['25%', '50%', '75%', '100%'];
+      steps.forEach((s, i) => {
+        if (i === level) {
+          s.classList.remove('text-inverse-on-surface/50');
+          s.classList.add('text-tertiary-fixed-dim', 'font-semibold');
+        } else {
+          s.classList.add('text-inverse-on-surface/50');
+          s.classList.remove('text-tertiary-fixed-dim', 'font-semibold');
+        }
+      });
+      bar.style.width = widths[level];
+    }
+  </script>
+</body></html>

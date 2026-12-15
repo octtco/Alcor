@@ -235,7 +235,13 @@ export class KernelGateway {
     const c = this.slots.get(slot); if (c) this.slots.set(slot, { ...c, reasoningEffort, reasoningSummary });
   }
   public getSlotReasoning(slot: ModelRoleSlot): { reasoningEffort?: ReasoningEffort; reasoningSummary?: boolean } {
-    const cfg = this.slots.get(slot), ov = this.slotReasoning.get(slot), fb = this.slots.get("companion"), fbOv = this.slotReasoning.get("companion");
+    const cfg = this.slots.get(slot), ov = this.slotReasoning.get(slot);
+    // A work session pins the provider, not the companion's reasoning settings.
+    if (slot === "worker") {
+      const reasoningEffort = cfg?.reasoningEffort ?? ov?.reasoningEffort ?? "off";
+      return { reasoningEffort, reasoningSummary: cfg?.reasoningSummary ?? ov?.reasoningSummary ?? (reasoningEffort !== "off") };
+    }
+    const fb = this.slots.get("companion"), fbOv = this.slotReasoning.get("companion");
     return {
       reasoningEffort: cfg?.reasoningEffort ?? ov?.reasoningEffort ?? fb?.reasoningEffort ?? fbOv?.reasoningEffort,
       reasoningSummary: cfg?.reasoningSummary ?? ov?.reasoningSummary ?? fb?.reasoningSummary ?? fbOv?.reasoningSummary,
@@ -270,8 +276,8 @@ export class KernelGateway {
   }
   public getProviderInfo() { const { name, model, isMock } = this.getSlotInfo("companion"); return { name, model, isMock }; }
   public getSessionProviderInfo(sessionId: string, slot: ModelRoleSlot) {
-    const { provider, reasoningEffort } = this.selectProvider(sessionId, slot);
-    return { name: provider.name, model: provider.model, isMock: provider.isMock, reasoningEffort: reasoningEffort ?? this.getSlotReasoning(slot).reasoningEffort };
+    const { provider } = this.selectProvider(sessionId, slot);
+    return { name: provider.name, model: provider.model, isMock: provider.isMock, reasoningEffort: this.getSlotReasoning(slot).reasoningEffort };
   }
   public retainsModelHistory(sessionId: string, slot: ModelRoleSlot): boolean {
     return this.getChannelDataScope(slot) !== "work_only" && (slot === "companion" || this.selectProvider(sessionId, slot).provider.name === this.slots.get("companion")!.provider.name);
@@ -305,8 +311,8 @@ export class KernelGateway {
     const selected = this.selectProvider(request.sessionId, slot, Boolean(sessStart?.lockedProvider)), provider = selected.provider;
     const lockedMismatch = Boolean(sessStart?.lockedProvider && (provider.name !== sessStart.lockedProvider || provider.model !== sessStart.lockedModel));
     const slotReasoning = this.getSlotReasoning(slot);
-    const reasoningEffort = request.reasoningEffort ?? selected.reasoningEffort ?? slotReasoning.reasoningEffort;
-    const reasoningSummary = request.reasoningSummary ?? selected.reasoningSummary ?? slotReasoning.reasoningSummary ?? (reasoningEffort !== "off");
+    const reasoningEffort = request.reasoningEffort ?? slotReasoning.reasoningEffort;
+    const reasoningSummary = request.reasoningSummary ?? slotReasoning.reasoningSummary ?? (reasoningEffort !== "off");
     const scope = this.getChannelDataScope(slot);
 
     const scopedMessages = scope === "public_only" ? request.messages.filter((m) => m.dataClass === "public")

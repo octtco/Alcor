@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+
+<html class="light" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport"/>
+<title>Aura — 个人伴侣</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "outline-variant": "#c4c5d9",
+            "error-container": "#ffdad6",
+            "on-primary-fixed": "#00105b",
+            "primary": "#143de7",
+            "surface-bright": "#f9f9f6",
+            "primary-container": "#3b5bff",
+            "primary-fixed-dim": "#bac3ff",
+            "on-primary-container": "#f2f1ff",
+            "surface-container": "#eeeeeb",
+            "tertiary-container": "#008038",
+            "surface-container-lowest": "#ffffff",
+            "surface-tint": "#2448ef",
+            "inverse-primary": "#bac3ff",
+            "secondary": "#5e5e62",
+            "inverse-on-surface": "#f1f1ee",
+            "on-tertiary-fixed": "#002109",
+            "on-secondary-fixed": "#1a1b1f",
+            "on-background": "#1a1c1b",
+            "on-tertiary-container": "#ceffd0",
+            "secondary-container": "#e3e2e6",
+            "on-tertiary": "#ffffff",
+            "on-surface": "#1a1c1b",
+            "on-tertiary-fixed-variant": "#005321",
+            "surface-container-highest": "#e2e3e0",
+            "on-primary-fixed-variant": "#002eca",
+            "outline": "#747688",
+            "on-error-container": "#93000a",
+            "surface": "#f9f9f6",
+            "primary-fixed": "#dee0ff",
+            "on-secondary-fixed-variant": "#46464a",
+            "inverse-surface": "#2f312f",
+            "on-secondary": "#ffffff",
+            "error": "#ba1a1a",
+            "surface-dim": "#dadad7",
+            "surface-container-low": "#f4f4f1",
+            "surface-container-high": "#e8e8e5",
+            "secondary-fixed": "#e3e2e6",
+            "on-secondary-container": "#646468",
+            "on-error": "#ffffff",
+            "tertiary": "#00642a",
+            "on-surface-variant": "#444656",
+            "secondary-fixed-dim": "#c7c6ca",
+            "tertiary-fixed": "#6bff8f",
+            "on-primary": "#ffffff",
+            "background": "#f9f9f6",
+            "tertiary-fixed-dim": "#4ae176",
+            "surface-variant": "#e2e3e0"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.25rem",
+            "lg": "0.5rem",
+            "xl": "0.75rem",
+            "full": "9999px"
+          },
+          "spacing": {
+            "space-xs": "0.25rem",
+            "space-lg": "1.5rem",
+            "space-md": "1rem",
+            "space-xl": "2rem",
+            "space-sm": "0.5rem",
+            "margin": "1.5rem",
+            "gutter": "1rem"
+          },
+          "fontFamily": {
+            "label-lg": ["SF Pro Text", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "label-sm": ["SF Pro Text", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "label-md": ["SF Pro Text", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "headline-lg": ["SF Pro Display", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "body-lg": ["SF Pro Text", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "body-sm": ["SF Pro Text", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "headline-sm": ["SF Pro Display", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "body-md": ["SF Pro Text", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "headline-md": ["SF Pro Display", "-apple-system", "BlinkMacSystemFont", "sans-serif"]
+          },
+          "fontSize": {
+            "label-lg": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "headline-lg": ["28px", { "lineHeight": "34px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "body-lg": ["15px", { "lineHeight": "24px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "body-sm": ["13px", { "lineHeight": "19px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-sm": ["16px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "body-md": ["14px", { "lineHeight": "21px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-md": ["20px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+    }
+    /* Custom tactile micro-animations */
+    @keyframes beam-shimmer {
+      0% { background-position: 0% 50%; }
+      50% { background-position: 100% 50%; }
+      100% { background-position: 0% 50%; }
+    }
+    .thinking-beam-border {
+      background: linear-gradient(90deg, rgba(196,197,217,0.5), rgba(59,91,255,0.45), rgba(196,197,217,0.5));
+      background-size: 200% 200%;
+      animation: beam-shimmer 4s ease infinite;
+    }
+    .glass-orb {
+      background: radial-gradient(circle at 30% 28%, rgba(255,255,255,0.95) 0%, rgba(222,224,255,0.65) 45%, rgba(59,91,255,0.28) 100%);
+      box-shadow: inset 0 2px 4px rgba(255,255,255,0.9), inset 0 -3px 6px rgba(20,61,231,0.18), 0 4px 10px rgba(26,28,27,0.06);
+    }
+    .no-scrollbar::-webkit-scrollbar {
+      display: none;
+    }
+    .no-scrollbar {
+      -ms-overflow-style: none;
+      scrollbar-width: none;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+  </head>
+<body class="bg-surface-container-high min-h-screen flex items-center justify-center p-0 sm:p-space-lg antialiased selection:bg-primary-fixed selection:text-on-primary-fixed">
+<!-- iPhone 15 Pro / Native iOS Shell -->
+<div class="relative w-full max-w-[393px] h-[852px] bg-surface sm:rounded-[48px] sm:shadow-2xl sm:border-[8px] sm:border-on-surface overflow-hidden flex flex-col justify-between">
+<!-- iOS Status Bar + Dynamic Island -->
+<div class="shrink-0 pt-3 pb-2 px-6 flex items-center justify-between bg-surface/90 backdrop-blur-md z-30">
+<span class="font-label-lg text-label-lg text-on-surface font-semibold tracking-tight">9:41</span>
+<!-- Dynamic Island -->
+<div class="w-[120px] h-[34px] bg-on-surface rounded-full flex items-center justify-end px-3 shadow-inner">
+<div class="w-2.5 h-2.5 rounded-full bg-inverse-surface border border-outline/30"></div>
+</div>
+<!-- Signal / Wifi / Battery -->
+<div class="flex items-center gap-1.5 text-on-surface">
+<span class="material-symbols-outlined text-[16px]">signal_cellular_alt</span>
+<span class="material-symbols-outlined text-[16px]">wifi</span>
+<span class="material-symbols-outlined text-[18px]">battery_full</span>
+</div>
+</div>
+<!-- TOP FLOATING HEADER (Lightweight, borderless on #F9F9F6) -->
+<header class="shrink-0 px-space-md pt-1 pb-2 flex items-center justify-between bg-surface/85 backdrop-blur-md z-20">
+<!-- Left: Swappable Visual Anchor Button -->
+<button class="group flex items-center gap-2.5 py-1 pr-2 rounded-full active:scale-95 transition-transform duration-150" type="button">
+<div class="relative w-9 h-9 rounded-full glass-orb flex items-center justify-center border border-surface-container-lowest">
+<div class="w-3.5 h-3.5 rounded-full bg-primary-container/25 blur-[2px]"></div>
+<!-- Tiny green live dot -->
+<span class="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-tertiary-container ring-2 ring-surface"></span>
+</div>
+<div class="flex flex-col items-start">
+<div class="flex items-center gap-1">
+<span class="font-headline-sm text-headline-sm text-on-surface font-semibold">Aura</span>
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant group-hover:text-on-surface transition-colors">expand_more</span>
+</div>
+<span class="font-label-sm text-label-sm text-on-surface-variant">Watch 已同步 · 刚刚</span>
+</div>
+</button>
+<!-- Right: Two crisp circular porcelain icon-only buttons -->
+<div class="flex items-center gap-2">
+<button aria-label="搜索" class="w-9 h-9 rounded-full bg-surface-container-lowest border border-outline-variant/60 flex items-center justify-center text-on-surface-variant hover:text-on-surface active:scale-95 transition-all shadow-sm" type="button">
+<span class="material-symbols-outlined text-[18px]">search</span>
+</button>
+<button aria-label="旁聊分支" class="relative w-9 h-9 rounded-full bg-surface-container-lowest border border-outline-variant/60 flex items-center justify-center text-on-surface-variant hover:text-on-surface active:scale-95 transition-all shadow-sm" type="button">
+<span class="material-symbols-outlined text-[18px]">call_split</span>
+<span class="absolute -top-1 -right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-primary-container text-on-primary-container font-label-sm text-[10px] flex items-center justify-center font-semibold shadow-sm">2</span>
+</button>
+</div>
+</header>
+<!-- QUICK FILTER DOT STRIP -->
+<nav class="shrink-0 px-space-md pb-3 pt-0.5 flex items-center gap-4 overflow-x-auto no-scrollbar z-20">
+<button class="filter-pill flex items-center gap-1.5 font-label-lg text-label-lg text-on-surface font-semibold transition-colors" data-filter="dialogue" type="button">
+<span>对话</span>
+<span class="filter-dot w-1.5 h-1.5 rounded-full bg-on-surface transition-all duration-200"></span>
+</button>
+<button class="filter-pill flex items-center gap-1.5 font-label-lg text-label-lg text-on-surface-variant hover:text-on-surface transition-colors" data-filter="tasks" type="button">
+<span>事务</span>
+<span class="font-label-sm text-label-sm text-on-surface-variant/80">2</span>
+<span class="filter-dot w-1.5 h-1.5 rounded-full bg-on-surface opacity-0 scale-0 transition-all duration-200"></span>
+</button>
+<button class="filter-pill flex items-center gap-1.5 font-label-lg text-label-lg text-on-surface-variant hover:text-on-surface transition-colors" data-filter="files" type="button">
+<span>文件</span>
+<span class="filter-dot w-1.5 h-1.5 rounded-full bg-on-surface opacity-0 scale-0 transition-all duration-200"></span>
+</button>
+<button class="filter-pill flex items-center gap-1.5 font-label-lg text-label-lg text-on-surface-variant hover:text-on-surface transition-colors" data-filter="memory" type="button">
+<span>记忆</span>
+<span class="filter-dot w-1.5 h-1.5 rounded-full bg-on-surface opacity-0 scale-0 transition-all duration-200"></span>
+</button>
+</nav>
+<!-- MAIN MOBILE DIALOGUE STREAM -->
+<main class="flex-1 overflow-y-auto no-scrollbar px-space-md pb-4 space-y-5">
+<!-- 1. User Message Bubble (Aligned Right) -->
+<div class="flex flex-col items-end gap-1.5 pt-1">
+<div class="max-w-[85%] bg-on-surface text-on-primary px-4 py-3 rounded-2xl rounded-br-sm shadow-sm">
+<p class="font-body-md text-body-md leading-relaxed">整理明天日程，并把 UI 重构方案存到工作区</p>
+</div>
+<!-- Tiny Attachment Pill -->
+<div class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-surface-container-lowest border border-outline-variant/60 text-on-surface-variant shadow-sm">
+<span class="material-symbols-outlined text-[13px] text-primary-container">image</span>
+<span class="font-label-sm text-label-sm">ref-moodboard.png</span>
+</div>
+</div>
+<!-- 2. Active Thinking Pill (Mood-Reactive Border Beam jewel) -->
+<div class="flex justify-start">
+<div class="p-[1px] rounded-full thinking-beam-border shadow-sm">
+<div class="bg-surface-container-lowest rounded-full px-3.5 py-1.5 flex items-center gap-2.5">
+<span class="font-label-md text-label-md text-on-surface-variant">已核查日历与 SOUL.md · 3 步</span>
+<div class="flex items-center gap-1">
+<span class="w-2 h-2 rounded-full bg-primary-container"></span>
+<span class="w-1.5 h-1.5 rounded-full border border-outline"></span>
+<span class="w-1.5 h-1.5 rounded-full border border-outline"></span>
+</div>
+</div>
+</div>
+</div>
+<!-- 3. Companion's Crisp Chinese Summary Reply (Directly on warm paper) -->
+<div class="space-y-2.5 pr-2">
+<p class="font-body-md text-body-md text-on-surface">已为你梳理明天的核心安排，并将方案同步至工作区：</p>
+<div class="space-y-2 pl-1">
+<div class="flex items-baseline gap-3">
+<span class="font-label-md text-label-md text-primary-container font-semibold tabular-nums">09:30</span>
+<span class="font-body-md text-body-md text-on-surface">晨间同步与设计评审</span>
+</div>
+<div class="flex items-baseline gap-3">
+<span class="font-label-md text-label-md text-primary-container font-semibold tabular-nums">14:00</span>
+<span class="font-body-md text-body-md text-on-surface">UI 重构方案终稿确认</span>
+</div>
+<div class="flex items-baseline gap-3">
+<span class="font-label-md text-label-md text-primary-container font-semibold tabular-nums">17:00</span>
+<span class="font-body-md text-body-md text-on-surface">本地模型记忆库归档</span>
+</div>
+</div>
+</div>
+<!-- 4. Compact Background Work Artifact Card (Folder Open Interaction jewel) -->
+<div class="pt-4">
+<div class="relative mt-3">
+<!-- 3 miniature angled preview cards fanning gracefully above its rim -->
+<div class="absolute -top-4 left-4 right-4 h-8 flex items-end justify-center pointer-events-none">
+<div class="w-16 h-10 bg-surface-container-lowest border border-outline-variant/70 rounded-md shadow-sm -rotate-6 -mr-3 p-1.5">
+<div class="w-full h-1 bg-surface-container-high rounded-full mb-1"></div>
+<div class="w-2/3 h-1 bg-surface-container-high rounded-full"></div>
+</div>
+<div class="w-16 h-11 bg-surface-container-lowest border border-outline-variant/80 rounded-md shadow-sm z-10 p-1.5">
+<div class="w-full h-1.5 bg-primary-fixed rounded-full mb-1"></div>
+<div class="w-3/4 h-1 bg-surface-container-high rounded-full"></div>
+</div>
+<div class="w-16 h-10 bg-surface-container-lowest border border-outline-variant/70 rounded-md shadow-sm rotate-6 -ml-3 p-1.5">
+<div class="w-full h-1 bg-surface-container-high rounded-full mb-1"></div>
+<div class="w-1/2 h-1 bg-surface-container-high rounded-full"></div>
+</div>
+</div>
+<!-- Frosted translucent mini folder pocket -->
+<div class="relative z-20 bg-surface-container-lowest/90 backdrop-blur-md border border-outline-variant/70 rounded-xl p-3.5 shadow-sm flex items-center justify-between">
+<div class="flex items-center gap-3">
+<div class="w-9 h-9 rounded-lg bg-surface-container-low border border-outline-variant/50 flex items-center justify-center text-on-surface">
+<span class="material-symbols-outlined text-[20px]">folder_open</span>
+</div>
+<div>
+<p class="font-label-lg text-label-lg text-on-surface font-semibold">UI 重构视觉方案 v2.md</p>
+<p class="font-label-sm text-label-sm text-on-surface-variant">已存入工作区 · 刚刚</p>
+</div>
+</div>
+<button class="px-3 py-1 rounded-full bg-surface-container-low hover:bg-surface-container border border-outline-variant/60 font-label-md text-label-md text-on-surface active:scale-95 transition-all" type="button">
+              预览
+            </button>
+</div>
+</div>
+</div>
+<!-- 5. Compact Inline Approval Card -->
+<div class="bg-surface-container-lowest border border-outline-variant/70 rounded-xl p-4 shadow-sm space-y-3">
+<div class="flex items-center justify-between">
+<span class="font-label-lg text-label-lg text-on-surface font-semibold">待确认 · 更新 STYLE.md</span>
+<!-- Silky tactile pill toggle -->
+<div class="inline-flex items-center p-0.5 rounded-full bg-surface-container-low border border-outline-variant/50">
+<button class="flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-surface-container-lowest text-on-surface font-label-sm text-label-sm shadow-sm transition-all" id="toggle-summary" type="button">
+<span class="w-1.5 h-1.5 rounded-full bg-primary-container"></span>
+<span>摘要</span>
+</button>
+<button class="px-2.5 py-0.5 rounded-full text-on-surface-variant font-label-sm text-label-sm transition-all" id="toggle-diff" type="button">
+              Diff
+            </button>
+</div>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant" id="approval-content">
+          新增移动端触控间距规范与折角工具栏微交互 Token，保留现有雪花石膏底色。
+        </p>
+<!-- Full-width thumb-friendly button row -->
+<div class="grid grid-cols-2 gap-2.5 pt-0.5">
+<button class="py-2.5 px-4 rounded-full bg-on-surface text-on-primary font-label-lg text-label-lg font-medium active:scale-97 transition-transform shadow-sm" type="button">
+            批准并继续
+          </button>
+<button class="py-2.5 px-4 rounded-full bg-surface-container-low hover:bg-surface-container text-on-surface border border-outline-variant/60 font-label-lg text-label-lg font-medium active:scale-97 transition-transform" type="button">
+            拒绝
+          </button>
+</div>
+</div>
+<!-- 6. Compact Anchored Side-Chat Chip -->
+<div class="flex justify-start pt-0.5">
+<button class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-surface-container-lowest border border-outline-variant/70 text-on-surface-variant hover:text-on-surface font-label-md text-label-md shadow-sm active:scale-97 transition-all" type="button">
+<span>旁聊 · 交互细节拆解 (4)</span>
+<span class="text-primary-container">→</span>
+</button>
+</div>
+</main>
+<!-- BOTTOM FLOATING FOLD COMPOSER DOCK (Ergonomic Thumb Zone) -->
+<footer class="shrink-0 px-space-md pt-2 pb-1 bg-gradient-to-t from-surface via-surface/95 to-transparent z-30 space-y-2">
+<!-- Compact Expanded Mini-Row (Fold Toolbar + Miniature Tactile Effort Slider) -->
+<div class="flex items-center justify-between gap-2 px-1 transition-all duration-200" id="fold-toolbar">
+<!-- Quick Chips -->
+<div class="flex items-center gap-1.5">
+<button class="px-2.5 py-1 rounded-full bg-surface-container-lowest border border-outline-variant/60 font-label-sm text-label-sm text-on-surface-variant hover:text-on-surface active:scale-95 transition-all" type="button">图片</button>
+<button class="px-2.5 py-1 rounded-full bg-surface-container-lowest border border-outline-variant/60 font-label-sm text-label-sm text-on-surface-variant hover:text-on-surface active:scale-95 transition-all" type="button">文件</button>
+<button class="px-2.5 py-1 rounded-full bg-surface-container-lowest border border-outline-variant/60 font-label-sm text-label-sm text-on-surface-variant hover:text-on-surface active:scale-95 transition-all" type="button">旁聊</button>
+</div>
+<!-- Miniature Tactile Effort Slider -->
+<button class="flex items-center gap-2 px-2.5 py-1 rounded-full bg-surface-container-lowest border border-outline-variant/60 shadow-sm active:scale-95 transition-all" id="effort-slider-btn" type="button">
+<span class="font-label-sm text-label-sm text-on-surface-variant" id="effort-label">思考深度: <strong class="text-on-surface font-semibold">深</strong></span>
+<!-- Tactile Track with fine tick marks & glowing indigo fill -->
+<div class="relative w-12 h-2 rounded-full bg-surface-container-high overflow-hidden flex items-center justify-between px-1">
+<div class="absolute inset-y-0 left-0 w-full bg-gradient-to-r from-primary-container to-primary rounded-full transition-all duration-200" id="effort-fill"></div>
+<span class="relative z-10 w-0.5 h-1 bg-surface-container-lowest/70 rounded-full"></span>
+<span class="relative z-10 w-0.5 h-1 bg-surface-container-lowest/70 rounded-full"></span>
+<span class="relative z-10 w-0.5 h-1 bg-surface-container-lowest/70 rounded-full"></span>
+</div>
+</button>
+</div>
+<!-- Main Sculpted Floating White Pill Input Bar -->
+<div class="bg-surface-container-lowest border border-outline-variant/80 rounded-full p-1.5 pl-2 flex items-center gap-2 shadow-sm focus-within:ring-2 focus-within:ring-primary-container/20 focus-within:border-primary-container/60 transition-all">
+<button aria-label="展开工具栏" class="w-8 h-8 rounded-full bg-surface-container-low hover:bg-surface-container flex items-center justify-center text-on-surface-variant active:scale-90 transition-all" id="fold-toggle-btn" type="button">
+<span class="material-symbols-outlined text-[18px]">add</span>
+</button>
+<input class="flex-1 bg-transparent border-none focus:ring-0 p-0 font-body-md text-body-md text-on-surface placeholder:text-on-surface-variant/70" placeholder="和伴侣对话…" type="text"/>
+<button aria-label="发送" class="w-8 h-8 rounded-full bg-on-surface text-on-primary flex items-center justify-center active:scale-90 transition-transform shadow-sm" type="button">
+<span class="material-symbols-outlined text-[17px]">arrow_upward</span>
+</button>
+</div>
+<!-- iOS Home Indicator -->
+<div class="pt-1.5 pb-1 flex justify-center">
+<div class="w-[134px] h-[5px] rounded-full bg-on-surface/90"></div>
+</div>
+</footer>
+</div>
+<script>
+    // Quick Filter Dot Strip interaction
+    const filterPills = document.querySelectorAll('.filter-pill');
+    filterPills.forEach(pill => {
+      pill.addEventListener('click', () => {
+        filterPills.forEach(p => {
+          p.classList.remove('text-on-surface', 'font-semibold');
+          p.classList.add('text-on-surface-variant');
+          const dot = p.querySelector('.filter-dot');
+          if (dot) dot.classList.add('opacity-0', 'scale-0');
+        });
+        pill.classList.add('text-on-surface', 'font-semibold');
+        pill.classList.remove('text-on-surface-variant');
+        const activeDot = pill.querySelector('.filter-dot');
+        if (activeDot) activeDot.classList.remove('opacity-0', 'scale-0');
+      });
+    });
+
+    // Approval Card Summary / Diff Toggle
+    const toggleSummary = document.getElementById('toggle-summary');
+    const toggleDiff = document.getElementById('toggle-diff');
+    const approvalContent = document.getElementById('approval-content');
+
+    toggleSummary.addEventListener('click', () => {
+      toggleSummary.className = 'flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-surface-container-lowest text-on-surface font-label-sm text-label-sm shadow-sm transition-all';
+      toggleDiff.className = 'px-2.5 py-0.5 rounded-full text-on-surface-variant font-label-sm text-label-sm transition-all';
+      approvalContent.textContent = '新增移动端触控间距规范与折角工具栏微交互 Token，保留现有雪花石膏底色。';
+    });
+
+    toggleDiff.addEventListener('click', () => {
+      toggleDiff.className = 'flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-surface-container-lowest text-on-surface font-label-sm text-label-sm shadow-sm transition-all';
+      toggleSummary.className = 'px-2.5 py-0.5 rounded-full text-on-surface-variant font-label-sm text-label-sm transition-all';
+      approvalContent.innerHTML = '<span class="text-tertiary font-mono text-[12px]">+ fold-dock-gap: 8px;</span><br><span class="text-tertiary font-mono text-[12px]">+ effort-beam: #3B5BFF;</span>';
+    });
+
+    // Effort Slider Cycle
+    const effortBtn = document.getElementById('effort-slider-btn');
+    const effortLabel = document.getElementById('effort-label');
+    const effortFill = document.getElementById('effort-fill');
+    const levels = [
+      { name: '浅', width: '33%' },
+      { name: '中', width: '66%' },
+      { name: '深', width: '100%' }
+    ];
+    let currentLevel = 2;
+
+    effortBtn.addEventListener('click', () => {
+      currentLevel = (currentLevel + 1) % levels.length;
+      effortLabel.innerHTML = `思考深度: <strong class="text-on-surface font-semibold">${levels[currentLevel].name}</strong>`;
+      effortFill.style.width = levels[currentLevel].width;
+    });
+
+    // Fold Toolbar Toggle
+    const foldToggleBtn = document.getElementById('fold-toggle-btn');
+    const foldToolbar = document.getElementById('fold-toolbar');
+    let isFoldOpen = true;
+
+    foldToggleBtn.addEventListener('click', () => {
+      isFoldOpen = !isFoldOpen;
+      if (isFoldOpen) {
+        foldToolbar.classList.remove('hidden');
+        foldToggleBtn.querySelector('span').textContent = 'add';
+      } else {
+        foldToolbar.classList.add('hidden');
+        foldToggleBtn.querySelector('span').textContent = 'add';
+      }
+    });
+  </script>
+</body></html>

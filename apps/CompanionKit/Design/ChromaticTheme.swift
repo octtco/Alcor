@@ -3,9 +3,33 @@ import SwiftUI
 import UIKit
 #endif
 
-// MARK: - 6 Curated Non-Green Couture Chromatic Signatures (Default: Terracotta #A85540)
+// MARK: - Accent preferences
 
 public enum ChromaticAccent: String, CaseIterable, Identifiable, Sendable {
+    #if os(macOS)
+    case iris = "smoked-iris", sky = "cobalt", jade, coral = "terracotta", berry, graphite
+    public var id: String { rawValue }
+    private var swatch: (String, UInt32, UInt32) {
+        switch self {
+        case .iris: return ("鸢尾紫", 0x785CEF, 0xB9AAFA)
+        case .sky: return ("晴空蓝", 0x377CE8, 0x97BBF3)
+        case .jade: return ("松石绿", 0x199570, 0x87C8B5)
+        case .coral: return ("珊瑚橙", 0xED6941, 0xF6B19C)
+        case .berry: return ("莓果粉", 0xD95184, 0xEBA4BF)
+        case .graphite: return ("石墨灰", 0x616371, 0xADAEB5)
+        }
+    }
+    public var displayNameZh: String { swatch.0 }
+    public var hex: UInt32 { swatch.1 }
+    public var color: Color { MoriStyle.adaptive(hex, swatch.2) }
+    static var saved: Self {
+        let key = UserDefaults.standard.string(forKey: "pa.beta.accent") ?? ""
+        if key == "misty-indigo" { return .sky }
+        if key == "espresso" { return .graphite }
+        return Self(rawValue: key) ?? .iris
+    }
+    #else
+    static var saved: Self { UserDefaults.standard.string(forKey: "pa.beta.accent").flatMap(Self.init(rawValue:)) ?? .terracotta }
     case mistyIndigo = "misty-indigo"
     case cobalt = "cobalt"
     case smokedIris = "smoked-iris"
@@ -38,6 +62,7 @@ public enum ChromaticAccent: String, CaseIterable, Identifiable, Sendable {
     }
 
     public var color: Color { Color(hex: hex) }
+    #endif
     public var soft: Color { color.opacity(0.10) }
     public var halo: Color { color.opacity(0.075) }
     public var bubbleShadow: Color { color.opacity(0.22) }
@@ -46,6 +71,26 @@ public enum ChromaticAccent: String, CaseIterable, Identifiable, Sendable {
 // MARK: - Palette Tokens (Snow-White Gallery + Neutral Precision)
 
 public enum ChromaticPalette {
+    #if os(macOS)
+    public static let bgDialogue = MoriStyle.canvas
+    public static let bgCanvas = MoriStyle.canvas
+    public static let bgPorcelain = MoriStyle.canvas
+    public static let bgWhite = MoriStyle.canvas
+    public static let bgWell = MoriStyle.adaptive(0xF5F5F6, 0x2B2B31)
+    public static let bgWellHover = MoriStyle.adaptive(0xEDEDF0, 0x34343A)
+    public static let bgHover = MoriStyle.surface
+    public static let bgDiff = bgWell
+    public static let fgPrimary = MoriStyle.ink
+    public static let fgSecondary = MoriStyle.secondary
+    public static let fgMuted = MoriStyle.quiet
+    public static let fgOnAccent = MoriStyle.canvas
+    public static let hairline = MoriStyle.line
+    public static let hairlineStrong = MoriStyle.ink.opacity(0.13)
+    public static let diffDelBg = Color.red.opacity(0.10)
+    public static let diffDelFg = MoriStyle.adaptive(0x9C2B38, 0xFF9CA6)
+    public static let diffAddBg = Color.blue.opacity(0.10)
+    public static let diffAddFg = MoriStyle.adaptive(0x26468F, 0x9BB9FF)
+    #else
     public static let bgDialogue = Color.white
     public static let bgCanvas = Color(hex: 0xFAFAFA)
     public static let bgPorcelain = Color(hex: 0xFCFCFD)
@@ -68,6 +113,7 @@ public enum ChromaticPalette {
     public static let diffAddBg = Color(hex: 0x34569E).opacity(0.09)
     public static let diffAddFg = Color(hex: 0x26468F)
 
+    #endif
     public static let radiusCard: CGFloat = 20
     public static let radiusInner: CGFloat = 13
     public static let radiusHub: CGFloat = 26

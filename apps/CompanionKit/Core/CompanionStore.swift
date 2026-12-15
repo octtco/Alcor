@@ -38,6 +38,11 @@ public final class CompanionStore: ObservableObject {
         didSet {
             UserDefaults.standard.set(serverURL, forKey: "pa.beta.serverURL")
             if serverURL != oldValue {
+                reminderDates.removeAll()
+                #if os(macOS)
+                conversationOptions.removeAll(); quotedText = nil; inspectorPath = nil; takeawayDrafts.removeAll()
+                sideHistoryVisible = false; sideSearchTarget = nil; inspectorMemory = nil; inspectorTask = nil; waitingStyles.removeAll()
+                #endif
                 resolvedApprovalStatusById = [:]; hasLoadedInbox = false
                 browserSettingsSeq &+= 1
                 browserStatus = nil; browserReadPolicy = nil; browserActPolicy = nil
@@ -78,6 +83,28 @@ public final class CompanionStore: ObservableObject {
     @Published public var isLoadingOlderMessages = false
     @Published public var highlightedMessageId: String?
     @Published public var scrollToMessageRequest: (id: String, nonce: Int)?
+    @Published var reminderDates: [String: Date] = [:]
+    #if os(macOS)
+    @Published var conversationOptions: [String: [String: String]] = [:]
+    @Published var sideSearchTarget: String?
+    @Published var quotedText: String?
+    @Published var inspectorPath: String?
+    @Published var inspectorTask: SessionDTO?
+    @Published var inspectorMemory: String?
+    @Published var sideHistoryVisible = false
+    @Published var takeawayDrafts: [String: String] = [:]
+    @Published var showReminderPrompt = false
+    private var previousInk: Int?
+    private var waitingStyles: [String: Int] = [:]
+
+    func inkStyle(for messageID: String) -> Int {
+        if let current = waitingStyles[messageID] { return current }
+        let next = previousInk.map { ($0 + Int.random(in: 1...2)) % 3 } ?? Int.random(in: 0...2)
+        previousInk = next
+        waitingStyles[messageID] = next
+        return next
+    }
+    #endif
     @Published public var isSearchOpen = false
     @Published public var searchResults: [MessageSearchHitDTO] = []
     @Published public var isSearchingMessages = false
@@ -194,7 +221,7 @@ public final class CompanionStore: ObservableObject {
         self.serverURL = AssistantAPIClient.savedServerURL
         let savedToken = KeychainTokenStore.load()
         self.apiToken = savedToken
-        self.accent = UserDefaults.standard.string(forKey: "pa.beta.accent").flatMap(ChromaticAccent.init(rawValue:)) ?? .terracotta
+        self.accent = .saved
         self.language = UserDefaults.standard.string(forKey: "pa.beta.lang").flatMap(AppLanguage.init(rawValue:)) ?? .zh
         self.api.setApiToken(savedToken)
         WorkspaceImageCache.shared.setApiToken(savedToken)
@@ -427,8 +454,19 @@ public final class CompanionStore: ObservableObject {
             upsertMessage(sessionId: sid, message: msg)
             if msg.workClarificationSessionId != nil || msg.isWorkerDigest {
                 if !(isHubOpen && hubSection == .inbox) { unseenWorkNoticeIds.insert(msg.id) }
-                let title = msg.workClarificationSessionId != nil ? "后台事务需要你澄清" : "后台事务有新进展"
-                postMacNotificationIfNeeded(id: msg.id, title: title, body: msg.content, isRestricted: msg.dataClass == "restricted")
+                #if os(macOS)
+                let taskID = msg.workClarificationSessionId ?? msg.workerDigestSessionId
+                let work = workSessions.first { $0.id == taskID }
+                let restricted = msg.dataClass == "restricted" || work?.dataClass == "restricted"
+                let zh = language == .zh
+                let title: String
+                if msg.workClarificationSessionId != nil { title = zh ? "有个问题需要你确认" : "A task needs your input" }
+                else if msg.workerDigestStatus == "completed" { title = zh ? "任务已完成" : "Task completed" }
+                else if msg.workerDigestStatus == "paused" { title = zh ? "任务已暂停" : "Task paused" }
+                else { title = zh ? "任务有新进展" : "Task updated" }
+                let detail = msg.workClarificationQuestion ?? work?.title ?? msg.content
+                postMacNotificationIfNeeded(id: msg.id, title: title, body: detail, isRestricted: restricted)
+                #endif
             }
             if msg.role == "assistant" && msg.status == "streaming" {
                 if sid == mainSession?.id { isSendingMain = true }
@@ -473,6 +511,9 @@ public final class CompanionStore: ObservableObject {
 
     private func finishTurnMessage(sessionId: String, message: MessageDTO) {
         upsertMessage(sessionId: sessionId, message: message)
+        #if os(macOS)
+        waitingStyles.removeValue(forKey: message.id)
+        #endif
         liveActivitiesByMessage.removeValue(forKey: message.id)
         liveReasoningByMessage.removeValue(forKey: message.id)
         liveApprovalsByMessage.removeValue(forKey: message.id)
@@ -552,6 +593,7 @@ public final class CompanionStore: ObservableObject {
         for candidate in (message.inlineApprovals + (liveApprovalsByMessage[message.id] ?? [])) where seen.insert(candidate.id).inserted {
             var resolved = candidate
             if let liveMatch = approvals.first(where: { $0.id == candidate.id }) {
+                if candidate.reminderDraft != nil { resolved = liveMatch }
                 if let local = resolvedApprovalStatusById[candidate.id], liveMatch.status == "pending" || (liveMatch.status == "approved" && local.hasPrefix("approved_")) {
                     resolved.status = local
                 } else {

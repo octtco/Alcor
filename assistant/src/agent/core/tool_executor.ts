@@ -1,3 +1,4 @@
+import { proposeReminder } from "./chat_controls.ts";
 import fs from "node:fs";
 import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
@@ -125,6 +126,7 @@ interface ToolBatchResult {
 }
 
 export async function executeToolBatch(params: {
+  interactive?: boolean;
   db: KernelDatabase; toolGateway: KernelToolGateway; rwLock: ToolRwLock; session: SessionRecord;
   assistantMessageId: string; userDataClass: StoredDataClass; contextDataClasses: readonly StoredDataClass[];
   responseDataClass: StoredDataClass; scope: ChannelDataScope; pendingCalls: readonly ModelToolCall[];
@@ -168,6 +170,15 @@ export async function executeToolBatch(params: {
           return res;
         }
         emit({ type: "tool.started", ...activity, summary: summarizeToolStart(call.name, parsedArgs) });
+        if (params.interactive && resolvedName === "reminder_agent_inbox" && parsedArgs.action === "add") {
+          const approval = proposeReminder(toolGateway, session, parsedArgs, responseDataClass, assistantMessageId);
+          const status = "awaiting_approval";
+          res.approval = approval;
+          res.trace = { ...traceCall, status, approvalId: approval.id, dataClass: responseDataClass };
+          setOutput(JSON.stringify({ status, approvalId: approval.id }));
+          emit({ type: "tool.completed", ...activity, status, approval });
+          return res;
+        }
         const outcome = await toolGateway.invoke(call.name, parsedArgs, {
           sessionId: session.id, messageId: assistantMessageId, channel: session.channel,
           contextDataClasses: [params.userDataClass, ...params.contextDataClasses], channelDataScope: scope,
@@ -183,7 +194,9 @@ export async function executeToolBatch(params: {
           : outcome.outputText;
         const traceClass = resolveEffectiveDataClass([responseDataClass, ex.dataClass]) as StoredDataClass;
         res.trace = {
-          ...traceCall, status: ex.status, dataClass: traceClass, outputPreview: toolTracePreview(preview, 1_500),
+          ...traceCall, status: ex.status, dataClass: traceClass,
+          ...(resolvedName === "workspace_write" && ex.status === "completed" && parsedArgs.action !== "delete" && typeof parsedArgs.path === "string"
+            ? { workspacePath: toolTracePreview(parsedArgs.path, 1024) } : {}), outputPreview: toolTracePreview(preview, 1_500),
           errorText: ex.errorText ? toolTracePreview(ex.errorText, 400) : undefined, approvalId: outcome.approval?.id,
         };
         emit({ type: "tool.completed", ...activity, status: ex.status, detail: ex.errorText ?? outcome.approval?.title, approval: outcome.approval });

@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Personal Agent · 高质感 UI 原型对比画廊 V2</title>
+  <style>
+    :root {
+      --bg: #0e0f12;
+      --surface: #16181d;
+      --border: rgba(255,255,255,0.08);
+      --fg: #f4f4f6;
+      --muted: #989da8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+      min-height: 100vh;
+    }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(14,15,18,0.84);
+      backdrop-filter: blur(18px);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 28px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }
+    .brand h1 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -0.015em; }
+    .brand p { margin: 3px 0 0; font-size: 12px; color: var(--muted); }
+    .controls { display: flex; flex-wrap: wrap; gap: 10px; }
+    .seg {
+      display: inline-flex;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 3px;
+      gap: 2px;
+    }
+    .seg button {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font-size: 12.5px;
+      font-weight: 500;
+      padding: 6px 14px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: all 0.18s ease;
+    }
+    .seg button.active { background: #f4f4f6; color: #0e0f12; }
+    main { max-width: 1720px; margin: 0 auto; padding: 24px 28px 48px; }
+    .meta {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 16px 20px;
+      margin-bottom: 22px;
+    }
+    .meta h2 { margin: 0; font-size: 15.5px; font-weight: 600; }
+    .meta p { margin: 5px 0 0; font-size: 13px; color: var(--muted); line-height: 1.55; }
+    .grid-both {
+      display: grid;
+      grid-template-columns: minmax(0, 1.55fr) minmax(320px, 0.72fr);
+      gap: 22px;
+      align-items: start;
+    }
+    .grid-all {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 18px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      overflow: hidden;
+      transition: border-color 0.2s ease;
+    }
+    .card:hover { border-color: rgba(255,255,255,0.2); }
+    .card-head {
+      padding: 11px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .card img {
+      display: block;
+      width: 100%;
+      height: auto;
+      cursor: zoom-in;
+    }
+    .lightbox {
+      position: fixed;
+      inset: 0;
+      z-index: 99;
+      background: rgba(8,9,11,0.92);
+      backdrop-filter: blur(12px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 28px;
+      cursor: zoom-out;
+    }
+    .lightbox.open { display: flex; }
+    .lightbox img {
+      max-width: 96vw;
+      max-height: 92vh;
+      border-radius: 14px;
+      box-shadow: 0 28px 90px rgba(0,0,0,0.65);
+    }
+    @media (max-width: 1080px) {
+      .grid-both, .grid-all { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>Personal Agent · 高质感双端 UI 原型 V2</h1>
+      <p>直接对标 recent.design 收藏材质光影 · 预留可替换「形象锚点」舞台 · 点击任意图片可全屏放大</p>
+    </div>
+    <div class="controls">
+      <div class="seg" id="viewTabs">
+        <button data-view="style1" class="active">风格一 · 极简物感微交互</button>
+        <button data-view="style2">风格二 · 艺术色块 × 墨黑浮层</button>
+        <button data-view="style3">风格三 · 温润纸感 × 融合方案</button>
+        <button data-view="all">三风格总览</button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <div class="meta" id="metaBox">
+      <h2 id="metaTitle"></h2>
+      <p id="metaDesc"></p>
+    </div>
+    <div id="stage"></div>
+  </main>
+
+  <div class="lightbox" id="lightbox" onclick="this.classList.remove('open')">
+    <img id="lightboxImg" alt="Full preview" />
+  </div>
+
+  <script>
+    const DATA = {
+      style1: {
+        title: "风格一 · 极简物感 × 惊喜微交互（Studio Ceramic Minimalism）",
+        desc: "对标 Dark Mode Toggle / Folder Open / Effort Slider / CSS Anchor Dot：温润陶瓷白大留白画布，把全部视觉惊喜收束在磨砂亚克力透视文件夹、3D 陶瓷暖金背光开关与哑光黑像素粒子滑块上。",
+        mac: "./style1-minimal-mac.jpg",
+        iphone: "./style1-minimal-iphone.jpg",
+      },
+      style2: {
+        title: "风格二 · 艺术色块画布 × 悬浮墨黑器物（Painterly Color-Block × Obsidian UI）",
+        desc: "对标 Dessn / December Habits / Banking App Work Hours：全出血颗粒感手绘雕塑色块作底（钴蓝、森绿、珊瑚橙、暖米纸），上方悬浮极利落的哑光黑 UI 面板与深蓝/赤陶微光卡片，彻底告别平涂廉价感。",
+        mac: "./style2-colorblock-mac.jpg",
+        iphone: "./style2-colorblock-iphone.jpg",
+      },
+      style3: {
+        title: "风格三 · 温润画廊 × 局部雕塑色块 × 硬件级微交互（Refined Hybrid）",
+        desc: "结合两者精华：温润细颗粒纸面保证长时间阅读舒适度；用雕塑感艺术色块锚定可替换的「形象锚点」（支持一形象一主题色联动）；在磨砂文件夹里透出色块叠卡，并保留 3D 暖金背光开关与像素粒子滑块。",
+        mac: "./style3-hybrid-mac.jpg",
+        iphone: "./style3-hybrid-iphone.jpg",
+      },
+    };
+
+    function openZoom(src) {
+      document.getElementById("lightboxImg").src = src;
+      document.getElementById("lightbox").classList.add("open");
+    }
+
+    function cardHTML(label, sub, src) {
+      return `
+        <div class="card">
+          <div class="card-head"><span>${label}</span><span>${sub}</span></div>
+          <img src="${src}" alt="${label}" onclick="openZoom('${src}')" />
+        </div>`;
+    }
+
+    function render(view) {
+      const stage = document.getElementById("stage");
+      const metaBox = document.getElementById("metaBox");
+      if (view === "all") {
+        metaBox.style.display = "none";
+        stage.innerHTML = `
+          <div class="grid-all" style="margin-bottom:20px;">
+            ${cardHTML("风格一 · Mac", "极简物感微交互", DATA.style1.mac)}
+            ${cardHTML("风格二 · Mac", "艺术色块 × 墨黑浮层", DATA.style2.mac)}
+            ${cardHTML("风格三 · Mac", "色块 × 微交互融合", DATA.style3.mac)}
+          </div>
+          <div class="grid-all">
+            ${cardHTML("风格一 · iPhone", "极简物感微交互", DATA.style1.iphone)}
+            ${cardHTML("风格二 · iPhone", "艺术色块 × 墨黑浮层", DATA.style2.iphone)}
+            ${cardHTML("风格三 · iPhone", "色块 × 微交互融合", DATA.style3.iphone)}
+          </div>`;
+        return;
+      }
+      metaBox.style.display = "block";
+      const d = DATA[view];
+      document.getElementById("metaTitle").textContent = d.title;
+      document.getElementById("metaDesc").textContent = d.desc;
+      stage.innerHTML = `
+        <div class="grid-both">
+          ${cardHTML("macOS 桌面端", "16:10 宽屏工作室质感", d.mac)}
+          ${cardHTML("iPhone 移动端", "iOS 旗舰机身比例", d.iphone)}
+        </div>`;
+    }
+
+    document.getElementById("viewTabs").addEventListener("click", (e) => {
+      const btn = e.target.closest("button");
+      if (!btn) return;
+      document.querySelectorAll("#viewTabs button").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      render(btn.dataset.view);
+    });
+
+    render("style1");
+  </script>
+</body>
+</html>

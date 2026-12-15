@@ -392,6 +392,14 @@ public struct RichMarkdownView: View, Equatable {
         }
     }
 
+    private var bodySize: CGFloat {
+        #if os(macOS)
+        MoriStyle.replySize
+        #else
+        13.5
+        #endif
+    }
+
     @ViewBuilder
     private func renderBlock(_ block: RichMarkdownBlock) -> some View {
         switch block {
@@ -400,7 +408,7 @@ public struct RichMarkdownView: View, Equatable {
                 .padding(.top, level <= 2 ? 6 : 3)
 
         case .paragraph(_, let text):
-            inlineMarkdownText(text, size: compact ? 13 : 13.5, weight: .regular, color: ChromaticPalette.fgPrimary)
+            inlineMarkdownText(text, size: compact ? 13 : bodySize, weight: .regular, color: ChromaticPalette.fgPrimary)
                 .lineSpacing(compact ? 3.5 : 4.5)
 
         case .bulletList(_, let items):
@@ -428,7 +436,7 @@ public struct RichMarkdownView: View, Equatable {
                         }
                         inlineMarkdownText(
                             item.text,
-                            size: compact ? 13 : 13.5,
+                            size: compact ? 13 : bodySize,
                             weight: .regular,
                             color: item.checked == true ? ChromaticPalette.fgMuted : ChromaticPalette.fgPrimary
                         )
@@ -447,7 +455,7 @@ public struct RichMarkdownView: View, Equatable {
                             .font(.system(size: compact ? 12 : 12.5, weight: .medium, design: .monospaced))
                             .foregroundStyle(accent.color)
                             .frame(minWidth: 18, alignment: .trailing)
-                        inlineMarkdownText(item.text, size: compact ? 13 : 13.5, weight: .regular, color: ChromaticPalette.fgPrimary)
+                        inlineMarkdownText(item.text, size: compact ? 13 : bodySize, weight: .regular, color: ChromaticPalette.fgPrimary)
                             .lineSpacing(3.5)
                     }
                     .padding(.leading, CGFloat(item.indentLevel) * 14)
@@ -1176,7 +1184,7 @@ private struct MarkdownCodeBlockView: View {
                     .foregroundStyle(copied ? accent.color : ChromaticPalette.fgMuted)
                     .padding(.horizontal, 8)
                     .frame(height: 22)
-                    .background(Capsule().fill(Color.white))
+                    .background(Capsule().fill(ChromaticPalette.bgWhite))
                 }
                 .buttonStyle(.plain)
             }

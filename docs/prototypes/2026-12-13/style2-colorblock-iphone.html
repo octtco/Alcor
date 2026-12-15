@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport"/>
+<title>Aura · Personal Agent</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;600;700&amp;family=Noto+Sans:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "inverse-surface": "#333028",
+            "secondary-fixed-dim": "#eec140",
+            "on-error": "#ffffff",
+            "on-primary-fixed": "#001257",
+            "on-background": "#1d1c14",
+            "on-surface-variant": "#444655",
+            "on-primary-container": "#c5cdff",
+            "outline": "#747686",
+            "surface-tint": "#2a4ede",
+            "on-secondary-container": "#725800",
+            "tertiary-fixed-dim": "#ffb4a3",
+            "surface-dim": "#dfd9ce",
+            "surface": "#fff9ed",
+            "primary": "#002fb4",
+            "outline-variant": "#c4c5d7",
+            "surface-bright": "#fff9ed",
+            "error-container": "#ffdad6",
+            "inverse-primary": "#b9c3ff",
+            "on-tertiary": "#ffffff",
+            "on-tertiary-fixed-variant": "#8c1900",
+            "tertiary": "#821700",
+            "on-error-container": "#93000a",
+            "on-surface": "#1d1c14",
+            "surface-container": "#f3ede1",
+            "background": "#fff9ed",
+            "surface-container-low": "#f9f3e7",
+            "surface-container-high": "#ede8dc",
+            "surface-container-lowest": "#ffffff",
+            "inverse-on-surface": "#f6f0e4",
+            "surface-container-highest": "#e8e2d6",
+            "tertiary-container": "#ad2100",
+            "surface-variant": "#e8e2d6",
+            "on-secondary": "#ffffff",
+            "on-secondary-fixed": "#241a00",
+            "on-tertiary-fixed": "#3d0600",
+            "tertiary-fixed": "#ffdad2",
+            "on-primary": "#ffffff",
+            "on-tertiary-container": "#ffc2b4",
+            "primary-fixed": "#dde1ff",
+            "primary-container": "#2248d8",
+            "secondary-container": "#fdcf4d",
+            "error": "#ba1a1a",
+            "primary-fixed-dim": "#b9c3ff",
+            "on-secondary-fixed-variant": "#594400",
+            "on-primary-fixed-variant": "#0033c1",
+            "secondary": "#765b00",
+            "secondary-fixed": "#ffdf92"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.25rem",
+            "lg": "0.5rem",
+            "xl": "0.75rem",
+            "full": "9999px"
+          },
+          "spacing": {
+            "space-lg": "1.5rem",
+            "space-md": "1rem",
+            "gutter": "1rem",
+            "margin": "1.5rem",
+            "space-xs": "0.25rem",
+            "space-sm": "0.5rem",
+            "space-xl": "2rem"
+          },
+          "fontFamily": {
+            "title-md": ["Noto Sans", "Noto Sans SC", "sans-serif"],
+            "body-lg": ["Noto Sans", "Noto Sans SC", "sans-serif"],
+            "headline-sm": ["Noto Sans", "Noto Sans SC", "sans-serif"],
+            "title-lg": ["Noto Sans", "Noto Sans SC", "sans-serif"],
+            "body-sm": ["Noto Sans", "Noto Sans SC", "sans-serif"],
+            "label-md": ["Noto Sans", "Noto Sans SC", "sans-serif"],
+            "label-lg": ["Noto Sans", "Noto Sans SC", "sans-serif"],
+            "headline-lg": ["Noto Sans", "Noto Sans SC", "sans-serif"],
+            "label-sm": ["Noto Sans", "Noto Sans SC", "sans-serif"],
+            "body-md": ["Noto Sans", "Noto Sans SC", "sans-serif"],
+            "headline-md": ["Noto Sans", "Noto Sans SC", "sans-serif"]
+          },
+          "fontSize": {
+            "title-md": ["16px", { "lineHeight": "24px", "fontWeight": "600" }],
+            "body-lg": ["16px", { "lineHeight": "26px", "fontWeight": "400" }],
+            "headline-sm": ["20px", { "lineHeight": "28px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "title-lg": ["18px", { "lineHeight": "26px", "fontWeight": "600" }],
+            "body-sm": ["13px", { "lineHeight": "20px", "fontWeight": "400" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.02em", "fontWeight": "600" }],
+            "label-lg": ["14px", { "lineHeight": "20px", "letterSpacing": "0.01em", "fontWeight": "600" }],
+            "headline-lg": ["32px", { "lineHeight": "42px", "letterSpacing": "-0.02em", "fontWeight": "700" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.03em", "fontWeight": "500" }],
+            "body-md": ["14px", { "lineHeight": "22px", "fontWeight": "400" }],
+            "headline-md": ["24px", { "lineHeight": "34px", "letterSpacing": "-0.015em", "fontWeight": "700" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .no-scrollbar::-webkit-scrollbar {
+      display: none;
+    }
+    .no-scrollbar {
+      -ms-overflow-style: none;
+      scrollbar-width: none;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 500, 'GRAD' 0, 'opsz' 20;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+  </head>
+<body class="bg-surface-dim min-h-screen flex items-center justify-center p-0 sm:p-4 font-body-md text-on-background antialiased">
+<div class="w-full max-w-[430px] h-screen sm:h-[880px] bg-background sm:rounded-[36px] overflow-hidden flex flex-col relative border-0 sm:border-[3px] sm:border-on-surface">
+<!-- iOS Status Bar -->
+<div class="bg-primary-container text-on-primary px-6 pt-3 pb-2 flex items-center justify-between shrink-0 select-none">
+<span class="font-label-lg text-label-lg tracking-tight">9:41</span>
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px]" data-icon="signal_cellular_alt">signal_cellular_alt</span>
+<span class="material-symbols-outlined text-[16px]" data-icon="wifi">wifi</span>
+<span class="material-symbols-outlined text-[18px]" data-icon="battery_full">battery_full</span>
+</div>
+</div>
+<!-- TOP BOLD COLOR-BLOCK COMPANION HEADER BAND -->
+<header class="bg-primary-container text-on-primary px-4 pt-2 pb-4 rounded-b-[24px] shrink-0">
+<div class="flex items-center justify-between gap-3 mb-4">
+<!-- Left: Swappable Persona Visual Anchor mini-stage -->
+<div class="flex items-center gap-3 min-w-0">
+<div class="w-12 h-12 rounded-[16px] bg-secondary-container flex items-center justify-center shrink-0 overflow-hidden p-1">
+<img class="w-full h-full object-cover rounded-[12px]" data-alt="A playful, flat geometric Bauhaus-inspired AI mascot character illustration with bold simple shapes, friendly expressive eyes, and a warm smile. Rendered in solid obsidian black, cream white, and coral-vermilion accents on a vivid marigold-amber yellow background. Clean editorial vector style, no gradients or shadows." src="https://lh3.googleusercontent.com/aida-public/AB6AXuA-yXg9YSaGpnN4RGXUxz8mphD929e_6VzOZIKgRV4GKQ7hWAcDHdnuhvamC6tK86GCrSWev3dU4VsaiwJMYb8HmPfhH8yT0qSTDNiVrgKuQAlwZrg14CkEOQPu3BPI27dRSfIOIHad29FaFuW8jG-8WCEwJbzogEi3hm7c-SVjOznpsb-n0mlbuiEfwW29amclteJOEb7IU4Ja57eBvsaJKXvtbMaYaoMH_GONGR4uUM27HmEACvreDlteXO1EEA"/>
+</div>
+<div class="min-w-0">
+<div class="flex items-center gap-2">
+<h1 class="font-headline-sm text-headline-sm text-on-primary tracking-tight">Aura</h1>
+</div>
+<div class="inline-flex items-center gap-1 bg-primary px-2.5 py-0.5 rounded-full mt-0.5">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary-container"></span>
+<span class="font-label-sm text-label-sm text-on-primary-container truncate">形象锚点 · Watch 已同步</span>
+</div>
+</div>
+</div>
+<!-- Right: Search + Coral Pill -->
+<div class="flex items-center gap-2 shrink-0">
+<button aria-label="搜索" class="w-9 h-9 rounded-full bg-on-primary text-primary-container flex items-center justify-center active:scale-95 transition-transform" type="button">
+<span class="material-symbols-outlined text-[18px]" data-icon="search">search</span>
+</button>
+<button class="h-9 px-3.5 rounded-full bg-tertiary-container text-on-tertiary font-label-md text-label-md flex items-center gap-1 active:scale-95 transition-transform" type="button">
+<span>旁聊 2</span>
+</button>
+</div>
+</div>
+<!-- Bottom edge integrated compact bold pill tabs -->
+<nav aria-label="主导航" class="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+<button class="nav-tab px-4 py-1.5 rounded-full bg-on-primary text-primary-container font-label-md text-label-md shrink-0 transition-colors" data-tab="chat" type="button">对话</button>
+<button class="nav-tab px-3.5 py-1.5 rounded-full text-on-primary-container hover:text-on-primary font-label-md text-label-md shrink-0 transition-colors" data-tab="tasks" type="button">事务 2</button>
+<button class="nav-tab px-3.5 py-1.5 rounded-full text-on-primary-container hover:text-on-primary font-label-md text-label-md shrink-0 transition-colors" data-tab="files" type="button">文件</button>
+<button class="nav-tab px-3.5 py-1.5 rounded-full text-on-primary-container hover:text-on-primary font-label-md text-label-md shrink-0 transition-colors" data-tab="memory" type="button">记忆</button>
+</nav>
+</header>
+<!-- MAIN MOBILE DIALOGUE STREAM -->
+<main class="flex-1 overflow-y-auto no-scrollbar px-4 pt-5 pb-28 space-y-4" id="dialogue-stream">
+<!-- 1. User message bubble aligned right -->
+<div class="flex flex-col items-end">
+<div class="max-w-[85%] bg-inverse-surface text-inverse-on-surface rounded-[22px] rounded-br-[6px] px-4 py-3.5">
+<p class="font-body-md text-body-md leading-relaxed">整理明天日程，并把 UI 重构方案存到工作区</p>
+<div class="mt-2.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-outline-variant/60 text-inverse-on-surface">
+<span class="material-symbols-outlined text-[14px]" data-icon="image">image</span>
+<span class="font-label-sm text-label-sm">ref-moodboard.png</span>
+</div>
+</div>
+</div>
+<!-- 2. Thinking & Trace Pill -->
+<div class="flex justify-start">
+<div class="inline-flex items-center gap-2 bg-primary-fixed text-primary-container px-3.5 py-1.5 rounded-full">
+<span class="material-symbols-outlined text-[16px]" data-icon="bolt">bolt</span>
+<span class="font-label-md text-label-md">已完成 3 步核查 · 日历与 SOUL.md</span>
+</div>
+</div>
+<!-- 3. Companion reply directly on warm cream ground -->
+<div class="space-y-2.5 pr-2">
+<p class="font-body-lg text-body-lg text-on-background font-medium">
+          已为你梳理好明日核心时间块，并将重构方案同步写入工作区：
+        </p>
+<ul class="space-y-1.5 font-body-md text-body-md text-on-surface-variant">
+<li class="flex items-start gap-2">
+<span class="font-label-md text-label-md text-primary-container mt-0.5 shrink-0">09:30</span>
+<span>设计系统评审 · 确认色块圆角与字体层级</span>
+</li>
+<li class="flex items-start gap-2">
+<span class="font-label-md text-label-md text-primary-container mt-0.5 shrink-0">14:00</span>
+<span>iOS 伴侣端联调 · Watch 形象锚点状态同步</span>
+</li>
+</ul>
+</div>
+<!-- 4. Background Work Artifact Card (Sage-Mint / Surface-Container-High) -->
+<div class="bg-surface-container-high rounded-[24px] p-4 flex items-center justify-between gap-3">
+<div class="min-w-0 flex-1">
+<div class="flex items-center gap-2 mb-1">
+<span class="px-2 py-0.5 rounded-full bg-on-surface text-inverse-on-surface font-label-sm text-label-sm">v2</span>
+<span class="font-label-md text-label-md text-on-surface-variant">已保存至工作区</span>
+</div>
+<h2 class="font-title-md text-title-md text-on-surface truncate">后台产出 · UI 重构视觉方案.md</h2>
+</div>
+<button class="px-4 py-2 rounded-full bg-on-surface text-inverse-on-surface font-label-md text-label-md shrink-0 active:scale-95 transition-transform" type="button">
+          查看
+        </button>
+</div>
+<!-- 5. Inline Approval Card (Vivid Marigold-Amber) -->
+<div class="bg-secondary-container rounded-[24px] p-4 space-y-3" id="approval-card">
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-2 min-w-0">
+<span class="material-symbols-outlined text-[18px] text-on-secondary-fixed shrink-0" data-icon="edit_document">edit_document</span>
+<h3 class="font-title-md text-title-md text-on-secondary-fixed truncate">待确认 · 更新 STYLE.md</h3>
+</div>
+<!-- Chunky 摘要 / Diff pill switcher -->
+<div class="inline-flex bg-on-secondary-fixed/10 p-0.5 rounded-full shrink-0">
+<button class="px-2.5 py-1 rounded-full bg-on-secondary-fixed text-secondary-container font-label-sm text-label-sm transition-colors" id="btn-summary" type="button">摘要</button>
+<button class="px-2.5 py-1 rounded-full text-on-secondary-fixed font-label-sm text-label-sm transition-colors" id="btn-diff" type="button">Diff</button>
+</div>
+</div>
+<p class="font-body-md text-body-md text-on-secondary-fixed leading-snug" id="approval-preview">
+          将主画布色块圆角规范统一为 20px-24px，并移除模糊拟态规则。
+        </p>
+<div class="flex items-center gap-2.5 pt-1">
+<button class="flex-1 py-2.5 px-4 rounded-full bg-on-secondary-fixed text-secondary-container font-label-lg text-label-lg text-center active:scale-95 transition-transform" id="btn-approve" type="button">
+            批准并继续
+          </button>
+<button class="py-2.5 px-5 rounded-full border-[1.5px] border-on-secondary-fixed text-on-secondary-fixed font-label-lg text-label-lg text-center active:scale-95 transition-transform" id="btn-reject" type="button">
+            拒绝
+          </button>
+</div>
+</div>
+<!-- 6. Compact warm sand-blush pill row -->
+<div class="pt-1">
+<button class="w-full bg-surface-container rounded-full px-4 py-2.5 flex items-center justify-between text-on-surface hover:bg-surface-container-high transition-colors" type="button">
+<span class="font-label-md text-label-md">旁聊分支 · 交互细节拆解 (4)</span>
+<span class="font-label-md text-label-md">→</span>
+</button>
+</div>
+</main>
+<!-- BOTTOM FLOATING COMPOSER BAR + iOS Home Indicator -->
+<div class="absolute bottom-0 inset-x-0 bg-gradient-to-t from-background via-background to-transparent pt-4 pb-2 px-4 pointer-events-none">
+<form class="pointer-events-auto bg-inverse-surface rounded-full p-1.5 flex items-center gap-2" id="composer-form">
+<button aria-label="添加附件" class="w-9 h-9 rounded-full bg-inverse-on-surface text-inverse-surface flex items-center justify-center shrink-0 active:scale-95 transition-transform" type="button">
+<span class="material-symbols-outlined text-[20px]" data-icon="add">add</span>
+</button>
+<input class="flex-1 bg-transparent border-0 focus:ring-0 text-inverse-on-surface placeholder-inverse-on-surface/70 font-body-md text-body-md px-1" id="composer-input" placeholder="和伴侣对话…" type="text"/>
+<button aria-label="发送" class="w-9 h-9 rounded-full bg-tertiary-container text-on-tertiary flex items-center justify-center shrink-0 active:scale-95 transition-transform" type="submit">
+<span class="material-symbols-outlined text-[18px]" data-icon="arrow_upward">arrow_upward</span>
+</button>
+</form>
+<!-- iOS Home Indicator -->
+<div class="flex justify-center pt-2.5 pb-1">
+<div class="w-32 h-1 rounded-full bg-on-surface/80"></div>
+</div>
+</div>
+</div>
+<script>
+    // Header pill tab switching
+    const navTabs = document.querySelectorAll('.nav-tab');
+    navTabs.forEach(tab => {
+      tab.addEventListener('click', () => {
+        navTabs.forEach(t => {
+          t.classList.remove('bg-on-primary', 'text-primary-container');
+          t.classList.add('text-on-primary-container');
+        });
+        tab.classList.add('bg-on-primary', 'text-primary-container');
+        tab.classList.remove('text-on-primary-container');
+      });
+    });
+
+    // Approval Card 摘要 / Diff toggle
+    const btnSummary = document.getElementById('btn-summary');
+    const btnDiff = document.getElementById('btn-diff');
+    const approvalPreview = document.getElementById('approval-preview');
+
+    btnSummary.addEventListener('click', () => {
+      btnSummary.classList.add('bg-on-secondary-fixed', 'text-secondary-container');
+      btnDiff.classList.remove('bg-on-secondary-fixed', 'text-secondary-container');
+      approvalPreview.textContent = '将主画布色块圆角规范统一为 20px-24px，并移除模糊拟态规则。';
+    });
+
+    btnDiff.addEventListener('click', () => {
+      btnDiff.classList.add('bg-on-secondary-fixed', 'text-secondary-container');
+      btnSummary.classList.remove('bg-on-secondary-fixed', 'text-secondary-container');
+      approvalPreview.textContent = '- border-radius: 12px; backdrop-filter: blur(16px);\n+ border-radius: 24px; background: solid-block;';
+    });
+
+    // Approve / Reject feedback
+    const approvalCard = document.getElementById('approval-card');
+    document.getElementById('btn-approve').addEventListener('click', () => {
+      approvalCard.innerHTML = '<div class="flex items-center gap-2 text-on-secondary-fixed font-title-md text-title-md"><span class="material-symbols-outlined text-[20px]">check_circle</span><span>已批准 · STYLE.md 更新完成</span></div>';
+    });
+
+    // Composer quick append
+    const composerForm = document.getElementById('composer-form');
+    const composerInput = document.getElementById('composer-input');
+    const stream = document.getElementById('dialogue-stream');
+
+    composerForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const val = composerInput.value.trim();
+      if (!val) return;
+      const bubble = document.createElement('div');
+      bubble.className = 'flex flex-col items-end';
+      bubble.innerHTML = `<div class="max-w-[85%] bg-inverse-surface text-inverse-on-surface rounded-[22px] rounded-br-[6px] px-4 py-3"><p class="font-body-md text-body-md leading-relaxed"></p></div>`;
+      bubble.querySelector('p').textContent = val;
+      stream.appendChild(bubble);
+      composerInput.value = '';
+      stream.scrollTop = stream.scrollHeight;
+    });
+  </script>
+</body></html>

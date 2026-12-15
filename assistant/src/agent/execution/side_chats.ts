@@ -126,8 +126,15 @@ export class SideChatManager {
   private async runDistillSideChatAuto(id: string, input: { summary?: string; toMemory?: boolean }): Promise<SideChatRecord> {
     const side = this.getSideChat(id);
     if (!side) throw new Error("Side chat or summary invalid.");
-    const manual = input.summary?.trim() ?? "";
-    if (this.isAlreadyDistilledUpToDate(side, manual)) return side;
+    if (this.isAlreadyDistilledUpToDate(side, input.summary)) return side;
+    const result = await this.previewSummary(id, input.summary);
+    return this.distillSideChat(id, { ...input, ...result });
+  }
+
+  public async previewSummary(id: string, text?: string) {
+    const side = this.getSideChat(id);
+    if (!side) throw new Error("Side chat or summary invalid.");
+    const manual = text?.trim() ?? "";
     const parent = this.db.getSession(side.parentSessionId);
     if (!parent) throw new Error("Side chat not found.");
     const committed = this.db.listMessages(id).filter((m) => m.status === "committed" && m.content.trim());
@@ -166,6 +173,6 @@ export class SideChatManager {
       }
     }
     if (!summary) throw new Error("自动总结失败，原旁聊已保留。请重试或手动填写总结。");
-    return this.distillSideChat(id, { ...input, summary, parentMessageText });
+    return { summary, parentMessageText };
   }
 }

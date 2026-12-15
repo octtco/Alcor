@@ -61,6 +61,7 @@ public struct StatusResponseDTO: Codable, Equatable, Sendable {
     public let restorePaused: Bool?
     public let restorePausedReason: String?
     public let pendingInboxCount: Int?
+    public let chatControls: Bool?
 }
 
 // MARK: - Core Wire DTOs (Guarded 1-field-per-line by arch_guard.test.ts)
@@ -74,6 +75,9 @@ public struct SessionDTO: Codable, Identifiable, Equatable, Sendable {
     public let channel: String?
     public let dataClass: String?
     public let isPrimary: Bool?
+    #if os(macOS)
+    let taskSpecJson: String?
+    #endif
     public let createdAt: String?
     public let updatedAt: String?
 }
@@ -93,7 +97,7 @@ public struct MessageDTO: Codable, Identifiable, Equatable, Sendable {
     public var isAssistant: Bool { role == "assistant" }
     public var isDistilled: Bool { metadata?["sideChatDistillation"] != nil }
     public var canRegenerate: Bool {
-        isAssistant && status != "streaming" && !isSystemError && !isDistilled && !isWorkerDigest
+        isAssistant && metadata?["manualReminder"] == nil && status != "streaming" && !isSystemError && !isDistilled && !isWorkerDigest
             && metadata?["workClarification"] == nil && metadata?["workSessionCard"] == nil
     }
     public var isProactive: Bool { metadata?["proactive"]?.boolValue == true }
@@ -293,6 +297,7 @@ public struct ApprovalDTO: Codable, Identifiable, Equatable, Sendable {
     public var status: String
     public let createdAt: String?
 
+    public var reminderDraft: [String: JSONValue]? { details?["reminderDraft"]?.objectValue }
     public var isIdentityProposal: Bool { details?["docKey"] != nil || details?["proposalId"] != nil }
     public var isUnknownSideEffect: Bool { kind == "unknown_side_effect" }
     public var supportsContinueInChat: Bool { !isIdentityProposal && !isUnknownSideEffect && toolExecutionId != nil }
@@ -577,6 +582,9 @@ public struct WorkPendingClarificationDTO: Codable, Sendable {
 }
 
 public struct WorkExecutionDTO: Codable, Identifiable, Sendable {
+    #if os(macOS)
+    let args: [String: JSONValue]?
+    #endif
     public let id: String
     public let toolName: String?
     public let status: String?

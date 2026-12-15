@@ -187,14 +187,15 @@ public final class AssistantAPIClient: @unchecked Sendable {
         try await request(baseURL: baseURL, path: "/api/sessions/\(encodePath(sessionId))/messages" + historyQuery(limit, beforeId, fromId, contextBefore))
     }
 
-    public func searchMessages(baseURL: String, sessionId: String, query: String, limit: Int = 30, includeSideChats: Bool = true) async throws -> [MessageSearchHitDTO] {
-        let params = queryString(["q": query, "limit": String(limit), "includeSideChats": String(includeSideChats)])
+    public func searchMessages(baseURL: String, sessionId: String, query: String, limit: Int = 30, includeSideChats: Bool = true, sideOnly: Bool = false) async throws -> [MessageSearchHitDTO] {
+        let params = queryString(["q": query, "limit": String(limit), "includeSideChats": String(includeSideChats), "scope": sideOnly ? "side" : nil])
         let response: MessageSearchResponseDTO = try await request(baseURL: baseURL, path: "/api/sessions/\(encodePath(sessionId))/messages/search" + params)
         return response.results
     }
 
-    public func sendMessage(baseURL: String, sessionId: String, content: String, images: [MessageImageAttachmentDTO] = [], steerIfActive: Bool = false) async throws -> SendMessageResponseDTO {
+    public func sendMessage(baseURL: String, sessionId: String, content: String, images: [MessageImageAttachmentDTO] = [], steerIfActive: Bool = false, chat: [String: String]? = nil) async throws -> SendMessageResponseDTO {
         var body: [String: Any] = ["content": content]
+        if let chat { body["chat"] = chat }
         if !images.isEmpty { body["images"] = imageBody(images) }
         if steerIfActive { body["steerIfActive"] = true }
         return try await request(baseURL: baseURL, path: "/api/sessions/\(encodePath(sessionId))/messages", method: "POST", body: body)
@@ -206,8 +207,9 @@ public final class AssistantAPIClient: @unchecked Sendable {
         return try await request(baseURL: baseURL, path: "/api/sessions/\(encodePath(sessionId))/messages/\(encodePath(messageId))/revise", method: "POST", body: body)
     }
 
-    public func steerSession(baseURL: String, sessionId: String, content: String, images: [MessageImageAttachmentDTO] = []) async throws -> SendMessageResponseDTO {
+    public func steerSession(baseURL: String, sessionId: String, content: String, images: [MessageImageAttachmentDTO] = [], chat: [String: String]? = nil) async throws -> SendMessageResponseDTO {
         var body: [String: Any] = ["content": content]
+        if let chat { body["chat"] = chat }
         if !images.isEmpty { body["images"] = imageBody(images) }
         return try await request(baseURL: baseURL, path: "/api/sessions/\(encodePath(sessionId))/steer", method: "POST", body: body)
     }
@@ -232,6 +234,26 @@ public final class AssistantAPIClient: @unchecked Sendable {
         return (try await request(baseURL: baseURL, path: "/api/side-chats", method: "POST", body: body) as SideChatEnvelopeDTO).sideChat
     }
 
+    func previewTakeaway(baseURL: String, sessionId: String) async throws -> String {
+        struct Preview: Decodable { let summary: String }
+        let preview: Preview = try await request(baseURL: baseURL, path: "/api/side-chats/\(encodePath(sessionId))/preview", method: "POST", body: [:])
+        return preview.summary
+    }
+
+    func bringBack(baseURL: String, sessionId: String, text: String) async throws -> SideChatDTO {
+        let res: SideChatEnvelopeDTO = try await request(baseURL: baseURL, path: "/api/side-chats/\(encodePath(sessionId))/bring-back", method: "POST", body: ["summary": text])
+        return res.sideChat
+    }
+
+    func cancelReminder(baseURL: String, id: String) async throws -> ApprovalDTO {
+        try await request(baseURL: baseURL, path: "/api/inbox/\(encodePath(id))/cancel-reminder", method: "POST", body: [:])
+    }
+
+    func proposeReminder(baseURL: String, title: String, date: Date) async throws -> MessageDTO {
+        try await request(baseURL: baseURL, path: "/api/chat/reminder-draft", method: "POST",
+                          body: ["title": title, "dueIso": ISO8601DateFormatter().string(from: date)])
+    }
+
     public func distillSideChat(baseURL: String, sessionId: String, summary: String, toMemory: Bool) async throws -> SideChatDTO {
         let res: SideChatEnvelopeDTO = try await request(
             baseURL: baseURL, path: "/api/side-chats/\(encodePath(sessionId))/distill", method: "POST",
@@ -246,13 +268,14 @@ public final class AssistantAPIClient: @unchecked Sendable {
         (try await request(baseURL: baseURL, path: "/api/inbox") as InboxResponseDTO).approvals
     }
 
-    public func resolveApproval(baseURL: String, approval: ApprovalDTO, approve: Bool, continueInChat: Bool = false) async throws -> ApproveInboxResponseDTO? {
+    public func resolveApproval(baseURL: String, approval: ApprovalDTO, approve: Bool, continueInChat: Bool = false, due: Date? = nil) async throws -> ApproveInboxResponseDTO? {
         let action = approve ? "approve" : "reject"
         if approval.isIdentityProposal, let propId = approval.proposalId {
             let _: JSONValue = try await request(baseURL: baseURL, path: "/api/identity/proposals/\(encodePath(propId))/\(action)", method: "POST", body: [:])
             return nil
         }
-        let body: [String: Any] = (approve && continueInChat) ? ["continueInChat": true] : [:]
+        var body: [String: Any] = (approve && continueInChat) ? ["continueInChat": true] : [:]
+        if let due, approve, approval.reminderDraft != nil { body["dueIso"] = ISO8601DateFormatter().string(from: due) }
         if approve {
             return try await request(baseURL: baseURL, path: "/api/inbox/\(encodePath(approval.id))/approve", method: "POST", body: body)
         }
