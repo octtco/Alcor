@@ -7,11 +7,14 @@ struct MoriMark: View {
     var accent: Color = MoriStyle.ink
     var orbital = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("mori.reduceMotion") private var appReduceMotion = false
+    @AppStorage("mori.multi") private var multi = true
     @Environment(\.scenePhase) private var phase
+    private var still: Bool { reduceMotion || appReduceMotion }
 
     var body: some View {
         Group {
-            if orbital && !reduceMotion && phase == .active {
+            if orbital && !still && phase == .active {
                 TimelineView(.animation(minimumInterval: 1 / 30)) { tick in
                     drawing(at: tick.date.timeIntervalSinceReferenceDate)
                 }
@@ -78,17 +81,22 @@ struct MoriMark: View {
                      control2: front ? CGPoint(x: 200, y: 166) : CGPoint(x: 228, y: 101))
         context.stroke(arc, with: .color(accent.opacity(front ? 1 : 0.68)), lineWidth: front ? 2 : 1.65)
         guard front else { return }
-        for (x, y, radius): (CGFloat, CGFloat, CGFloat) in [(34, 88, 6), (55, 50, 13), (182, 142, 6), (201, 128, 11)] {
+        let sparkColors: [Color] = multi
+            ? [accent, MoriStyle.adaptive(0x5AA9F5, 0x97BBF3), MoriStyle.adaptive(0xE872A8, 0xEBA4BF)]
+            : [accent, accent, accent]
+        let sparks: [(CGFloat, CGFloat, CGFloat)] = [(34, 88, 6), (55, 50, 13), (182, 142, 6), (201, 128, 11)]
+        for (idx, item) in sparks.enumerated() {
+            let (x, y, radius) = item
             var spark = Path()
             let center = CGPoint(x: x, y: y)
             spark.move(to: CGPoint(x: x, y: y - radius))
             for point in [CGPoint(x: x + radius, y: y), CGPoint(x: x, y: y + radius), CGPoint(x: x - radius, y: y), CGPoint(x: x, y: y - radius)] {
                 spark.addQuadCurve(to: point, control: center)
             }
-            context.fill(spark, with: .color(accent))
+            context.fill(spark, with: .color(sparkColors[idx % sparkColors.count]))
         }
-        context.fill(Path(ellipseIn: CGRect(x: 146, y: 15, width: 6, height: 6)), with: .color(accent))
-        context.fill(Path(ellipseIn: CGRect(x: 175, y: 132, width: 10, height: 10)), with: .color(accent))
+        context.fill(Path(ellipseIn: CGRect(x: 146, y: 15, width: 6, height: 6)), with: .color(sparkColors[2]))
+        context.fill(Path(ellipseIn: CGRect(x: 175, y: 132, width: 10, height: 10)), with: .color(sparkColors[0]))
         let glyph: String
         switch mood {
         case .idle, .happy: glyph = "✦"

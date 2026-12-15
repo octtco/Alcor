@@ -82,8 +82,8 @@ public struct HTMLArtifactCard: View {
                     .buttonStyle(.plain).help(isZh ? "放大预览" : "Expand Preview")
                 }
             }
-            .padding(.horizontal, 12).padding(.vertical, 9).background(ChromaticPalette.bgWhite)
-            .overlay(alignment: .bottom) { Rectangle().fill(ChromaticPalette.hairline).frame(height: 1) }
+            .padding(.horizontal, 12).padding(.vertical, 9).background(MoriStyle.surface)
+            .overlay(alignment: .bottom) { Rectangle().fill(MoriStyle.line).frame(height: 0.5) }
 
             if (isStreaming ? .source : mode) == .preview {
                 SandboxedHTMLWebView(
@@ -94,18 +94,18 @@ public struct HTMLArtifactCard: View {
                         if abs(clamped - measuredHeight) > 4 { withAnimation(.easeOut(duration: 0.16)) { measuredHeight = clamped } }
                     }
                 )
-                .frame(height: measuredHeight).background(Color.white)
+                .frame(height: measuredHeight).background(MoriStyle.canvas)
             } else {
                 ScrollView([.horizontal, .vertical]) {
-                    Text(rawHTML).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(ChromaticPalette.fgPrimary)
+                    Text(rawHTML).font(.system(size: 12, design: .monospaced)).foregroundStyle(MoriStyle.ink)
                         .textSelection(.enabled).padding(12).frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxHeight: 280).background(ChromaticPalette.bgCanvas)
+                .frame(maxHeight: 280).background(MoriStyle.surface)
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: ChromaticPalette.radiusCard, style: .continuous))
-        .porcelainSurface(.card, radius: ChromaticPalette.radiusCard, accent: accent)
-        .frame(maxWidth: 560, alignment: .leading)
+        .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .frame(maxWidth: MoriStyle.readingWidth, alignment: .leading)
         .sheet(isPresented: $showExpanded) { expandedSheet }
     }
 
@@ -130,11 +130,11 @@ public struct HTMLArtifactCard: View {
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.horizontal, 18).padding(.vertical, 12).background(ChromaticPalette.bgWhite)
-            .overlay(alignment: .bottom) { Rectangle().fill(ChromaticPalette.hairline).frame(height: 1) }
+            .padding(.horizontal, 18).padding(.vertical, 12).background(MoriStyle.canvas)
+            .overlay(alignment: .bottom) { Rectangle().fill(MoriStyle.line).frame(height: 0.5) }
 
             SandboxedHTMLWebView(html: Self.wrapHTMLForPreview(rawHTML, isSVG: isSVG), allowVerticalScroll: true, onHeightChange: { _ in })
-                .background(Color.white)
+                .background(MoriStyle.canvas)
         }
         #if os(macOS)
         .frame(minWidth: 760, minHeight: 580)
@@ -155,7 +155,7 @@ public struct HTMLArtifactCard: View {
         }
         let bodyContent = isSVG ? "<div style=\"display:flex;justify-content:center;align-items:center;padding:14px;\">\(raw)</div>" : raw
         return """
-        <!doctype html><html><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" /><style>*{box-sizing:border-box;}html,body{margin:0;padding:0;background:#fff;color:#16181d;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Inter",sans-serif;font-size:13.5px;line-height:1.6;-webkit-font-smoothing:antialiased;}body{padding:14px 16px;}svg{max-width:100%;height:auto;}table{border-collapse:collapse;width:100%;}th,td{border-bottom:1px solid rgba(22,24,29,0.08);padding:7px 8px;text-align:left;}</style></head><body>\(bodyContent)\(heightScript)</body></html>
+        <!doctype html><html><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" /><style>*{box-sizing:border-box;}:root{color-scheme:light dark;}html,body{margin:0;padding:0;background:light-dark(#fff,#1b1b1f);color:light-dark(#1d1d24,#f5f5f9);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Inter",sans-serif;font-size:13.5px;line-height:1.6;-webkit-font-smoothing:antialiased;}body{padding:14px 16px;}svg{max-width:100%;height:auto;}table{border-collapse:collapse;width:100%;}th,td{border-bottom:1px solid light-dark(rgba(29,29,36,0.08),rgba(245,245,249,0.1));padding:7px 8px;text-align:left;}</style></head><body>\(bodyContent)\(heightScript)</body></html>
         """
     }
 }

@@ -289,6 +289,16 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       return err("Invalid workspace file path or file.");
     }
   }
+  if (m === "PUT" && p === "/api/workspace/file") {
+    if (!deps.workspace) return err("Workspace unavailable.", 503);
+    const body = await readJson<{ path?: unknown; content?: unknown }>(req);
+    if (typeof body?.path !== "string" || !body.path.trim()) return err("A file path is required.");
+    if (typeof body?.content !== "string" || body.content.includes("\0")) return err("Text content without NUL bytes is required.");
+    const written = deps.workspace.writeFile(body.path, body.content);
+    const bytes = deps.workspace.readFileBytes(written.path);
+    const file = deps.workspace.inspectFile(written.path, bytes);
+    return json({ ...file, content: body.content, truncated: false });
+  }
   if (m === "POST" && p === "/api/workspace/file/undo") {
     if (!deps.workspace) return err("Workspace unavailable.", 503);
     const body = await readJson<{ path?: unknown }>(req);

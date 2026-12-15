@@ -425,6 +425,7 @@ export class WorkSessionManager {
       for await (const chunk of this.gateway.streamModel({
         sessionId: parent.id, roleSlot: "companion", taskKind: "main_chat", identityHashes: this.identity?.getHashes(),
         instructions, messages: [...recent, { role: "user", content: body, dataClass: work.dataClass }], maxOutputTokens: 1200,
+        reasoningEffort: "off", reasoningSummary: false,
         queryPreview: `handoff:${work.title}`, allowRestrictedModelEgress: scope === "full_trust",
         metadata: { cacheLane: "digest", trustedConversation: true },
       })) {

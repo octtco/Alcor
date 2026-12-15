@@ -256,10 +256,6 @@ public struct PendingImageChip: View {
                 height: 52,
                 cornerRadius: 11
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(ChromaticPalette.hairlineStrong, lineWidth: 1)
-            )
 
             Button {
                 ChromaticHaptics.soft()
@@ -267,10 +263,10 @@ public struct PendingImageChip: View {
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 8, weight: .bold))
-                    .foregroundStyle(Color.white)
+                    .foregroundStyle(MoriStyle.canvas)
                     .frame(width: 17, height: 17)
-                    .background(Circle().fill(ChromaticPalette.fgPrimary.opacity(0.78)))
-                    .overlay(Circle().stroke(Color.white, lineWidth: 1.2))
+                    .background(Circle().fill(MoriStyle.ink.opacity(0.78)))
+                    .overlay(Circle().stroke(MoriStyle.canvas, lineWidth: 1.2))
             }
             .buttonStyle(.plain)
             .offset(x: 4, y: -4)
@@ -286,31 +282,45 @@ public struct WorkspaceAsyncThumbnail: View {
     public let width: CGFloat
     public let height: CGFloat
     public let cornerRadius: CGFloat
+    public var fit: Bool = false
 
     @State private var imageData: Data? = nil
     @State private var failed: Bool = false
 
     public var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(ChromaticPalette.bgWell)
+            if !fit {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(ChromaticPalette.bgWell)
+            }
 
             if let imageData, let img = NativeImageCodec.makeSwiftUIImage(from: imageData) {
-                img
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(width: width, height: height)
-                    .clipped()
+                if fit {
+                    img
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(maxWidth: width, maxHeight: height)
+                        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                } else {
+                    img
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: width, height: height)
+                        .clipped()
+                }
             } else if failed {
                 Image(systemName: "photo")
                     .font(.system(size: 16))
                     .foregroundStyle(ChromaticPalette.fgMuted)
+                    .frame(width: fit ? min(width, 160) : width, height: fit ? min(height, 120) : height)
+                    .background(fit ? ChromaticPalette.bgWell : Color.clear, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             } else {
                 ProgressView()
                     .controlSize(.mini)
+                    .frame(width: fit ? min(width, 160) : width, height: fit ? min(height, 120) : height)
             }
         }
-        .frame(width: width, height: height)
+        .frame(width: fit ? nil : width, height: fit ? nil : height)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .task(id: "\(serverURL)|\(workspacePath)") {
             failed = false
@@ -358,9 +368,9 @@ private struct WorkspaceImageLightbox: View {
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 14)
-            .background(Color.white)
+            .background(MoriStyle.canvas)
             .overlay(alignment: .bottom) {
-                Rectangle().fill(ChromaticPalette.hairline).frame(height: 1)
+                Rectangle().fill(MoriStyle.line).frame(height: 0.5)
             }
 
             ZStack {

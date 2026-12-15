@@ -62,6 +62,7 @@ public struct StatusResponseDTO: Codable, Equatable, Sendable {
     public let restorePausedReason: String?
     public let pendingInboxCount: Int?
     public let chatControls: Bool?
+    public let lastBackupAt: String?
 }
 
 // MARK: - Core Wire DTOs (Guarded 1-field-per-line by arch_guard.test.ts)
@@ -632,11 +633,40 @@ public struct MemoryDTO: Codable, Identifiable, Equatable, Sendable {
     public let id: String
     public let kind: String?
     public let content: String
+    public let scope: String?
     public let status: String?
     public let dataClass: String?
+    public let sourceRefs: [String]?
     public let createdAt: String?
+    public let updatedAt: String?
 }
-public struct MemoriesResponseDTO: Codable, Sendable { public let memories: [MemoryDTO] }
+
+public struct MemoryCorrectionDTO: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let memoryId: String?
+    public let rejectedClaim: String
+    public let correctedTruth: String?
+    public let createdAt: String
+}
+
+public struct MemoriesResponseDTO: Codable, Sendable {
+    public let memories: [MemoryDTO]
+    public let corrections: [MemoryCorrectionDTO]?
+}
+
+public struct AuditEventDTO: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let eventType: String
+    public let actor: String?
+    public let sessionId: String?
+    public let dataClass: String?
+    public let payload: [String: JSONValue]?
+    public let createdAt: String
+}
+
+public struct AuditEventsResponseDTO: Codable, Sendable {
+    public let events: [AuditEventDTO]
+}
 
 public struct ModelSlotInfoDTO: Codable, Equatable, Sendable {
     public let protocolName: String?
@@ -660,11 +690,59 @@ public struct ModelSlotInfoDTO: Codable, Equatable, Sendable {
     }
 }
 
+public struct ProviderSecretStatusDTO: Codable, Equatable, Sendable {
+    public let present: Bool
+    public let source: String?
+    public let maskedPreview: String?
+}
+
 public struct ModelSettingsInnerDTO: Codable, Equatable, Sendable {
     public let slots: [String: ModelSlotInfoDTO]?
+    public let secrets: [String: ProviderSecretStatusDTO]?
     public let researchDailyBudgetUsd: Double?
+    public let proactiveOutreachEnabled: Bool?
+    public let proactiveDailyCap: Int?
+    public let webUtilityDistillationEnabled: Bool?
 }
 public struct ModelSettingsEnvelopeDTO: Codable, Sendable { public let settings: ModelSettingsInnerDTO? }
+
+public struct BackupInfoDTO: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { filename }
+    public let filename: String
+    public let sizeBytes: Int
+    public let createdAt: String
+    public let reason: String?
+}
+
+public struct BackupsListResponseDTO: Codable, Sendable {
+    public let backups: [BackupInfoDTO]
+}
+
+public struct BackupVerificationDTO: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let integrity: String?
+    public let error: String?
+}
+
+public struct BackupVerifyResponseDTO: Codable, Sendable {
+    public let filename: String
+    public let verification: BackupVerificationDTO
+}
+
+public struct IdentityVersionDTO: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let version: Int
+    public let actor: String?
+    public let rationale: String?
+    public let status: String?
+    public let createdAt: String?
+}
+
+public struct IdentityDocDetailDTO: Codable, Sendable {
+    public let docKey: String
+    public let content: String
+    public let versions: [IdentityVersionDTO]?
+}
 
 // MARK: - Shared Helpers & Live Trace Types
 

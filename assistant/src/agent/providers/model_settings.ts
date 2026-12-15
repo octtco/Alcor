@@ -65,6 +65,7 @@ export class ModelSettingsManager {
         ...saved[slot], ...this.gateway.getSlotInfo(slot), channelDataScope: this.gateway.getChannelDataScope(slot),
         secretPresent: saved[slot]?.secretName ? this.broker.getProviderSecretStatus(saved[slot]!.secretName!).present : undefined,
       }])),
+      secrets: Object.fromEntries(SECRETS.map((key) => [key, this.broker.getProviderSecretStatus(key)])),
       researchDailyBudgetUsd: saved.researchDailyBudgetUsd ?? this.budget.getSummary().researchPool.dailyLimitUsd,
       proactiveOutreachEnabled: this.db.getState("proactive_outreach_enabled") === "true",
       webUtilityDistillationEnabled: this.db.getState("web_utility_distillation") === "true",

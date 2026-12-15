@@ -9,19 +9,22 @@ public enum ChromaticAccent: String, CaseIterable, Identifiable, Sendable {
     #if os(macOS)
     case iris = "smoked-iris", sky = "cobalt", jade, coral = "terracotta", berry, graphite
     public var id: String { rawValue }
-    private var swatch: (String, UInt32, UInt32) {
+    private var swatch: (zh: String, en: String, deco: UInt32, lightText: UInt32, dark: UInt32) {
         switch self {
-        case .iris: return ("鸢尾紫", 0x785CEF, 0xB9AAFA)
-        case .sky: return ("晴空蓝", 0x377CE8, 0x97BBF3)
-        case .jade: return ("松石绿", 0x199570, 0x87C8B5)
-        case .coral: return ("珊瑚橙", 0xED6941, 0xF6B19C)
-        case .berry: return ("莓果粉", 0xD95184, 0xEBA4BF)
-        case .graphite: return ("石墨灰", 0x616371, 0xADAEB5)
+        case .iris: return ("鸢尾紫", "Iris", 0x785CEF, 0x6547CF, 0xB9AAFA)
+        case .sky: return ("晴空蓝", "Sky", 0x377CE8, 0x2254AD, 0x97BBF3)
+        case .jade: return ("松石绿", "Jade", 0x199570, 0x14674E, 0x87C8B5)
+        case .coral: return ("珊瑚橙", "Coral", 0xED6941, 0xAA371B, 0xF6B19C)
+        case .berry: return ("莓果粉", "Berry", 0xD95184, 0xAD305E, 0xEBA4BF)
+        case .graphite: return ("石墨灰", "Graphite", 0x616371, 0x474A57, 0xADAEB5)
         }
     }
-    public var displayNameZh: String { swatch.0 }
-    public var hex: UInt32 { swatch.1 }
-    public var color: Color { MoriStyle.adaptive(hex, swatch.2) }
+    public var displayNameZh: String { swatch.zh }
+    public var displayNameEn: String { swatch.en }
+    public var hex: UInt32 { swatch.deco }
+    public var color: Color { MoriStyle.adaptive(swatch.deco, swatch.dark) }
+    public var textColor: Color { MoriStyle.adaptive(swatch.lightText, swatch.dark) }
+    public var sparkColors: [Color] { [color, MoriStyle.adaptive(0x5AA9F5, 0x97BBF3), MoriStyle.adaptive(0xE872A8, 0xEBA4BF)] }
     static var saved: Self {
         let key = UserDefaults.standard.string(forKey: "pa.beta.accent") ?? ""
         if key == "misty-indigo" { return .sky }
@@ -62,6 +65,9 @@ public enum ChromaticAccent: String, CaseIterable, Identifiable, Sendable {
     }
 
     public var color: Color { Color(hex: hex) }
+    public var textColor: Color { color }
+    public var displayNameEn: String { rawValue }
+    public var sparkColors: [Color] { [color, color, color] }
     #endif
     public var soft: Color { color.opacity(0.10) }
     public var halo: Color { color.opacity(0.075) }

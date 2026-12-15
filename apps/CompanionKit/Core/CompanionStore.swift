@@ -68,7 +68,7 @@ public final class CompanionStore: ObservableObject {
     // MARK: - Live Connection & Companion Identity
     @Published public var connectionState: ConnectionState = .connecting
     @Published public var status: StatusResponseDTO?
-    @Published public var companionName: String = "汐"
+    @Published public var companionName: String = "Mori"
     @Published public var companionBio: String = "诚实、克制、长期陪伴的个人助理"
     @Published public var isSendingMain = false
     @Published public var sendingSideSessionIds: Set<String> = []
@@ -93,6 +93,7 @@ public final class CompanionStore: ObservableObject {
     @Published var inspectorMemory: String?
     @Published var sideHistoryVisible = false
     @Published var takeawayDrafts: [String: String] = [:]
+    @Published var pendingComposerRestore: String?
     @Published var showReminderPrompt = false
     private var previousInk: Int?
     private var waitingStyles: [String: Int] = [:]
@@ -144,10 +145,17 @@ public final class CompanionStore: ObservableObject {
     @Published public var identityDocs: [IdentityDocDTO] = []
     @Published public var selectedIdentityDocKey: String = "SOUL.md"
     @Published public var memories: [MemoryDTO] = []
+    @Published public var memoryCorrections: [MemoryCorrectionDTO] = []
     @Published public var primaryModelName: String = "未连接"
     @Published public var modelSlots: [String: ModelSlotInfoDTO] = [:]
+    @Published public var providerSecrets: [String: ProviderSecretStatusDTO] = [:]
     @Published public var companionReasoningEffort: String = "off"
     @Published public var workerReasoningEffort: String = "off"
+    @Published public var researchDailyBudgetUsd: Double = 2.0
+    @Published public var proactiveOutreachEnabled: Bool = false
+    @Published public var proactiveDailyCap: Int = 2
+    @Published public var webUtilityDistillationEnabled: Bool = false
+    @Published public var isSavingModelPreferences: Bool = false
     @Published public var backgroundPaused: Bool = false
     @Published public var restorePaused: Bool = false
     @Published public var restorePausedReason: String?
@@ -157,14 +165,35 @@ public final class CompanionStore: ObservableObject {
     @Published public var macNotificationsEnabled = UserDefaults.standard.object(forKey: "pa.beta.macNotifications") as? Bool ?? true {
         didSet { UserDefaults.standard.set(macNotificationsEnabled, forKey: "pa.beta.macNotifications") }
     }
+    @Published public var macNotifyApprovals = UserDefaults.standard.object(forKey: "mori.notifyApprovals") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(macNotifyApprovals, forKey: "mori.notifyApprovals") }
+    }
+    @Published public var macNotifyWorkEvents = UserDefaults.standard.object(forKey: "mori.notifyWorkEvents") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(macNotifyWorkEvents, forKey: "mori.notifyWorkEvents") }
+    }
+    @Published public var macNotifyShowPreview = UserDefaults.standard.object(forKey: "mori.notifyShowPreview") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(macNotifyShowPreview, forKey: "mori.notifyShowPreview") }
+    }
+    @Published public var macQuietHoursEnabled = UserDefaults.standard.object(forKey: "mori.quietHoursEnabled") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(macQuietHoursEnabled, forKey: "mori.quietHoursEnabled") }
+    }
+    @Published public var macQuietHoursStart = UserDefaults.standard.string(forKey: "mori.quietHoursStart") ?? "22:30" {
+        didSet { UserDefaults.standard.set(macQuietHoursStart, forKey: "mori.quietHoursStart") }
+    }
+    @Published public var macQuietHoursEnd = UserDefaults.standard.string(forKey: "mori.quietHoursEnd") ?? "08:00" {
+        didSet { UserDefaults.standard.set(macQuietHoursEnd, forKey: "mori.quietHoursEnd") }
+    }
     private var notifiedIds: Set<String> = []
     #endif
     @Published public var unseenWorkNoticeIds: Set<String> = []
     @Published public var browserStatus: BrowserStatusDTO?
     @Published public var browserReadPolicy: ToolDescriptorSummaryDTO?
     @Published public var browserActPolicy: ToolDescriptorSummaryDTO?
+    @Published public var allToolPolicies: [ToolDescriptorSummaryDTO] = []
     @Published public var isUpdatingBrowserPolicy = false
     var browserSettingsSeq = 0
+    @Published public var backups: [BackupInfoDTO] = []
+    @Published public var isManagingBackups = false
     @Published public var barkSettings: BarkSettingsDTO?
     @Published public var isSavingNotifications = false
     @Published public var isTestingBark = false
@@ -268,7 +297,7 @@ public final class CompanionStore: ObservableObject {
             async let inboxReq = api.listInbox(baseURL: base)
             async let workReq = api.listWorkSessions(baseURL: base)
             async let idReq = api.listIdentity(baseURL: base)
-            async let memReq = api.listMemories(baseURL: base)
+            async let memReq = api.listMemoryBundle(baseURL: base)
             async let modelsReq = api.getModelSettings(baseURL: base)
 
             let st = try await statusReq
@@ -276,7 +305,9 @@ public final class CompanionStore: ObservableObject {
             let loadedInbox = try? await inboxReq
             let loadedWork = try? await workReq
             let loadedDocs = (try? await idReq) ?? []
-            let loadedMems = (try? await memReq) ?? []
+            let loadedMemBundle = try? await memReq
+            let loadedMems = loadedMemBundle?.memories ?? []
+            let loadedCorrections = loadedMemBundle?.corrections ?? []
             let loadedModels = try? await modelsReq
             // Fetch main chat snapshot last so the gap to WebSocket attach stays sub-millisecond on localhost.
             let main = try await api.getMainChat(baseURL: base, limit: 50)
@@ -301,6 +332,7 @@ public final class CompanionStore: ObservableObject {
             if let work = loadedWork { workSessions = work.sessions; workArtifacts = work.artifacts ?? [] }
             identityDocs = loadedDocs
             memories = loadedMems
+            memoryCorrections = loadedCorrections
             hydrateCompanionProfile(from: identityDocs)
             if let models = loadedModels { applyModelSettings(models, fallbackStatus: st) }
             else { primaryModelName = st.provider?.model ?? st.provider?.name ?? "mock" }
@@ -342,6 +374,7 @@ public final class CompanionStore: ObservableObject {
 
     func applyModelSettings(_ models: ModelSettingsInnerDTO, fallbackStatus: StatusResponseDTO? = nil) {
         modelSlots = models.slots ?? [:]
+        if let sec = models.secrets { providerSecrets = sec }
         if let comp = models.slots?["companion"] {
             primaryModelName = comp.model ?? comp.name ?? (fallbackStatus?.provider?.model ?? "local")
             companionReasoningEffort = comp.reasoningEffort ?? "off"
@@ -349,6 +382,10 @@ public final class CompanionStore: ObservableObject {
             primaryModelName = st.provider?.model ?? st.provider?.name ?? "mock"
         }
         if let worker = models.slots?["worker"] { workerReasoningEffort = worker.reasoningEffort ?? "off" }
+        if let budget = models.researchDailyBudgetUsd { researchDailyBudgetUsd = budget }
+        if let outreach = models.proactiveOutreachEnabled { proactiveOutreachEnabled = outreach }
+        if let cap = models.proactiveDailyCap { proactiveDailyCap = cap }
+        if let distill = models.webUtilityDistillationEnabled { webUtilityDistillationEnabled = distill }
     }
 
     func hydrateCompanionProfile(from docs: [IdentityDocDTO]) {
@@ -395,17 +432,37 @@ public final class CompanionStore: ObservableObject {
         }
     }
 
-    private func postMacNotificationIfNeeded(id: String, title: String, body: String, isRestricted: Bool) {
+    private enum MacNotificationKind { case approval, work }
+
+    #if os(macOS)
+    private func isInsideMacQuietHours(now: Date = Date()) -> Bool {
+        guard macQuietHoursEnabled else { return false }
+        func parseMinutes(_ hhmm: String) -> Int? {
+            let parts = hhmm.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":")
+            guard parts.count == 2, let h = Int(parts[0]), let m = Int(parts[1]), (0...23).contains(h), (0...59).contains(m) else { return nil }
+            return h * 60 + m
+        }
+        guard let start = parseMinutes(macQuietHoursStart), let end = parseMinutes(macQuietHoursEnd), start != end else { return false }
+        let comps = Calendar.current.dateComponents([.hour, .minute], from: now)
+        let cur = (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
+        return start < end ? (cur >= start && cur < end) : (cur >= start || cur < end)
+    }
+    #endif
+
+    private func postMacNotificationIfNeeded(id: String, title: String, body: String, isRestricted: Bool, kind: MacNotificationKind) {
         #if os(macOS)
         guard macNotificationsEnabled, Bundle.main.bundleURL.pathExtension == "app", Bundle.main.bundleIdentifier != nil,
-              NSApp?.isActive != true, notifiedIds.insert(id).inserted else { return }
+              NSApp?.isActive != true, !isInsideMacQuietHours(), notifiedIds.insert(id).inserted else { return }
+        if kind == .approval && !macNotifyApprovals { return }
+        if kind == .work && !macNotifyWorkEvents { return }
+        let hideBody = isRestricted || !macNotifyShowPreview
         Task {
             let center = UNUserNotificationCenter.current()
             guard (try? await center.requestAuthorization(options: [.alert, .sound])) == true,
                   macNotificationsEnabled, NSApp?.isActive != true else { return }
             let content = UNMutableNotificationContent()
             content.title = title
-            content.body = isRestricted ? "请在 App 内查看这条隐私事务。" : String(body.prefix(180))
+            content.body = hideBody ? (language == .zh ? "请在 Mori 内查看详情。" : "Open Mori to view details.") : String(body.prefix(180))
             content.sound = .default
             try? await center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
         }
@@ -439,7 +496,7 @@ public final class CompanionStore: ObservableObject {
                         || approval.details?["dataClass"]?.stringValue == "restricted"
                         || workSessions.contains { $0.id == sid && $0.dataClass == "restricted" }
                         || (sid == mainSession?.id && mainSession?.dataClass == "restricted")
-                    postMacNotificationIfNeeded(id: approval.id, title: "需要你审批受控操作", body: approval.title, isRestricted: restricted)
+                    postMacNotificationIfNeeded(id: approval.id, title: language == .zh ? "需要你审批受控操作" : "Approval required", body: approval.title, isRestricted: restricted, kind: .approval)
                 }
                 var liveApps = liveApprovalsByMessage[mid] ?? []
                 if let i = liveApps.firstIndex(where: { $0.id == approval.id }) { liveApps[i] = approval } else { liveApps.append(approval) }
@@ -465,7 +522,7 @@ public final class CompanionStore: ObservableObject {
                 else if msg.workerDigestStatus == "paused" { title = zh ? "任务已暂停" : "Task paused" }
                 else { title = zh ? "任务有新进展" : "Task updated" }
                 let detail = msg.workClarificationQuestion ?? work?.title ?? msg.content
-                postMacNotificationIfNeeded(id: msg.id, title: title, body: detail, isRestricted: restricted)
+                postMacNotificationIfNeeded(id: msg.id, title: title, body: detail, isRestricted: restricted, kind: .work)
                 #endif
             }
             if msg.role == "assistant" && msg.status == "streaming" {
@@ -706,7 +763,9 @@ public final class CompanionStore: ObservableObject {
             pendingReasoningDeltas.removeAll(keepingCapacity: true)
             for entry in batch.values {
                 ensureStreamingPlaceholder(sessionId: entry.sessionId, messageId: entry.messageId)
+                #if os(iOS)
                 liveReasoningByMessage[entry.messageId, default: ""] += entry.text
+                #endif
                 if entry.sessionId == mainSession?.id { isSendingMain = true }
                 else if isTrackedSide(entry.sessionId) { setSendingSide(true, for: entry.sessionId) }
             }

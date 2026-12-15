@@ -20,7 +20,8 @@ struct MoriNewReminder: View {
     @FocusState private var focused: Bool
     private var zh: Bool { store.language == .zh }
     private var clean: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var valid: Bool { !clean.isEmpty && clean.count <= 160 && date > Date() && store.connectionState.isConnected }
+    private var futureEnough: Bool { date >= MoriTime.date(MoriTime.earliest) }
+    private var valid: Bool { !clean.isEmpty && clean.count <= 160 && futureEnough && store.connectionState.isConnected }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -33,11 +34,11 @@ struct MoriNewReminder: View {
             TextField(zh ? "提醒我做什么…" : "Remind me to…", text: $title, axis: .vertical)
                 .textFieldStyle(.plain).font(.system(size: 18)).focused($focused).lineLimit(1...3)
             MoriReminderClock(date: $date, accent: store.accent.color, zh: zh, large: true)
-            if let error { Text(error).font(.system(size: 12)).foregroundStyle(ChromaticPalette.diffDelFg) }
+            if let error { Text(error).font(.system(size: 12)).foregroundStyle(MoriStyle.danger) }
             HStack(spacing: 15) {
                 if busy { ProgressView().controlSize(.small) }
-                else if clean.count > 160 { Text(zh ? "最多 160 字" : "160 characters max").foregroundStyle(ChromaticPalette.diffDelFg) }
-                else if date <= Date() { Text(zh ? "请重新选择时间" : "Choose a future time").foregroundStyle(MoriStyle.secondary) }
+                else if clean.count > 160 { Text(zh ? "最多 160 字" : "160 characters max").foregroundStyle(MoriStyle.danger) }
+                else if !futureEnough { Text(zh ? "请重新选择时间" : "Choose a future time").foregroundStyle(MoriStyle.secondary) }
                 Spacer()
                 Button(zh ? "取消" : "Cancel") { dismiss() }.keyboardShortcut(.cancelAction).foregroundStyle(MoriStyle.secondary)
                 Button(action: submit) {
@@ -64,16 +65,18 @@ struct MoriNewReminder: View {
                 store.upsertMessage(sessionId: message.sessionId, message: message)
                 if let item = message.inlineApprovals.first(where: { $0.reminderDraft != nil && $0.status == "pending" }) {
                     store.reminderDates[item.id] = due
-                    await store.resolveApproval(item, approve: true)
-                } else { await store.refreshInbox() }
-                guard store.serverURL == base else { return }
-                dismiss()
-                if store.isHubOpen {
-                    let id = message.inlineApprovals.first?.id
-                    if let item = store.approvals.first(where: { $0.id == id }) {
-                        store.showToast(text + " · " + MoriWorkItem.approval(item).status(zh))
-                    } else { store.showToast(zh ? "请到工作区核实提醒状态" : "Check the reminder in Workspace.") }
+                    let ok = await store.resolveApproval(item, approve: true)
+                    guard store.serverURL == base else { return }
+                    guard ok else {
+                        self.error = zh ? "提醒未能确认，请重试或在工作区查看。" : "Could not confirm the reminder. Please retry."
+                        return
+                    }
                 } else {
+                    await store.refreshInbox()
+                    guard store.serverURL == base else { return }
+                }
+                dismiss()
+                if !store.isHubOpen {
                     store.scrollToMessageRequest = (message.id, (store.scrollToMessageRequest?.nonce ?? 0) &+ 1)
                 }
             } catch {
@@ -105,17 +108,18 @@ private struct MoriReminderClock: View {
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).help(zh ? "精确设置日期和时间" : "Set exact date and time")
             .popover(isPresented: $precise) {
+                let minDate = MoriTime.date(MoriTime.earliest)
                 VStack(alignment: .leading, spacing: 15) {
-                    DatePicker(zh ? "日期" : "Date", selection: $date, displayedComponents: .date)
+                    DatePicker(zh ? "日期" : "Date", selection: $date, in: minDate..., displayedComponents: .date)
                         .datePickerStyle(.graphical).labelsHidden()
                     HStack {
-                        DatePicker(zh ? "时间" : "Time", selection: $date, displayedComponents: .hourAndMinute).datePickerStyle(.field)
+                        DatePicker(zh ? "时间" : "Time", selection: $date, in: minDate..., displayedComponents: .hourAndMinute).datePickerStyle(.field)
                         Spacer(minLength: 14)
                         Button(zh ? "完成" : "Done") { precise = false }.buttonStyle(.plain).foregroundStyle(accent)
                     }
-                }.font(.system(size: 12.5)).padding(16).background(MoriStyle.canvas).tint(accent)
+                }.font(.system(size: 12.5)).padding(16).background(MoriStyle.elevated).tint(accent)
             }
-            MoriRuler(date: $date, accent: accent)
+            MoriRuler(date: $date, accent: accent, zh: zh)
         }
     }
 }
@@ -124,32 +128,60 @@ struct MoriReminderCard: View {
     @ObservedObject var store: CompanionStore
     let approval: ApprovalDTO
     var inInspector = false
-    @Environment(\.accessibilityReduceMotion) private var still
+    @Environment(\.accessibilityReduceMotion) private var sysReduce
+    @AppStorage("mori.reduceMotion") private var appReduce = false
     @State private var confirmCancel = false
     @State private var cancelling = false
-    @State private var fallback = MoriTime.suggested
+    @State private var settledReveal = true
+    private var still: Bool { sysReduce || appReduce }
     private var zh: Bool { store.language == .zh }
     private var pending: Bool { approval.status == "pending" }
+    private var busy: Bool { store.busyApprovalIds.contains(approval.id) }
     private var draft: [String: JSONValue] { approval.reminderDraft ?? [:] }
+    private var deterministicFallback: Date {
+        if let created = LocalTimestampFormatter.parse(approval.createdAt) {
+            return MoriTime.date(MoriTime.snap(created.timeIntervalSince1970 / 60 + 60))
+        }
+        return MoriTime.suggested
+    }
     private var date: Binding<Date> {
-        Binding(get: { store.reminderDates[approval.id] ?? LocalTimestampFormatter.parse(draft["dueIso"]?.stringValue) ?? fallback },
+        Binding(get: { store.reminderDates[approval.id] ?? LocalTimestampFormatter.parse(draft["dueIso"]?.stringValue) ?? deterministicFallback },
                 set: { store.reminderDates[approval.id] = $0 })
     }
     var body: some View {
         Group {
-            if pending { editor.transition(.opacity.combined(with: .scale(scale: still ? 1 : 0.95, anchor: .leading))) }
+            if pending { editor.transition(.opacity.combined(with: .scale(scale: still ? 1 : 0.96, anchor: .leading))) }
             else if confirmCancel && approval.details?["canCancel"]?.boolValue == true { cancellation.transition(.opacity) }
             else { receipt.transition(.opacity) }
-        }.animation(still ? nil : .easeInOut(duration: 0.36), value: pending)
+        }
+        .animation(still ? nil : .easeInOut(duration: 0.34), value: pending)
+        .onAppear {
+            if store.reminderDates[approval.id] == nil {
+                store.reminderDates[approval.id] = LocalTimestampFormatter.parse(draft["dueIso"]?.stringValue) ?? deterministicFallback
+            }
+        }
+        .onChange(of: pending) { wasPending, nowPending in
+            guard wasPending && !nowPending && !still else { settledReveal = true; return }
+            settledReveal = false
+            withAnimation(.easeOut(duration: 0.28).delay(0.14)) { settledReveal = true }
+        }
     }
 
     private var editor: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let canConfirm = date.wrappedValue >= MoriTime.date(MoriTime.earliest) && !busy
+        return VStack(alignment: .leading, spacing: 8) {
             if !inInspector { Text(approval.summary).font(.system(size: 14)).textSelection(.enabled) }
             if let notes = draft["notes"]?.stringValue, !notes.isEmpty { Text(notes).font(.caption).foregroundStyle(MoriStyle.secondary) }
             MoriReminderClock(date: date, accent: store.accent.color, zh: zh)
             HStack(spacing: 14) {
-                if date.wrappedValue <= Date() { Text(zh ? "时间已过，请重新选择" : "Pick a future time").font(.caption).foregroundStyle(.orange) }
+                if busy {
+                    HStack(spacing: 5) {
+                        ProgressView().controlSize(.mini)
+                        Text(zh ? "提交中…" : "Saving…").foregroundStyle(MoriStyle.quiet)
+                    }
+                } else if date.wrappedValue < MoriTime.date(MoriTime.earliest) {
+                    Text(zh ? "时间已过，请重新选择" : "Pick a future time").font(.caption).foregroundStyle(MoriStyle.danger)
+                }
                 Spacer(minLength: 0)
                 Button(zh ? "跳过" : "Skip") { Task { await store.resolveApproval(approval, approve: false) } }
                     .foregroundStyle(MoriStyle.quiet)
@@ -158,11 +190,12 @@ struct MoriReminderCard: View {
                     Task { await store.resolveApproval(approval, approve: true) }
                 } label: {
                     Text(zh ? "确认提醒" : "Confirm").padding(.horizontal, 14).frame(height: 29)
-                        .foregroundStyle(MoriStyle.canvas).background(MoriStyle.ink, in: Capsule())
-                }.disabled(date.wrappedValue <= Date())
+                        .foregroundStyle(canConfirm ? MoriStyle.canvas : MoriStyle.quiet)
+                        .background(canConfirm ? MoriStyle.ink : MoriStyle.bubble, in: Capsule())
+                }.disabled(!canConfirm)
             }.buttonStyle(.plain).font(.system(size: 12))
         }.padding(.vertical, 6).frame(maxWidth: 452, alignment: .leading)
-            .disabled(store.busyApprovalIds.contains(approval.id))
+            .disabled(busy)
     }
 
     private var cancellation: some View {
@@ -206,6 +239,7 @@ struct MoriReminderCard: View {
         let outcome = approval.details?["executionStatus"]?.stringValue
         let ended = approval.details?["cancelled"]?.boolValue == true
         let done = outcome == "completed" && !ended
+        let skipped = approval.status == "rejected"
         let duplicate = approval.details?["deduplicated"]?.boolValue == true
         let label: String = {
             if ended { return zh ? "已取消" : "Cancelled" }
@@ -215,7 +249,7 @@ struct MoriReminderCard: View {
                 return zh ? "请核实取消结果" : "Check cancellation"
             }
             if approval.details?["verified"]?.boolValue == true { return zh ? "已核实创建" : "Verified" }
-            if approval.status == "rejected" { return zh ? "已跳过" : "Skipped" }
+            if skipped { return zh ? "已跳过" : "Skipped" }
             if done { return duplicate ? (zh ? "已有同名提醒" : "Already exists") : (zh ? "已确认" : "Confirmed") }
             if outcome == "awaiting_approval" { return zh ? "请在工作区审批" : "Review in workspace" }
             if outcome == "failed" || outcome == "rejected" { return zh ? "创建失败" : "Not created" }
@@ -223,7 +257,11 @@ struct MoriReminderCard: View {
         }()
         let due = LocalTimestampFormatter.parse(approval.details?["dueIso"]?.stringValue)
         return HStack(alignment: .firstTextBaseline, spacing: 7) {
-            Image(systemName: done ? "checkmark" : "bell").font(.system(size: 11)).foregroundStyle(store.accent.color)
+            Image(systemName: done ? "checkmark" : "bell")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(done ? store.accent.textColor : MoriStyle.quiet)
+                .scaleEffect(settledReveal ? 1 : 0.65)
+                .opacity(settledReveal ? 1 : 0)
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 7) {
                     if !inInspector { Text(approval.summary).lineLimit(1) }
@@ -234,9 +272,13 @@ struct MoriReminderCard: View {
                     receiptStatus(due, label)
                 }
             }
+            .opacity(settledReveal ? 1 : 0.35)
             if approval.details?["canCancel"]?.boolValue == true {
                 Button(zh ? "取消提醒" : "Cancel reminder") { confirmCancel = true }
                     .buttonStyle(.plain).font(.system(size: 11.5)).foregroundStyle(MoriStyle.quiet).disabled(cancelling)
+            } else if skipped || outcome == "failed" {
+                Button(zh ? "重新调整" : "Reschedule") { store.showReminderPrompt = true }
+                    .buttonStyle(.plain).font(.system(size: 11.5)).foregroundStyle(store.accent.textColor)
             }
         }.font(.system(size: 13)).foregroundStyle(MoriStyle.secondary).help(approval.summary)
     }
@@ -244,8 +286,15 @@ struct MoriReminderCard: View {
     private func receiptStatus(_ due: Date?, _ label: String) -> some View {
         HStack(spacing: 5) {
             if let due {
-                Text(due, format: .dateTime.month().day())
-                Text(due, format: .dateTime.hour().minute()).monospacedDigit().foregroundStyle(MoriStyle.ink)
+                if Calendar.current.isDateInToday(due) {
+                    Text(zh ? "今天" : "Today")
+                } else if Calendar.current.isDateInTomorrow(due) {
+                    Text(zh ? "明天" : "Tomorrow")
+                } else {
+                    Text(due, format: .dateTime.month().day())
+                }
+                Text(due, format: .dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+                    .monospacedDigit().foregroundStyle(MoriStyle.ink)
                 Text("·")
             }
             Text(label)
@@ -256,9 +305,11 @@ struct MoriReminderCard: View {
 struct MoriRuler: View {
     @Binding var date: Date
     let accent: Color
+    var zh: Bool = true
     @AppStorage("mori.multi") private var multi = true
     @AppStorage("mori.minimal") private var simple = false
-    @Environment(\.accessibilityReduceMotion) private var still
+    @AppStorage("mori.reduceMotion") private var appReduce = false
+    @Environment(\.accessibilityReduceMotion) private var sysReduce
     @State private var p = 0.0
     @State private var origin: Double?
     @State private var lean = 0.0
@@ -269,6 +320,7 @@ struct MoriRuler: View {
     @State private var dragged = false
     @State private var wheelOrigin: Double?
     @FocusState private var focus: Bool
+    private var still: Bool { sysReduce || appReduce }
     private var minute: Double { (date.timeIntervalSince1970 / 60).rounded(.down) }
 
     var body: some View {
@@ -304,8 +356,10 @@ struct MoriRuler: View {
                 }
             })
         }
-        .frame(height: 86).focusable().focused($focus).focusEffectDisabled()
-        .accessibilityElement(children: .ignore).accessibilityLabel("提醒时间").accessibilityValue(date.formatted())
+        .frame(height: 86)
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(accent.opacity(focus ? 0.42 : 0), lineWidth: 1.4))
+        .focusable().focused($focus).focusEffectDisabled()
+        .accessibilityElement(children: .ignore).accessibilityLabel(zh ? "提醒时间" : "Reminder time").accessibilityValue(date.formatted())
         .accessibilityAdjustableAction { settle(minute + ($0 == .increment ? 5 : -5)) }
         .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow, .pageUp, .pageDown]) { key in
             let step = key.key == .pageUp || key.key == .pageDown ? 60.0 : key.modifiers.contains(.shift) ? 1 : 5
@@ -321,14 +375,24 @@ struct MoriRuler: View {
                 guard !Task.isCancelled, let start = origin else { break }
                 let now = ProcessInfo.processInfo.systemUptime
                 let step = edge * min(now - last, 0.04) * 75
-                origin = start + step; move(p + step); last = now
+                let clamped = MoriTime.valid(p + step)
+                let applied = clamped - p
+                origin = start + applied
+                if applied != 0 { move(clamped) }
+                last = now
             }
         }.onDisappear { motion?.cancel(); motion = nil; origin = nil; edge = 0; wheeling = false; wheelOrigin = nil }
     }
 
     private func move(_ value: Double) {
-        lean = still ? 0 : (value > p ? 15 : -15)
-        p = MoriTime.valid(value)
+        let nextP = MoriTime.valid(value)
+        let delta = nextP - p
+        if still {
+            lean = 0
+        } else if abs(delta) > 0.001 {
+            lean = max(-15, min(15, lean * 0.52 + delta * 2.4))
+        }
+        p = nextP
         let next = wheelOrigin.flatMap { abs(p - $0) < 2.5 ? $0 : nil } ?? MoriTime.snap(p)
         if next != minute { date = MoriTime.date(next) }
     }

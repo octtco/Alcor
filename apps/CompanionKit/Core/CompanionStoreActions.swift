@@ -177,6 +177,20 @@ public extension CompanionStore {
         } catch { showToast(error.localizedDescription); return false }
     }
 
+    func saveWorkspaceFile(path: String, content: String) async -> WorkspaceFileDetailDTO? {
+        guard busyWorkspacePaths.insert(path).inserted else { return nil }
+        defer { busyWorkspacePaths.remove(path) }
+        do {
+            let updated = try await api.updateWorkspaceFile(baseURL: serverURL, path: path, content: content)
+            isLoadingWorkspaceFiles = false
+            await refreshWorkspaceFiles(query: workspaceQuery)
+            return updated
+        } catch {
+            showToast(error.localizedDescription)
+            return nil
+        }
+    }
+
     // MARK: - Attachments & Images
 
     func importFileURL(_ url: URL, forSideChat: Bool = false, sessionId: String? = nil) async {
@@ -520,23 +534,29 @@ public extension CompanionStore {
         Task { await createSideChat(topic: derived, anchorMessageId: anchorMessageId) }
     }
 
-    func resolveApproval(_ approval: ApprovalDTO, approve: Bool, continueInChat: Bool = false, surface: String = "dialogue") async {
-        guard !busyApprovalIds.contains(approval.id) else { return }
+    @discardableResult
+    func resolveApproval(_ approval: ApprovalDTO, approve: Bool, continueInChat: Bool = false, surface: String = "dialogue") async -> Bool {
+        guard !busyApprovalIds.contains(approval.id) else { return false }
         busyApprovalIds.insert(approval.id)
         defer { busyApprovalIds.remove(approval.id) }
         let source = serverURL
         let preFinishSeq = approval.sessionId.map { turnFinishSeqBySession[$0] ?? 0 } ?? 0
         do {
             let res = try await api.resolveApproval(baseURL: serverURL, approval: approval, approve: approve, continueInChat: continueInChat, due: reminderDates[approval.id])
-            guard source == serverURL else { return }
+            guard source == serverURL else { return false }
             if approval.reminderDraft != nil {
                 if let updated = res?.approval {
                     if let index = approvals.firstIndex(where: { $0.id == approval.id }) { approvals[index] = updated }
                     else { approvals.insert(updated, at: 0) }
                 }
                 await refreshInbox()
-                if !approve || res?.outcome?.execution?.status == "completed" { reminderDates[approval.id] = nil }
-                return
+                let status = res?.outcome?.execution?.status
+                let ok = !approve || status == "completed"
+                if ok { reminderDates[approval.id] = nil }
+                else if approve, let err = res?.outcome?.execution?.errorText?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {
+                    showToast(err)
+                }
+                return ok
             }
             let execStatus = res?.outcome?.execution?.status
             let execError = res?.outcome?.execution?.errorText?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -565,14 +585,20 @@ public extension CompanionStore {
                 await refreshInbox()
             } else if let contErr = res?.continuationError, !contErr.isEmpty {
                 showToast(contErr)
-            } else if res?.continuedSessionId != nil {
-                showToast(language == .zh ? "已批准执行，正在继续回复…" : "Approved, continuing…")
             } else {
-                showToast(approve ? (language == .zh ? "已批准" : "Approved") : (language == .zh ? "已拒绝并归档" : "Rejected"))
+                #if os(iOS)
+                if res?.continuedSessionId != nil {
+                    showToast(language == .zh ? "已批准执行，正在继续回复…" : "Approved, continuing…")
+                } else {
+                    showToast(approve ? (language == .zh ? "已批准" : "Approved") : (language == .zh ? "已拒绝并归档" : "Rejected"))
+                }
+                #endif
             }
+            return true
         } catch {
             await refreshInbox()
-            showToast(language == .zh ? "请求异常（\(error.localizedDescription)），已刷新待处理状态，请核实是否生效" : "Request error (\(error.localizedDescription)); refreshed Inbox, please verify outcome")
+            showToast(language == .zh ? "请求异常（\(error.localizedDescription)），请稍后重试" : "Request error (\(error.localizedDescription))")
+            return false
         }
     }
 
@@ -626,19 +652,11 @@ public extension CompanionStore {
             if let result {
                 #if os(macOS)
                 let zh = language == .zh
-                let name = result.session?.title ?? (zh ? "任务" : "Task")
-                let notice: String
-                switch action {
-                case "pause": notice = zh ? "已暂停「\(name)」" : "Paused “\(name)”"
-                case "resume": notice = zh ? "已继续「\(name)」" : "Resumed “\(name)”"
-                case "cancel": notice = zh ? "已取消「\(name)」" : "Cancelled “\(name)”"
-                default: notice = zh ? "已收到补充，下一步处理" : "Your note is queued for the next step."
-                }
                 let effects = (result.disclosedSideEffects ?? []).map { effect in
                     let tool = effect.toolName ?? "—"
                     return (zh ? ToolDisplayHelper.friendlyTitle(for: tool) : tool) + " · " + workStatus(effect.status ?? "unknown", zh)
                 }
-                showToast(([notice] + effects).joined(separator: "\n"))
+                if !effects.isEmpty { showToast(effects.joined(separator: "\n")) }
                 #else
                 let text = action == "cancel" || action == "pause" ? result.disclosure : result.effectTiming
                 if let text, !text.isEmpty { showToast(text) }
@@ -682,7 +700,9 @@ public extension CompanionStore {
             try await api.updateIdentityDoc(baseURL: serverURL, docKey: docKey, content: content)
             if let i = identityDocs.firstIndex(where: { $0.docKey == docKey }) { identityDocs[i].content = content }
             if docKey == "SOUL.md" { hydrateCompanionProfile(from: identityDocs) }
+            #if os(iOS)
             showToast(language == .zh ? "已保存 \(docKey)" : "Saved \(docKey)")
+            #endif
         } catch { showToast(error.localizedDescription) }
     }
 
@@ -693,8 +713,13 @@ public extension CompanionStore {
         defer { busyMemoryIds.remove(id) }
         do {
             try await api.correctMemory(baseURL: serverURL, id: id, correctedTruth: correctedTruth)
-            if let mems = try? await api.listMemories(baseURL: serverURL) { memories = mems }
+            if let bundle = try? await api.listMemoryBundle(baseURL: serverURL) {
+                memories = bundle.memories
+                memoryCorrections = bundle.corrections ?? memoryCorrections
+            }
+            #if os(iOS)
             showToast(language == .zh ? "已纠正记忆并记入防复生清单" : "Memory corrected")
+            #endif
             return true
         } catch { showToast(error.localizedDescription); return false }
     }
@@ -706,7 +731,9 @@ public extension CompanionStore {
         do {
             try await api.purgeMemory(baseURL: serverURL, id: id)
             memories.removeAll { $0.id == id }
+            #if os(iOS)
             showToast(language == .zh ? "已从记忆及快照历史中隐私清除" : "Memory purged")
+            #endif
         } catch { showToast(error.localizedDescription) }
     }
 
@@ -722,7 +749,7 @@ public extension CompanionStore {
         }
     }
 
-    func saveModelSlotConfig(slot: String, protocolName: String, vendor: String?, model: String, baseUrl: String, secretName: String, apiKey: String, inheritCompanion: Bool) async -> Bool {
+    func saveModelSlotConfig(slot: String, protocolName: String, vendor: String?, model: String, baseUrl: String, secretName: String, apiKey: String, inheritCompanion: Bool, channelDataScope: String? = nil, allowCrossProviderRestricted: Bool? = nil) async -> Bool {
         do {
             let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
             if !inheritCompanion && protocolName != "mock" && !trimmedKey.isEmpty {
@@ -738,28 +765,86 @@ public extension CompanionStore {
                 if let vendor, !vendor.isEmpty, protocolName != "anthropic", protocolName != "mock" { cfg["vendor"] = vendor }
                 if let e = existing?.reasoningEffort { cfg["reasoningEffort"] = e }
                 if let s = existing?.reasoningSummary { cfg["reasoningSummary"] = s }
-                if let sc = existing?.channelDataScope { cfg["channelDataScope"] = sc }
-                if let ac = existing?.allowCrossProviderRestricted { cfg["allowCrossProviderRestricted"] = ac }
+                if let sc = channelDataScope ?? existing?.channelDataScope { cfg["channelDataScope"] = sc }
+                if let ac = allowCrossProviderRestricted ?? existing?.allowCrossProviderRestricted { cfg["allowCrossProviderRestricted"] = ac }
                 patch = [slot: cfg]
             }
             if let updated = try await api.updateModelSettings(baseURL: serverURL, patch: patch) { applyModelSettings(updated, fallbackStatus: status) }
             if let st = try? await api.getStatus(baseURL: serverURL) { applyStatus(st) }
+            #if os(iOS)
             showToast(language == .zh ? "模型与凭证配置已生效" : "Model & credentials saved")
+            #endif
             return true
         } catch { showToast(error.localizedDescription); return false }
+    }
+
+    @discardableResult
+    func updateModelPreferences(researchDailyBudgetUsd: Double? = nil, proactiveOutreachEnabled: Bool? = nil, proactiveDailyCap: Int? = nil, webUtilityDistillationEnabled: Bool? = nil) async -> Bool {
+        guard !isSavingModelPreferences else { return false }
+        isSavingModelPreferences = true
+        defer { isSavingModelPreferences = false }
+        var patch: [String: Any] = [:]
+        if let b = researchDailyBudgetUsd { patch["researchDailyBudgetUsd"] = b }
+        if let p = proactiveOutreachEnabled { patch["proactiveOutreachEnabled"] = p }
+        if let c = proactiveDailyCap { patch["proactiveDailyCap"] = c }
+        if let w = webUtilityDistillationEnabled { patch["webUtilityDistillationEnabled"] = w }
+        guard !patch.isEmpty else { return true }
+        do {
+            if let updated = try await api.updateModelSettings(baseURL: serverURL, patch: patch) { applyModelSettings(updated, fallbackStatus: status) }
+            if let st = try? await api.getStatus(baseURL: serverURL) { applyStatus(st) }
+            return true
+        } catch {
+            showToast(error.localizedDescription)
+            return false
+        }
+    }
+
+    @discardableResult
+    func rollbackIdentityDoc(docKey: String, targetVersion: Int) async -> Bool {
+        guard !isSavingIdentityDoc else { return false }
+        isSavingIdentityDoc = true
+        defer { isSavingIdentityDoc = false }
+        do {
+            try await api.rollbackIdentityDoc(baseURL: serverURL, docKey: docKey, targetVersion: targetVersion)
+            if let docs = try? await api.listIdentity(baseURL: serverURL) {
+                identityDocs = docs
+                if docKey == "SOUL.md" { hydrateCompanionProfile(from: docs) }
+            }
+            return true
+        } catch {
+            showToast(error.localizedDescription)
+            return false
+        }
     }
 
     func clearModelSecret(key: String) async {
         do {
             try await api.deleteModelSecret(baseURL: serverURL, key: key)
             if let updated = try? await api.getModelSettings(baseURL: serverURL) { applyModelSettings(updated, fallbackStatus: status) }
-            showToast(language == .zh ? "已清除钥匙串凭证 \(key)" : "Cleared secret \(key)")
+            #if os(iOS)
+            showToast(language == .zh ? "已清除已保存密钥" : "Saved API key cleared")
+            #endif
         } catch { showToast(error.localizedDescription) }
     }
 
-    // MARK: - Browser Control
+    @discardableResult
+    func saveModelSecretOnly(key: String, value: String) async -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        do {
+            try await api.saveModelSecret(baseURL: serverURL, key: key, value: trimmed)
+            if let updated = try? await api.getModelSettings(baseURL: serverURL) { applyModelSettings(updated, fallbackStatus: status) }
+            return true
+        } catch {
+            showToast(error.localizedDescription)
+            return false
+        }
+    }
+
+    // MARK: - Browser & Tool Permissions
 
     private func applyBrowserPolicies(_ tools: [ToolDescriptorSummaryDTO]) {
+        allToolPolicies = tools
         browserReadPolicy = tools.first { $0.name == "browser_read" }
         browserActPolicy = tools.first { $0.name == "browser_act" }
     }
@@ -777,8 +862,12 @@ public extension CompanionStore {
     }
 
     func updateBrowserToolPolicy(toolName: String, mode: String) async {
-        guard !isUpdatingBrowserPolicy, ["browser_read", "browser_act"].contains(toolName),
-              ["auto_allow", "single_approval", "deny"].contains(mode) else { return }
+        await updateToolPolicy(toolName: toolName, mode: mode)
+    }
+
+    func updateToolPolicy(toolName: String, mode: String) async {
+        guard !isUpdatingBrowserPolicy,
+              ["auto_allow", "scoped", "single_approval", "deny"].contains(mode) else { return }
         isUpdatingBrowserPolicy = true
         browserSettingsSeq &+= 1
         let seq = browserSettingsSeq, base = serverURL
@@ -787,9 +876,60 @@ public extension CompanionStore {
             let tools = try await api.updateToolPolicy(baseURL: base, name: toolName, mode: mode, enabled: mode != "deny")
             guard seq == browserSettingsSeq, base == serverURL else { return }
             applyBrowserPolicies(tools)
-            showToast(language == .zh ? "浏览器权限已更新" : "Browser permissions updated")
+            #if os(iOS)
+            showToast(language == .zh ? "权限已更新" : "Permissions updated")
+            #endif
         } catch {
             if seq == browserSettingsSeq { showToast(error.localizedDescription) }
+        }
+    }
+
+    // MARK: - Local Backups
+
+    func refreshBackups() async {
+        let base = serverURL
+        guard let list = try? await api.listBackups(baseURL: base), base == serverURL else { return }
+        backups = list
+    }
+
+    @discardableResult
+    func createManualBackup() async -> Bool {
+        guard !isManagingBackups else { return false }
+        isManagingBackups = true
+        defer { isManagingBackups = false }
+        let base = serverURL
+        do {
+            let list = try await api.createBackup(baseURL: base, reason: "manual")
+            guard base == serverURL else { return false }
+            backups = list
+            if let st = try? await api.getStatus(baseURL: base) { applyStatus(st) }
+            return true
+        } catch {
+            showToast(error.localizedDescription)
+            return false
+        }
+    }
+
+    func verifyBackup(filename: String) async -> BackupVerificationDTO? {
+        do { return try await api.verifyBackup(baseURL: serverURL, filename: filename) }
+        catch { showToast(error.localizedDescription); return nil }
+    }
+
+    @discardableResult
+    func restoreBackup(filename: String) async -> Bool {
+        guard !isManagingBackups else { return false }
+        isManagingBackups = true
+        defer { isManagingBackups = false }
+        let base = serverURL
+        do {
+            try await api.restoreBackup(baseURL: base, filename: filename)
+            guard base == serverURL else { return false }
+            await bootstrapAndConnect()
+            await refreshBackups()
+            return true
+        } catch {
+            showToast(error.localizedDescription)
+            return false
         }
     }
 

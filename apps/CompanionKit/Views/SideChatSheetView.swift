@@ -6,6 +6,7 @@ import PhotosUI
 
 public struct SideChatSheetView: View {
     @ObservedObject public var store: CompanionStore
+    public var headerHeight: CGFloat = 60
     public let onClose: () -> Void
 
     @State private var editingMessage: MessageDTO?
@@ -23,13 +24,17 @@ public struct SideChatSheetView: View {
     #endif
     @FocusState private var composerFocused: Bool
 
-    public init(store: CompanionStore, onClose: @escaping () -> Void) { self.store = store; self.onClose = onClose }
+    public init(store: CompanionStore, headerHeight: CGFloat = 60, onClose: @escaping () -> Void) {
+        self.store = store
+        self.headerHeight = headerHeight
+        self.onClose = onClose
+    }
     private var isZh: Bool { store.language == .zh }
 
     public var body: some View {
         VStack(spacing: 0) {
             #if os(macOS)
-            MoriSideHeader(store: store, close: onClose)
+            MoriSideHeader(store: store, height: headerHeight, close: onClose)
             if store.sideHistoryVisible || store.activeSideChat == nil {
                 MoriSearch(store: store, sideOnly: true)
             } else {
@@ -326,17 +331,30 @@ public struct SideChatSheetView: View {
                     if !parsed.attachments.isEmpty {
                         HStack(spacing: 4) {
                             ForEach(parsed.attachments) { att in
-                                Text("📎 \(att.name)").font(.system(size: 10.5, weight: .medium)).foregroundStyle(sideBubbleText.opacity(0.95))
+                                HStack(spacing: 4) {
+                                    Image(systemName: "paperclip").font(.system(size: 10, weight: .medium))
+                                    Text(att.name).font(.system(size: 11, weight: .medium))
+                                }
+                                .foregroundStyle(sideBubbleText.opacity(0.9))
                                     #if os(iOS)
                                     .padding(.horizontal, 7).padding(.vertical, 2).background(Capsule().fill(Color.white.opacity(0.18)))
                                     #endif
                             }
                         }
                     }
+                    #if os(macOS)
+                    if !parsed.prompt.isEmpty { Text(parsed.prompt).font(.system(size: 14)).lineSpacing(3.5).foregroundStyle(sideBubbleText).textSelection(.enabled) }
+                    #else
                     if !parsed.prompt.isEmpty { Text(parsed.prompt).font(.system(size: 13)).lineSpacing(3).foregroundStyle(sideBubbleText).textSelection(.enabled) }
+                    #endif
                 }
+                #if os(macOS)
+                .padding(.horizontal, 14).padding(.vertical, 9)
+                .background(UnevenRoundedRectangle(topLeadingRadius: 16, bottomLeadingRadius: 16, bottomTrailingRadius: 5, topTrailingRadius: 16, style: .continuous).fill(sideBubbleFill))
+                #else
                 .padding(.horizontal, 13).padding(.vertical, 8)
                 .background(UnevenRoundedRectangle(topLeadingRadius: 15, bottomLeadingRadius: 15, bottomTrailingRadius: 4, topTrailingRadius: 15, style: .continuous).fill(sideBubbleFill))
+                #endif
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
             .contextMenu {
@@ -348,7 +366,7 @@ public struct SideChatSheetView: View {
                 if !msg.partialAssistantContent.isEmpty {
                     RichMarkdownView(content: msg.partialAssistantContent, accent: store.accent, isZh: isZh, isStreaming: false, compact: true).equatable().textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                 }
-                SystemErrorNoticeView(code: msg.systemErrorCode, detail: msg.systemErrorDetail, providerModel: msg.errorProviderModel, timestamp: msg.displayTime, isZh: isZh, compact: true,
+                SystemErrorNoticeView(code: msg.systemErrorCode, detail: msg.systemErrorDetail, providerModel: msg.errorProviderModel, timestamp: msg.displayTime, isZh: isZh, compact: true, accent: store.accent,
                                       onOpenSettings: { onClose(); store.openHub(section: .settings) },
                                       onRetry: store.isSendingSide ? nil : { Task { await store.retryMessage(msg, isSide: true) } })
             }
@@ -470,8 +488,22 @@ public struct SideChatSheetView: View {
             let prompt = isZh ? "在旁聊中继续深挖…" : "Explore in this side chat…"
             #endif
             TextField(store.isSendingSide ? (isZh ? "回复中，输入可直接插话…" : "Replying — type to steer…") : prompt, text: draftText, axis: .vertical)
-                .lineLimit(1...5).textFieldStyle(.plain).font(.system(size: 12.5)).foregroundStyle(ChromaticPalette.fgPrimary)
+                .lineLimit(1...5).textFieldStyle(.plain)
+                #if os(macOS)
+                .font(.system(size: 13.5)).foregroundStyle(MoriStyle.ink)
+                .focused($composerFocused).padding(.vertical, 6)
+                .onKeyPress(keys: [.return]) { key in
+                    if let editor = NSApp.keyWindow?.firstResponder as? NSTextView {
+                        if editor.hasMarkedText() { return .ignored }
+                        if key.modifiers.contains(.shift) { editor.insertNewlineIgnoringFieldEditor(nil); return .handled }
+                    }
+                    return .ignored
+                }
+                .onSubmit { sendSide() }
+                #else
+                .font(.system(size: 12.5)).foregroundStyle(ChromaticPalette.fgPrimary)
                 .focused($composerFocused).padding(.vertical, 5).onSubmit { sendSide() }
+                #endif
 
             if store.isSendingSide {
                 if canSend {

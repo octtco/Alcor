@@ -10,6 +10,9 @@ public struct DialogueStreamView: View {
     public let horizontalInset: CGFloat
 
     @Environment(\.accessibilityReduceMotion) private var still
+    #if os(macOS)
+    @AppStorage("mori.showTimestamps") private var showTimestamps = true
+    #endif
     @State private var editingMessage: MessageDTO?
     @State private var draftText: String = ""
     @State private var didInitialScroll = false
@@ -274,6 +277,9 @@ public struct DialogueStreamView: View {
     }
 
     private func shouldShowTimestamp(at index: Int) -> Bool {
+        #if os(macOS)
+        guard showTimestamps else { return false }
+        #endif
         let msg = store.mainMessages[index]
         guard !msg.displayTime.isEmpty else { return false }
         if index == 0 { return true }
@@ -309,13 +315,13 @@ public struct DialogueStreamView: View {
         HStack(spacing: 10) {
             Circle().fill(store.accent.color.opacity(0.6)).frame(width: 7, height: 7)
             VStack(alignment: .leading, spacing: 2) {
-                Text(isZh ? "尚未连接到本地 Personal Agent 服务" : "Local Personal Agent backend offline").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(ChromaticPalette.fgPrimary)
+                Text(isZh ? "尚未连接到本地 Mori 服务" : "Local Mori backend offline").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(ChromaticPalette.fgPrimary)
                 Text("\(store.serverURL) · \(detail)").font(.system(size: 11, design: .monospaced)).foregroundStyle(ChromaticPalette.fgMuted).lineLimit(1)
             }
             Spacer(minLength: 8)
             Button { Task { await store.bootstrapAndConnect() } } label: {
                 #if os(macOS)
-                Text(isZh ? "重连" : "Retry").font(.system(size: 12)).foregroundStyle(store.accent.color).frame(minHeight: 26)
+                Text(isZh ? "重连" : "Retry").font(.system(size: 12, weight: .medium)).foregroundStyle(store.accent.textColor).frame(minHeight: 26)
                 #else
                 Text(isZh ? "重连" : "Retry").font(.system(size: 11.5, weight: .medium)).foregroundStyle(ChromaticPalette.fgOnAccent)
                     .padding(.horizontal, 11).frame(height: 26).background(Capsule().fill(store.accent.color))
@@ -490,6 +496,13 @@ public struct DialogueStreamView: View {
         .moriComposer(active: active, radius: MoriStyle.composerRadius)
         .animation(still ? nil : .easeOut(duration: 0.24), value: active)
         .onChange(of: store.quotedText) { if store.quotedText != nil { composerFocused = true } }
+        .onChange(of: store.pendingComposerRestore) {
+            if let restored = store.pendingComposerRestore, !restored.isEmpty {
+                draftText = draftText.isEmpty ? restored : draftText + "\n" + restored
+                store.pendingComposerRestore = nil
+                composerFocused = true
+            }
+        }
         #else
         HStack(spacing: 8) {
             attachmentMenu
@@ -704,13 +717,32 @@ private struct MessageRowView: View {
 
     private var errorBlock: some View {
         VStack(alignment: .leading, spacing: 10) {
+            #if os(iOS)
             if !traceSteps.isEmpty { FamilyTraceCard(steps: traceSteps, accent: accent, traceId: message.traceId, isLive: isTraceLive) }
+            #endif
             if !message.partialAssistantContent.isEmpty {
                 RichMarkdownView(content: message.partialAssistantContent, accent: accent, isZh: isZh, isStreaming: false, compact: false)
                     .equatable()
-                    .textSelection(.enabled).frame(maxWidth: 560, alignment: .leading)
+                    .textSelection(.enabled).frame(maxWidth: MoriStyle.readingWidth, alignment: .leading)
             }
+            #if os(macOS)
+            let restorePrompt: String? = {
+                if let idx = store.mainMessages.firstIndex(where: { $0.id == message.id }), idx > 0 {
+                    let prev = store.mainMessages[idx - 1]
+                    if prev.isUser { return prev.parsedUserAttachments.prompt }
+                }
+                return nil
+            }()
+            SystemErrorNoticeView(
+                code: message.systemErrorCode, detail: message.systemErrorDetail, providerModel: message.errorProviderModel,
+                timestamp: message.displayTime, isZh: isZh, compact: false, accent: accent,
+                onOpenSettings: onOpenSettings,
+                onRetry: store.isSendingMain ? nil : onRetry,
+                onRestoreToComposer: restorePrompt.map { prompt in { store.pendingComposerRestore = prompt } }
+            )
+            #else
             SystemErrorNoticeView(code: message.systemErrorCode, detail: message.systemErrorDetail, providerModel: message.errorProviderModel, timestamp: message.displayTime, isZh: isZh, compact: false, onOpenSettings: onOpenSettings, onRetry: store.isSendingMain ? nil : onRetry)
+            #endif
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -864,17 +896,29 @@ private struct MessageRowView: View {
             if message.isUser { Spacer() }
             if !copyableText.isEmpty {
                 Button { triggerCopy() } label: {
-                    Image(systemName: didCopy ? "checkmark" : "doc.on.doc").font(.system(size: 11, weight: didCopy ? .semibold : .regular))
-                        .foregroundStyle(didCopy ? accent.color : ChromaticPalette.fgMuted).frame(width: 24, height: 22)
+                    Image(systemName: didCopy ? "checkmark" : "doc.on.doc").font(.system(size: 12, weight: didCopy ? .semibold : .regular))
+                        .foregroundStyle(didCopy ? accent.textColor : MoriStyle.quiet).frame(width: 24, height: 22)
                         #if os(iOS)
                         .background(Circle().fill(didCopy ? accent.soft : ChromaticPalette.bgWell.opacity(isHovered ? 0.85 : 0)))
                         #endif
                 }
                 .buttonStyle(actionStyle).help(isZh ? "复制内容" : "Copy").opacity(show ? 1 : 0)
             }
+            #if os(macOS)
+            if !copyableText.isEmpty {
+                Button { store.quotedText = copyableText } label: {
+                    Image(systemName: "quote.opening").font(.system(size: 12)).foregroundStyle(MoriStyle.quiet).frame(width: 24, height: 22)
+                }.buttonStyle(actionStyle).help(isZh ? "引用" : "Quote").opacity(show ? 1 : 0)
+            }
+            Button { ChromaticHaptics.light(); onBranch() } label: {
+                Image(systemName: "arrow.triangle.branch").font(.system(size: 12)).foregroundStyle(MoriStyle.quiet)
+                    .frame(width: 24, height: 22).contentShape(Rectangle())
+            }
+            .buttonStyle(actionStyle).help(isZh ? "拉起旁聊" : "Side chat").opacity(show ? 1 : 0)
+            #endif
             if canEdit {
                 Button { ChromaticHaptics.light(); onEdit() } label: {
-                    Image(systemName: "pencil").font(.system(size: 11)).foregroundStyle(ChromaticPalette.fgMuted)
+                    Image(systemName: "pencil").font(.system(size: 12)).foregroundStyle(MoriStyle.quiet)
                         #if os(macOS)
                         .frame(width: 24, height: 22).contentShape(Rectangle())
                         #else
@@ -884,7 +928,7 @@ private struct MessageRowView: View {
                 .buttonStyle(actionStyle).help(isZh ? "编辑重发" : "Edit and resend").disabled(store.isSendingMain).opacity(show ? (store.isSendingMain ? 0.4 : 1) : 0)
             } else if canRegen {
                 Button { ChromaticHaptics.light(); Task { await store.regenerateMessage(message, isSide: false) } } label: {
-                    Image(systemName: "arrow.clockwise").font(.system(size: 11)).foregroundStyle(ChromaticPalette.fgMuted)
+                    Image(systemName: "arrow.clockwise").font(.system(size: 12)).foregroundStyle(MoriStyle.quiet)
                         #if os(macOS)
                         .frame(width: 24, height: 22).contentShape(Rectangle())
                         #else
@@ -893,18 +937,6 @@ private struct MessageRowView: View {
                 }
                 .buttonStyle(actionStyle).help(isZh ? "重新生成" : "Regenerate").disabled(store.isSendingMain).opacity(show ? (store.isSendingMain ? 0.4 : 1) : 0)
             }
-            #if os(macOS)
-            if !copyableText.isEmpty {
-                Button { store.quotedText = copyableText } label: {
-                    Image(systemName: "quote.opening").font(.system(size: 11)).foregroundStyle(MoriStyle.quiet).frame(width: 24, height: 22)
-                }.buttonStyle(actionStyle).help(isZh ? "引用" : "Quote").opacity(show ? 1 : 0)
-            }
-            Button { ChromaticHaptics.light(); onBranch() } label: {
-                Image(systemName: "arrow.triangle.branch").font(.system(size: 11)).foregroundStyle(ChromaticPalette.fgMuted)
-                    .frame(width: 24, height: 22).contentShape(Rectangle())
-            }
-            .buttonStyle(actionStyle).help(isZh ? "拉起旁聊" : "Side chat").opacity(show ? 1 : 0)
-            #endif
             if !message.isUser { Spacer() }
         }
         .frame(height: 22)
@@ -924,16 +956,26 @@ struct MessageEditSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Button(isZh ? "取消" : "Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(isZh ? "取消" : "Cancel") { dismiss() }
+                    .buttonStyle(.plain).foregroundStyle(MoriStyle.secondary).keyboardShortcut(.cancelAction)
                 Spacer()
-                Button(isZh ? "编辑重发" : "Edit and resend") {
+                Button {
                     saving = true
                     Task {
                         if await store.editAndResendMessage(message, newContent: text, isSide: isSide) { dismiss() }
                         else { failure = store.toastMessage }
                         saving = false
                     }
-                }.disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty).buttonStyle(.borderedProminent)
+                } label: {
+                    Text(isZh ? "编辑重发" : "Edit and resend")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(MoriStyle.canvas)
+                        .padding(.horizontal, 14).frame(height: 28)
+                        .background(MoriStyle.ink, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .opacity(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.4 : 1)
             }
             Text(isZh ? "重发将替换这条消息及之后的对话。" : "Resending replaces this message and everything after it.")
                 .font(.caption).foregroundStyle(.secondary)
@@ -964,17 +1006,31 @@ private struct WorkClarificationReply: View {
             Text(isZh ? "已处理" : "Resolved").font(.caption).foregroundStyle(.secondary)
         } else {
             VStack(alignment: .leading, spacing: 8) {
-                Button(isZh ? "回复此事务" : "Reply to task") { expanded.toggle() }.buttonStyle(.plain).foregroundStyle(store.accent.color)
+                Button(isZh ? "回复此任务" : "Reply to task") { expanded.toggle() }
+                    .buttonStyle(.plain).foregroundStyle(store.accent.textColor)
                 if expanded {
-                    HStack {
-                        TextField(isZh ? "输入答复" : "Answer", text: $answer, axis: .vertical).textFieldStyle(.roundedBorder)
-                        Button(isZh ? "发送" : "Send") {
+                    HStack(spacing: 8) {
+                        TextField(isZh ? "输入答复…" : "Reply…", text: $answer, axis: .vertical)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 13))
+                            .padding(.horizontal, 11).padding(.vertical, 7)
+                            .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        Button {
                             busy = true
                             Task {
                                 sent = await store.replyToWorkClarification(workSessionId: sessionId, answer: answer)
                                 busy = false
                             }
-                        }.disabled(answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        } label: {
+                            Text(isZh ? "发送" : "Send")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(MoriStyle.canvas)
+                                .padding(.horizontal, 13).frame(height: 28)
+                                .background(MoriStyle.ink, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .opacity(answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.4 : 1)
                     }
                 }
             }.font(.callout).disabled(busy)

@@ -91,7 +91,8 @@ struct MoriWorkInspector: View {
             }
         }
         if let next = list.visible.first(where: { $0.phase == .waiting && $0.id != .approval(item.id) }), item.status != "pending" {
-            Button(zh ? "处理下一项 →" : "Next review →") { board.selection = next.id }.buttonStyle(.plain)
+            Button(zh ? "处理下一项 →" : "Next review →") { board.selection = next.id }
+                .buttonStyle(.plain).foregroundStyle(store.accent.textColor)
         }
     }
 
@@ -100,7 +101,7 @@ struct MoriWorkInspector: View {
     }
 }
 
-private struct MoriTaskDetail: View {
+struct MoriTaskDetail: View {
     @ObservedObject var store: CompanionStore
     let work: SessionDTO
     @Binding var draft: String
@@ -111,6 +112,9 @@ private struct MoriTaskDetail: View {
     @State private var logOpen = false
     @State private var artifact: WorkArtifactDTO?
     @FocusState private var composing: Bool
+    @Environment(\.accessibilityReduceMotion) private var sysReduce
+    @AppStorage("mori.reduceMotion") private var appReduce = false
+    private var still: Bool { sysReduce || appReduce }
     private var zh: Bool { store.language == .zh }
     private var paused: Bool { work.status == "paused" }
     private var busy: Bool { store.busyWorkSessionIds.contains(work.id) }
@@ -137,7 +141,7 @@ private struct MoriTaskDetail: View {
                             log(entries)
                         } else { updates(detail) }
                     } else if loading { ProgressView().controlSize(.small) }
-                    else { Button(zh ? "重新加载详情" : "Reload details") { Task { await load() } }.buttonStyle(.plain) }
+                    else { Button(zh ? "重新加载详情" : "Reload details") { Task { await load() } }.buttonStyle(.plain).foregroundStyle(store.accent.textColor) }
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20).padding(.top, 14).padding(.bottom, 24)
             }
             if let detail, work.status == "active" || paused { controls(detail).padding(.horizontal, 18).padding(.bottom, 19) }
@@ -290,10 +294,13 @@ private struct MoriTaskDetail: View {
                 Spacer(minLength: 0)
                 if busy { ProgressView().controlSize(.mini) }
                 if paused {
+                    let canResume = !(blocked || suspended || (note.isEmpty && needsReply))
                     Button { control("resume", note: note.isEmpty ? nil : draft) } label: {
                         Text(note.isEmpty ? (zh ? "继续任务" : "Resume") : (zh ? "提交并继续" : "Send & resume"))
-                            .padding(.horizontal, 12).frame(height: 29).foregroundStyle(MoriStyle.canvas).background(MoriStyle.ink, in: Capsule())
-                    }.disabled(blocked || suspended || (note.isEmpty && needsReply))
+                            .padding(.horizontal, 12).frame(height: 29)
+                            .foregroundStyle(canResume ? MoriStyle.canvas : MoriStyle.quiet)
+                            .background(canResume ? MoriStyle.ink : MoriStyle.bubble, in: Capsule())
+                    }.disabled(!canResume)
                 } else {
                     Button { control("pause") } label: { Label(zh ? "暂停" : "Pause", systemImage: "pause") }
                 }
@@ -308,15 +315,38 @@ private struct MoriTaskDetail: View {
         }
     }
     private func log(_ entries: [WorkExecutionDTO]) -> some View {
-        DisclosureGroup(isExpanded: $logOpen) {
-            ForEach(entries) { entry in
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(actionName(entry)).textSelection(.enabled).help(entry.toolName ?? "")
-                    Text(workStatus(entry.status ?? "—", zh) + (entry.sideEffect == true ? (zh ? " · 外部操作" : " · External action") : ""))
-                        .foregroundStyle(MoriStyle.secondary)
-                    if let error = entry.errorText { Text(error).foregroundStyle(ChromaticPalette.diffDelFg).textSelection(.enabled) }
-                }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 5).font(.system(size: 12))
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                if still { logOpen.toggle() }
+                else { withAnimation(.easeOut(duration: 0.18)) { logOpen.toggle() } }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .medium))
+                        .rotationEffect(.degrees(logOpen ? 90 : 0))
+                    Text(zh ? "操作记录" : "Activity")
+                    Text("\(entries.count)").monospacedDigit()
+                    Spacer()
+                }
+                .font(.system(size: 12)).foregroundStyle(MoriStyle.quiet)
+                .contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            if logOpen {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(entries) { entry in
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(actionName(entry)).textSelection(.enabled).help(entry.toolName ?? "")
+                            Text(workStatus(entry.status ?? "—", zh) + (entry.sideEffect == true ? (zh ? " · 外部操作" : " · External action") : ""))
+                                .foregroundStyle(MoriStyle.secondary)
+                            if let error = entry.errorText { Text(error).foregroundStyle(MoriStyle.danger).textSelection(.enabled) }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 6).padding(.horizontal, 10)
+                        .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .font(.system(size: 12))
+                    }
+                }
             }
-        } label: { Text(zh ? "操作记录" : "Activity").font(.system(size: 12)).foregroundStyle(MoriStyle.quiet) }
+        }
     }
 }

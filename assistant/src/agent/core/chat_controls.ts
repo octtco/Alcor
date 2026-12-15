@@ -43,6 +43,10 @@ export async function confirmReminder(gateway: KernelToolGateway, session: Sessi
   const draft = approval.details.reminderDraft as Record<string, unknown>;
   if (approval.kind !== "confirmation" || session.kind !== "bot" || approval.toolExecutionId || session.id !== approval.sessionId
     || computeApprovalBindingHash(tool, draft) !== approval.bindingHash) throw new Error("提醒内容已更改，请重新创建。");
+  const desc = gateway.getDescriptor(tool);
+  if (!desc) throw new Error("提醒不可用。");
+  const rule = gateway.policy.resolveEffectivePermission(desc);
+  if (!rule.enabled || rule.mode === "deny") throw new Error("提醒权限已关闭。");
   const raw = time ?? draft.dueIso;
   const ms = typeof raw === "string" ? Date.parse(raw) : NaN;
   if (!Number.isFinite(ms) || ms < (Math.floor(Date.now() / 60000) + 1) * 60000 || ms > Date.UTC(9999, 11, 31, 23, 59)) throw new Error("请选择下一分钟以后的有效时间。");
@@ -78,7 +82,7 @@ export function reminderReceipt(gateway: KernelToolGateway, record: ApprovalRequ
   return { ...approval, details: { ...details, executionStatus: execution.status,
     verified: !!result?.verifiedByIdempotencyTag, deduplicated: !!result?.deduplicated,
     dueIso: result?.item ? result.item.dueIso ?? null : details.dueIso, cancelled: ended,
-    canCancel: execution.status === "completed" && !result?.deduplicated && !!result?.item?.agentTag && !details.cancelling && !cancellation,
+    canCancel: execution.status === "completed" && !result?.deduplicated && !!result?.item?.agentTag && !details.cancelling && (!cancellation || cancellation.status === "failed"),
     cancellationStatus: cancellation?.status } };
 }
 
@@ -89,9 +93,14 @@ export async function cancelReminder(gateway: KernelToolGateway, session: Sessio
   const agentTag = (original.result as { item: { agentTag: string } }).item.agentTag;
   if (agentTag !== `[PA-KEY:${draft.id}]`) throw new Error("这不是本次创建的提醒。");
   gateway.ledger.updateApprovalDetails(draft.id, { ...draft.details, cancelling: true });
-  const outcome = await gateway.invoke(tool, { action: "complete", agentTag }, {
-    sessionId: session.id, channel: session.channel, contextDataClasses: [original.dataClass], idempotencyKey: `cancel:${draft.id}`,
-  });
-  gateway.ledger.updateApprovalDetails(draft.id, { ...draft.details, cancellationId: outcome.execution.id });
-  return reminderReceipt(gateway, draft);
+  try {
+    const outcome = await gateway.invoke(tool, { action: "complete", agentTag }, {
+      sessionId: session.id, channel: session.channel, contextDataClasses: [original.dataClass], idempotencyKey: `cancel:${draft.id}`,
+    });
+    gateway.ledger.updateApprovalDetails(draft.id, { ...draft.details, cancelling: false, cancellationId: outcome.execution.id });
+    return reminderReceipt(gateway, draft);
+  } catch (err) {
+    gateway.ledger.updateApprovalDetails(draft.id, { ...draft.details, cancelling: false });
+    throw err;
+  }
 }

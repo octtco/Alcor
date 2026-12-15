@@ -495,20 +495,22 @@ struct WorkArtifactSheet: View {
                 if let content = artifact.content, !content.isEmpty {
                     ExportFileButton(filename: exportName, isArtifact: true, isZh: isZh) { Data(content.utf8) }
                 }
-                Button(isZh ? "完成" : "Done") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(isZh ? "完成" : "Done") { dismiss() }
+                    .foregroundStyle(MoriStyle.ink)
+                    .keyboardShortcut(.cancelAction)
             }
-            .buttonStyle(.plain).foregroundStyle(accent.color).padding(20)
-            Divider()
+            .buttonStyle(.plain).foregroundStyle(MoriStyle.secondary).padding(.horizontal, 20).padding(.vertical, 14)
+            MoriStyle.line.frame(height: 0.5)
             ScrollView {
                 if let content = artifact.content, !content.isEmpty {
                     RichMarkdownView(content: content, accent: accent, isZh: isZh)
                         .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(20)
                 } else {
-                    Text(isZh ? "此版本暂无正文。" : "No content for this version.").padding(20)
+                    Text(isZh ? "此版本暂无正文。" : "No content for this version.").foregroundStyle(MoriStyle.quiet).padding(20)
                 }
             }
         }
-        .background(ChromaticPalette.bgCanvas)
+        .background(MoriStyle.canvas)
         #if os(macOS)
         .frame(minWidth: 480, idealWidth: 680, minHeight: 360, idealHeight: 600)
         #endif
@@ -768,42 +770,76 @@ struct RoutineEditorSheet: View {
     var body: some View {
         VStack(spacing: 12) {
             HStack {
-                Text(isZh ? "定时任务" : "Routine").font(.headline)
+                Text(isZh ? "定时任务" : "Routine").font(.system(size: 16, weight: .semibold)).foregroundStyle(MoriStyle.ink)
                 Spacer()
-                Button(isZh ? "取消" : "Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(isZh ? "取消" : "Cancel") { dismiss() }
+                    .buttonStyle(.plain).foregroundStyle(MoriStyle.secondary).keyboardShortcut(.cancelAction)
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    TextField(isZh ? "标题（最多 80 字）" : "Title (max 80)", text: $title).textFieldStyle(.roundedBorder)
-                    Text(isZh ? "任务目标" : "Goal").font(.subheadline)
-                    TextEditor(text: $goal).frame(minHeight: 130).padding(6)
-                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(ChromaticPalette.hairline))
-                    Picker(isZh ? "周期" : "Schedule", selection: $kind) {
-                        Text(isZh ? "每天" : "Daily").tag("daily")
-                        Text(isZh ? "每周" : "Weekly").tag("weekly")
-                        Text(isZh ? "间隔" : "Interval").tag("interval")
-                    }.pickerStyle(.segmented)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(isZh ? "标题" : "Title").font(.system(size: 12.5)).foregroundStyle(MoriStyle.secondary)
+                        TextField(isZh ? "最多 80 字" : "Up to 80 characters", text: $title)
+                            .textFieldStyle(.plain).font(.system(size: 13.5))
+                            .padding(.horizontal, 12).frame(height: 36)
+                            .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(isZh ? "任务目标" : "Goal").font(.system(size: 12.5)).foregroundStyle(MoriStyle.secondary)
+                        TextEditor(text: $goal)
+                            .scrollContentBackground(.hidden)
+                            .font(.system(size: 13.5)).lineSpacing(4)
+                            .frame(minHeight: 124).padding(10)
+                            .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    HStack(spacing: 4) {
+                        ForEach([("daily", isZh ? "每天" : "Daily"), ("weekly", isZh ? "每周" : "Weekly"), ("interval", isZh ? "间隔" : "Interval")], id: \.0) { item in
+                            Button { kind = item.0 } label: {
+                                Text(item.1)
+                                    .font(.system(size: 12.5, weight: kind == item.0 ? .medium : .regular))
+                                    .foregroundStyle(kind == item.0 ? MoriStyle.ink : MoriStyle.secondary)
+                                    .frame(maxWidth: .infinity).frame(height: 28)
+                                    .background(kind == item.0 ? MoriStyle.elevated : .clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                    .contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                    .padding(3)
+                    .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     if kind == "weekly" {
                         Picker(isZh ? "星期" : "Weekday", selection: $weekday) {
                             ForEach(0..<7, id: \.self) { i in Text(weekdayLabels(isZh)[i]).tag(i) }
                         }
                     }
                     if kind == "interval" {
-                        LabeledContent(isZh ? "间隔分钟 (15–10080)" : "Minutes (15–10080)") {
-                            TextField("60", text: $minutes).textFieldStyle(.roundedBorder).frame(width: 88)
+                        HStack {
+                            Text(isZh ? "间隔分钟（15–10080）" : "Minutes (15–10080)").font(.system(size: 13)).foregroundStyle(MoriStyle.secondary)
+                            Spacer()
+                            TextField("60", text: $minutes)
+                                .textFieldStyle(.plain).font(.system(size: 13).monospacedDigit())
+                                .multilineTextAlignment(.trailing)
+                                .padding(.horizontal, 10).frame(width: 88, height: 32)
+                                .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         }
                     } else {
-                        LabeledContent(isZh ? "运行时间 (HH:MM)" : "Time (HH:MM)") {
-                            TextField("08:30", text: $time).textFieldStyle(.roundedBorder).frame(width: 88)
+                        HStack {
+                            Text(isZh ? "运行时间（HH:MM）" : "Time (HH:MM)").font(.system(size: 13)).foregroundStyle(MoriStyle.secondary)
+                            Spacer()
+                            TextField("08:30", text: $time)
+                                .textFieldStyle(.plain).font(.system(size: 13).monospacedDigit())
+                                .multilineTextAlignment(.trailing)
+                                .padding(.horizontal, 10).frame(width: 88, height: 32)
+                                .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         }
                     }
                     Toggle(isZh ? "启用定时运行" : "Enable schedule", isOn: $enabled).toggleStyle(.switch)
-                    if let failure { Text(failure).font(.caption).foregroundStyle(.red) }
+                    if let failure { Text(failure).font(.caption).foregroundStyle(MoriStyle.danger) }
                 }
             }
             HStack {
                 if let routine {
                     Button(isZh ? "删除" : "Delete", role: .destructive) { confirmingDelete = true }
+                        .buttonStyle(.plain).foregroundStyle(MoriStyle.danger)
                         .confirmationDialog(isZh ? "删除这个定时任务？" : "Delete routine?", isPresented: $confirmingDelete) {
                             Button(isZh ? "删除" : "Delete", role: .destructive) {
                                 Task { if await store.deleteRoutine(routine) { dismiss() } else { failure = store.toastMessage } }
@@ -812,10 +848,17 @@ struct RoutineEditorSheet: View {
                 }
                 Spacer()
                 if busy { ProgressView().controlSize(.small) }
-                Button(isZh ? "保存" : "Save") { Task { await save() } }.buttonStyle(.borderedProminent).disabled(!valid)
+                Button { Task { await save() } } label: {
+                    Text(isZh ? "保存" : "Save")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(MoriStyle.canvas)
+                        .padding(.horizontal, 18).frame(height: 30)
+                        .background(MoriStyle.ink, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(.plain).disabled(!valid).opacity(valid ? 1 : 0.38)
             }
         }
-        .padding(22).tint(store.accent.color).disabled(busy).interactiveDismissDisabled(busy)
+        .padding(22).background(MoriStyle.canvas).foregroundStyle(MoriStyle.ink).tint(store.accent.color).disabled(busy).interactiveDismissDisabled(busy)
         #if os(macOS)
         .frame(width: 460, height: 520)
         #endif

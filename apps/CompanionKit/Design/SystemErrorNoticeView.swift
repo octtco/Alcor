@@ -67,25 +67,117 @@ public struct SystemErrorNoticeView: View {
     public let isZh: Bool
     public let compact: Bool
     public let onRetry: (() -> Void)?
+    public let onRestoreToComposer: (() -> Void)?
     public let onOpenSettings: (() -> Void)?
+    public let accent: ChromaticAccent?
 
     @State private var expanded = false
     @State private var copied = false
 
-    private let mutedDot = Color(hex: 0xB85C64).opacity(0.72)
+    private let mutedDot = MoriStyle.danger
 
     public init(
         code: String?, detail: String, providerModel: String? = nil, timestamp: String? = nil,
-        isZh: Bool = true, compact: Bool = false, onOpenSettings: (() -> Void)? = nil, onRetry: (() -> Void)? = nil
+        isZh: Bool = true, compact: Bool = false, accent: ChromaticAccent? = nil,
+        onOpenSettings: (() -> Void)? = nil, onRetry: (() -> Void)? = nil, onRestoreToComposer: (() -> Void)? = nil
     ) {
         self.code = code; self.detail = detail; self.providerModel = providerModel
-        self.timestamp = timestamp; self.isZh = isZh; self.compact = compact; self.onOpenSettings = onOpenSettings; self.onRetry = onRetry
+        self.timestamp = timestamp; self.isZh = isZh; self.compact = compact; self.accent = accent
+        self.onOpenSettings = onOpenSettings; self.onRetry = onRetry; self.onRestoreToComposer = onRestoreToComposer
     }
 
     public var body: some View {
         let diag = SystemErrorDiagnostic.classify(code: code, detail: detail, isZh: isZh)
         let cleanedDetail = detail.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        #if os(macOS)
+        VStack(alignment: .leading, spacing: 6) {
+            Text(diag.title)
+                .font(.system(size: 13))
+                .foregroundStyle(MoriStyle.quiet)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 16) {
+                if let onRetry {
+                    Button(action: onRetry) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.clockwise").font(.system(size: 11.5, weight: .medium))
+                            Text(isZh ? "重试" : "Retry").font(.system(size: 13, weight: .medium))
+                        }
+                        .foregroundStyle(accent?.textColor ?? MoriStyle.ink)
+                        .frame(minHeight: 28)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                if let onRestoreToComposer {
+                    Button(action: onRestoreToComposer) {
+                        Text(isZh ? "放回输入框" : "Put back in input")
+                            .font(.system(size: 13))
+                            .foregroundStyle(MoriStyle.quiet)
+                            .frame(minHeight: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                if !cleanedDetail.isEmpty {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) { expanded.toggle() }
+                    } label: {
+                        Text(expanded ? (isZh ? "收起详情" : "Hide") : (isZh ? "详情" : "Details"))
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(MoriStyle.quiet)
+                            .frame(minHeight: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                if diag.suggestSettings, let onOpenSettings {
+                    Button(action: onOpenSettings) {
+                        Text(isZh ? "打开设置" : "Settings")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(MoriStyle.quiet)
+                            .frame(minHeight: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if expanded && !cleanedDetail.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(cleanedDetail)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(MoriStyle.secondary)
+                        .lineSpacing(3)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    HStack(spacing: 10) {
+                        if let pm = providerModel {
+                            Text(pm).font(.system(size: 11, design: .monospaced)).foregroundStyle(MoriStyle.quiet).lineLimit(1)
+                        } else if let hint = diag.hint {
+                            Text(hint).font(.system(size: 11.5)).foregroundStyle(MoriStyle.quiet).lineLimit(1)
+                        }
+                        Spacer(minLength: 6)
+                        Button {
+                            NativeClipboard.copy(cleanedDetail); copied = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copied = false }
+                        } label: {
+                            Text(copied ? (isZh ? "已复制" : "Copied") : (isZh ? "复制" : "Copy"))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(MoriStyle.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 12).padding(.vertical, 9)
+                .frame(maxWidth: compact ? .infinity : 480, alignment: .leading)
+                .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 2)
+        #else
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Button {
@@ -161,5 +253,6 @@ public struct SystemErrorNoticeView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 2)
+        #endif
     }
 }

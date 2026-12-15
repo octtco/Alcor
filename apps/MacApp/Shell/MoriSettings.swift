@@ -12,22 +12,95 @@ private enum MoriModelRole: String, CaseIterable, Identifiable {
     }
 }
 
+private enum MoriProviderEntry: String, CaseIterable, Identifiable {
+    case openai, anthropic, gemini, custom
+    var id: String { rawValue }
+    var secretName: String {
+        switch self {
+        case .openai: return "OPENAI_API_KEY"
+        case .anthropic: return "ANTHROPIC_API_KEY"
+        case .gemini: return "GEMINI_API_KEY"
+        case .custom: return "CUSTOM_RELAY_API_KEY"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .openai: return "circle.hexagongrid"
+        case .anthropic: return "sparkle"
+        case .gemini: return "diamond"
+        case .custom: return "server.rack"
+        }
+    }
+    func title(_ zh: Bool) -> String {
+        switch self {
+        case .openai: return "OpenAI"
+        case .anthropic: return "Anthropic"
+        case .gemini: return "Gemini"
+        case .custom: return zh ? "自定义接入 / 第三方" : "Custom / Third-party"
+        }
+    }
+    func subtitle(_ zh: Bool) -> String {
+        switch self {
+        case .openai: return zh ? "官方 API · Responses / Chat" : "Official API · Responses / Chat"
+        case .anthropic: return zh ? "官方 API · Messages" : "Official API · Messages"
+        case .gemini: return zh ? "官方 API · 兼容接口" : "Official API · OpenAI-compatible"
+        case .custom: return zh ? "DeepSeek · OpenRouter · 自定义 Base URL" : "DeepSeek · OpenRouter · Custom URL"
+        }
+    }
+    var defaultDialect: String {
+        switch self {
+        case .openai: return "openai_responses"
+        case .anthropic: return "anthropic"
+        case .gemini: return "chat_completions"
+        case .custom: return "chat_completions"
+        }
+    }
+    var defaultVendor: String {
+        switch self {
+        case .openai: return "openai"
+        case .anthropic: return "anthropic"
+        case .gemini: return "gemini"
+        case .custom: return "custom_relay"
+        }
+    }
+}
+
 struct MoriSettings: View {
     @ObservedObject var store: CompanionStore
     @State private var page = Page.models
     @State private var profile: MoriProfile?
+    @State private var editingProfile = false
+    @State private var profileDraft = ""
+    @State private var profileOriginal = ""
+    @State private var savingProfile = false
+    @State private var profileError = false
+    @State private var confirmDiscardProfile = false
+    @State private var showingVersions = false
+    @State private var profileVersions: [IdentityVersionDTO] = []
+    @State private var loadingVersions = false
+    @State private var rollbackTarget: IdentityVersionDTO?
+    @State private var showingChanges = false
     @State private var editing: MoriModelRole?
+    @State private var editingProvider: MoriProviderEntry?
     @State private var showingBark = false
-    @State private var depthRole: MoriModelRole?
     @State private var menu: UUID?
     @State private var server = ""
     @State private var token = ""
     @State private var clearToken = false
     @State private var savingDepth = false
     @State private var pending: [MoriModelRole: String] = [:]
+    @State private var backupMessage: String?
+    @State private var backupVerifications: [String: BackupVerificationDTO] = [:]
+    @State private var restoreTarget: BackupInfoDTO?
     @AppStorage("mori.minimal") private var minimal = false
     @AppStorage("mori.multi") private var multi = true
     @AppStorage("mori.appearance") private var appearance = "system"
+    @AppStorage("mori.fontSize") private var fontSize: Double = 15
+    @AppStorage("mori.fontFamily") private var fontFamily: String = "system"
+    @AppStorage("mori.reduceMotion") private var appReduceMotion = false
+    @AppStorage("mori.showTimestamps") private var showTimestamps = true
+    @AppStorage("mori.followMood") private var followMood = true
+    @AppStorage("mori.fixedMood") private var fixedMood = "idle"
     private var zh: Bool { store.language == .zh }
 
     private enum Page: Int, CaseIterable {
@@ -39,144 +112,408 @@ struct MoriSettings: View {
         }
     }
 
+    private var hasSubpage: Bool { profile != nil || showingBark || showingChanges }
+    private var subpageTitle: String {
+        if showingBark { return zh ? "Bark 推送" : "Bark Push" }
+        if showingChanges { return zh ? "记忆变化" : "Memory changes" }
+        if let profile {
+            return editingProfile ? (zh ? "编辑 · " : "Edit · ") + profile.title(zh) : profile.title(zh)
+        }
+        return page.title(zh)
+    }
+
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
             navigation
-            MoriStyle.line.frame(width: 0.5).padding(.vertical, 26)
-            VStack(alignment: .leading, spacing: 18) {
+            MoriStyle.line.frame(width: 0.5).padding(.vertical, 24)
+            VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 8) {
-                    if profile != nil || showingBark {
-                        MoriIconButton(symbol: "chevron.left", label: zh ? "返回" : "Back") { profile = nil; showingBark = false }
-                            .keyboardShortcut(.cancelAction)
+                    if hasSubpage {
+                        MoriIconButton(symbol: "chevron.left", label: zh ? "返回" : "Back") {
+                            navigateBack()
+                        }
+                        .keyboardShortcut(.cancelAction)
                     }
-                    Text(showingBark ? "Bark" : profile?.title(zh) ?? page.title(zh)).font(.system(size: 19, weight: .semibold))
+                    Text(subpageTitle).font(.system(size: 19, weight: .semibold)).tracking(-0.2)
                     Spacer()
-                    if let profile { MoriEditButton(store: store, target: .profile(profile)) }
+                    if let profile, !editingProfile {
+                        MoriIconButton(symbol: "clock.arrow.circlepath", label: zh ? "历史版本" : "Version history") {
+                            showingVersions.toggle()
+                            if showingVersions { loadVersions(for: profile) }
+                        }
+                        .popover(isPresented: $showingVersions, arrowEdge: .bottom) {
+                            versionPopover(for: profile)
+                        }
+                        MoriIconButton(symbol: "square.and.pencil", label: zh ? "编辑档案" : "Edit profile") {
+                            beginProfileEdit(profile)
+                        }
+                        .disabled(store.identityDocs.first(where: { $0.id == profile.id }) == nil)
+                    }
                 }.frame(height: 36)
-                if let profile { MoriProfilePage(store: store, profile: profile).id(profile) }
-                else {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 0) {
-                            switch page {
-                            case .models: models
-                            case .memory: profiles
-                            case .appearance: appearancePage
-                            case .general: general
-                            case .notifications: notifications
-                            case .device: connection
-                            case .privacy: privacy
-                            }
-                        }.frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 28)
-                    }.id(page)
+
+                if let profile {
+                    if editingProfile {
+                        profileEditor(profile)
+                    } else {
+                        MoriProfilePage(store: store, profile: profile).id(profile)
+                    }
+                } else if showingChanges {
+                    MoriMemoryChangesView(store: store)
+                } else {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 0) {
+                                Color.clear.frame(height: 0).id("settings-top")
+                                switch page {
+                                case .models: models
+                                case .memory: profiles
+                                case .appearance: appearancePage
+                                case .general: general
+                                case .notifications: notifications
+                                case .device: connection
+                                case .privacy: privacy
+                                }
+                            }.frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 28)
+                        }
+                        .onChange(of: page) { _, _ in proxy.scrollTo("settings-top", anchor: .top) }
+                        .onChange(of: showingBark) { _, _ in proxy.scrollTo("settings-top", anchor: .top) }
+                    }
                 }
-            }.padding(.horizontal, 38).padding(.top, 24)
-        }.frame(width: 730, height: 506).background(MoriStyle.canvas).foregroundStyle(MoriStyle.ink)
-            .font(.system(size: 13.5)).tint(store.accent.color).controlSize(.small).toggleStyle(.switch)
-            .moriMenus(store: store, selection: $menu)
-            .onAppear { server = store.serverURL }
-            .onChange(of: store.serverURL) { server = store.serverURL; token = ""; editing = nil; pending = [:]; depthRole = nil }
-            .sheet(item: $editing) { role in MoriProviderEditor(store: store, role: role) }
-            .overlay(alignment: .bottom) {
-                if let notice = store.toastMessage, editing == nil {
-                    Text(notice).font(.callout).lineLimit(2).padding(10).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12)).padding(16)
-                }
+            }.padding(.horizontal, 36).padding(.top, 22)
+        }
+        .frame(width: 742, height: 616)
+        .background(MoriStyle.canvas).foregroundStyle(MoriStyle.ink)
+        .font(.system(size: 13.5)).tint(store.accent.color).controlSize(.small).toggleStyle(.switch)
+        .moriMenus(store: store, selection: $menu)
+        .onAppear { server = store.serverURL }
+        .onChange(of: store.serverURL) { server = store.serverURL; token = ""; editing = nil; editingProvider = nil; pending = [:]; backupMessage = nil; backupVerifications = [:] }
+        .onChange(of: page) { _, next in
+            if next == .device { Task { await store.refreshBackups() } }
+            if next == .privacy { Task { await store.refreshBrowserSettings() } }
+        }
+        .sheet(item: $editing) { role in MoriProviderEditor(store: store, role: role) }
+        .sheet(item: $editingProvider) { entry in MoriProviderDetailSheet(store: store, entry: entry) }
+        .alert(zh ? "放弃未保存的修改？" : "Discard your changes?", isPresented: $confirmDiscardProfile) {
+            Button(zh ? "继续编辑" : "Keep editing", role: .cancel) {}
+            Button(zh ? "放弃" : "Discard", role: .destructive) {
+                editingProfile = false; profileDraft = ""; profileOriginal = ""; profileError = false
             }
+        }
+        .alert(item: $rollbackTarget) { rev in
+            Alert(
+                title: Text(zh ? "回滚到版本 v\(rev.version)？" : "Roll back to v\(rev.version)?"),
+                message: Text(zh ? "当前内容会自动保存为历史快照。" : "The current text will be kept in version history."),
+                primaryButton: .destructive(Text(zh ? "确认回滚" : "Roll back")) {
+                    guard let doc = profile else { return }
+                    Task {
+                        if await store.rollbackIdentityDoc(docKey: doc.id, targetVersion: rev.version) {
+                            showingVersions = false
+                        }
+                    }
+                },
+                secondaryButton: .cancel()
+            )
+        }
+        .alert(item: $restoreTarget) { backup in
+            Alert(
+                title: Text(zh ? "从备份恢复数据？" : "Restore from backup?"),
+                message: Text(zh ? "恢复前会自动创建当前状态快照，恢复后后台任务将默认暂停等待你核实。" : "A safety snapshot is taken first, and background work pauses until verified."),
+                primaryButton: .destructive(Text(zh ? "恢复" : "Restore")) {
+                    Task {
+                        let ok = await store.restoreBackup(filename: backup.filename)
+                        backupMessage = ok ? (zh ? "已从 \(backup.filename) 恢复" : "Restored from \(backup.filename)") : nil
+                    }
+                },
+                secondaryButton: .cancel()
+            )
+        }
+    }
+
+    private func loadVersions(for doc: MoriProfile) {
+        loadingVersions = true
+        Task {
+            defer { loadingVersions = false }
+            if let detail = try? await store.api.getIdentityDocDetail(baseURL: store.serverURL, docKey: doc.id) {
+                profileVersions = (detail.versions ?? []).sorted { $0.version > $1.version }
+            }
+        }
+    }
+
+    private func versionPopover(for doc: MoriProfile) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(zh ? "历史版本" : "Versions").font(.system(size: 12.5, weight: .medium)).foregroundStyle(MoriStyle.secondary)
+            if loadingVersions {
+                ProgressView().controlSize(.small).frame(maxWidth: .infinity).padding(.vertical, 16)
+            } else if profileVersions.isEmpty {
+                Text(zh ? "暂无历史版本" : "No previous versions").font(.system(size: 12)).foregroundStyle(MoriStyle.quiet).padding(.vertical, 8)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(profileVersions.prefix(12)) { rev in
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text("v\(rev.version)").font(.system(size: 12.5, weight: .medium)).monospacedDigit()
+                                        if rev.status == "active" {
+                                            Text(zh ? "当前" : "Active").font(.system(size: 10.5)).foregroundStyle(store.accent.textColor)
+                                        }
+                                    }
+                                    Text(LocalTimestampFormatter.dialogueHeader(from: rev.createdAt, isZh: zh))
+                                        .font(.system(size: 11)).foregroundStyle(MoriStyle.quiet)
+                                }
+                                Spacer()
+                                if rev.status != "active" {
+                                    Button(zh ? "回滚" : "Restore") { rollbackTarget = rev }
+                                        .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(store.accent.textColor)
+                                }
+                            }
+                            .padding(.vertical, 6).padding(.horizontal, 8)
+                            .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                    }
+                }.frame(maxHeight: 220)
+            }
+        }
+        .padding(14).frame(width: 268).background(MoriStyle.elevated)
+    }
+
+    private func navigateBack() {
+        if editingProfile {
+            if profileDraft != profileOriginal { confirmDiscardProfile = true }
+            else { editingProfile = false }
+            return
+        }
+        profile = nil; showingBark = false; showingChanges = false
+    }
+
+    private func beginProfileEdit(_ doc: MoriProfile) {
+        guard let text = store.identityDocs.first(where: { $0.id == doc.id })?.content else { return }
+        profileOriginal = text; profileDraft = text; profileError = false; editingProfile = true
+    }
+
+    private func profileEditor(_ doc: MoriProfile) -> some View {
+        let changed = profileDraft != profileOriginal
+        let canSave = changed && !profileDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !savingProfile && !store.isSavingIdentityDoc
+        return VStack(alignment: .leading, spacing: 12) {
+            TextEditor(text: $profileDraft)
+                .font(.system(size: 14)).lineSpacing(5).scrollContentBackground(.hidden)
+                .padding(12).background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .disabled(savingProfile)
+            if profileError {
+                Text(zh ? "保存失败，草稿已保留。" : "Could not save. Draft preserved.")
+                    .font(.system(size: 12)).foregroundStyle(MoriStyle.danger)
+            }
+            HStack(spacing: 14) {
+                if savingProfile { ProgressView().controlSize(.mini) }
+                else if changed { Text(zh ? "未保存" : "Unsaved").font(.system(size: 12)).foregroundStyle(MoriStyle.quiet) }
+                Spacer()
+                Button(zh ? "取消" : "Cancel") { navigateBack() }.foregroundStyle(MoriStyle.secondary)
+                Button {
+                    guard canSave else { return }
+                    savingProfile = true; profileError = false
+                    Task {
+                        await store.saveIdentityDoc(docKey: doc.id, content: profileDraft)
+                        savingProfile = false
+                        if store.identityDocs.first(where: { $0.id == doc.id })?.content == profileDraft {
+                            editingProfile = false; profileOriginal = profileDraft
+                        } else { profileError = true }
+                    }
+                } label: {
+                    Text(zh ? "保存" : "Save").padding(.horizontal, 15).frame(height: 30)
+                        .foregroundStyle(canSave ? MoriStyle.canvas : MoriStyle.quiet)
+                        .background(canSave ? MoriStyle.ink : MoriStyle.bubble, in: Capsule())
+                }.keyboardShortcut("s").disabled(!canSave)
+            }.buttonStyle(.plain).font(.system(size: 12.5)).padding(.bottom, 16)
+        }
     }
 
     private var navigation: some View {
-        VStack(spacing: 5) {
-            ForEach(Page.allCases, id: \.self) { item in
-                let active = item == page
-                Button { page = item; profile = nil; showingBark = false; depthRole = nil } label: {
-                    HStack(spacing: 0) {
-                        MoriTabStop(active: active)
-                        Image(systemName: item.symbol).font(.system(size: 15, weight: .light)).frame(width: 31)
-                        Text(item.title(zh)).font(.system(size: 13, weight: active ? .medium : .regular)).padding(.leading, 4)
-                        Spacer(minLength: 0)
-                    }.padding(.leading, 5).frame(height: 36).foregroundStyle(active ? MoriStyle.ink : MoriStyle.secondary).contentShape(Rectangle())
-                }.buttonStyle(MoriRowStyle()).accessibilityAddTraits(active ? .isSelected : [])
-                    .padding(.top, item == .appearance || item == .device ? 11 : 0)
-            }
-        }.moriJump(accent: store.accent.color, vertical: true)
-            .padding(.horizontal, 12).padding(.top, 24).frame(width: 172)
+        VStack(spacing: 0) {
+            VStack(spacing: 4) {
+                ForEach(Page.allCases, id: \.self) { item in
+                    let active = item == page
+                    Button {
+                        if editingProfile && profileDraft != profileOriginal { confirmDiscardProfile = true; return }
+                        page = item; profile = nil; editingProfile = false; showingBark = false; showingChanges = false
+                    } label: {
+                        HStack(spacing: 0) {
+                            MoriTabStop(active: active)
+                            Image(systemName: item.symbol).font(.system(size: 15, weight: .light)).frame(width: 30)
+                                .foregroundStyle(active ? store.accent.textColor : MoriStyle.secondary)
+                            Text(item.title(zh)).font(.system(size: 13, weight: active ? .medium : .regular)).padding(.leading, 4)
+                            Spacer(minLength: 0)
+                        }.padding(.leading, 5).frame(height: 36).foregroundStyle(active ? MoriStyle.ink : MoriStyle.secondary).contentShape(Rectangle())
+                    }.buttonStyle(MoriRowStyle(selected: active)).accessibilityAddTraits(active ? .isSelected : [])
+                        .padding(.top, item == .appearance || item == .device ? 10 : 0)
+                }
+            }.moriJump(accent: store.accent.color, vertical: true)
+            Spacer(minLength: 12)
+            HStack(spacing: 7) {
+                MoriMark(accent: store.accent.color).frame(width: 15, height: 15).rotationEffect(.degrees(10))
+                Text("Mori").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(MoriStyle.secondary)
+                Spacer()
+            }.padding(.leading, 14).padding(.bottom, 18)
+        }
+        .padding(.horizontal, 12).padding(.top, 22).frame(width: 174)
     }
 
-    private func row<C: View>(_ label: String, @ViewBuilder control: () -> C) -> some View {
+    private func row<C: View>(_ label: String, subtitle: String? = nil, @ViewBuilder control: () -> C) -> some View {
         HStack(spacing: 14) {
-            Text(label).fixedSize()
+            VStack(alignment: .leading, spacing: 3) {
+                Text(label).fixedSize()
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle).font(.system(size: 11.5)).foregroundStyle(MoriStyle.quiet)
+                }
+            }
             Spacer(minLength: 0)
             control()
-        }.frame(minHeight: 48)
+        }.frame(minHeight: subtitle == nil ? 48 : 54)
     }
-    private func heading(_ label: String) -> some View {
-        Text(label).font(.system(size: 12, weight: .medium)).foregroundStyle(MoriStyle.quiet).padding(.top, 28).padding(.bottom, 8)
+
+    private func heading(_ label: String, top: CGFloat = 24) -> some View {
+        Text(label).font(.system(size: 12, weight: .medium)).foregroundStyle(MoriStyle.quiet).padding(.top, top).padding(.bottom, 6)
     }
+
     private func choice(_ selection: String, _ options: [(String, String)], change: @escaping (String) -> Void) -> some View {
         MoriMenuButton(items: options.map { id, name in
             MoriMenuItem(title: name, checked: id == selection) { if id != selection { change(id) } }
         }, trailing: true) { _ in
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
                 Text(options.first { $0.0 == selection }?.1 ?? selection)
                 Image(systemName: "chevron.down").font(.system(size: 10, weight: .medium))
             }.foregroundStyle(MoriStyle.secondary).frame(height: 30).contentShape(Rectangle())
         }
     }
+
+    // MARK: - 1. 模型 (Mac 59 + v61 Star-Orbit Jump-Down Dial)
+
     private var models: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(MoriModelRole.allCases) { role in
-                let info = store.modelSlots[role.id]
-                let follows = role != .companion && info?.inherited == true
-                let name = info?.model ?? (role == .companion ? store.primaryModelName : (zh ? "选择模型" : "Choose model"))
-                HStack(alignment: .center, spacing: 16) {
-                    Button { editing = role } label: {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 7) {
-                                Text(role.title(zh))
-                                if follows {
-                                    Image(systemName: "link").font(.system(size: 10))
-                                        .help(zh ? "与主对话共用模型，思考深度单独设置" : "Shared model, independent reasoning depth")
-                                }
-                            }.font(.system(size: 12)).foregroundStyle(MoriStyle.secondary)
-                            HStack(spacing: 8) {
-                                Text(name).font(.system(size: 17, weight: .medium)).lineLimit(1).truncationMode(.middle)
-                                Image(systemName: "chevron.right").font(.system(size: 10, weight: .medium)).foregroundStyle(MoriStyle.quiet)
-                            }
-                        }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                    }.buttonStyle(.plain).disabled(savingDepth).help(zh ? "配置服务商与模型" : "Configure provider and model")
-                    if role != .utility {
-                        depth(role).padding(.top, 22).overlay(alignment: .topTrailing) {
-                            if role == .companion {
-                                Text(zh ? "思考深度" : "Reasoning depth").font(.system(size: 12)).foregroundStyle(MoriStyle.secondary).fixedSize()
-                            }
-                        }
+        let keys = ["off", "low", "medium", "high"]
+        let mainEffort = pending[.companion] ?? store.companionReasoningEffort
+        let workerEffort = pending[.worker] ?? store.workerReasoningEffort
+        let mainIndex = keys.firstIndex(of: mainEffort) ?? 0
+        let workerIndex = keys.firstIndex(of: workerEffort) ?? 0
+        let utilityInfo = store.modelSlots[MoriModelRole.utility.id]
+        let utilityFollows = utilityInfo?.inherited != false
+        let utilityName = utilityInfo?.model ?? store.primaryModelName
+
+        return VStack(alignment: .leading, spacing: 0) {
+            MoriModelsDialStage(
+                store: store,
+                mainDepth: mainIndex,
+                workerDepth: workerIndex,
+                disabled: savingDepth || !store.connectionState.isConnected,
+                onEditRole: { editing = $0 },
+                onPickDepth: { role, idx in setDepth(keys[idx], for: role) }
+            )
+
+            MoriStyle.line.frame(height: 0.5).padding(.top, 2)
+
+            Button { editing = .utility } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "sparkles").font(.system(size: 15, weight: .light)).foregroundStyle(MoriStyle.quiet).frame(width: 22)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(MoriModelRole.utility.title(zh)).font(.system(size: 13.5, weight: .medium))
+                        Text(utilityFollows ? (zh ? "与主对话共用模型 · 摘要与记忆整理" : "Shared model · summaries & memory") : utilityName)
+                            .font(.system(size: 12)).foregroundStyle(MoriStyle.quiet).lineLimit(1)
                     }
-                }.padding(.vertical, 20)
-                if role != .utility { MoriStyle.line.frame(height: 0.5) }
+                    Spacer()
+                    Text(utilityFollows ? (zh ? "共用" : "Shared") : utilityName)
+                        .font(.system(size: 12.5)).foregroundStyle(MoriStyle.secondary).lineLimit(1)
+                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .medium)).foregroundStyle(MoriStyle.quiet)
+                }
+                .padding(.vertical, 14).contentShape(Rectangle())
+            }.buttonStyle(.plain).disabled(savingDepth)
+
+            HStack {
+                Text(zh ? "服务商" : "Providers").font(.system(size: 12, weight: .medium)).foregroundStyle(MoriStyle.quiet)
+                Spacer()
+                Button { editingProvider = .custom } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus").font(.system(size: 10.5, weight: .medium))
+                        Text(zh ? "添加接入" : "Add connection")
+                    }
+                    .font(.system(size: 12, weight: .medium)).foregroundStyle(store.accent.textColor)
+                }.buttonStyle(.plain)
             }
+            .padding(.top, 20).padding(.bottom, 6)
+
+            VStack(spacing: 2) {
+                ForEach(MoriProviderEntry.allCases) { entry in
+                    providerRow(entry)
+                }
+            }
+
+            heading(zh ? "预算与网页摘要" : "Budget & Distillation", top: 22)
+            let spent = store.status?.budget?.settledUsd
+            let budgetSubtitle: String? = spent.map {
+                zh ? String(format: "今日已用 $%.2f", $0) : String(format: "Used $%.2f today", $0)
+            }
+            let budgetOptions: [(String, String)] = ["1", "2", "5", "10", "20", "50"].map { ($0, "$\($0) / " + (zh ? "天" : "day")) }
+            let currentBudgetKey = String(Int(store.researchDailyBudgetUsd.rounded()))
+            row(zh ? "每日研究预算上限" : "Daily research budget", subtitle: budgetSubtitle) {
+                choice(budgetOptions.contains(where: { $0.0 == currentBudgetKey }) ? currentBudgetKey : String(format: "%.0f", store.researchDailyBudgetUsd), budgetOptions) { val in
+                    if let num = Double(val) {
+                        Task { await store.updateModelPreferences(researchDailyBudgetUsd: num) }
+                    }
+                }
+            }.disabled(!store.connectionState.isConnected || store.isSavingModelPreferences)
+
+            row(zh ? "网页内容由辅助模型摘要" : "Distill web pages with utility model", subtitle: zh ? "检索网页时优先使用辅助模型提炼正文，节省主对话上下文" : "Summarize fetched pages using the utility model") {
+                Toggle("", isOn: Binding(
+                    get: { store.webUtilityDistillationEnabled },
+                    set: { next in Task { await store.updateModelPreferences(webUtilityDistillationEnabled: next) } }
+                )).labelsHidden()
+            }.disabled(!store.connectionState.isConnected || store.isSavingModelPreferences)
         }
     }
 
-    private func depth(_ role: MoriModelRole) -> some View {
-        let keys = ["off", "low", "medium", "high"]
-        let labels = zh ? ["关闭", "轻量", "均衡", "深度"] : ["Off", "Low", "Medium", "High"]
-        let index = Binding<Int>(get: {
-            let current = role == .worker ? store.workerReasoningEffort : store.companionReasoningEffort
-            return keys.firstIndex(of: pending[role] ?? current) ?? 0
-        }, set: { next in setDepth(keys[next], for: role) })
-        return Button { depthRole = role } label: {
-            HStack(spacing: 7) {
-                Image(systemName: "waveform").font(.system(size: 13, weight: .light))
-                Text(labels[index.wrappedValue])
-                Image(systemName: "chevron.down").font(.system(size: 9, weight: .medium))
-            }.font(.system(size: 12.5)).foregroundStyle(depthRole == role ? store.accent.color : MoriStyle.secondary)
-                .frame(height: 31).contentShape(Rectangle())
-        }.buttonStyle(.plain).disabled(!store.connectionState.isConnected)
-            .help(zh ? "默认思考深度" : "Default reasoning depth")
-            .accessibilityLabel(role.title(zh) + (zh ? "思考深度" : " reasoning depth")).accessibilityValue(labels[index.wrappedValue])
-            .popover(isPresented: Binding(get: { depthRole == role }, set: { if !$0 && depthRole == role { depthRole = nil } }), arrowEdge: .bottom) {
-                MoriDepthWave(labels: labels, accent: store.accent.color, selected: index)
-                    .padding(.horizontal, 10).frame(width: 266, height: 108)
+    private func providerRow(_ entry: MoriProviderEntry) -> some View {
+        let secretStatus = store.providerSecrets[entry.secretName]
+        let hasKey = secretStatus?.present == true || store.modelSlots.values.contains { $0.secretName == entry.secretName && $0.secretPresent == true }
+        let activeRoles: [String] = MoriModelRole.allCases.compactMap { role in
+            guard let info = store.modelSlots[role.id], info.inherited != true, info.protocolName != "mock" else { return nil }
+            let matches: Bool = {
+                if let sec = info.secretName { return sec == entry.secretName }
+                if entry == .anthropic { return info.protocolName == "anthropic" }
+                if entry == .gemini { return info.vendor == "gemini" }
+                if entry == .custom { return (info.baseUrl?.isEmpty == false) || ["deepseek", "openrouter", "custom_relay"].contains(info.vendor ?? "") }
+                return info.protocolName == "openai_responses" || info.vendor == "openai"
+            }()
+            guard matches else { return nil }
+            return info.model.map { "\(role.title(zh)) · \($0)" } ?? role.title(zh)
+        }
+        let subText = activeRoles.isEmpty ? entry.subtitle(zh) : activeRoles.joined(separator: " / ")
+        let statusText: String = {
+            if hasKey {
+                if let masked = secretStatus?.maskedPreview, !masked.isEmpty { return masked }
+                return zh ? "已配置" : "Configured"
             }
+            return zh ? "未配置" : "Not set"
+        }()
+
+        return Button { editingProvider = entry } label: {
+            HStack(spacing: 11) {
+                Image(systemName: entry.symbol).font(.system(size: 14, weight: .light))
+                    .foregroundStyle(hasKey ? store.accent.textColor : MoriStyle.quiet)
+                    .frame(width: 22)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(entry.title(zh)).font(.system(size: 13.5, weight: .medium))
+                    Text(subText).font(.system(size: 11.5)).foregroundStyle(MoriStyle.quiet).lineLimit(1).truncationMode(.middle)
+                }
+                Spacer(minLength: 8)
+                HStack(spacing: 6) {
+                    if hasKey {
+                        Circle().fill(store.accent.color).frame(width: 5, height: 5)
+                    }
+                    Text(statusText).font(.system(size: 12, design: hasKey && secretStatus?.maskedPreview != nil ? .monospaced : .default))
+                        .foregroundStyle(hasKey ? MoriStyle.secondary : MoriStyle.quiet)
+                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .medium)).foregroundStyle(MoriStyle.quiet)
+                }
+            }
+            .padding(.horizontal, 8).frame(minHeight: 50).contentShape(Rectangle())
+        }
+        .buttonStyle(MoriRowStyle()).padding(.horizontal, -8)
     }
 
     // Serialize full-settings responses; keep the last tap per role visible while saving.
@@ -193,137 +530,1192 @@ struct MoriSettings: View {
         }
     }
 
+    // MARK: - 2. 人格与记忆
+
     private var profiles: some View {
-        ForEach(MoriProfile.allCases) { item in
-            Button { profile = item } label: {
-                row(item.title(zh)) {
-                    Text(item.rawValue).font(.system(size: 12)).foregroundStyle(MoriStyle.quiet)
-                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(MoriStyle.quiet)
-                }.contentShape(Rectangle())
-            }.buttonStyle(MoriRowStyle())
+        let capOptions = (1...10).map { ("\($0)", zh ? "\($0) 次 / 天" : "\($0) / day") }
+        return VStack(alignment: .leading, spacing: 2) {
+            heading(zh ? "相处档案" : "Core profiles", top: 6)
+            ForEach(MoriProfile.allCases) { item in
+                Button { profile = item } label: {
+                    row(item.title(zh)) {
+                        Text(item.rawValue).font(.system(size: 12)).foregroundStyle(MoriStyle.quiet)
+                        Image(systemName: "chevron.right").font(.system(size: 10, weight: .medium)).foregroundStyle(MoriStyle.quiet)
+                    }.padding(.horizontal, 8).contentShape(Rectangle())
+                }.buttonStyle(MoriRowStyle()).padding(.horizontal, -8)
+            }
+            heading(zh ? "主动关怀与记忆" : "Outreach & Memory", top: 22)
+            row(zh ? "允许 Mori 主动发起关怀" : "Proactive outreach", subtitle: zh ? "在合适时机主动跟进未完成事项或日常关心" : "Let Mori proactively follow up when appropriate") {
+                Toggle("", isOn: Binding(
+                    get: { store.proactiveOutreachEnabled },
+                    set: { next in Task { await store.updateModelPreferences(proactiveOutreachEnabled: next) } }
+                )).labelsHidden()
+            }.disabled(!store.connectionState.isConnected || store.isSavingModelPreferences)
+            if store.proactiveOutreachEnabled {
+                row(zh ? "每日主动触达上限" : "Daily outreach limit") {
+                    choice("\(max(1, min(10, store.proactiveDailyCap)))", capOptions) { val in
+                        if let cap = Int(val) { Task { await store.updateModelPreferences(proactiveDailyCap: cap) } }
+                    }
+                }.disabled(!store.connectionState.isConnected || store.isSavingModelPreferences)
+            }
+            Button { showingChanges = true } label: {
+                row(zh ? "记忆变化" : "Memory changes", subtitle: zh ? "查看已纠正的记忆与档案修改记录" : "Review corrections and profile revisions") {
+                    if !store.memoryCorrections.isEmpty {
+                        Text("\(store.memoryCorrections.count)").font(.system(size: 12)).monospacedDigit().foregroundStyle(MoriStyle.quiet)
+                    }
+                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .medium)).foregroundStyle(MoriStyle.quiet)
+                }.padding(.horizontal, 8).contentShape(Rectangle())
+            }.buttonStyle(MoriRowStyle()).padding(.horizontal, -8)
         }
     }
+
+    // MARK: - 3. 外观
+
     private var appearancePage: some View {
-        Group {
+        let sizeInt = Int(fontSize.rounded())
+        return VStack(alignment: .leading, spacing: 0) {
             row(zh ? "外观模式" : "Appearance") {
                 choice(appearance, [("system", zh ? "跟随系统" : "System"), ("light", zh ? "浅色" : "Light"), ("dark", zh ? "深色" : "Dark")]) { appearance = $0 }
             }
-            row(zh ? "点缀色" : "Accent") {
+            row(zh ? "主题色" : "Accent") {
                 HStack(spacing: 12) {
-                    ForEach(ChromaticAccent.allCases) { color in
-                        Button { store.accent = color } label: {
-                            Circle().fill(color.color).frame(width: 19, height: 19).overlay {
-                                if color == store.accent { Image(systemName: "checkmark").font(.system(size: 10, weight: .bold)).foregroundStyle(MoriStyle.canvas) }
-                            }
-                        }.buttonStyle(.plain).accessibilityLabel(zh ? color.displayNameZh : color.rawValue)
+                    Text(zh ? store.accent.displayNameZh : store.accent.displayNameEn)
+                        .font(.system(size: 12)).foregroundStyle(MoriStyle.quiet)
+                    HStack(spacing: 9) {
+                        ForEach(ChromaticAccent.allCases) { color in
+                            Button { store.accent = color } label: {
+                                if color == store.accent {
+                                    MoriMark(accent: color.color).frame(width: 22, height: 22)
+                                } else {
+                                    Circle().fill(color.color).frame(width: 17, height: 17)
+                                        .frame(width: 22, height: 22)
+                                }
+                            }.buttonStyle(.plain).accessibilityLabel(zh ? color.displayNameZh : color.displayNameEn)
+                        }
                     }
                 }
             }
             row(zh ? "卡片样式" : "Cards") {
-                choice(minimal ? "minimal" : "standard", [("minimal", zh ? "简约" : "Minimal"), ("standard", zh ? "标准" : "Standard")]) { minimal = $0 == "minimal" }
+                choice(minimal ? "minimal" : "standard", [("standard", zh ? "标准" : "Standard"), ("minimal", zh ? "简约" : "Minimal")]) { minimal = $0 == "minimal" }
             }
-            row(zh ? "多色细节" : "Multicolor details") { Toggle("", isOn: $multi).labelsHidden() }
+            row(zh ? "细节用色" : "Detail palette", subtitle: zh ? "思考动效与界面细节" : "Thinking motion and orbital accents") {
+                choice(multi ? "multi" : "mono", [("multi", zh ? "多色" : "Multicolor"), ("mono", zh ? "单色" : "Monochrome")]) { multi = $0 == "multi" }
+            }
+
+            heading(zh ? "文字" : "Typography", top: 20)
+            row(zh ? "对话字号" : "Text size") {
+                HStack(spacing: 6) {
+                    Button { fontSize = max(13, fontSize - 1) } label: {
+                        Image(systemName: "minus").font(.system(size: 11, weight: .medium))
+                            .frame(width: 26, height: 26).contentShape(Rectangle())
+                    }.buttonStyle(MoriRowStyle()).disabled(sizeInt <= 13).accessibilityLabel(zh ? "缩小字号" : "Smaller")
+                    Text("\(sizeInt) pt").font(.system(size: 12.5)).monospacedDigit().foregroundStyle(MoriStyle.secondary).frame(minWidth: 40)
+                    Button { fontSize = min(18, fontSize + 1) } label: {
+                        Image(systemName: "plus").font(.system(size: 11, weight: .medium))
+                            .frame(width: 26, height: 26).contentShape(Rectangle())
+                    }.buttonStyle(MoriRowStyle()).disabled(sizeInt >= 18).accessibilityLabel(zh ? "放大字号" : "Larger")
+                }
+            }
+            row(zh ? "阅读字体" : "Reading font") {
+                choice(fontFamily, [("system", zh ? "系统默认" : "System"), ("pingfang", zh ? "苹方" : "PingFang SC")]) { fontFamily = $0 }
+            }
+            Text(zh ? "傍晚六点，面包店把灯打开了。" : "At six in the evening, the bakery turned on its lights.")
+                .font(MoriStyle.readingFont(size: CGFloat(sizeInt), family: fontFamily))
+                .foregroundStyle(MoriStyle.secondary)
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .padding(.top, 4).padding(.bottom, 6)
+
+            heading(zh ? "交互" : "Motion", top: 18)
+            row(zh ? "减弱动态效果" : "Reduce motion", subtitle: zh ? "停止呼吸漂浮、跳跃与粒子动效" : "Turn off orbital float, jumps, and particles") {
+                Toggle("", isOn: $appReduceMotion).labelsHidden()
+            }
+
+            HStack {
+                Spacer()
+                Button(zh ? "恢复默认外观" : "Reset appearance") {
+                    appearance = "system"; store.accent = .iris
+                    minimal = false; multi = true
+                    fontSize = 15; fontFamily = "system"; appReduceMotion = false
+                }
+                .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(MoriStyle.quiet)
+            }.padding(.top, 18)
         }
     }
+
+    // MARK: - 4. 通用
+
     private var general: some View {
-        Group {
+        VStack(alignment: .leading, spacing: 0) {
+            heading(zh ? "对话与状态" : "Conversation & Status", top: 6)
             row(zh ? "界面语言" : "Language") {
                 choice(store.language.rawValue, [("zh", "中文"), ("en", "English")]) { if let lang = AppLanguage(rawValue: $0) { store.language = lang } }
             }
-            row(zh ? "暂停所有后台任务" : "Pause all background work") {
+            row(zh ? "显示对话时间" : "Show message timestamps") {
+                Toggle("", isOn: $showTimestamps).labelsHidden()
+            }
+            row(zh ? "让 Mori 跟随任务切换状态" : "Follow task status with Mori") {
+                Toggle("", isOn: $followMood).labelsHidden()
+            }
+            if !followMood {
+                row(zh ? "固定状态" : "Resting mood") {
+                    choice(fixedMood, [
+                        ("idle", zh ? "等你开口" : "Listening"),
+                        ("happy", zh ? "开心" : "Happy"),
+                        ("thinking", zh ? "思考中" : "Thinking"),
+                        ("resting", zh ? "小憩中" : "Resting")
+                    ]) { fixedMood = $0 }
+                }
+            }
+
+            heading(zh ? "后台运行" : "Background execution", top: 20)
+            row(zh ? "暂停所有后台任务" : "Pause all background work", subtitle: zh ? "暂停正在运行的任务，并阻止新任务启动" : "Pauses running tasks and prevents new ones") {
                 Toggle("", isOn: Binding(get: { store.backgroundPaused }, set: { _ in Task { await store.toggleBackgroundPause() } }))
                     .labelsHidden().disabled(store.isUpdatingSystemState)
             }
-            Text(zh ? "暂停正在运行的任务，并阻止新任务启动。" : "Stops running tasks and prevents new ones from starting.").font(.caption).foregroundStyle(MoriStyle.quiet)
-            heading(zh ? "键盘快捷键" : "Keyboard shortcuts")
-            Group {
-                row(zh ? "搜索对话" : "Search chats") { Text("⌘ K") }
-                row(zh ? "旁聊历史" : "Side chats") { Text("⌘ B") }
-                row(zh ? "新提醒" : "New reminder") { Text("⇧ ⌘ R") }
-                row(zh ? "设置" : "Settings") { Text("⌘ ,") }
-            }.foregroundStyle(MoriStyle.secondary)
+            if store.restorePaused {
+                HStack(spacing: 10) {
+                    Text(store.restorePausedReason ?? (zh ? "数据恢复后，后台任务已暂停。" : "Background work paused after restore."))
+                        .font(.system(size: 12)).foregroundStyle(MoriStyle.secondary)
+                    Spacer()
+                    Button(zh ? "解除暂停" : "Resume") { Task { await store.clearRestorePause() } }
+                        .buttonStyle(.plain).font(.system(size: 12, weight: .medium)).foregroundStyle(store.accent.textColor)
+                        .disabled(store.isUpdatingSystemState)
+                }
+                .padding(12).background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .padding(.top, 4)
+            }
+
+            heading(zh ? "键盘快捷键" : "Keyboard shortcuts", top: 22)
+            VStack(spacing: 0) {
+                shortcutRow(zh ? "搜索对话" : "Search chats", "⌘ K")
+                shortcutRow(zh ? "旁聊历史" : "Side chats", "⌘ B")
+                shortcutRow(zh ? "新提醒" : "New reminder", "⇧ ⌘ R")
+                shortcutRow(zh ? "重新连接服务" : "Reconnect server", "⌘ R")
+                shortcutRow(zh ? "设置" : "Settings", "⌘ ,")
+                shortcutRow(zh ? "关闭当前面板" : "Close active panel", "Esc")
+            }
         }
     }
+
+    private func shortcutRow(_ label: String, _ keys: String) -> some View {
+        HStack {
+            Text(label).foregroundStyle(MoriStyle.secondary)
+            Spacer()
+            Text(keys).font(.system(size: 11.5, weight: .medium, design: .monospaced)).foregroundStyle(MoriStyle.quiet)
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }.frame(height: 35)
+    }
+
+    // MARK: - 5. 通知
+
     @ViewBuilder private var notifications: some View {
-        if !showingBark { row(zh ? "桌面通知" : "Desktop notifications") { Toggle("", isOn: $store.macNotificationsEnabled).labelsHidden() } }
         if showingBark, let settings = store.barkSettings {
-            BarkSettingsForm(store: store, draft: settings).id(store.serverURL)
+            MoriBarkSubpage(store: store, draft: settings).id(store.serverURL)
         } else {
-            Button { showingBark = true } label: {
-                row(zh ? "Bark 移动端推送" : "Bark mobile push") {
-                    if let settings = store.barkSettings {
-                        Text(settings.enabled ? (zh ? "开启" : "On") : (zh ? "关闭" : "Off")).foregroundStyle(MoriStyle.secondary)
-                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(MoriStyle.quiet)
-                    } else { Text(zh ? "不可用" : "Unavailable").foregroundStyle(MoriStyle.quiet) }
-                }.contentShape(Rectangle())
-            }.buttonStyle(.plain).disabled(store.barkSettings == nil)
+            VStack(alignment: .leading, spacing: 0) {
+                heading(zh ? "桌面通知" : "Desktop notifications", top: 6)
+                row(zh ? "启用 macOS 桌面通知" : "Enable macOS notifications", subtitle: zh ? "应用在后台时发送系统提醒" : "Show alerts when Mori is in the background") {
+                    Toggle("", isOn: $store.macNotificationsEnabled).labelsHidden()
+                }
+                if store.macNotificationsEnabled {
+                    row(zh ? "待审批与确认" : "Approvals & reviews") {
+                        Toggle("", isOn: $store.macNotifyApprovals).labelsHidden()
+                    }
+                    row(zh ? "任务完成与澄清" : "Task updates & clarifications") {
+                        Toggle("", isOn: $store.macNotifyWorkEvents).labelsHidden()
+                    }
+                    row(zh ? "通知中显示内容摘要" : "Show preview in notifications", subtitle: zh ? "关闭后仅显示通知类型，隐私事务始终脱敏" : "Hide message bodies when off; private items are always masked") {
+                        Toggle("", isOn: $store.macNotifyShowPreview).labelsHidden()
+                    }
+                    row(zh ? "安静时段" : "Quiet hours", subtitle: zh ? "定时静音桌面推送（到点提醒不受影响）" : "Mute desktop notifications during scheduled hours") {
+                        Toggle("", isOn: $store.macQuietHoursEnabled).labelsHidden()
+                    }
+                    if store.macQuietHoursEnabled {
+                        HStack(spacing: 12) {
+                            quietField(zh ? "开始" : "From", $store.macQuietHoursStart)
+                            quietField(zh ? "结束" : "Until", $store.macQuietHoursEnd)
+                        }.padding(.top, 4).padding(.bottom, 6)
+                    }
+                }
+
+                heading(zh ? "移动端推送" : "Mobile push", top: 22)
+                Button { showingBark = true } label: {
+                    row(zh ? "Bark 推送" : "Bark push", subtitle: zh ? "通过自建或官方服务器推送到手机（支持独立安静时段）" : "Push alerts to iOS via Bark server") {
+                        if let settings = store.barkSettings {
+                            Text(settings.enabled ? (zh ? "已启用" : "On") : (zh ? "未启用" : "Off")).font(.system(size: 12.5)).foregroundStyle(settings.enabled ? store.accent.textColor : MoriStyle.quiet)
+                            Image(systemName: "chevron.right").font(.system(size: 10, weight: .medium)).foregroundStyle(MoriStyle.quiet)
+                        } else { Text(zh ? "服务未连接" : "Unavailable").font(.system(size: 12.5)).foregroundStyle(MoriStyle.quiet) }
+                    }.padding(.horizontal, 8).contentShape(Rectangle())
+                }.buttonStyle(MoriRowStyle()).padding(.horizontal, -8).disabled(store.barkSettings == nil)
+            }
         }
     }
+
+    private func quietField(_ label: String, _ text: Binding<String>) -> some View {
+        HStack(spacing: 8) {
+            Text(label).font(.system(size: 12)).foregroundStyle(MoriStyle.quiet)
+            TextField("22:30", text: text)
+                .textFieldStyle(.plain).font(.system(size: 12.5, design: .monospaced)).autocorrectionDisabled()
+        }
+        .padding(.horizontal, 12).frame(height: 34)
+        .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    // MARK: - 6. 设备与连接
+
     private var connection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let canConnect = !server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && store.connectionState != .connecting
+        return VStack(alignment: .leading, spacing: 10) {
             row(zh ? "当前设备" : "This device") { Text(Host.current().localizedName ?? "Mac").foregroundStyle(MoriStyle.secondary) }
             row(zh ? "连接状态" : "Status") {
-                Text(store.connectionState.isConnected ? (zh ? "已连接" : "Connected") : store.connectionState == .connecting ? (zh ? "连接中" : "Connecting") : (zh ? "离线" : "Offline")).foregroundStyle(MoriStyle.secondary)
-            }
-            heading(zh ? "服务地址" : "Server URL")
-            TextField("http://127.0.0.1:3789", text: $server).textFieldStyle(.plain).autocorrectionDisabled()
-            MoriStyle.line.frame(height: 1)
-            heading(zh ? "服务访问密钥" : "Server token")
-            HStack {
-                SecureField(store.apiToken.isEmpty ? (zh ? "本机可留空" : "Optional locally") : "••••••••", text: $token).textFieldStyle(.plain)
-                if !store.apiToken.isEmpty {
-                    Button(zh ? "清除" : "Clear") { clearToken = true }.buttonStyle(.plain)
+                HStack(spacing: 6) {
+                    Circle().fill(store.connectionState.isConnected ? store.accent.color : MoriStyle.quiet).frame(width: 6, height: 6)
+                    Text(store.connectionState.isConnected ? (store.isLocalBackend ? (zh ? "本地运行" : "Local") : (zh ? "已连接" : "Connected")) : store.connectionState == .connecting ? (zh ? "连接中" : "Connecting") : (zh ? "离线" : "Offline"))
+                        .foregroundStyle(MoriStyle.secondary)
                 }
             }
-            MoriStyle.line.frame(height: 1)
-            Button(zh ? "保存并连接" : "Save and connect") {
-                let url = server.trimmingCharacters(in: .whitespacesAndNewlines)
-                let newToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !newToken.isEmpty || store.serverURL != url { store.apiToken = newToken }
-                token = ""; store.serverURL = url
-                Task { await store.bootstrapAndConnect() }
-            }.buttonStyle(.plain).foregroundStyle(store.accent.color).padding(.top, 14)
-                .disabled(server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.connectionState == .connecting)
-        }.alert(zh ? "清除本机保存的访问密钥？" : "Clear the saved access token?", isPresented: $clearToken) {
+            heading(zh ? "服务地址" : "Server URL", top: 14)
+            TextField("http://127.0.0.1:3789", text: $server)
+                .textFieldStyle(.plain).autocorrectionDisabled()
+                .padding(.horizontal, 12).frame(height: 36)
+                .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            heading(zh ? "服务访问密钥" : "Server token", top: 12)
+            HStack(spacing: 8) {
+                SecureField(store.apiToken.isEmpty ? (zh ? "本机可留空" : "Optional locally") : "••••••••", text: $token)
+                    .textFieldStyle(.plain)
+                if !store.apiToken.isEmpty {
+                    Button(zh ? "清除" : "Clear") { clearToken = true }
+                        .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(MoriStyle.quiet)
+                }
+            }
+            .padding(.horizontal, 12).frame(height: 36)
+            .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            HStack {
+                Spacer()
+                Button {
+                    let url = server.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let newToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !newToken.isEmpty || store.serverURL != url { store.apiToken = newToken }
+                    token = ""; store.serverURL = url
+                    Task { await store.bootstrapAndConnect() }
+                } label: {
+                    Text(zh ? "保存并连接" : "Save and connect")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .padding(.horizontal, 15).frame(height: 31)
+                        .foregroundStyle(canConnect ? MoriStyle.canvas : MoriStyle.quiet)
+                        .background(canConnect ? MoriStyle.ink : MoriStyle.bubble, in: Capsule())
+                }
+                .buttonStyle(.plain).disabled(!canConnect)
+            }.padding(.top, 8)
+
+            heading(zh ? "数据备份与恢复" : "Backups & Restore", top: 20)
+            let lastBackup = store.status?.lastBackupAt.map { LocalTimestampFormatter.dialogueHeader(from: $0, isZh: zh) }
+            row(zh ? "热备份数据库" : "Database backup", subtitle: lastBackup.map { (zh ? "上次备份：" : "Last backup: ") + $0 } ?? (zh ? "自动做完整性校验，保留历史快照" : "Verified SQLite snapshots")) {
+                Button {
+                    backupMessage = nil
+                    Task {
+                        if await store.createManualBackup() {
+                            backupMessage = zh ? "已完成热备份并校验通过" : "Backup created & verified"
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if store.isManagingBackups { ProgressView().controlSize(.mini) }
+                        Text(zh ? "立即备份" : "Back up now")
+                    }
+                    .font(.system(size: 12.5, weight: .medium)).foregroundStyle(store.accent.textColor)
+                }.buttonStyle(.plain).disabled(!store.connectionState.isConnected || store.isManagingBackups)
+            }
+            if let backupMessage {
+                Text(backupMessage).font(.system(size: 12)).foregroundStyle(store.accent.textColor)
+            }
+            if !store.backups.isEmpty {
+                VStack(spacing: 6) {
+                    ForEach(store.backups.prefix(5)) { item in
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(LocalTimestampFormatter.dialogueHeader(from: item.createdAt, isZh: zh))
+                                    .font(.system(size: 12.5, weight: .medium))
+                                Text([item.reason ?? "backup", ByteFormatHelper.format(item.sizeBytes)].joined(separator: " · "))
+                                    .font(.system(size: 11)).foregroundStyle(MoriStyle.quiet)
+                            }
+                            Spacer()
+                            if let result = backupVerifications[item.filename] {
+                                Text(result.ok ? (zh ? "完整" : "OK") : (zh ? "异常" : "Invalid"))
+                                    .font(.system(size: 11.5)).foregroundStyle(result.ok ? store.accent.textColor : MoriStyle.danger)
+                            } else {
+                                Button(zh ? "校验" : "Verify") {
+                                    Task {
+                                        if let v = await store.verifyBackup(filename: item.filename) {
+                                            backupVerifications[item.filename] = v
+                                        }
+                                    }
+                                }.buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(MoriStyle.secondary)
+                            }
+                            Button(zh ? "恢复" : "Restore") { restoreTarget = item }
+                                .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(MoriStyle.quiet)
+                                .disabled(store.isManagingBackups)
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                }
+            }
+        }
+        .onAppear { if store.connectionState.isConnected { Task { await store.refreshBackups() } } }
+        .alert(zh ? "清除本机保存的访问密钥？" : "Clear the saved access token?", isPresented: $clearToken) {
             Button(zh ? "取消" : "Cancel", role: .cancel) {}
             Button(zh ? "清除" : "Clear", role: .destructive) {
                 token = ""; store.apiToken = ""; Task { await store.bootstrapAndConnect() }
             }
         }
     }
+
+    // MARK: - 7. 隐私与权限
+
     private var privacy: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            row(zh ? "浏览器控制" : "Browser control") {
-                Text(store.browserStatus?.available == true ? (store.browserStatus?.adapter == "ego_lite" ? "Ego Lite" : store.browserStatus?.adapter ?? "—") : (zh ? "不可用" : "Unavailable")).foregroundStyle(MoriStyle.secondary)
-                MoriIconButton(symbol: "arrow.clockwise", label: zh ? "刷新" : "Refresh") { Task { await store.refreshBrowserSettings() } }
+        let managedOrder = [
+            "workspace_read", "workspace_write",
+            "calendar_list_events", "reminder_agent_inbox", "calendar_create_event",
+            "web_search", "web_fetch",
+            "memory_write"
+        ]
+        let extraTools = managedOrder.compactMap { name in store.allToolPolicies.first(where: { $0.name == name }) }
+
+        return VStack(alignment: .leading, spacing: 2) {
+            heading(zh ? "浏览器控制" : "Browser control", top: 6)
+            row(zh ? "浏览器状态" : "Adapter") {
+                HStack(spacing: 6) {
+                    Circle().fill(store.browserStatus?.available == true ? store.accent.color : MoriStyle.quiet).frame(width: 6, height: 6)
+                    Text(store.browserStatus?.available == true ? (store.browserStatus?.adapter == "ego_lite" ? "Ego Lite" : store.browserStatus?.adapter ?? "—") : (zh ? "不可用" : "Unavailable")).foregroundStyle(MoriStyle.secondary)
+                    MoriIconButton(symbol: "arrow.clockwise", label: zh ? "刷新" : "Refresh") { Task { await store.refreshBrowserSettings() } }
+                }
             }
             policy(zh ? "读取网页" : "Read pages", store.browserReadPolicy)
             policy(zh ? "网页交互" : "Interact", store.browserActPolicy)
-            Text(zh ? "登录、验证码、二次验证和支付始终由你在浏览器中完成。" : "You handle sign-in, verification and payments in the browser.")
-                .font(.caption).foregroundStyle(MoriStyle.quiet).padding(.top, 14)
-        }.disabled(store.isUpdatingBrowserPolicy)
+
+            if !extraTools.isEmpty {
+                heading(zh ? "工具与本机权限" : "Tools & Local Permissions", top: 22)
+                ForEach(extraTools) { tool in
+                    policy(toolLabel(tool.name), tool, allowScoped: tool.defaultPermission == "scoped")
+                }
+            }
+
+            Text(zh ? "登录、验证码、二次验证和支付始终由你在浏览器中亲自完成，Mori 不会代填凭据。核心人格文件修改始终需要你手动确认。" : "You always handle sign-in, verification, and payments directly in the browser. Core identity edits always require your confirmation.")
+                .font(.system(size: 12)).lineSpacing(4).foregroundStyle(MoriStyle.quiet).padding(.top, 16)
+        }
+        .disabled(store.isUpdatingBrowserPolicy)
+        .onAppear { if store.connectionState.isConnected { Task { await store.refreshBrowserSettings() } } }
     }
-    private func policy(_ title: String, _ item: ToolDescriptorSummaryDTO?) -> some View {
+
+    private func toolLabel(_ name: String) -> String {
+        switch name {
+        case "workspace_read": return zh ? "读取工作区文件" : "Read workspace files"
+        case "workspace_write": return zh ? "写入与修改工作区文件" : "Write workspace files"
+        case "calendar_list_events": return zh ? "查看本机日历" : "Read calendar"
+        case "reminder_agent_inbox": return zh ? "管理专属提醒列表" : "Manage reminders inbox"
+        case "calendar_create_event": return zh ? "创建本机日历日程" : "Create calendar events"
+        case "web_search": return zh ? "联网搜索" : "Web search"
+        case "web_fetch": return zh ? "抓取网页正文" : "Fetch web pages"
+        case "memory_write": return zh ? "写入长期记忆" : "Write long-term memory"
+        default: return ToolDisplayHelper.friendlyTitle(for: name)
+        }
+    }
+
+    private func policy(_ title: String, _ item: ToolDescriptorSummaryDTO?, allowScoped: Bool = false) -> some View {
         row(title) {
             if let item {
-                choice(item.enabled ? item.effectiveMode : "deny", [("single_approval", zh ? "每次询问" : "Ask every time"), ("auto_allow", zh ? "自动" : "Automatic"), ("deny", zh ? "禁用" : "Off")]) { mode in
-                    Task { await store.updateBrowserToolPolicy(toolName: item.name, mode: mode) }
+                var options: [(String, String)] = [
+                    ("auto_allow", zh ? "自动允许" : "Automatic"),
+                    ("single_approval", zh ? "每次询问" : "Ask every time"),
+                    ("deny", zh ? "禁用" : "Off")
+                ]
+                if allowScoped {
+                    options.insert(("scoped", zh ? "范围授权" : "Scoped"), at: 1)
                 }
-            } else { Text(zh ? "不可用" : "Unavailable").foregroundStyle(MoriStyle.quiet) }
+                let current = item.enabled ? item.effectiveMode : "deny"
+                return AnyView(choice(current, options) { mode in
+                    Task { await store.updateToolPolicy(toolName: item.name, mode: mode) }
+                })
+            } else {
+                return AnyView(Text(zh ? "不可用" : "Unavailable").foregroundStyle(MoriStyle.quiet))
+            }
         }
     }
 }
+
+// MARK: - v61 Star-Orbit Jump-Down Dial (设置 → 模型)
+
+private struct MoriModelsDialStage: View {
+    @ObservedObject var store: CompanionStore
+    let mainDepth: Int
+    let workerDepth: Int
+    let disabled: Bool
+    let onEditRole: (MoriModelRole) -> Void
+    let onPickDepth: (MoriModelRole, Int) -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var sysReduce
+    @AppStorage("mori.reduceMotion") private var appReduce = false
+    @AppStorage("mori.multi") private var multi = true
+    @Environment(\.scenePhase) private var scenePhase
+
+    @State private var open = false
+    @State private var role: Int = 0 // 0 = companion, 1 = worker
+    @State private var phase: Double = 0
+    @State private var poseX: Double = 0
+    @State private var poseY: Double = 0
+    @State private var poseS: Double = 0
+    @State private var poseR: Double = 0
+    @State private var bars: [Double] = MoriModelsDialStage.samples(0)
+    @State private var hoverX: Double = 0
+    @State private var hoverY: Double = 0
+    @State private var animTask: Task<Void, Never>?
+    @State private var closeTask: Task<Void, Never>?
+    @State private var dragging = false
+    @State private var dragStartX: Double?
+    @State private var wheelAt: Double = 0
+    @FocusState private var rulerFocused: Bool
+
+    private static let count = 65
+    private var still: Bool { sysReduce || appReduce }
+    private var zh: Bool { store.language == .zh }
+    private var labels: [String] { zh ? ["关闭", "轻量", "均衡", "深度"] : ["Off", "Low", "Medium", "High"] }
+
+    private var mainInfo: ModelSlotInfoDTO? { store.modelSlots[MoriModelRole.companion.id] }
+    private var workerInfo: ModelSlotInfoDTO? { store.modelSlots[MoriModelRole.worker.id] }
+    private var mainModelName: String { mainInfo?.model ?? store.primaryModelName }
+    private var mainCanDepth: Bool { mainModelName.lowercased() != "mock" }
+    private var workerFollows: Bool { workerInfo?.inherited != false }
+    private var workerSubtitle: String {
+        workerFollows ? (zh ? "共用主模型" : "Shared model") : (workerInfo?.model ?? store.primaryModelName)
+    }
+    private var mainOriginText: String {
+        guard let info = mainInfo else { return zh ? "未连接服务" : "Not connected" }
+        if info.isMock == true || info.protocolName == "mock" { return zh ? "本地模拟" : "Local mock" }
+        let vendorName: String = {
+            switch info.vendor ?? info.protocolName ?? "" {
+            case "openai", "openai_responses": return "OpenAI"
+            case "anthropic": return "Anthropic"
+            case "gemini": return "Gemini"
+            case "deepseek": return "DeepSeek"
+            case "openrouter": return "OpenRouter"
+            default: return info.name ?? (zh ? "自定义" : "Custom")
+            }
+        }()
+        let mode = (info.baseUrl?.isEmpty == false || info.vendor == "custom_relay") ? (zh ? "自定义地址" : "Custom URL") : (zh ? "官方 API" : "Official API")
+        return "\(vendorName) · \(mode)"
+    }
+
+    private func depthOf(_ r: Int) -> Int { r == 0 ? mainDepth : workerDepth }
+
+    // Math primitives identical to v61 createDial61()
+    private static func clamp(_ x: Double, _ a: Double, _ b: Double) -> Double { max(a, min(b, x)) }
+    private static func unit(_ t: Double) -> Double { clamp(t, 0, 1) }
+    private static func mix(_ a: Double, _ b: Double, _ t: Double) -> Double { a + (b - a) * t }
+    private static func ease(_ t: Double) -> Double { t * t * (3 - 2 * t) }
+    private static func soft(_ t: Double) -> Double { ease(unit(t)) }
+    private static func pulse(_ t: Double) -> Double { let s = sin(.pi * unit(t)); return s * s }
+    private static func pos(_ i: Double) -> Double { (i + 0.5) / 4.0 }
+    private static func wing(_ v: Double, _ x: Double) -> Double { exp(-96 * pow(v - pos(x), 2)) }
+    private static func peak(_ v: Double, _ x: Double) -> Double {
+        let s1 = sin(56 * v + x)
+        let c1 = cos(17 * (v - pos(x)))
+        return 4 + 1.55 * s1 * s1 + (3 + x * 1.35) * c1 * c1 * exp(-2.1 * abs(v - pos(x))) + 16 * wing(v, x)
+    }
+    private static func samples(_ x: Double) -> [Double] {
+        (0..<count).map { peak(Double($0) / Double(count - 1), x) }
+    }
+
+    // Exact 8-lobe scalloped Mori contour from v61 face61()
+    private static let moriContour: Path = {
+        func pt(_ a: Double, _ r: Double) -> CGPoint {
+            CGPoint(x: 50 + r * cos(a), y: 50 + r * sin(a))
+        }
+        var p = Path()
+        p.move(to: pt(-.pi / 8, 39))
+        for i in 0..<8 {
+            let a = Double(i) * .pi / 4
+            p.addCurve(to: pt(a, 49), control1: pt(a - 0.18, 39), control2: pt(a - 0.205, 49))
+            p.addCurve(to: pt(a + .pi / 8, 39), control1: pt(a + 0.205, 49), control2: pt(a + 0.18, 39))
+        }
+        p.closeSubpath()
+        return p
+    }()
+
+    private struct StageMetrics {
+        let restCX: Double, restCY: Double, restRX: Double, restRY: Double, span: Double
+        let slot0: CGRect, slot1: CGRect
+        func slot(_ r: Int) -> CGRect { r == 1 ? slot1 : slot0 }
+    }
+
+    private func metrics(width: CGFloat) -> StageMetrics {
+        let w = max(280.0, Double(width))
+        let skyW = w * 0.55
+        let skyX = w - skyW
+        let skyY = 2.0
+        let skyH = 126.0
+        let restCX = skyX + 0.59 * skyW
+        let restCY = skyY + (skyH - 24) * 0.45
+        let restRX = min(76.0, skyW * 0.32)
+        let restRY = min(23.0, skyW * 0.098)
+        let slot0 = CGRect(x: skyX + 2, y: skyY + skyH * 0.5 - 49, width: skyW - 4, height: 98)
+        let workerW = min(246.0, w * 0.58)
+        let workerX = w - workerW
+        let workerCenterY = 133.0 + 42.0
+        let slot1 = CGRect(x: workerX + 2, y: workerCenterY - 49, width: workerW - 4, height: 98)
+        return StageMetrics(restCX: restCX, restCY: restCY, restRX: restRX, restRY: restRY, span: skyW, slot0: slot0, slot1: slot1)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let m = metrics(width: geo.size.width)
+            let activeSlot = m.slot(role)
+            ZStack(alignment: .topLeading) {
+                // Click-outside catcher when dial is open
+                if open {
+                    Color.clear.contentShape(Rectangle())
+                        .onTapGesture { foldHome() }
+                }
+
+                // Content rows
+                VStack(spacing: 0) {
+                    // Top Hero Row (主对话)
+                    HStack(alignment: .center, spacing: 0) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(MoriModelRole.companion.title(zh))
+                                .font(.system(size: 12, weight: .medium)).foregroundStyle(MoriStyle.quiet)
+                            Button {
+                                if open { foldHome() }
+                                onEditRole(.companion)
+                            } label: {
+                                HStack(spacing: 7) {
+                                    Text(mainModelName)
+                                        .font(.system(size: 21, weight: .semibold)).tracking(-0.5)
+                                        .lineLimit(1).truncationMode(.middle)
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 11, weight: .medium)).foregroundStyle(MoriStyle.quiet)
+                                }.contentShape(Rectangle())
+                            }.buttonStyle(.plain).help(zh ? "配置主对话模型" : "Configure conversation model")
+                            Text(mainOriginText)
+                                .font(.system(size: 12)).foregroundStyle(MoriStyle.quiet).lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        // Right Sky Summon Trigger
+                        ZStack(alignment: .bottom) {
+                            if mainCanDepth {
+                                Button { toggleDial(0) } label: {
+                                    HStack(spacing: 5) {
+                                        Text(zh ? "思考深度" : "Depth").foregroundStyle(MoriStyle.quiet)
+                                        Text(labels[mainDepth]).fontWeight(.semibold).foregroundStyle(MoriStyle.ink)
+                                        Image(systemName: "chevron.down").font(.system(size: 9.5, weight: .medium)).foregroundStyle(MoriStyle.quiet)
+                                    }
+                                    .font(.system(size: 12))
+                                    .padding(.leading, geo.size.width * 0.08)
+                                    .padding(.bottom, 6)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .opacity(1 - Self.soft(phase * 2))
+                                .allowsHitTesting(!open && !disabled)
+                                .disabled(disabled)
+                                .onContinuousHover { hoverPhase in
+                                    guard !still && !open && animTask == nil else { return }
+                                    switch hoverPhase {
+                                    case .active(let pt):
+                                        let w = max(1, geo.size.width * 0.55)
+                                        hoverX = (Double(pt.x) - Double(w) * 0.6) * 0.065
+                                        hoverY = (Double(pt.y) - 126 * 0.42) * 0.064
+                                    case .ended:
+                                        returnHover()
+                                    }
+                                }
+                                .accessibilityLabel((zh ? "主对话思考深度：" : "Main depth: ") + labels[mainDepth])
+                            } else {
+                                Text(zh ? "思考深度由模型控制" : "Managed by model")
+                                    .font(.system(size: 12)).foregroundStyle(MoriStyle.quiet)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                                    .padding(.bottom, 8)
+                            }
+                        }
+                        .frame(width: geo.size.width * 0.55, height: 126)
+                    }
+                    .frame(height: 132)
+
+                    // Subtle fading hairline
+                    LinearGradient(colors: [MoriStyle.line, MoriStyle.line, .clear], startPoint: .leading, endPoint: .trailing)
+                        .frame(height: 0.75)
+
+                    // Worker Row (后台任务)
+                    HStack(spacing: 12) {
+                        Button {
+                            if open { foldHome() }
+                            onEditRole(.worker)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "square.grid.2x2").font(.system(size: 15, weight: .light)).foregroundStyle(MoriStyle.quiet).frame(width: 22)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(MoriModelRole.worker.title(zh)).font(.system(size: 13.5, weight: .medium))
+                                    Text(workerSubtitle).font(.system(size: 12)).foregroundStyle(MoriStyle.quiet).lineLimit(1)
+                                }
+                            }
+                            .opacity(open && role == 1 ? 0.8 : 1)
+                            .contentShape(Rectangle())
+                        }.buttonStyle(.plain).help(zh ? "配置后台任务模型" : "Configure background task model")
+
+                        Spacer(minLength: 8)
+
+                        Button { toggleDial(1) } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "waveform").font(.system(size: 13, weight: .light)).foregroundStyle(MoriStyle.quiet)
+                                Text(labels[workerDepth]).font(.system(size: 12.5, weight: .medium)).foregroundStyle(MoriStyle.secondary)
+                                Image(systemName: "chevron.down").font(.system(size: 9.5, weight: .medium)).foregroundStyle(MoriStyle.quiet)
+                            }
+                            .padding(.horizontal, 8).frame(height: 32).contentShape(Rectangle())
+                        }
+                        .buttonStyle(MoriRowStyle())
+                        .opacity(role == 1 ? 1 - Self.soft(phase * 2) : 1)
+                        .allowsHitTesting(!(open && role == 1) && !disabled)
+                        .disabled(disabled)
+                        .accessibilityLabel((zh ? "后台任务思考深度：" : "Worker depth: ") + labels[workerDepth])
+                    }
+                    .frame(height: 84)
+                }
+
+                // Cosmos + 65-bar morph + Jumping Mori Comet Canvas
+                let idleAnimate = !still && !open && phase == 0 && animTask == nil && scenePhase == .active
+                TimelineView(.animation(minimumInterval: 1 / 30, paused: !idleAnimate)) { tick in
+                    Canvas { ctx, _ in
+                        paintCosmos(&ctx, metrics: m, time: idleAnimate ? tick.date.timeIntervalSinceReferenceDate : 0)
+                    }
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+
+                // Interactive 4-Level Ruler Overlay
+                if open || phase > 0.45 {
+                    let rulerOpacity = Self.soft((phase - 0.48) / 0.52)
+                    HStack(spacing: 0) {
+                        ForEach(0..<4, id: \.self) { idx in
+                            let selected = Int(poseX.rounded()) == idx
+                            Text(labels[idx])
+                                .font(.system(size: 12, weight: selected ? .semibold : .regular))
+                                .foregroundStyle(selected ? MoriStyle.ink : MoriStyle.quiet)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                                .padding(.bottom, 6)
+                        }
+                    }
+                    .frame(width: activeSlot.width, height: activeSlot.height)
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 0)
+                        .onChanged { g in
+                            guard open else { return }
+                            closeTask?.cancel()
+                            rulerFocused = true
+                            if dragStartX == nil { dragStartX = Double(g.startLocation.x); dragging = false }
+                            guard dragging || abs(Double(g.location.x) - (dragStartX ?? 0)) > 3 else { return }
+                            dragging = true
+                            animTask?.cancel(); animTask = nil
+                            phase = 1
+                            poseX = Self.clamp(Double(g.location.x) / Double(max(1, activeSlot.width)) * 4 - 0.5, 0, 3)
+                            poseY = still ? 0 : 3; poseR = 0; poseS = 0
+                            bars = Self.samples(poseX)
+                        }
+                        .onEnded { g in
+                            guard open else { dragStartX = nil; dragging = false; return }
+                            let wasDrag = dragging
+                            dragStartX = nil; dragging = false
+                            let target = Int(Self.clamp(Double(g.location.x) / Double(max(1, activeSlot.width)) * 4 - 0.5, 0, 3).rounded())
+                            pickLevel(target, snap: wasDrag, keyboard: false)
+                        }
+                    )
+                    .overlay(MoriWheel { delta in
+                        guard open, !dragging else { return }
+                        let now = ProcessInfo.processInfo.systemUptime
+                        guard now - wheelAt > 0.16 else { return }
+                        wheelAt = now
+                        pickLevel(depthOf(role) + (delta > 0 ? 1 : -1), snap: false, keyboard: false)
+                    })
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(store.accent.color.opacity(rulerFocused ? 0.35 : 0), lineWidth: 1.2))
+                    .focusable().focused($rulerFocused).focusEffectDisabled()
+                    .onMoveCommand { dir in
+                        guard open else { return }
+                        pickLevel(depthOf(role) + (dir == .left || dir == .down ? -1 : 1), snap: false, keyboard: true)
+                    }
+                    .onKeyPress(.escape) {
+                        guard open else { return .ignored }
+                        foldHome()
+                        return .handled
+                    }
+                    .opacity(rulerOpacity)
+                    .offset(x: activeSlot.minX, y: activeSlot.minY + CGFloat(8 * (1 - phase)))
+                    .allowsHitTesting(open && phase > 0.5)
+                }
+            }
+        }
+        .frame(height: 224)
+        .onAppear {
+            poseX = Double(mainDepth)
+            bars = Self.samples(poseX)
+        }
+        .onChange(of: mainDepth) { _, next in
+            if !open && role == 0 { poseX = Double(next); bars = Self.samples(poseX) }
+        }
+        .onChange(of: workerDepth) { _, next in
+            if !open && role == 1 { poseX = Double(next); bars = Self.samples(poseX) }
+        }
+        .onDisappear {
+            animTask?.cancel(); closeTask?.cancel()
+        }
+    }
+
+    // MARK: - Canvas Painting (1:1 v61 port)
+
+    private func paletteColor(_ j: Int) -> Color {
+        if !multi { return store.accent.color }
+        let colors = store.accent.sparkColors
+        return colors[j % colors.count]
+    }
+
+    private func paintCosmos(_ ctx: inout GraphicsContext, metrics m: StageMetrics, time: Double) {
+        let p = phase
+        let s = m.slot(role)
+        let accent = store.accent.color
+        let a = 1 - p
+        let baseY = Double(s.minY) + 57.0
+
+        func target(_ i: Double) -> Double {
+            Double(s.minX) + 5.0 + (Double(s.width) - 10.0) * i / Double(Self.count - 1)
+        }
+        func orbit(_ u: Double) -> CGPoint {
+            let th = u * .pi * 2 + 2.54
+            let ex = m.restRX * cos(th), ey = m.restRY * sin(th)
+            return CGPoint(x: m.restCX + 0.95 * ex + 0.31 * ey, y: m.restCY - 0.31 * ex + 0.95 * ey)
+        }
+        func trace(_ u: Double) -> CGPoint {
+            let t = Self.soft(u)
+            return CGPoint(x: m.restCX + m.span * (u * 0.91 - 0.67), y: m.restCY + 31 - 62 * t + 4 * sin(u * 6.28))
+        }
+        func inkPath(_ start: Double, _ end: Double, alpha: Double, width: CGFloat, fn: (Double) -> CGPoint) {
+            var path = Path()
+            for k in 0...76 {
+                let pt = fn(Self.mix(start, end, Double(k) / 76.0))
+                if k == 0 { path.move(to: pt) } else { path.addLine(to: pt) }
+            }
+            ctx.stroke(path, with: .color(accent.opacity(alpha)), style: StrokeStyle(lineWidth: width, lineCap: .round))
+        }
+        func spark(_ x: Double, _ y: Double, _ r: Double, _ alpha: Double, _ col: Color) {
+            guard r > 0.1 && alpha > 0.005 else { return }
+            var sp = Path()
+            sp.move(to: CGPoint(x: x, y: y - r))
+            for i in 0..<4 {
+                let ang = .pi * Double(i) / 2.0
+                sp.addQuadCurve(to: CGPoint(x: x + cos(ang) * r, y: y + sin(ang) * r), control: CGPoint(x: x, y: y))
+            }
+            ctx.fill(sp, with: .color(col.opacity(alpha)))
+        }
+
+        // 1. Star orbit trails, 42 stardust dots, and ambient sparkles
+        if a > 0.005 {
+            inkPath(0, 1, alpha: 0.24 * a, width: 0.78) { t in
+                let xy = orbit(t)
+                return CGPoint(x: Self.mix(xy.x, target(t * Double(Self.count - 1)), p), y: Self.mix(xy.y, baseY - 5, p))
+            }
+            inkPath(0.04, 1, alpha: 0.42 * a, width: 0.88) { u in
+                let xy = trace(u)
+                return CGPoint(x: Self.mix(xy.x, target(u * Double(Self.count - 1)), p), y: Self.mix(xy.y, baseY - 3, p))
+            }
+            inkPath(0.17, 0.97, alpha: 0.15 * a, width: 0.72) { u in
+                let xy = trace(u)
+                return CGPoint(x: Self.mix(xy.x, target(u * Double(Self.count - 1)), p), y: Self.mix(xy.y + 7 * sin(6 * u), baseY, p))
+            }
+            for j in 0..<42 {
+                let u = (Double(j) + 0.1) / 42.0
+                let xy = trace(u)
+                let dx = Self.mix(xy.x, target(u * 64.0), p)
+                let dy = Self.mix(xy.y + sin(245 * u) * 9 * sin(u * .pi), baseY, p)
+                let rad = 0.52 + 0.35 * Double(j % 3)
+                let sVal = sin(Double(j) * 18.0)
+                let alpha = a * (0.19 + 0.26 * sVal * sVal)
+                ctx.fill(Path(ellipseIn: CGRect(x: dx - rad, y: dy - rad, width: rad * 2, height: rad * 2)),
+                         with: .color(paletteColor(j).opacity(alpha)))
+            }
+            let ambientSparks: [(Double, Double, Double)] = [
+                (-0.54, 27, 2.8), (-0.36, 15, 4.1), (-0.16, -27, 2.8),
+                (0.113, -34, 4.3), (0.26, 8, 3.1), (0.154, 26, 2.3), (-0.18, 33, 1.9)
+            ]
+            for (idx, item) in ambientSparks.enumerated() {
+                let (u, v, r) = item
+                spark(Self.mix(m.restCX + m.span * u, Double(s.minX) + Double(s.width) * (u + 0.62), p),
+                      Self.mix(m.restCY + v, baseY - 6, p), r * a, 0.74 * a, paletteColor(idx))
+            }
+        }
+
+        // 2. 65-bar morphing waveform
+        for j in 0..<Self.count {
+            let u = Double(j) / Double(Self.count - 1)
+            let o = orbit(0.59 - u * 0.54)
+            let t = Self.soft((p - 0.14 * abs(0.5 - u) * 2.0) / 0.86)
+            let x = Self.mix(o.x, target(Double(j)), t)
+            let y = Self.mix(o.y, baseY, t)
+            let high = max(2.0, j < bars.count ? bars[j] : 4.0)
+            let lw = Self.mix(1.1 + Double(j % 3) * 0.35, 2.45, t)
+            let sVal = sin(Double(j) * 8.61)
+            let alpha = Self.mix(0.23 + 0.42 * sVal * sVal, 0.1 + 0.86 * Self.unit((high - 4) / 22), t)
+            var bar = Path()
+            bar.move(to: CGPoint(x: x, y: y))
+            bar.addLine(to: CGPoint(x: x, y: y - 0.1 - high * t))
+            ctx.stroke(bar, with: .color(paletteColor(j).opacity(alpha)), style: StrokeStyle(lineWidth: lw, lineCap: .round))
+        }
+
+        // 3. Front orbital anchor sparks
+        if a > 0.001 {
+            let s1 = orbit(0.17)
+            spark(s1.x, s1.y, 4.8 * a, 0.86 * a, accent)
+            let s2 = orbit(0.68)
+            spark(s2.x, s2.y, 2.2 * a, 0.85 * a, paletteColor(1))
+        }
+
+        // 4. Mori Comet Character (winking in orbit → open eyes jumping onto waveform)
+        let idleFloat = (p < 0.01 && !still && time > 0) ? 2.2 * sin(2 * .pi * time / MoriStyle.floatPeriod) : 0
+        let cx = Self.mix(m.restCX + hoverX, Double(s.minX) + Double(s.width) * Self.pos(poseX), p)
+        let cy = Self.mix(m.restCY + hoverY + idleFloat, baseY - 39.0, p) - poseY
+        let size = Self.mix(46.0, 18.5, p)
+        let scaleUnit = size / 100.0
+        let angle = Self.mix(13.0 + hoverX * 0.8, 0.0, p) + poseR
+        let colorBlend = Self.soft((p - 0.45) / 0.55)
+
+        var face = ctx
+        face.translateBy(x: cx, y: cy)
+        face.rotate(by: .degrees(angle))
+        face.scaleBy(x: scaleUnit * (1 + poseS), y: scaleUnit * (1 - 1.32 * poseS))
+        face.translateBy(x: -50, y: -50)
+
+        face.fill(Self.moriContour, with: .color(MoriStyle.ink))
+        if colorBlend > 0.005 {
+            face.fill(Self.moriContour, with: .color(accent.opacity(colorBlend)))
+        }
+
+        let blinkPeriod = 5.8
+        let blink = (time > 0 && !still && p < 0.01) ? min(1.0, abs(time.truncatingRemainder(dividingBy: blinkPeriod) - 4.18) * 14.0) : 1.0
+        let eyeScaleY = max(0.08, blink)
+
+        var eyes = Path()
+        if p > 0.38 {
+            // Alert open eyes while riding the wave
+            eyes.move(to: CGPoint(x: 40, y: 43)); eyes.addLine(to: CGPoint(x: 40, y: 57))
+            eyes.move(to: CGPoint(x: 60, y: 43)); eyes.addLine(to: CGPoint(x: 60, y: 57))
+        } else {
+            // Playful wink/smirk while lounging in star orbit
+            let leftH = 7.0 * eyeScaleY
+            eyes.move(to: CGPoint(x: 40, y: 50 - leftH)); eyes.addLine(to: CGPoint(x: 40, y: 50 + leftH))
+            eyes.move(to: CGPoint(x: 56, y: 53))
+            eyes.addQuadCurve(to: CGPoint(x: 66, y: 51), control: CGPoint(x: 61, y: 53 - 6 * eyeScaleY))
+        }
+        face.stroke(eyes, with: .color(MoriStyle.canvas), style: StrokeStyle(lineWidth: size < 22 ? 8.2 : 6.6, lineCap: .round))
+    }
+
+    // MARK: - Animation & Interaction Engine (1:1 v61 physics)
+
+    private func cancelAnim() {
+        animTask?.cancel(); animTask = nil
+        closeTask?.cancel(); closeTask = nil
+    }
+
+    private func play(ms duration: Double, step: @escaping (Double) -> Void, done: (() -> Void)? = nil) {
+        cancelAnim()
+        if still || duration <= 0 {
+            step(1); done?(); return
+        }
+        let began = ProcessInfo.processInfo.systemUptime
+        animTask = Task { @MainActor in
+            while !Task.isCancelled {
+                let elapsed = (ProcessInfo.processInfo.systemUptime - began) * 1000.0
+                let t = Self.unit(elapsed / duration)
+                step(t)
+                if t >= 1 {
+                    animTask = nil
+                    done?()
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(8))
+            }
+        }
+    }
+
+    private func toggleDial(_ targetRole: Int) {
+        if open && role == targetRole { foldHome(); return }
+        cancelAnim()
+        open = true; role = targetRole; phase = 0
+        poseX = Double(depthOf(targetRole)); poseY = 0; poseS = 0; poseR = 0
+        bars = Self.samples(poseX)
+        fold(enter: true)
+    }
+
+    private func fold(enter: Bool, done: (() -> Void)? = nil) {
+        let start = phase, end = enter ? 1.0 : 0.0
+        let baseY = poseY, baseR = poseR
+        let dur = role == 1 ? 565.0 : 490.0
+        let arcHeight = role == 1 ? 35.0 : 24.0
+        play(ms: dur) { t in
+            let u = Self.unit((t - 0.09) / 0.73)
+            let takeoff = Self.pulse(t / 0.2)
+            let land = Self.pulse((t - 0.725) / 0.18)
+            let echo = Self.pulse((t - 0.85) / 0.15)
+            let arc = 4 * u * (1 - u)
+            phase = Self.mix(start, end, Self.ease(u))
+            poseY = baseY * (1 - u) + arcHeight * arc - 3 * takeoff - 3 * land + echo
+            poseR = baseR * (1 - u) + (enter ? -13.0 : 14.0) * arc
+            poseS = 0.105 * takeoff - 0.045 * arc + 0.115 * land - 0.045 * echo
+            let baseBars = Self.samples(poseX)
+            bars = baseBars.enumerated().map { j, n in
+                n + (2 * arc - 4 * land + echo) * Self.wing(Double(j) / 64.0, poseX)
+            }
+        } done: {
+            done?()
+        }
+    }
+
+    private func foldHome() {
+        guard open else { return }
+        cancelAnim(); open = false; dragging = false; dragStartX = nil
+        fold(enter: false) {
+            hoverX = 0; hoverY = 0
+        }
+    }
+
+    private func returnHover() {
+        guard !open && animTask == nil else { return }
+        let sx = hoverX, sy = hoverY
+        play(ms: 220) { t in
+            let r = 1 - Self.ease(t)
+            hoverX = sx * r; hoverY = sy * r
+        }
+    }
+
+    private func planClose() {
+        closeTask?.cancel()
+        let delayMs = still ? 320 : 610
+        closeTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard !Task.isCancelled, open, !dragging else { return }
+            foldHome()
+        }
+    }
+
+    private func pickLevel(_ next: Int, snap: Bool, keyboard: Bool) {
+        guard open else { return }
+        phase = 1
+        let val = Int(Self.clamp(Double(next), 0, 3))
+        let fromX = poseX, fromY = poseY, fromR = poseR, fromS = poseS
+        let initial = bars
+        let d = Double(val) - fromX
+        let redirect = animTask != nil
+        onPickDepth(role == 1 ? .worker : .companion, val)
+
+        let pre = redirect ? 0.0 : 44.0
+        let flight = 185.0 + 36.0 * (abs(d) - 1.0)
+        let total = pre + flight + 192.0
+        play(ms: snap ? 125.0 : total) { t in
+            let ms = t * total
+            let u = snap ? 1 - pow(1 - t, 3) : Self.unit((ms - pre) / flight)
+            let v = 1 - u
+            let land = ms - pre - flight
+            let load = (pre > 0 && !snap) ? Self.soft(ms / pre) * (1 - Self.soft(u / 0.16)) : 0
+            let arc = 4 * u * v
+            let fall = snap ? 0 : Self.pulse(land / 95.0)
+            let spring = snap ? 0 : Self.pulse((land - 79.0) / 103.0)
+            let impact = 5 * fall - 1.7 * spring
+            poseX = fromX + d * (snap ? u : 0.38 * u + 0.62 * Self.ease(u))
+            let hop = snap ? 0 : max(0, min(13, 9 + abs(d)) * min(1, abs(d) * 1.7) - fromY * v)
+            poseY = fromY * v * v + arc * hop - 2.7 * load - impact
+            let signD = d > 0 ? 1.0 : d < 0 ? -1.0 : 0.0
+            poseR = fromR * v * v + (snap ? 0 : 11 * signD * arc)
+            poseS = fromS * v * v + 0.11 * load - (snap ? 0 : 0.043 * arc) + 0.13 * fall - 0.044 * spring
+
+            let release = 1 - Self.soft(u / 0.59)
+            let rise = Self.soft((u - 0.42) / 0.55)
+            let ripple = Self.unit((land - 18.0) / 165.0)
+            bars = (0..<Self.count).map { j in
+                let x = Double(j) / 64.0
+                if snap { return Self.peak(x, poseX) }
+                let val0 = j < initial.count ? initial[j] : 4.0
+                let delta = abs(x - Self.pos(Double(val)))
+                let sFloor = sin(Double(j) * 0.8)
+                let floorVal = 3.6 + 1.5 * sFloor * sFloor
+                let echo = 3.7 * Self.pulse(ripple) * exp(-450 * pow(delta - 0.04 - ripple * 0.31, 2))
+                return floorVal + (val0 - floorVal) * release + (Self.peak(x, Double(val)) - floorVal) * rise - impact * Self.wing(x, Double(val)) + echo
+            }
+        } done: {
+            bars = Self.samples(Double(val))
+            if !keyboard { planClose() }
+        }
+    }
+}
+
+// MARK: - Native Mori Bark Push Subpage
+
+private struct MoriBarkSubpage: View {
+    @ObservedObject var store: CompanionStore
+    @State var draft: BarkSettingsDTO
+    @State private var deviceKey = ""
+    @State private var clearKey = false
+    @State private var feedback: String?
+    private var zh: Bool { store.language == .zh }
+    private var busy: Bool { store.isSavingNotifications || store.isTestingBark }
+    private var hasUnsavedEndpoint: Bool {
+        !deviceKey.isEmpty || draft.serverUrl != store.barkSettings?.serverUrl || clearKey
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(zh ? "启用 Bark 推送" : "Enable Bark push")
+                    Text(zh ? "通过自建或官方服务器将重要提醒推送到手机" : "Push important alerts to your phone via Bark")
+                        .font(.system(size: 11.5)).foregroundStyle(MoriStyle.quiet)
+                }
+                Spacer()
+                Toggle("", isOn: $draft.enabled).labelsHidden()
+            }.frame(minHeight: 52)
+
+            MoriStyle.line.frame(height: 0.5).padding(.vertical, 6)
+
+            field(zh ? "服务器地址" : "Server URL") {
+                TextField("https://api.day.app", text: $draft.serverUrl)
+            }
+            field(zh ? "设备密钥" : "Device key") {
+                HStack(spacing: 8) {
+                    SecureField(draft.deviceKeyPresent && !clearKey ? (draft.deviceKeyMasked ?? "••••••••") : (zh ? "输入设备密钥" : "Enter device key"), text: $deviceKey)
+                        .disabled(clearKey)
+                    if draft.deviceKeyPresent && !clearKey && draft.deviceKeySource != "env" {
+                        Button(zh ? "清除" : "Clear") { deviceKey = ""; clearKey = true }
+                            .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(MoriStyle.quiet)
+                    } else if clearKey {
+                        Button(zh ? "撤销清除" : "Undo") { clearKey = false }
+                            .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(store.accent.textColor)
+                    }
+                }
+            }
+            field(zh ? "通知分组" : "Group") {
+                TextField("Mori", text: $draft.group)
+            }
+
+            Text(zh ? "提醒事件" : "Events")
+                .font(.system(size: 12, weight: .medium)).foregroundStyle(MoriStyle.quiet)
+                .padding(.top, 18).padding(.bottom, 4)
+
+            toggleRow(zh ? "任务完成" : "Task completed", $draft.notifyOnWorkCompleted)
+            toggleRow(zh ? "任务暂停或异常" : "Task paused or failed", $draft.notifyOnWorkPaused)
+            toggleRow(zh ? "等待审批" : "Approval required", $draft.notifyOnApprovalRequired)
+            toggleRow(zh ? "需要澄清回复" : "Clarification needed", $draft.notifyOnClarification)
+
+            Text(zh ? "安静时段（到点提醒除外）" : "Quiet hours (scheduled reminders excluded)")
+                .font(.system(size: 12, weight: .medium)).foregroundStyle(MoriStyle.quiet)
+                .padding(.top, 18).padding(.bottom, 8)
+
+            HStack(spacing: 12) {
+                timeInput(zh ? "开始（如 22:30）" : "Start (22:30)", $draft.quietHoursStart)
+                timeInput(zh ? "结束（如 08:00）" : "End (08:00)", $draft.quietHoursEnd)
+            }
+
+            if let feedback {
+                Text(feedback).font(.system(size: 12)).foregroundStyle(store.accent.textColor).padding(.top, 12)
+            } else if hasUnsavedEndpoint {
+                Text(zh ? "修改地址或密钥后请先保存，再发送测试推送。" : "Save URL or key changes before sending a test.")
+                    .font(.system(size: 11.5)).foregroundStyle(MoriStyle.quiet).padding(.top, 10)
+            }
+
+            HStack(spacing: 14) {
+                Button {
+                    feedback = nil
+                    Task {
+                        await store.sendTestBarkPush()
+                        feedback = zh ? "已发出测试推送" : "Test push sent"
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if store.isTestingBark { ProgressView().controlSize(.mini) }
+                        Text(zh ? "发送测试推送" : "Send test")
+                    }
+                    .font(.system(size: 12.5)).foregroundStyle(MoriStyle.secondary)
+                }
+                .buttonStyle(.plain)
+                .disabled(!draft.deviceKeyPresent || hasUnsavedEndpoint || busy)
+
+                Spacer()
+
+                Button {
+                    feedback = nil
+                    Task {
+                        if await store.saveBarkSettings(draft, deviceKey: deviceKey, clearDeviceKey: clearKey) {
+                            draft = store.barkSettings ?? draft
+                            deviceKey = ""; clearKey = false
+                            feedback = zh ? "已保存" : "Saved"
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if store.isSavingNotifications { ProgressView().controlSize(.mini) }
+                        Text(zh ? "保存" : "Save")
+                    }
+                    .font(.system(size: 12.5, weight: .medium))
+                    .padding(.horizontal, 16).frame(height: 31)
+                    .foregroundStyle(MoriStyle.canvas).background(MoriStyle.ink, in: Capsule())
+                }
+                .buttonStyle(.plain).disabled(busy)
+            }.padding(.top, 18)
+        }
+        .disabled(busy)
+    }
+
+    private func toggleRow(_ title: String, _ binding: Binding<Bool>) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            Toggle("", isOn: binding).labelsHidden()
+        }.frame(height: 40)
+    }
+
+    private func field<C: View>(_ label: String, @ViewBuilder content: () -> C) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(label).font(.system(size: 12)).foregroundStyle(MoriStyle.secondary)
+            content()
+                .textFieldStyle(.plain).autocorrectionDisabled()
+                .padding(.horizontal, 12).frame(height: 36)
+                .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }.padding(.top, 12)
+    }
+
+    private func timeInput(_ placeholder: String, _ binding: Binding<String?>) -> some View {
+        TextField(placeholder, text: Binding(get: { binding.wrappedValue ?? "" }, set: { binding.wrappedValue = $0 }))
+            .textFieldStyle(.plain).autocorrectionDisabled()
+            .padding(.horizontal, 12).frame(height: 36)
+            .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+}
+
+// MARK: - Provider Editor Sheet (Mac 59 borderless surface fields + MoriMenuButton)
 
 private struct MoriProviderEditor: View {
     @ObservedObject var store: CompanionStore
     let role: MoriModelRole
     @Environment(\.dismiss) private var dismiss
+    @State private var editorMenu: UUID?
     @State private var inherit = false
     @State private var vendor = "openai"
     @State private var dialect = "openai_responses"
     @State private var model = ""
     @State private var address = ""
     @State private var key = ""
+    @State private var revealKey = false
+    @State private var scope = "full_trust"
+    @State private var allowCrossRestricted = false
     @State private var custom = false
     @State private var saving = false
     @State private var confirmClear = false
@@ -346,7 +1738,9 @@ private struct MoriProviderEditor: View {
         default: return "CUSTOM_RELAY_API_KEY"
         }
     }
-    private var saved: Bool { info?.secretPresent == true && info?.secretName == secret }
+    private var saved: Bool {
+        store.providerSecrets[secret]?.present == true || (info?.secretPresent == true && info?.secretName == secret)
+    }
     private var valid: Bool {
         if inherit { return true }
         guard (1...120).contains(model.trimmingCharacters(in: .whitespacesAndNewlines).count) else { return false }
@@ -358,6 +1752,7 @@ private struct MoriProviderEditor: View {
         }
         return true
     }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
@@ -366,7 +1761,11 @@ private struct MoriProviderEditor: View {
                 MoriIconButton(symbol: "xmark", label: zh ? "取消" : "Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             if role != .companion {
-                Toggle(zh ? "与主对话共用模型" : "Use conversation model", isOn: $inherit).toggleStyle(.switch).controlSize(.small)
+                HStack {
+                    Text(zh ? "与主对话共用模型" : "Use conversation model")
+                    Spacer()
+                    Toggle("", isOn: $inherit).labelsHidden().toggleStyle(.switch).controlSize(.small)
+                }.frame(height: 36)
             }
             if !inherit {
                 MoriTabs(titles: zh ? ["官方 API Key", "自定义地址"] : ["Official API key", "Custom URL"], index: custom ? 1 : 0, accent: store.accent.color) { i in
@@ -374,7 +1773,7 @@ private struct MoriProviderEditor: View {
                     custom = i == 1; key = ""; failure = nil
                     chooseProvider(custom ? "custom_relay" : "openai")
                 }
-                VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 10) {
                     if !custom { picker(zh ? "服务商" : "Provider", providers, vendor, chooseProvider) }
                     if custom || vendor == "openai" {
                         picker(zh ? "协议" : "Protocol", custom ? formats : Array(formats.prefix(2)), dialect) { next in
@@ -388,8 +1787,35 @@ private struct MoriProviderEditor: View {
                     if custom { field("Base URL") { TextField("https://…", text: $address) } }
                     field(zh ? "模型 ID" : "Model ID") { TextField(zh ? "输入模型名称" : "Enter model name", text: $model) }
                     field("API Key") {
-                        SecureField(saved && (!custom || endpoint == info?.baseUrl) ? "••••••••" : (zh ? "输入密钥" : "Enter key"), text: $key)
-                        if saved { Button(zh ? "清除" : "Clear") { confirmClear = true }.buttonStyle(.plain) }
+                        HStack(spacing: 6) {
+                            Group {
+                                if revealKey {
+                                    TextField(saved && (!custom || endpoint == info?.baseUrl) ? "••••••••" : (zh ? "输入密钥" : "Enter key"), text: $key)
+                                } else {
+                                    SecureField(saved && (!custom || endpoint == info?.baseUrl) ? "••••••••" : (zh ? "输入密钥" : "Enter key"), text: $key)
+                                }
+                            }
+                            Button { revealKey.toggle() } label: {
+                                Image(systemName: revealKey ? "eye.slash" : "eye").font(.system(size: 12)).foregroundStyle(MoriStyle.quiet)
+                            }.buttonStyle(.plain).help(revealKey ? (zh ? "隐藏" : "Hide") : (zh ? "显示" : "Show"))
+                            if saved {
+                                Button(zh ? "清除" : "Clear") { confirmClear = true }
+                                    .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(MoriStyle.quiet)
+                            }
+                        }
+                    }
+                    picker(zh ? "数据范围" : "Data scope", [
+                        ("full_trust", zh ? "完整信任（含私密）" : "Full trust"),
+                        ("work_only", zh ? "工作区与公开" : "Workspace & public"),
+                        ("public_only", zh ? "仅公开内容" : "Public only")
+                    ], scope) { scope = $0 }
+                    if role != .companion {
+                        HStack {
+                            Text(zh ? "允许跨服务商传输私密内容" : "Allow restricted data across providers")
+                                .font(.system(size: 12.5)).foregroundStyle(MoriStyle.secondary)
+                            Spacer()
+                            Toggle("", isOn: $allowCrossRestricted).labelsHidden().toggleStyle(.switch).controlSize(.small)
+                        }.frame(height: 32)
                     }
                 }
                 if secret == "CUSTOM_RELAY_API_KEY" {
@@ -397,58 +1823,332 @@ private struct MoriProviderEditor: View {
                         .font(.caption).foregroundStyle(MoriStyle.quiet).fixedSize(horizontal: false, vertical: true)
                 }
             }
-            if let failure { Text(failure).font(.caption).foregroundStyle(.red).lineLimit(2) }
-            HStack {
+            if let failure { Text(failure).font(.caption).foregroundStyle(MoriStyle.danger).lineLimit(2) }
+            HStack(spacing: 12) {
                 Spacer()
                 if saving { ProgressView().controlSize(.small) }
-                Button(zh ? "保存" : "Save") { save() }.buttonStyle(.plain).foregroundStyle(store.accent.color).fontWeight(.medium)
-                    .keyboardShortcut(.defaultAction).disabled(!valid)
+                Button(zh ? "取消" : "Cancel") { dismiss() }.buttonStyle(.plain).font(.system(size: 12.5)).foregroundStyle(MoriStyle.secondary)
+                Button { save() } label: {
+                    Text(zh ? "保存" : "Save").font(.system(size: 12.5, weight: .medium))
+                        .padding(.horizontal, 16).frame(height: 31)
+                        .foregroundStyle(valid ? MoriStyle.canvas : MoriStyle.quiet)
+                        .background(valid ? MoriStyle.ink : MoriStyle.bubble, in: Capsule())
+                }
+                .buttonStyle(.plain).keyboardShortcut(.defaultAction).disabled(!valid)
             }.padding(.top, 6)
-        }.padding(28).frame(width: 464).background(MoriStyle.canvas).foregroundStyle(MoriStyle.ink).tint(store.accent.color)
-            .interactiveDismissDisabled(saving).disabled(saving).onAppear(perform: load)
-            .alert(zh ? "清除所有共用此密钥的模型凭证？" : "Clear this key for all models using it?", isPresented: $confirmClear) {
-                Button(zh ? "取消" : "Cancel", role: .cancel) {}
-                Button(zh ? "清除" : "Clear", role: .destructive) { Task { await store.clearModelSecret(key: secret) } }
-            }
-    }
-    private func field<C: View>(_ title: String, @ViewBuilder content: () -> C) -> some View {
-        HStack(spacing: 12) {
-            Text(title).foregroundStyle(MoriStyle.secondary).frame(width: 96, alignment: .leading)
-            content()
-        }.frame(height: 44).textFieldStyle(.plain).autocorrectionDisabled()
-    }
-    private func picker(_ title: String, _ options: [(String, String)], _ value: String, _ action: @escaping (String) -> Void) -> some View {
-        field(title) {
-            Menu {
-                ForEach(options, id: \.0) { id, label in Button(label) { if id != value { action(id) } } }
-            } label: {
-                HStack {
-                    Text(options.first { $0.0 == value }?.1 ?? value); Spacer()
-                    Image(systemName: "chevron.down").font(.caption).foregroundStyle(MoriStyle.quiet)
-                }.contentShape(Rectangle())
-            }.menuStyle(.borderlessButton).menuIndicator(.hidden).frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(26).frame(width: 468).background(MoriStyle.canvas).foregroundStyle(MoriStyle.ink).tint(store.accent.color)
+        .moriMenus(store: store, selection: $editorMenu)
+        .interactiveDismissDisabled(saving).disabled(saving).onAppear(perform: load)
+        .alert(zh ? "清除所有共用此密钥的模型凭证？" : "Clear this key for all models using it?", isPresented: $confirmClear) {
+            Button(zh ? "取消" : "Cancel", role: .cancel) {}
+            Button(zh ? "清除" : "Clear", role: .destructive) { Task { await store.clearModelSecret(key: secret) } }
         }
     }
+
+    private func field<C: View>(_ title: String, @ViewBuilder content: () -> C) -> some View {
+        HStack(spacing: 12) {
+            Text(title).font(.system(size: 12.5)).foregroundStyle(MoriStyle.secondary).frame(width: 84, alignment: .leading)
+            content()
+                .textFieldStyle(.plain).autocorrectionDisabled()
+                .padding(.horizontal, 12).frame(height: 36)
+                .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+    }
+
+    private func picker(_ title: String, _ options: [(String, String)], _ value: String, _ action: @escaping (String) -> Void) -> some View {
+        HStack(spacing: 12) {
+            Text(title).font(.system(size: 12.5)).foregroundStyle(MoriStyle.secondary).frame(width: 84, alignment: .leading)
+            MoriMenuButton(items: options.map { id, label in
+                MoriMenuItem(title: label, checked: id == value) { if id != value { action(id) } }
+            }, width: 220, trailing: true) { _ in
+                HStack {
+                    Text(options.first { $0.0 == value }?.1 ?? value).font(.system(size: 13))
+                    Spacer()
+                    Image(systemName: "chevron.down").font(.system(size: 10, weight: .medium)).foregroundStyle(MoriStyle.quiet)
+                }
+                .padding(.horizontal, 12).frame(maxWidth: .infinity).frame(height: 36)
+                .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .contentShape(Rectangle())
+            }
+        }
+    }
+
     private func chooseProvider(_ id: String) {
         vendor = id; key = ""; model = ""; failure = nil
         dialect = id == "anthropic" ? "anthropic" : id == "openai" ? "openai_responses" : "chat_completions"
     }
+
     private func load() {
         inherit = role != .companion && (info?.inherited ?? true)
+        scope = info?.channelDataScope ?? (role == .companion ? "full_trust" : role == .worker ? "work_only" : "public_only")
+        allowCrossRestricted = info?.allowCrossProviderRestricted ?? false
         guard let info, !inherit, info.protocolName != "mock", info.isMock != true || info.protocolName != nil else { return }
         address = info.baseUrl ?? ""; model = info.model ?? ""
         custom = !address.isEmpty || info.vendor == "custom_relay"
         dialect = info.protocolName ?? "openai_responses"
         vendor = info.vendor ?? (custom ? "custom_relay" : dialect == "anthropic" ? "anthropic" : "openai")
     }
+
     private func save() {
         guard valid, !saving else { return }
         saving = true
         Task {
-            let ok = await store.saveModelSlotConfig(slot: role.id, protocolName: dialect, vendor: dialect == "chat_completions" ? vendor : nil,
-                                                     model: model, baseUrl: custom ? endpoint : "", secretName: secret, apiKey: key, inheritCompanion: inherit)
+            let ok = await store.saveModelSlotConfig(
+                slot: role.id, protocolName: dialect, vendor: dialect == "chat_completions" ? vendor : nil,
+                model: model, baseUrl: custom ? endpoint : "", secretName: secret, apiKey: key, inheritCompanion: inherit,
+                channelDataScope: scope, allowCrossProviderRestricted: role == .companion ? nil : allowCrossRestricted
+            )
             saving = false
             if ok { key = ""; dismiss() } else { failure = store.toastMessage ?? (zh ? "未能保存，请重试。" : "Unable to save. Try again.") }
+        }
+    }
+}
+
+// MARK: - Provider Credential & Quick-Assign Sheet (from 设置 → 模型 → 服务商)
+
+private struct MoriProviderDetailSheet: View {
+    @ObservedObject var store: CompanionStore
+    let entry: MoriProviderEntry
+    @Environment(\.dismiss) private var dismiss
+    @State private var sheetMenu: UUID?
+    @State private var targetRole: MoriModelRole = .companion
+    @State private var dialect: String = "openai_responses"
+    @State private var vendor: String = "openai"
+    @State private var baseUrl: String = ""
+    @State private var model: String = ""
+    @State private var apiKey: String = ""
+    @State private var revealKey = false
+    @State private var saving = false
+    @State private var confirmClear = false
+    @State private var feedback: String?
+    @State private var isError = false
+
+    private var zh: Bool { store.language == .zh }
+    private var secretStatus: ProviderSecretStatusDTO? { store.providerSecrets[entry.secretName] }
+    private var hasSavedKey: Bool {
+        secretStatus?.present == true || store.modelSlots.values.contains { $0.secretName == entry.secretName && $0.secretPresent == true }
+    }
+    private var cleanURL: String { baseUrl.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var cleanModel: String { model.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var cleanKey: String { apiKey.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var urlValid: Bool {
+        guard entry == .custom && !cleanURL.isEmpty else { return true }
+        guard let url = URL(string: cleanURL), let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+              url.scheme == "https" || (url.scheme == "http" && ["localhost", "127.0.0.1"].contains(host)) else { return false }
+        return true
+    }
+    private var canApplyModel: Bool {
+        !cleanModel.isEmpty && cleanModel.count <= 120 && urlValid && (hasSavedKey || !cleanKey.isEmpty) && store.connectionState.isConnected
+    }
+    private var canSaveKeyOnly: Bool {
+        !cleanKey.isEmpty && store.connectionState.isConnected
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 10) {
+                Image(systemName: entry.symbol).font(.system(size: 16, weight: .light)).foregroundStyle(store.accent.textColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(entry.title(zh)).font(.system(size: 17, weight: .semibold))
+                    Text(entry.subtitle(zh)).font(.system(size: 11.5)).foregroundStyle(MoriStyle.quiet)
+                }
+                Spacer()
+                MoriIconButton(symbol: "xmark", label: zh ? "关闭" : "Close") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+
+            // Section 1: Keychain API Key
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("API Key").font(.system(size: 12, weight: .medium)).foregroundStyle(MoriStyle.quiet)
+                    Spacer()
+                    if hasSavedKey {
+                        HStack(spacing: 6) {
+                            Circle().fill(store.accent.color).frame(width: 5, height: 5)
+                            Text(secretStatus?.maskedPreview ?? (zh ? "已保存在钥匙串" : "Saved in Keychain"))
+                                .font(.system(size: 11.5, design: .monospaced)).foregroundStyle(MoriStyle.secondary)
+                            Button(zh ? "清除" : "Clear") { confirmClear = true }
+                                .buttonStyle(.plain).font(.system(size: 11.5)).foregroundStyle(MoriStyle.quiet)
+                        }
+                    } else {
+                        Text(zh ? "尚未配置" : "Not configured").font(.system(size: 11.5)).foregroundStyle(MoriStyle.quiet)
+                    }
+                }
+                HStack(spacing: 6) {
+                    Group {
+                        if revealKey { TextField(hasSavedKey ? (zh ? "输入新密钥以替换" : "Enter new key to replace") : (zh ? "输入 API Key" : "Enter API key"), text: $apiKey) }
+                        else { SecureField(hasSavedKey ? (zh ? "输入新密钥以替换" : "Enter new key to replace") : (zh ? "输入 API Key" : "Enter API key"), text: $apiKey) }
+                    }
+                    .textFieldStyle(.plain).autocorrectionDisabled()
+                    Button { revealKey.toggle() } label: {
+                        Image(systemName: revealKey ? "eye.slash" : "eye").font(.system(size: 12)).foregroundStyle(MoriStyle.quiet)
+                    }.buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12).frame(height: 36)
+                .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            MoriStyle.line.frame(height: 0.5)
+
+            // Section 2: Quick-apply to a role slot
+            VStack(alignment: .leading, spacing: 10) {
+                Text(zh ? "应用到模型槽位" : "Apply to slot").font(.system(size: 12, weight: .medium)).foregroundStyle(MoriStyle.quiet)
+                MoriTabs(
+                    titles: MoriModelRole.allCases.map { $0.title(zh) },
+                    index: MoriModelRole.allCases.firstIndex(of: targetRole) ?? 0,
+                    accent: store.accent.color
+                ) { idx in
+                    targetRole = MoriModelRole.allCases[idx]
+                    loadMatchingSlot(targetRole)
+                }
+
+                if entry == .openai || entry == .custom {
+                    let protocols: [(String, String)] = entry == .openai
+                        ? [("openai_responses", "Responses"), ("chat_completions", "Chat Completions")]
+                        : [("chat_completions", "Chat Completions"), ("openai_responses", "Responses"), ("anthropic", "Anthropic Messages")]
+                    pickerRow(zh ? "接口协议" : "Protocol", protocols, dialect) { dialect = $0 }
+                }
+                if entry == .custom && dialect == "chat_completions" {
+                    let vendors: [(String, String)] = [
+                        ("custom_relay", zh ? "通用中转" : "Generic Relay"),
+                        ("deepseek", "DeepSeek"),
+                        ("openrouter", "OpenRouter"),
+                        ("openai", "OpenAI"),
+                        ("gemini", "Gemini")
+                    ]
+                    pickerRow(zh ? "兼容格式" : "Format", vendors, vendor) { vendor = $0 }
+                }
+                if entry == .custom {
+                    inputRow("Base URL") { TextField("https://api.example.com/v1", text: $baseUrl) }
+                }
+                inputRow(zh ? "模型 ID" : "Model ID") {
+                    TextField(modelPlaceholder, text: $model)
+                }
+            }
+
+            if !store.connectionState.isConnected {
+                Text(zh ? "当前未连接本地服务，请先在「设备与连接」确认服务已启动。" : "Local backend offline. Check Connection settings.")
+                    .font(.caption).foregroundStyle(MoriStyle.danger)
+            } else if let feedback {
+                Text(feedback).font(.caption).foregroundStyle(isError ? MoriStyle.danger : store.accent.textColor)
+            }
+
+            HStack(spacing: 12) {
+                if canSaveKeyOnly && cleanModel.isEmpty {
+                    Button(zh ? "仅保存密钥" : "Save key only") { saveKeyOnly() }
+                        .buttonStyle(.plain).font(.system(size: 12.5)).foregroundStyle(store.accent.textColor)
+                }
+                Spacer()
+                if saving { ProgressView().controlSize(.small) }
+                Button(zh ? "取消" : "Cancel") { dismiss() }
+                    .buttonStyle(.plain).font(.system(size: 12.5)).foregroundStyle(MoriStyle.secondary)
+                Button { applyToSlot() } label: {
+                    Text(cleanModel.isEmpty ? (zh ? "保存密钥" : "Save key") : (zh ? "保存并应用到\(targetRole.title(zh))" : "Save & apply"))
+                        .font(.system(size: 12.5, weight: .medium))
+                        .padding(.horizontal, 16).frame(height: 31)
+                        .foregroundStyle((cleanModel.isEmpty ? canSaveKeyOnly : canApplyModel) ? MoriStyle.canvas : MoriStyle.quiet)
+                        .background((cleanModel.isEmpty ? canSaveKeyOnly : canApplyModel) ? MoriStyle.ink : MoriStyle.bubble, in: Capsule())
+                }
+                .buttonStyle(.plain).keyboardShortcut(.defaultAction)
+                .disabled(cleanModel.isEmpty ? !canSaveKeyOnly : !canApplyModel)
+            }.padding(.top, 4)
+        }
+        .padding(26).frame(width: 472).background(MoriStyle.canvas).foregroundStyle(MoriStyle.ink).tint(store.accent.color)
+        .moriMenus(store: store, selection: $sheetMenu)
+        .interactiveDismissDisabled(saving).disabled(saving)
+        .onAppear {
+            dialect = entry.defaultDialect
+            vendor = entry.defaultVendor
+            loadMatchingSlot(targetRole)
+        }
+        .alert(zh ? "清除此服务商在钥匙串中保存的密钥？" : "Clear this provider's saved key?", isPresented: $confirmClear) {
+            Button(zh ? "取消" : "Cancel", role: .cancel) {}
+            Button(zh ? "清除" : "Clear", role: .destructive) {
+                Task {
+                    await store.clearModelSecret(key: entry.secretName)
+                    feedback = zh ? "已清除密钥" : "Key cleared"; isError = false
+                }
+            }
+        }
+    }
+
+    private var modelPlaceholder: String {
+        switch entry {
+        case .openai: return "gpt-5 / gpt-4.1"
+        case .anthropic: return "claude-sonnet-4-6"
+        case .gemini: return "gemini-2.5-pro"
+        case .custom: return "deepseek-chat / claude-sonnet-4-6"
+        }
+    }
+
+    private func inputRow<C: View>(_ label: String, @ViewBuilder content: () -> C) -> some View {
+        HStack(spacing: 12) {
+            Text(label).font(.system(size: 12.5)).foregroundStyle(MoriStyle.secondary).frame(width: 80, alignment: .leading)
+            content()
+                .textFieldStyle(.plain).autocorrectionDisabled()
+                .padding(.horizontal, 12).frame(height: 36)
+                .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+    }
+
+    private func pickerRow(_ label: String, _ options: [(String, String)], _ value: String, _ onChange: @escaping (String) -> Void) -> some View {
+        HStack(spacing: 12) {
+            Text(label).font(.system(size: 12.5)).foregroundStyle(MoriStyle.secondary).frame(width: 80, alignment: .leading)
+            MoriMenuButton(items: options.map { id, title in
+                MoriMenuItem(title: title, checked: id == value) { if id != value { onChange(id) } }
+            }, width: 220, trailing: true) { _ in
+                HStack {
+                    Text(options.first { $0.0 == value }?.1 ?? value).font(.system(size: 13))
+                    Spacer()
+                    Image(systemName: "chevron.down").font(.system(size: 10, weight: .medium)).foregroundStyle(MoriStyle.quiet)
+                }
+                .padding(.horizontal, 12).frame(maxWidth: .infinity).frame(height: 36)
+                .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .contentShape(Rectangle())
+            }
+        }
+    }
+
+    private func loadMatchingSlot(_ role: MoriModelRole) {
+        guard let info = store.modelSlots[role.id], info.inherited != true, info.secretName == entry.secretName else {
+            return
+        }
+        if let p = info.protocolName, p != "mock" { dialect = p }
+        if let v = info.vendor, !v.isEmpty { vendor = v }
+        if let u = info.baseUrl { baseUrl = u }
+        if let m = info.model { model = m }
+    }
+
+    private func saveKeyOnly() {
+        guard canSaveKeyOnly, !saving else { return }
+        saving = true; feedback = nil; isError = false
+        Task {
+            let ok = await store.saveModelSecretOnly(key: entry.secretName, value: cleanKey)
+            saving = false
+            if ok { apiKey = ""; feedback = zh ? "密钥已存入钥匙串" : "Key saved"; isError = false }
+            else { feedback = store.toastMessage ?? (zh ? "保存失败" : "Failed to save"); isError = true }
+        }
+    }
+
+    private func applyToSlot() {
+        if cleanModel.isEmpty { saveKeyOnly(); return }
+        guard canApplyModel, !saving else { return }
+        saving = true; feedback = nil; isError = false
+        Task {
+            let ok = await store.saveModelSlotConfig(
+                slot: targetRole.id,
+                protocolName: dialect,
+                vendor: dialect == "chat_completions" ? vendor : nil,
+                model: cleanModel,
+                baseUrl: entry == .custom ? cleanURL : "",
+                secretName: entry.secretName,
+                apiKey: cleanKey,
+                inheritCompanion: false
+            )
+            saving = false
+            if ok { apiKey = ""; dismiss() }
+            else { feedback = store.toastMessage ?? (zh ? "保存失败，请检查配置" : "Unable to save"); isError = true }
         }
     }
 }

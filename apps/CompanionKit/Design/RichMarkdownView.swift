@@ -374,18 +374,20 @@ public struct RichMarkdownView: View, Equatable {
     public let isZh: Bool
     public let isStreaming: Bool
     public let compact: Bool
+    @AppStorage("mori.fontSize") private var prefFontSize: Double = 15
+    @AppStorage("mori.fontFamily") private var prefFontFamily: String = "system"
 
     public init(content: String, accent: ChromaticAccent, isZh: Bool = true, isStreaming: Bool = false, compact: Bool = false) {
         self.content = content; self.accent = accent; self.isZh = isZh; self.isStreaming = isStreaming; self.compact = compact
     }
 
     public static func == (lhs: RichMarkdownView, rhs: RichMarkdownView) -> Bool {
-        lhs.content == rhs.content && lhs.accent == rhs.accent && lhs.isZh == rhs.isZh && lhs.isStreaming == rhs.isStreaming && lhs.compact == rhs.compact
+        lhs.content == rhs.content && lhs.accent == rhs.accent && lhs.isZh == rhs.isZh && lhs.isStreaming == rhs.isStreaming && lhs.compact == rhs.compact && lhs.prefFontSize == rhs.prefFontSize && lhs.prefFontFamily == rhs.prefFontFamily
     }
 
     public var body: some View {
         let blocks = RichMarkdownParser.parseCached(content, cacheable: !isStreaming)
-        VStack(alignment: .leading, spacing: compact ? 8 : 10) {
+        VStack(alignment: .leading, spacing: compact ? 8 : 11) {
             ForEach(blocks) { block in
                 renderBlock(block)
             }
@@ -394,7 +396,7 @@ public struct RichMarkdownView: View, Equatable {
 
     private var bodySize: CGFloat {
         #if os(macOS)
-        MoriStyle.replySize
+        CGFloat(max(13, min(18, prefFontSize)))
         #else
         13.5
         #endif
@@ -409,10 +411,10 @@ public struct RichMarkdownView: View, Equatable {
 
         case .paragraph(_, let text):
             inlineMarkdownText(text, size: compact ? 13 : bodySize, weight: .regular, color: ChromaticPalette.fgPrimary)
-                .lineSpacing(compact ? 3.5 : 4.5)
+                .lineSpacing(compact ? 3.5 : max(5, bodySize * 0.42))
 
         case .bulletList(_, let items):
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 6) {
                 ForEach(items) { item in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         if let checked = item.checked {
@@ -424,14 +426,14 @@ public struct RichMarkdownView: View, Equatable {
                                 if checked {
                                     Image(systemName: "checkmark")
                                         .font(.system(size: 7.5, weight: .bold))
-                                        .foregroundStyle(Color.white)
+                                        .foregroundStyle(MoriStyle.canvas)
                                 }
                             }
                             .offset(y: 1)
                         } else {
                             Circle()
-                                .fill(accent.color.opacity(0.75))
-                                .frame(width: 4.5, height: 4.5)
+                                .fill(MoriStyle.quiet)
+                                .frame(width: 4, height: 4)
                                 .offset(y: -2)
                         }
                         inlineMarkdownText(
@@ -441,22 +443,22 @@ public struct RichMarkdownView: View, Equatable {
                             color: item.checked == true ? ChromaticPalette.fgMuted : ChromaticPalette.fgPrimary
                         )
                         .strikethrough(item.checked == true)
-                        .lineSpacing(3.5)
+                        .lineSpacing(compact ? 3.5 : max(4.5, bodySize * 0.36))
                     }
                     .padding(.leading, CGFloat(item.indentLevel) * 14)
                 }
             }
 
         case .orderedList(_, let items):
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 6) {
                 ForEach(items) { item in
                     HStack(alignment: .firstTextBaseline, spacing: 7) {
                         Text("\(item.orderNumber ?? (item.id + 1)).")
-                            .font(.system(size: compact ? 12 : 12.5, weight: .medium, design: .monospaced))
-                            .foregroundStyle(accent.color)
+                            .font(.system(size: compact ? 12 : bodySize - 1.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(MoriStyle.quiet)
                             .frame(minWidth: 18, alignment: .trailing)
                         inlineMarkdownText(item.text, size: compact ? 13 : bodySize, weight: .regular, color: ChromaticPalette.fgPrimary)
-                            .lineSpacing(3.5)
+                            .lineSpacing(compact ? 3.5 : max(4.5, bodySize * 0.36))
                     }
                     .padding(.leading, CGFloat(item.indentLevel) * 14)
                 }
@@ -464,18 +466,14 @@ public struct RichMarkdownView: View, Equatable {
 
         case .blockquote(_, let text):
             HStack(alignment: .top, spacing: 10) {
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(accent.color.opacity(0.55))
-                    .frame(width: 2.5)
-                inlineMarkdownText(text, size: compact ? 12.5 : 13, weight: .regular, color: ChromaticPalette.fgSecondary)
-                    .lineSpacing(3.5)
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(MoriStyle.line)
+                    .frame(width: 2)
+                inlineMarkdownText(text, size: compact ? 12.5 : bodySize - 1, weight: .regular, color: ChromaticPalette.fgSecondary)
+                    .lineSpacing(4)
             }
-            .padding(.vertical, 4)
-            .padding(.horizontal, 10)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(accent.color.opacity(0.035))
-            )
+            .padding(.vertical, 2)
+            .padding(.leading, 2)
 
         case .table(_, let headers, let alignments, let rows):
             MarkdownLedgerTableView(
@@ -501,12 +499,22 @@ public struct RichMarkdownView: View, Equatable {
     }
 
     private func headingSize(_ level: Int) -> CGFloat {
+        #if os(macOS)
+        let base = compact ? 13 : bodySize
+        switch level {
+        case 1: return base + 4.5
+        case 2: return base + 2.5
+        case 3: return base + 1.25
+        default: return base + 0.5
+        }
+        #else
         switch level {
         case 1: return compact ? 16 : 17.5
         case 2: return compact ? 15 : 15.5
         case 3: return compact ? 14 : 14.5
         default: return 13.5
         }
+        #endif
     }
 
     private func inlineMarkdownText(_ raw: String, size: CGFloat, weight: Font.Weight, color: Color) -> Text {
@@ -515,7 +523,8 @@ public struct RichMarkdownView: View, Equatable {
             size: size,
             weight: weight,
             color: color,
-            accent: accent.color
+            accent: accent.textColor,
+            fontFamily: prefFontFamily
         ))
     }
 }
@@ -534,6 +543,7 @@ public enum RichInlineMarkdown {
         var baseWeight: Font.Weight
         var baseColor: Color
         var accentColor: Color
+        var fontFamily: String = "system"
         var isBold: Bool = false
         var isItalic: Bool = false
         var isStrikethrough: Bool = false
@@ -545,9 +555,10 @@ public enum RichInlineMarkdown {
         size: CGFloat,
         weight: Font.Weight,
         color: Color,
-        accent: Color
+        accent: Color,
+        fontFamily: String = "system"
     ) -> AttributedString {
-        let cacheKey = "\(size)|\(weight)|\(color.description)|\(accent.description)|\(raw)" as NSString
+        let cacheKey = "\(size)|\(weight)|\(fontFamily)|\(color.description)|\(accent.description)|\(raw)" as NSString
         if let cached = inlineCache.object(forKey: cacheKey) {
             return cached.value
         }
@@ -557,7 +568,8 @@ public enum RichInlineMarkdown {
             size: size,
             baseWeight: weight,
             baseColor: color,
-            accentColor: accent
+            accentColor: accent,
+            fontFamily: fontFamily
         )
         parseSegment(chars, from: 0, to: chars.count, style: baseStyle, into: &result)
         inlineCache.setObject(MarkdownCacheBox(result), forKey: cacheKey)
@@ -766,7 +778,7 @@ public enum RichInlineMarkdown {
         } else {
             resolvedWeight = style.baseWeight
         }
-        var font = Font.system(size: style.size, weight: resolvedWeight)
+        var font = MoriStyle.readingFont(size: style.size, weight: resolvedWeight, family: style.fontFamily)
         if style.isItalic {
             font = font.italic()
         }
@@ -789,8 +801,13 @@ public enum RichInlineMarkdown {
             weight: style.isBold ? .semibold : .regular,
             design: .monospaced
         )
+        #if os(macOS)
+        run.backgroundColor = MoriStyle.surface
+        run.foregroundColor = MoriStyle.ink
+        #else
         run.backgroundColor = ChromaticPalette.bgWell
         run.foregroundColor = style.accentColor
+        #endif
         if style.isStrikethrough {
             run.strikethroughStyle = Text.LineStyle.single
         }
@@ -1107,15 +1124,15 @@ private struct MarkdownLedgerTableView: View {
                             Group {
                                 if isNumeric {
                                     Text(val)
-                                        .font(.system(size: compact ? 11.5 : 12, weight: .medium, design: .monospaced))
-                                        .foregroundStyle(accent.color)
+                                        .font(.system(size: compact ? 11.5 : 12.5, weight: .medium).monospacedDigit())
+                                        .foregroundStyle(ChromaticPalette.fgPrimary)
                                 } else {
                                     Text(RichInlineMarkdown.render(
                                         val,
                                         size: compact ? 12.5 : 13,
                                         weight: col == 0 ? .medium : .regular,
                                         color: col == 0 ? ChromaticPalette.fgPrimary : ChromaticPalette.fgSecondary,
-                                        accent: accent.color
+                                        accent: accent.textColor
                                     ))
                                 }
                             }
@@ -1148,7 +1165,7 @@ private struct MarkdownLedgerTableView: View {
         let stripped = val.trimmingCharacters(in: .whitespaces)
         guard !stripped.isEmpty else { return false }
         let hasDigit = stripped.contains(where: { $0.isNumber })
-        return hasDigit && (stripped.hasPrefix("¥") || stripped.hasPrefix("$") || stripped.hasSuffix("%") || stripped.hasSuffix("ms") || stripped.hasSuffix("s") || stripped.hasSuffix("/晚"))
+        return hasDigit && (stripped.hasPrefix("¥") || stripped.hasPrefix("$") || stripped.hasSuffix("%") || stripped.hasSuffix("ms") || stripped.hasSuffix("s"))
     }
 }
 
@@ -1165,52 +1182,45 @@ private struct MarkdownCodeBlockView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text(language.isEmpty ? "CODE" : language.uppercased())
-                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(accent.color)
+                Text(language.isEmpty ? "code" : language.lowercased())
+                    .font(.system(size: 11.5, weight: .regular))
+                    .foregroundStyle(MoriStyle.quiet)
                 Spacer()
                 Button {
                     ChromaticHaptics.light()
                     NativeClipboard.copy(code)
                     copied = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copied = false }
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: 10.5, weight: .medium))
                         Text(copied ? (isZh ? "已复制" : "Copied") : (isZh ? "复制" : "Copy"))
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.system(size: 11.5))
                     }
-                    .foregroundStyle(copied ? accent.color : ChromaticPalette.fgMuted)
-                    .padding(.horizontal, 8)
-                    .frame(height: 22)
-                    .background(Capsule().fill(ChromaticPalette.bgWhite))
+                    .foregroundStyle(copied ? accent.textColor : MoriStyle.quiet)
+                    .padding(.horizontal, 6)
+                    .frame(height: 24)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(ChromaticPalette.bgWell.opacity(0.55))
-            .overlay(alignment: .bottom) {
-                Rectangle().fill(ChromaticPalette.hairline).frame(height: 1)
-            }
+            .padding(.horizontal, 14)
+            .frame(height: 34)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 Text(code)
-                    .font(.system(size: 12, design: .monospaced))
-                    .lineSpacing(3.5)
-                    .foregroundStyle(ChromaticPalette.fgPrimary)
+                    .font(.system(size: 12.5, design: .monospaced))
+                    .lineSpacing(4)
+                    .foregroundStyle(MoriStyle.ink)
                     .textSelection(.enabled)
-                    .padding(12)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 13)
+                    .padding(.top, 1)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .background(ChromaticPalette.bgCanvas)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(ChromaticPalette.hairline, lineWidth: 1)
-        )
-        .frame(maxWidth: 540, alignment: .leading)
+        .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .frame(maxWidth: MoriStyle.readingWidth, alignment: .leading)
     }
 }

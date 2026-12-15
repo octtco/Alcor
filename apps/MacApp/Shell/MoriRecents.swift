@@ -38,11 +38,24 @@ struct MoriRecents: View {
     @State private var loadFailed = false
     @State private var refresh = 0
     @State private var managing = false
+    @State private var inspectingTaskId: String?
+    @State private var inspectingApprovalId: String?
+    @State private var taskDrafts: [String: String] = [:]
     private var memoryID: String? { store.inspectorMemory }
-    private var hasDetail: Bool { memoryID != nil || store.inspectorPath != nil }
+    private var inspectedTask: SessionDTO? { inspectingTaskId.flatMap { id in store.workSessions.first { $0.id == id } } }
+    private var inspectedApproval: ApprovalDTO? { inspectingApprovalId.flatMap { id in store.approvals.first { $0.id == id } } }
+    private var hasDetail: Bool { memoryID != nil || store.inspectorPath != nil || inspectedTask != nil || inspectedApproval != nil }
+    private var activeDetailVisit: MoriVisit? {
+        if let path = store.inspectorPath { return .file(path) }
+        if let id = memoryID { return .memory(id) }
+        if let id = inspectingTaskId { return .work(id) }
+        return nil
+    }
     @FocusState private var focusedPaper: MoriVisit?
     @State private var hoveredFile: MoriVisit?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceMotion) private var sysReduceMotion
+    @AppStorage("mori.reduceMotion") private var appReduceMotion = false
+    private var reduceMotion: Bool { sysReduceMotion || appReduceMotion }
     private var zh: Bool { store.language == .zh }
 
     private enum Item: Identifiable {
@@ -65,10 +78,16 @@ struct MoriRecents: View {
         }
         var rowHeight: CGFloat {
             switch self {
-            case .side: return 43
-            case .work: return 31
-            default: return 27
+            case .side: return 50
+            case .work: return 35
+            default: return 31
             }
+        }
+        var isActiveWork: Bool {
+            if case .work(let w) = self {
+                return ["active", "running", "paused", "awaiting_approval", "unknown"].contains(w.status)
+            }
+            return false
         }
         var icon: String {
             switch self {
@@ -94,41 +113,71 @@ struct MoriRecents: View {
         }
     }
 
+    private var headerTitle: String {
+        if store.inspectorPath != nil { return zh ? "文件" : "File" }
+        if memoryID != nil { return zh ? "记忆" : "Memory" }
+        if inspectedTask != nil || inspectedApproval != nil { return zh ? "任务详情" : "Task" }
+        return zh ? "最近使用" : "Recent"
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
                 if hasDetail {
-                    MoriIconButton(symbol: "chevron.left", label: zh ? "返回" : "Back") { store.inspectorMemory = nil; store.inspectorPath = nil }
+                    MoriIconButton(symbol: "chevron.left", label: zh ? "返回" : "Back") {
+                        store.inspectorMemory = nil; store.inspectorPath = nil
+                        inspectingTaskId = nil; inspectingApprovalId = nil
+                    }
                 }
-                Text(store.inspectorPath != nil ? (zh ? "文件" : "File") : memoryID != nil ? (zh ? "记忆" : "Memory") : (zh ? "最近使用" : "Recent"))
-                    .font(.system(size: 13.5, weight: .medium))
+                Text(headerTitle).font(.system(size: 13.5, weight: .medium))
                 Spacer(minLength: 0)
                 if hasDetail {
-                    let ids: [String] = store.inspectorPath != nil ? files.map(\.path) : store.memories.map(\.id)
-                    if let current = store.inspectorPath ?? memoryID, let i = ids.firstIndex(of: current), ids.count > 1 {
-                        ForEach([-1, 1], id: \.self) { offset in
-                            MoriIconButton(symbol: offset < 0 ? "chevron.up" : "chevron.down", label: offset < 0 ? (zh ? "上一个" : "Previous") : (zh ? "下一个" : "Next")) {
-                                let id = ids[(i + offset + ids.count) % ids.count]
-                                if memoryID != nil { store.inspectorMemory = id } else { store.inspectorPath = id }
+                    if let visitKey = activeDetailVisit {
+                        let pinned = order.pins.contains(visitKey)
+                        MoriIconButton(symbol: pinned ? "pin.fill" : "pin", label: pinned ? (zh ? "取消固定" : "Unpin") : (zh ? "固定到顶部" : "Pin")) {
+                            order.togglePin(visitKey)
+                        }
+                    }
+                    if store.inspectorPath != nil || memoryID != nil {
+                        let ids: [String] = store.inspectorPath != nil ? files.map(\.path) : store.memories.map(\.id)
+                        if let current = store.inspectorPath ?? memoryID, let i = ids.firstIndex(of: current), ids.count > 1 {
+                            ForEach([-1, 1], id: \.self) { offset in
+                                MoriIconButton(symbol: offset < 0 ? "chevron.up" : "chevron.down", label: offset < 0 ? (zh ? "上一个" : "Previous") : (zh ? "下一个" : "Next")) {
+                                    let id = ids[(i + offset + ids.count) % ids.count]
+                                    if memoryID != nil { store.inspectorMemory = id } else { store.inspectorPath = id }
+                                }
                             }
                         }
                     }
                 } else {
                     Button(managing ? (zh ? "完成" : "Done") : (zh ? "管理" : "Manage")) { managing.toggle() }
-                        .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(MoriStyle.quiet)
+                        .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(managing ? store.accent.textColor : MoriStyle.quiet)
                 }
                 MoriIconButton(symbol: "xmark", label: zh ? "收起右栏" : "Close inspector", action: onClose)
             }.padding(.leading, 20).padding(.trailing, 14).frame(height: headerHeight)
-            ScrollView {
-                if let path = store.inspectorPath {
-                    MoriFileInspector(store: store, path: path) { navigate(.files) }.id(path)
-                } else if let memoryID {
-                    memoryDetail(memoryID)
-                } else {
-                    listing.padding(.horizontal, 20).padding(.top, 13).padding(.bottom, 24)
+            if let task = inspectedTask {
+                MoriTaskDetail(store: store, work: task, draft: Binding(
+                    get: { taskDrafts[task.id] ?? "" }, set: { taskDrafts[task.id] = $0.isEmpty ? nil : $0 }
+                )) { approvalId in
+                    inspectingTaskId = nil
+                    inspectingApprovalId = approvalId
+                }.id(task.id)
+            } else {
+                ScrollView {
+                    if let path = store.inspectorPath {
+                        MoriFileInspector(store: store, path: path) { navigate(.files) }.id(path)
+                    } else if let memoryID {
+                        memoryDetail(memoryID)
+                    } else if let approval = inspectedApproval {
+                        approvalDetail(approval)
+                    } else {
+                        listing.padding(.horizontal, 20).padding(.top, 13).padding(.bottom, 24)
+                    }
                 }
             }
         }
+        .onChange(of: store.inspectorPath) { _, p in if p != nil { inspectingTaskId = nil; inspectingApprovalId = nil } }
+        .onChange(of: store.inspectorMemory) { _, m in if m != nil { inspectingTaskId = nil; inspectingApprovalId = nil } }
         .onChange(of: store.memories, initial: true) { updateGroups() }
         .onChange(of: store.sideChats) { updateGroups() }
         .onChange(of: store.workSessions) { updateGroups() }
@@ -162,6 +211,7 @@ struct MoriRecents: View {
             let visible = items.filter {
                 guard seen.insert($0.id).inserted else { return false }
                 if pins.contains($0.id) { pinned[$0.id] = $0; return false }
+                if $0.isActiveWork { return true }
                 return managing || !order.hidden.contains($0.id)
             }
             let sorted = visible.sorted { a, b in
@@ -180,7 +230,7 @@ struct MoriRecents: View {
     }
 
     private var listing: some View {
-        let pending = store.pendingApprovalsCount
+        let pendingApprovals = store.approvals.filter { $0.status == "pending" }
         return LazyVStack(alignment: .leading, spacing: 23) {
             if managing {
                 Text(zh ? "固定或移出本窗口的最近使用，不会删除原内容。" : "Pin or hide items in this window. Originals are not deleted.")
@@ -195,7 +245,7 @@ struct MoriRecents: View {
                 }
             }
             if loadFailed {
-                Button(zh ? "文件加载失败 · 重试" : "Retry loading files") { refresh += 1 }.buttonStyle(.plain).foregroundStyle(store.accent.color)
+                Button(zh ? "文件加载失败 · 重试" : "Retry loading files") { refresh += 1 }.buttonStyle(.plain).foregroundStyle(store.accent.textColor)
             }
             let chats = groups.sides
             if !chats.isEmpty {
@@ -205,26 +255,32 @@ struct MoriRecents: View {
                 }
             }
             let work = groups.work
-            if !work.isEmpty || pending > 0 {
+            if !work.isEmpty || !pendingApprovals.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
                     heading(zh ? "任务" : "Tasks") { navigate(.inbox) }.padding(.bottom, 5)
-                    if pending > 0 {
-                        Button { navigate(.inbox) } label: {
+                    ForEach(pendingApprovals.prefix(3)) { approval in
+                        let item = MoriWorkItem.approval(approval)
+                        Button {
+                            store.inspectorPath = nil; store.inspectorMemory = nil
+                            inspectingTaskId = nil; inspectingApprovalId = approval.id
+                        } label: {
                             HStack(spacing: 9) {
-                                Image(systemName: "circle.dashed").frame(width: 17).foregroundStyle(store.accent.color)
-                                Text(zh ? "\(pending) 项待确认" : "\(pending) pending")
-                            }.font(.system(size: 13)).frame(height: 33)
-                        }.buttonStyle(.plain)
+                                Image(systemName: item.symbol).font(.system(size: 13, weight: .light)).frame(width: 17).foregroundStyle(store.accent.color)
+                                Text(item.title).font(.system(size: 13)).lineLimit(1)
+                                Spacer(minLength: 4)
+                                Text(item.status(zh)).font(.system(size: 11)).foregroundStyle(store.accent.textColor).lineLimit(1)
+                            }.frame(maxWidth: .infinity, minHeight: 35, alignment: .leading).padding(.horizontal, 4).contentShape(Rectangle())
+                        }.buttonStyle(MoriRowStyle())
                     }
                     ForEach(work) { row($0) }
                 }
             }
             group(zh ? "记忆" : "Memory", groups.memory)
-            if !managing && pending == 0 && groups.empty {
+            if !managing && pendingApprovals.isEmpty && groups.empty {
                 VStack(alignment: .leading, spacing: 9) {
                     Text(zh ? "暂无最近使用" : "Nothing recent yet").font(.system(size: 13)).foregroundStyle(MoriStyle.quiet)
                     if store.connectionState.isConnected {
-                        Button(zh ? "浏览文件" : "Browse files") { navigate(.files) }.buttonStyle(.plain).foregroundStyle(store.accent.color)
+                        Button(zh ? "浏览文件" : "Browse files") { navigate(.files) }.buttonStyle(.plain).foregroundStyle(store.accent.textColor)
                     }
                 }.padding(.top, 8)
             }
@@ -246,10 +302,13 @@ struct MoriRecents: View {
 
     private func open(_ item: Item) {
         switch item {
-        case .file(let file): store.inspectorPath = file.path
+        case .file(let file): inspectingTaskId = nil; inspectingApprovalId = nil; store.inspectorPath = file.path
         case .side(let side): store.openSideChat(id: side.sessionId)
-        case .work(let work): order.visit(item.id); store.inspectorTask = work
-        case .memory(let memory): store.inspectorMemory = memory.id
+        case .work(let work):
+            order.visit(item.id)
+            store.inspectorPath = nil; store.inspectorMemory = nil; inspectingApprovalId = nil
+            inspectingTaskId = work.id
+        case .memory(let memory): inspectingTaskId = nil; inspectingApprovalId = nil; store.inspectorMemory = memory.id
         }
     }
 
@@ -263,7 +322,7 @@ struct MoriRecents: View {
                             Text(item.title).font(.system(size: 13)).lineLimit(1)
                             Spacer(minLength: 0)
                             if case .work(let work) = item {
-                                Text(workStatus(work.status, zh)).font(.system(size: 11)).foregroundStyle(MoriStyle.quiet).lineLimit(1)
+                                Text(workStatus(work.status, zh)).font(.system(size: 11)).foregroundStyle(item.isActiveWork ? store.accent.textColor : MoriStyle.quiet).lineLimit(1)
                             } else if case .side(let side) = item, !managing, side.distilledSummary != nil || store.sideMessagesBySession[side.id]?.last != nil || store.sideDraftTextBySession[side.id]?.isEmpty == false {
                                 Text(LocalTimestampFormatter.timeOnly(from: item.date)).font(.system(size: 11)).foregroundStyle(MoriStyle.quiet)
                             }
@@ -271,16 +330,20 @@ struct MoriRecents: View {
                         if case .side(let side) = item {
                             let draft = store.sideDraftTextBySession[side.id] ?? ""
                             let excerpt = side.distilledSummary ?? store.sideMessagesBySession[side.id]?.last?.content ?? LocalTimestampFormatter.dialogueHeader(from: side.updatedAt, isZh: zh)
-                            Text(draft.isEmpty ? excerpt : (zh ? "草稿 · " : "Draft · ") + draft)
-                                .font(.system(size: 11.5)).foregroundStyle(MoriStyle.quiet).lineLimit(1)
+                            if draft.isEmpty {
+                                Text(excerpt).font(.system(size: 11.5)).foregroundStyle(MoriStyle.quiet).lineLimit(1)
+                            } else {
+                                (Text(zh ? "草稿" : "Draft").foregroundColor(store.accent.textColor).fontWeight(.medium) + Text(" · " + draft).foregroundColor(MoriStyle.quiet))
+                                    .font(.system(size: 11.5)).lineLimit(1)
+                            }
                         }
                     }
-                }.frame(maxWidth: .infinity, minHeight: item.rowHeight, alignment: .leading).padding(.vertical, 1).contentShape(Rectangle())
-            }.buttonStyle(MoriRowStyle()).opacity(order.hidden.contains(item.id) ? 0.45 : 1)
+                }.frame(maxWidth: .infinity, minHeight: item.rowHeight, alignment: .leading).padding(.horizontal, 4).padding(.vertical, 1).contentShape(Rectangle())
+            }.buttonStyle(MoriRowStyle()).opacity(!item.isActiveWork && order.hidden.contains(item.id) ? 0.45 : 1)
             if managing {
                 let pinned = order.pins.contains(item.id), hidden = order.hidden.contains(item.id)
                 MoriIconButton(symbol: pinned ? "pin.slash" : "pin", label: pinned ? (zh ? "取消固定" : "Unpin") : (zh ? "固定" : "Pin")) { order.togglePin(item.id) }
-                if !pinned {
+                if !pinned && !item.isActiveWork {
                     MoriIconButton(symbol: hidden ? "plus" : "minus", label: hidden ? (zh ? "恢复" : "Restore") : (zh ? "移出" : "Hide")) {
                         if hidden { order.hidden.remove(item.id) } else { order.hidden.insert(item.id) }
                     }
@@ -290,12 +353,13 @@ struct MoriRecents: View {
     }
 
     @ViewBuilder private func fileFan(_ items: [Item]) -> some View {
-        if let focused = items.first(where: { $0.id == (hoveredFile ?? focusedPaper) }) ?? items.first {
+        let activeKey = hoveredFile ?? focusedPaper
+        if let focused = items.first(where: { $0.id == activeKey }) ?? items.first {
             VStack(spacing: 7) {
                 HStack(spacing: -7) {
                     ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                         if case .file(let file) = item {
-                            let active = (hoveredFile ?? focusedPaper) == item.id
+                            let active = activeKey == item.id
                             let angle = Double(index) - Double(items.count - 1) / 2
                             Button { open(item) } label: {
                                 paper(file)
@@ -306,8 +370,8 @@ struct MoriRecents: View {
                                         }
                                     }
                                     .rotationEffect(.degrees(active && !reduceMotion ? 0 : angle * 7))
-                                    .offset(x: hoveredFile != nil && !reduceMotion ? angle * 3 : 0, y: active && !reduceMotion ? -8 : abs(angle) * 3)
-                            }.buttonStyle(.plain).zIndex(active ? 10 : Double(index))
+                                    .offset(x: activeKey != nil && !reduceMotion ? angle * 3 : 0, y: active && !reduceMotion ? -8 : abs(angle) * 3)
+                            }.buttonStyle(.plain).zIndex(active ? 10 : Double(items.count - index))
                                 .focused($focusedPaper, equals: item.id)
                                 .help(file.path).accessibilityLabel(file.basename)
                                 .onHover { over in
@@ -323,33 +387,68 @@ struct MoriRecents: View {
                         Image(systemName: "arrow.up.right").font(.system(size: 10)).foregroundStyle(MoriStyle.quiet)
                     }
                 }.buttonStyle(.plain)
-            }.animation(reduceMotion ? nil : .easeOut(duration: hoveredFile == nil ? 0.285 : 0.345), value: hoveredFile)
+            }.animation(reduceMotion ? nil : .easeOut(duration: activeKey == nil ? 0.285 : 0.345), value: activeKey)
         }
     }
 
     private func paper(_ file: WorkspaceFileItemDTO) -> some View {
         let ext = (file.basename as NSString).pathExtension
-        return VStack(alignment: .leading, spacing: 5) {
+        return Group {
             if file.isImage {
-                WorkspaceAsyncThumbnail(workspacePath: file.path, serverURL: store.serverURL, width: 43, height: 54, cornerRadius: 3)
+                WorkspaceAsyncThumbnail(workspacePath: file.path, serverURL: store.serverURL, width: 57, height: 70, cornerRadius: 6)
             } else {
-                Text((file.basename as NSString).deletingPathExtension).font(.system(size: 10, weight: .semibold)).lineLimit(2)
-                MoriPaperText(store: store, file: file, ext: ext).id(file.updatedAt)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text((file.basename as NSString).deletingPathExtension).font(.system(size: 10, weight: .semibold)).lineLimit(2)
+                    MoriPaperText(store: store, file: file, ext: ext).id(file.updatedAt)
+                }
+                .padding(7).frame(width: 57, height: 70, alignment: .topLeading)
+                .background(MoriStyle.elevated, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
-        }.padding(7).frame(width: 57, height: 70, alignment: .topLeading)
-            .background(MoriStyle.canvas, in: RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(MoriStyle.line, lineWidth: 0.7))
-            .shadow(color: .black.opacity(0.045), radius: 4, y: 3)
+        }
+        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(MoriStyle.line, lineWidth: 0.7))
+        .shadow(color: .black.opacity(0.045), radius: 4, y: 3)
+    }
+
+    private func approvalDetail(_ item: ApprovalDTO) -> some View {
+        let workItem = MoriWorkItem.approval(item)
+        return VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Circle().fill(workItem.phase == .history ? MoriStyle.quiet : store.accent.color).frame(width: 5, height: 5)
+                    Text(workItem.status(zh)).font(.system(size: 12)).foregroundStyle(MoriStyle.secondary)
+                }
+                Text(workItem.title).font(.system(size: 17, weight: .medium)).lineSpacing(4).textSelection(.enabled)
+            }
+            if item.reminderDraft != nil {
+                MoriReminderCard(store: store, approval: item, inInspector: true)
+                    .disabled(!store.connectionState.isConnected)
+            } else {
+                InlineApprovalCard(
+                    store: store, approval: item, layer: store.approvalLayer(for: item.id), accent: store.accent, isZh: zh,
+                    isBusy: store.busyApprovalIds.contains(item.id) || !store.connectionState.isConnected,
+                    onSelectLayer: { store.setApprovalLayer($0, for: item.id, surface: "hub") },
+                    onApprove: { Task { await store.resolveApproval(item, approve: true, continueInChat: false, surface: "hub") } },
+                    onApproveAndContinue: { Task { await store.resolveApproval(item, approve: true, continueInChat: true, surface: "hub") } },
+                    onReject: { Task { await store.resolveApproval(item, approve: false, continueInChat: false, surface: "hub") } },
+                    onResolveUnknown: { outcome in Task { await store.resolveUnknownApproval(item, outcome: outcome) } },
+                    inInspector: true
+                )
+            }
+            Button(zh ? "在工作区打开" : "Open in Workspace") {
+                inspectingApprovalId = nil
+                navigate(.inbox)
+            }.buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(store.accent.textColor)
+        }.frame(maxWidth: .infinity, alignment: .leading).padding(20)
     }
 
     private func memoryDetail(_ id: String) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             if let memory = store.memories.first(where: { $0.id == id }) {
-                Button(zh ? "引用到主对话" : "Quote in chat") { store.isHubOpen = false; store.quotedText = memory.content }.buttonStyle(.plain).foregroundStyle(store.accent.color)
+                Button(zh ? "引用到主对话" : "Quote in chat") { store.isHubOpen = false; store.quotedText = memory.content }.buttonStyle(.plain).foregroundStyle(store.accent.textColor)
                 Text(memory.content).font(.system(size: 14)).lineSpacing(6).textSelection(.enabled)
                 Text(LocalTimestampFormatter.dialogueHeader(from: memory.createdAt, isZh: zh)).font(.caption).foregroundStyle(MoriStyle.quiet)
             } else { Text(zh ? "记录已不可用" : "No longer available") }
-            Button(zh ? "打开记忆" : "Open memory") { navigate(.cognitive) }.buttonStyle(.plain).foregroundStyle(store.accent.color)
+            Button(zh ? "打开记忆" : "Open memory") { navigate(.cognitive) }.buttonStyle(.plain).foregroundStyle(store.accent.textColor)
         }.frame(maxWidth: .infinity, alignment: .leading).padding(20)
     }
 }

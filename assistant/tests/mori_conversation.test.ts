@@ -25,14 +25,17 @@ function setup() {
   cleanups.push(() => { app.shutdown(); fs.rmSync(dataDir, { recursive: true, force: true }); });
   const sessionId = app.db.getOrCreatePrimaryBotSession().id;
   const unused = (): never => { throw new Error("Unexpected settings access"); };
-  const post = (endpoint: string, body: object) => {
+  const req = (method: string, endpoint: string, body?: object) => {
     const url = new URL(endpoint, "http://local.test");
-    return handleApiRequest(new Request(url, { method: "POST", body: JSON.stringify(body) }), url, {
+    return handleApiRequest(new Request(url, { method, body: body ? JSON.stringify(body) : undefined }), url, {
       ...app, startedAt: new Date().toISOString(), getConnectionSettings: unused, updateConnectionSettings: unused, clearConnectionSecret: unused,
     });
   };
+  const post = (endpoint: string, body: object) => req("POST", endpoint, body);
+  const put = (endpoint: string, body: object) => req("PUT", endpoint, body);
+  const get = (endpoint: string) => req("GET", endpoint);
   const send = (content: string, chat: object = {}) => post(`/api/sessions/${sessionId}/messages?sync=true`, { content, chat });
-  return { ...app, sessionId, pimBackend, requests, send, post };
+  return { ...app, sessionId, pimBackend, requests, send, post, put, get };
 }
 
 test("depth is per turn and cannot upgrade a work-only slot", async () => {
@@ -139,6 +142,7 @@ test("shared provider keeps independent worker depth across edits, pinned reques
   const depth = (reasoningEffort: "off" | "low" | "high") => ({ reasoningEffort, reasoningSummary: reasoningEffort !== "off" });
   modelSettings.updateSettings({ slotReasoning: { companion: depth("high") } });
   expect(modelSettings.getSettings().slots.worker).toMatchObject({ inherited: true, ...depth("off") });
+  expect(modelSettings.getSettings().slots.utility).toMatchObject({ inherited: true, ...depth("off") });
   gateway.pinWorkerSession(sessionId);
   expect(await runWorker()).toMatchObject(depth("off"));
   modelSettings.updateSettings({ slotReasoning: { worker: depth("low") } });
@@ -153,4 +157,19 @@ test("shared provider keeps independent worker depth across edits, pinned reques
   expect(await runWorker()).toMatchObject(depth("low"));
   await send("main again");
   expect(requests.at(-1)).toMatchObject(depth("off"));
+});
+
+test("PUT /api/workspace/file saves text in-place with reversible snapshot and rejects invalid writes", async () => {
+  const { put, post, get, workspace } = setup();
+  workspace.writeFile("notes/walk.md", "# 散步\n第一版内容");
+  const updated = await put("/api/workspace/file", { path: "notes/walk.md", content: "# 散步\n第二版内容" });
+  expect(updated.status).toBe(200);
+  const detail = await updated.json() as { content: string; snapshotsCount: number };
+  expect(detail.content).toBe("# 散步\n第二版内容");
+  expect(detail.snapshotsCount).toBeGreaterThanOrEqual(1);
+  expect((await put("/api/workspace/file", { path: "../escape.md", content: "nope" })).status).toBe(400);
+  expect((await put("/api/workspace/file", { path: "notes/walk.md", content: "bad\0bytes" })).status).toBe(400);
+  expect((await post("/api/workspace/file/undo", { path: "notes/walk.md" })).status).toBe(200);
+  const restored = await (await get("/api/workspace/file?path=notes/walk.md")).json() as { content: string };
+  expect(restored.content).toBe("# 散步\n第一版内容");
 });

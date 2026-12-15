@@ -45,8 +45,10 @@ struct MoriMenuButton<Label: View>: View {
     @Environment(\.moriMenuSelection) private var selection
     private var expanded: Bool { selection.wrappedValue == id }
     private func close() { if expanded { selection.wrappedValue = nil } }
-    @Environment(\.accessibilityReduceMotion) private var still
+    @Environment(\.accessibilityReduceMotion) private var sysReduce
+    @AppStorage("mori.reduceMotion") private var appReduce = false
     @Environment(\.controlActiveState) private var activity
+    private var still: Bool { sysReduce || appReduce }
 
     var body: some View {
         Button { selection.wrappedValue = expanded ? nil : id } label: { label(expanded) }
@@ -96,11 +98,13 @@ private struct MoriMenuPanel: View {
     let menu: MoriMenuAnchor
     let accent: Color
     let below: Bool
-    @Environment(\.accessibilityReduceMotion) private var still
+    @Environment(\.accessibilityReduceMotion) private var sysReduce
+    @AppStorage("mori.reduceMotion") private var appReduce = false
     @Environment(\.colorScheme) private var scheme
     @State private var cursor: Int?
     @State private var appeared = false
     @FocusState private var focused: Bool
+    private var still: Bool { sysReduce || appReduce }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -135,8 +139,9 @@ private struct MoriMenuPanel: View {
         }
         .padding(6).frame(width: menu.width).fixedSize(horizontal: false, vertical: true)
         .background {
-            RoundedRectangle(cornerRadius: 15)
-                .fill(scheme == .dark ? Color(hex: 0x29292F) : MoriStyle.canvas)
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .fill(MoriStyle.elevated)
+                .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(MoriStyle.line, lineWidth: scheme == .dark ? 0.75 : 0))
                 .shadow(color: .black.opacity(0.055), radius: 4, y: 1)
                 .shadow(color: .black.opacity(0.09), radius: 18, y: 6)
         }

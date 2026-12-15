@@ -73,8 +73,8 @@ public struct CosmosSegmentedTabs<Value: Hashable>: View {
                     .background {
                         if active {
                             Capsule()
-                                .fill(Color.white)
-                                .shadow(color: Color(hex: 0x141822).opacity(0.08), radius: 2.5, x: 0, y: 1)
+                                .fill(MoriStyle.elevated)
+                                .shadow(color: Color.black.opacity(0.08), radius: 2.5, x: 0, y: 1)
                                 .matchedGeometryEffect(id: "cosmos-thumb", in: thumbNamespace)
                         }
                     }
@@ -85,8 +85,7 @@ public struct CosmosSegmentedTabs<Value: Hashable>: View {
         .padding(3)
         .background(
             Capsule()
-                .fill(accent.color.opacity(0.055))
-                .overlay(Capsule().fill(Color(hex: 0xF4F5F7).opacity(0.65)).allowsHitTesting(false))
+                .fill(MoriStyle.surface)
         )
     }
 }

@@ -17,19 +17,31 @@ struct MoriColumns {
 struct MoriMacShell: View {
     @ObservedObject var store: CompanionStore
     @Environment(\.openSettings) private var openSettings
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceMotion) private var sysReduceMotion
+    @AppStorage("mori.reduceMotion") private var appReduceMotion = false
+    @AppStorage("mori.followMood") private var followMood = true
+    @AppStorage("mori.fixedMood") private var fixedMood = "idle"
     @State private var menuID: UUID?
     @State private var hideRail = false
     @State private var hideRecents = false
     @State private var drawer: Drawer?
-    @State private var library = MoriLibraryState()
+    @State private var fileLibrary = MoriLibraryState()
+    @State private var memoryLibrary = MoriLibraryState()
     @State private var board = MoriWorkBoard()
     @State private var recentOrder = MoriRecentOrder()
     @State private var celebrating = false
+    @State private var previousSection: HubSection?
     private enum Drawer { case rail, recents }
 
+    private var reduceMotion: Bool { sysReduceMotion || appReduceMotion }
     private var zh: Bool { store.language == .zh }
     private var section: HubSection? { store.isHubOpen ? store.hubSection : nil }
+    private var activeLibrary: Binding<MoriLibraryState> {
+        section == .files ? $fileLibrary : $memoryLibrary
+    }
+    private var currentLibraryState: MoriLibraryState {
+        section == .files ? fileLibrary : memoryLibrary
+    }
     private var title: String {
         switch section {
         case .inbox: return zh ? "工作区" : "Workspace"
@@ -53,20 +65,29 @@ struct MoriMacShell: View {
             if let id { recentOrder.visit(.side(id)) }
         }
         .onChange(of: store.isSideChatOpen) { _, open in if open { drawer = nil } }
-        .onChange(of: section) { routeSelection() }
+        .onChange(of: section) { oldValue, newValue in
+            routeSelection(from: oldValue, to: newValue)
+        }
     }
 
-    private func routeSelection() {
-        if section != .inbox { drawer = nil }
-        if section == .files || section == .cognitive {
-            library.clearSelection(); library.closeSearch(); library.folder = ""; library.category = 0
-            openLibrarySelection(section)
+    private func routeSelection(from oldValue: HubSection?, to newValue: HubSection?) {
+        if newValue == .settings {
+            if let prev = oldValue, prev != .settings {
+                store.hubSection = prev
+                store.isHubOpen = true
+            } else {
+                store.isHubOpen = false
+            }
+            openSettings()
+            return
+        }
+        previousSection = newValue
+        if newValue != .inbox { drawer = nil }
+        if newValue == .files || newValue == .cognitive {
+            openLibrarySelection(newValue)
             store.inspectorMemory = nil; store.inspectorPath = nil
             if store.isSideChatOpen { closeSide() }
         }
-        guard section == .settings else { return }
-        store.isHubOpen = false
-        openSettings()
     }
 
     var body: some View {
@@ -76,14 +97,17 @@ struct MoriMacShell: View {
                 ZStack(alignment: .top) {
                     Color.black.opacity(0.035).ignoresSafeArea().onTapGesture { store.isSearchOpen = false }
                     MoriSearch(store: store)
-                        .frame(maxWidth: 556).clipShape(RoundedRectangle(cornerRadius: 19))
-                        .shadow(color: .black.opacity(0.105), radius: 24, y: 8).padding(.top, 50)
+                        .frame(maxWidth: 556).clipShape(RoundedRectangle(cornerRadius: 19, style: .continuous))
+                        .shadow(color: .black.opacity(0.11), radius: 24, y: 8).padding(.top, 50)
                 }.transition(.opacity)
             }
         }
         .animation(reduceMotion ? nil : .easeOut(duration: store.isSearchOpen ? 0.245 : 0.165), value: store.isSearchOpen)
         .sheet(isPresented: $store.showReminderPrompt) { MoriNewReminder(store: store) }
-        .onChange(of: store.serverURL) { _, _ in recentOrder = MoriRecentOrder(); board = MoriWorkBoard(); library = MoriLibraryState() }
+        .onChange(of: store.serverURL) { _, _ in
+            recentOrder = MoriRecentOrder(); board = MoriWorkBoard()
+            fileLibrary = MoriLibraryState(); memoryLibrary = MoriLibraryState()
+        }
         .onChange(of: store.mainMessages.last?.status) { previous, current in
             celebrating = previous == "streaming" && current == "committed"
         }
@@ -100,7 +124,8 @@ struct MoriMacShell: View {
             else if store.inspectorPath != nil { store.inspectorPath = nil }
             else if store.inspectorMemory != nil { store.inspectorMemory = nil }
             else if store.isSideChatOpen || drawer != nil { dismissPanel() }
-            else if (section == .files || section == .cognitive) && library.back() { return .handled }
+            else if section == .files && fileLibrary.back() { return .handled }
+            else if section == .cognitive && memoryLibrary.back() { return .handled }
             else if section != nil { navigate(nil) }
             else { return .ignored }
             return .handled
@@ -112,18 +137,21 @@ struct MoriMacShell: View {
         let side = store.isSideChatOpen
         let floating = columns.narrow || (columns.compact && (side || section != nil))
         let list = section == .inbox ? MoriWorkList(approvals: store.approvals, tasks: store.workSessions, board: board, zh: zh) : nil
-        let shelf = (section == .files || section == .cognitive) ? MoriShelf(store: store, state: library, files: section == .files) : nil
+        let libState = currentLibraryState
+        let shelf = (section == .files || section == .cognitive) ? MoriShelf(store: store, state: libState, files: section == .files) : nil
         let showLibrary = shelf != nil && store.inspectorPath == nil && store.inspectorMemory == nil
         let inspecting = list != nil && store.inspectorPath == nil && store.inspectorMemory == nil
-        let hasContent = !showLibrary || (!library.multiple && (shelf?.profile != nil || shelf?.selected != nil))
+        let hasContent = !showLibrary || (!libState.multiple && (shelf?.profile != nil || shelf?.selected != nil))
         let showRight = side || ((floating ? drawer == .recents : !hideRecents) && hasContent && (!inspecting || list?.current != nil))
-        let right: CGFloat = side ? 374 : (columns.narrow ? 306 : inspecting ? max(288, columns.inspector) : columns.inspector)
+        let sideWidth = columns.narrow ? min(316, max(264, columns.width - 24)) : min(336, max(296, columns.inspector + 24))
+        let right: CGFloat = side ? sideWidth : (columns.narrow ? 306 : inspecting ? max(288, columns.inspector) : columns.inspector)
         let overlay = (floating && showRight) || (columns.narrow && drawer == .rail)
         return ZStack {
             VStack(spacing: 0) {
                 header(columns, left: left, showingRight: showRight, floating: floating)
                 ZStack {
                     DialogueStreamView(store: store, topPadding: 12, horizontalInset: columns.inset)
+                        .environment(\.moriSurfaceVisible, section == nil)
                         .opacity(section == nil ? 1 : 0).disabled(section != nil)
                         .accessibilityHidden(section != nil)
                     if let list {
@@ -131,7 +159,7 @@ struct MoriMacShell: View {
                             showInspector(floating: floating)
                         }
                     } else if let shelf {
-                        MoriLibrary(store: store, state: $library, shelf: shelf, inset: columns.inset) {
+                        MoriLibrary(store: store, state: activeLibrary, shelf: shelf, inset: columns.inset) {
                             showInspector(floating: floating)
                         }.id(store.serverURL)
                     }
@@ -145,24 +173,26 @@ struct MoriMacShell: View {
                 MoriStyle.ink.opacity(0.08).ignoresSafeArea().onTapGesture { dismissPanel() }
             }
             if left > 0 || (columns.narrow && drawer == .rail) {
+                let floatingRail = columns.narrow && drawer == .rail
                 rail(compact: columns.compact && !columns.narrow, header: columns.header)
                     .frame(width: columns.narrow ? 196 : left)
-                    .background(MoriStyle.canvas)
+                    .background(floatingRail ? MoriStyle.elevated : MoriStyle.canvas)
+                    .shadow(color: .black.opacity(floatingRail ? 0.12 : 0), radius: 18, x: 4, y: 0)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             if showRight {
                 Group {
                     if side {
-                        SideChatSheetView(store: store, onClose: closeSide)
+                        SideChatSheetView(store: store, headerHeight: columns.header, onClose: closeSide)
                     } else if let list, inspecting {
                         MoriWorkInspector(store: store, board: $board, list: list, height: columns.header) {
                             if floating { drawer = nil } else { hideRecents = true }
                         }
                     } else if let shelf, showLibrary {
-                        MoriLibraryInspector(store: store, state: $library, shelf: shelf, height: columns.header, close: {
+                        MoriLibraryInspector(store: store, state: activeLibrary, shelf: shelf, height: columns.header, close: {
                             if floating { drawer = nil } else { hideRecents = true }
                         }, expand: {
-                            library.expanded = true; drawer = nil
+                            activeLibrary.wrappedValue.expanded = true; drawer = nil
                         }).id(store.serverURL)
                     } else {
                         MoriRecents(store: store, order: $recentOrder, headerHeight: columns.header, onClose: {
@@ -171,8 +201,13 @@ struct MoriMacShell: View {
                     }
                 }
                 .frame(width: right)
-                .background(MoriStyle.canvas)
-                .overlay(alignment: .leading) { MoriStyle.line.frame(width: 1).padding(.vertical, 22) }
+                .background(floating ? MoriStyle.elevated : MoriStyle.canvas)
+                .overlay(alignment: .leading) {
+                    if floating {
+                        MoriStyle.line.frame(width: 0.5)
+                    }
+                }
+                .shadow(color: .black.opacity(floating ? 0.10 : 0), radius: 20, x: -6, y: 0)
                 .frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
@@ -214,17 +249,21 @@ struct MoriMacShell: View {
 
     private func openLibrarySelection(_ destination: HubSection?) {
         if destination == .cognitive, let id = store.inspectorMemory {
-            library.profile = nil; library.selection = id
+            memoryLibrary.profile = nil; memoryLibrary.selection = id
         } else if destination == .files, let path = store.inspectorPath {
-            library.folder = (path as NSString).deletingLastPathComponent
-            library.selection = path; library.expanded = true
+            fileLibrary.folder = (path as NSString).deletingLastPathComponent
+            fileLibrary.selection = path; fileLibrary.expanded = true
         }
     }
 
     private func navigate(_ destination: HubSection?) {
         drawer = nil
-        if destination == section && (destination == .files || destination == .cognitive) {
-            routeSelection()
+        if destination == section {
+            if destination == .files {
+                fileLibrary.clearSelection(); fileLibrary.closeSearch(); fileLibrary.folder = ""; fileLibrary.category = 0
+            } else if destination == .cognitive {
+                memoryLibrary.clearSelection(); memoryLibrary.closeSearch(); memoryLibrary.category = 0
+            }
         }
         if destination == .inbox {
             if store.isSideChatOpen { closeSide() }
@@ -256,7 +295,7 @@ struct MoriMacShell: View {
             Text(title).font(.system(size: 16, weight: .semibold)).lineLimit(1)
             Spacer(minLength: 4)
             if section == .files || section == .cognitive {
-                MoriLibraryTools(store: store, state: $library, files: section == .files)
+                MoriLibraryTools(store: store, state: activeLibrary, files: section == .files)
             } else {
                 MoriIconButton(symbol: "magnifyingglass", label: zh ? "搜索对话 (⌘K)" : "Search chats (⌘K)") {
                     store.isSearchOpen = true
@@ -275,6 +314,14 @@ struct MoriMacShell: View {
 
     private var mood: (MoriMark.Mood, String) {
         if !store.connectionState.isConnected { return (.resting, zh ? "休息中" : "Resting") }
+        if !followMood {
+            switch fixedMood {
+            case "happy": return (.happy, zh ? "开心" : "Happy")
+            case "thinking": return (.thinking, zh ? "思考中" : "Thinking")
+            case "resting": return (.resting, zh ? "小憩中" : "Resting")
+            default: return (.idle, zh ? "等你开口" : "Listening")
+            }
+        }
         if store.pendingApprovalsCount > 0 { return (.waiting, zh ? "等你确认" : "Needs review") }
         if store.isSendingMain || store.isSendingSide {
             if store.liveActivitiesByMessage.values.contains(where: { $0.contains(where: { $0.stepStatus == .running }) }) {
@@ -318,7 +365,7 @@ struct MoriMacShell: View {
                                 VStack(alignment: .leading, spacing: 5) {
                                     Text("Mori").font(.system(size: 22, weight: .semibold)).tracking(-0.9)
                                     HStack(spacing: 5) {
-                                        Circle().fill(store.accent.color).frame(width: 4, height: 4)
+                                        Circle().fill(state.0 == .resting ? MoriStyle.quiet : store.accent.color).frame(width: 4, height: 4)
                                         Text(state.1).font(.system(size: 11)).foregroundStyle(MoriStyle.quiet)
                                     }
                                 }
@@ -359,7 +406,7 @@ struct MoriMacShell: View {
                     Spacer(minLength: 0)
                 }
                 if target == .inbox && store.inboxBadgeCount > 0 {
-                    Text("\(store.inboxBadgeCount)").font(.system(size: 12)).foregroundStyle(store.accent.color)
+                    Text("\(store.inboxBadgeCount)").font(.system(size: 12, weight: .medium)).foregroundStyle(store.accent.textColor)
                 }
             }
             .padding(.leading, 4).padding(.trailing, compact ? 4 : 17)

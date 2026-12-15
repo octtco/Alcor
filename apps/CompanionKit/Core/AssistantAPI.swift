@@ -387,6 +387,10 @@ public final class AssistantAPIClient: @unchecked Sendable {
         let _: JSONValue = try await request(baseURL: baseURL, path: "/api/workspace/file/undo", method: "POST", body: ["path": path])
     }
 
+    public func updateWorkspaceFile(baseURL: String, path: String, content: String) async throws -> WorkspaceFileDetailDTO {
+        try await request(baseURL: baseURL, path: "/api/workspace/file", method: "PUT", body: ["path": path, "content": content])
+    }
+
     // MARK: - Identity, FileMemory, Models & System Controls
 
     public func listIdentity(baseURL: String) async throws -> [IdentityDocDTO] {
@@ -397,8 +401,40 @@ public final class AssistantAPIClient: @unchecked Sendable {
         let _: JSONValue = try await request(baseURL: baseURL, path: "/api/identity/\(encodePath(docKey))", method: "PUT", body: ["content": content, "rationale": "Updated from native app"])
     }
 
+    public func getIdentityDocDetail(baseURL: String, docKey: String) async throws -> IdentityDocDetailDTO {
+        try await request(baseURL: baseURL, path: "/api/identity/\(encodePath(docKey))")
+    }
+
+    public func rollbackIdentityDoc(baseURL: String, docKey: String, targetVersion: Int) async throws {
+        let _: JSONValue = try await request(baseURL: baseURL, path: "/api/identity/\(encodePath(docKey))/rollback", method: "POST", body: ["targetVersion": targetVersion])
+    }
+
+    public func listBackups(baseURL: String) async throws -> [BackupInfoDTO] {
+        (try await request(baseURL: baseURL, path: "/api/backups") as BackupsListResponseDTO).backups
+    }
+
+    public func createBackup(baseURL: String, reason: String = "manual") async throws -> [BackupInfoDTO] {
+        (try await request(baseURL: baseURL, path: "/api/backups", method: "POST", body: ["reason": reason]) as BackupsListResponseDTO).backups
+    }
+
+    public func verifyBackup(baseURL: String, filename: String) async throws -> BackupVerificationDTO {
+        (try await request(baseURL: baseURL, path: "/api/backups/verify", method: "POST", body: ["filename": filename]) as BackupVerifyResponseDTO).verification
+    }
+
+    public func restoreBackup(baseURL: String, filename: String) async throws {
+        let _: JSONValue = try await request(baseURL: baseURL, path: "/api/backups/restore", method: "POST", body: ["filename": filename])
+    }
+
     public func listMemories(baseURL: String) async throws -> [MemoryDTO] {
         (try await request(baseURL: baseURL, path: "/api/memories") as MemoriesResponseDTO).memories
+    }
+
+    public func listMemoryBundle(baseURL: String) async throws -> MemoriesResponseDTO {
+        try await request(baseURL: baseURL, path: "/api/memories")
+    }
+
+    public func listAuditEvents(baseURL: String, limit: Int = 80) async throws -> [AuditEventDTO] {
+        (try await request(baseURL: baseURL, path: "/api/audit" + queryString(["limit": "\(limit)"])) as AuditEventsResponseDTO).events
     }
 
     public func correctMemory(baseURL: String, id: String, correctedTruth: String?) async throws {

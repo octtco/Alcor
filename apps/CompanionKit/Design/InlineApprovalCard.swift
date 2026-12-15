@@ -43,28 +43,180 @@ public struct InlineApprovalCard: View {
         if let store, approval.reminderDraft != nil {
             MoriReminderCard(store: store, approval: approval).id(approval.id)
         } else if inInspector { inspector }
-        else { standard }
+        else { moriInline }
         #else
         standard
         #endif
     }
 
     #if os(macOS)
+    @State private var inspectorDiffOpen = false
+
+    private var moriInline: some View {
+        Group {
+            if approval.status != "pending" {
+                HStack(spacing: 8) {
+                    Image(systemName: approval.status == "approved" || approval.status == "resolved" ? "checkmark" : "minus")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(approval.status == "approved_failed" ? MoriStyle.danger : accent.textColor)
+                    Text("\(approval.title) · \(resolvedLabel)")
+                        .font(.system(size: 13))
+                        .foregroundStyle(MoriStyle.quiet)
+                        .lineLimit(1)
+                }
+                .padding(.top, 2)
+            } else {
+                VStack(alignment: .leading, spacing: 11) {
+                    HStack(alignment: .center, spacing: 10) {
+                        HStack(spacing: 8) {
+                            Circle().fill(accent.color).frame(width: 6, height: 6)
+                            Text(approval.title)
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(MoriStyle.ink)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 8)
+                        moriInlineTabs
+                    }
+
+                    if layer == .summary {
+                        if let action = approval.browserActionSummary {
+                            Text(verbatim: action)
+                                .font(.system(size: 12.5, design: .monospaced))
+                                .foregroundStyle(MoriStyle.ink)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Text(approval.summary)
+                            .font(.system(size: 13.5))
+                            .lineSpacing(4.5)
+                            .foregroundStyle(MoriStyle.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        moriDiffBlock
+                    }
+
+                    HStack(alignment: .center, spacing: 10) {
+                        Text(isZh ? approval.scopeHintZh : approval.scopeHintEn)
+                            .font(.system(size: 12))
+                            .foregroundStyle(MoriStyle.quiet)
+                            .lineLimit(1)
+                        Spacer(minLength: 8)
+                        HStack(spacing: 8) { moriActionButtons }.opacity(isBusy ? 0.65 : 1)
+                    }
+                    .padding(.top, 2)
+                }
+                .padding(.horizontal, 16).padding(.vertical, 14)
+                .frame(maxWidth: 460, alignment: .leading)
+                .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                .animation(.easeOut(duration: 0.16), value: layer)
+            }
+        }
+    }
+
+    private var moriInlineTabs: some View {
+        HStack(spacing: 2) {
+            moriTabButton(isZh ? "摘要" : "Summary", active: layer == .summary) { onSelectLayer(.summary) }
+            moriTabButton(isZh ? "改动明细" : "Diff", active: layer == .diff) { onSelectLayer(.diff) }
+        }
+        .padding(2)
+        .background(MoriStyle.mixed(0.055), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private func moriTabButton(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: active ? .medium : .regular))
+                .foregroundStyle(active ? MoriStyle.ink : MoriStyle.secondary)
+                .padding(.horizontal, 9).frame(height: 24)
+                .background(active ? MoriStyle.elevated : .clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var moriDiffBlock: some View {
+        let lines = approval.diffText.components(separatedBy: .newlines)
+        return ScrollView([.vertical, .horizontal], showsIndicators: true) {
+            LazyVStack(alignment: .leading, spacing: 3) {
+                ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                    let isDel = line.hasPrefix("-") && !line.hasPrefix("---")
+                    let isAdd = line.hasPrefix("+") && !line.hasPrefix("+++")
+                    Text(line.isEmpty ? " " : line)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(isDel ? MoriStyle.danger : (isAdd ? accent.textColor : MoriStyle.secondary))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 10)
+            .textSelection(.enabled)
+        }
+        .frame(maxHeight: 240)
+        .background(MoriStyle.canvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    @ViewBuilder
+    private var moriActionButtons: some View {
+        if approval.isUnknownSideEffect {
+            if let onResolveUnknown {
+                moriButton(isZh ? "未生效" : "Not Applied", primary: false) { onResolveUnknown("failed") }
+                moriButton(isZh ? "已生效" : "Applied", primary: true) { onResolveUnknown("completed") }
+            }
+        } else {
+            moriButton(isZh ? "暂不调整" : "Skip", primary: false, action: onReject)
+            if let onApproveAndContinue, approval.supportsContinueInChat {
+                moriButton(isZh ? "仅批准" : "Approve", primary: false, action: onApprove)
+                moriButton(isZh ? "确认并继续" : "Confirm & Continue", primary: true, action: onApproveAndContinue)
+            } else {
+                moriButton(isZh ? "确认写入" : "Confirm", primary: true, action: onApprove)
+            }
+        }
+    }
+
+    private func moriButton(_ label: String, primary: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if primary && isBusy { ProgressView().controlSize(.mini) }
+                Text(label)
+                    .font(.system(size: 12.5, weight: primary ? .medium : .regular))
+                    .foregroundStyle(primary ? MoriStyle.canvas : MoriStyle.quiet)
+            }
+            .padding(.horizontal, primary ? 15 : 10).frame(height: 30)
+            .background(primary ? MoriStyle.ink : .clear, in: Capsule())
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isBusy)
+    }
+
     private var inspector: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             if let action = approval.browserActionSummary {
                 Text(verbatim: action).font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
             }
             Text(approval.summary).font(.system(size: 13.5)).lineSpacing(5).textSelection(.enabled)
-            DisclosureGroup(isZh ? "改动明细" : "Details", isExpanded: Binding(
-                get: { layer == .diff }, set: { onSelectLayer($0 ? .diff : .summary) }
-            )) {
-                Text(verbatim: approval.diffText).font(.system(size: 11.5, design: .monospaced))
-                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.top, 6)
-            }.font(.system(size: 12)).foregroundStyle(MoriStyle.secondary)
+            VStack(alignment: .leading, spacing: 8) {
+                Button {
+                    inspectorDiffOpen.toggle()
+                    onSelectLayer(inspectorDiffOpen ? .diff : .summary)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: inspectorDiffOpen ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10.5, weight: .medium))
+                        Text(isZh ? "改动明细" : "Details")
+                            .font(.system(size: 12.5))
+                    }
+                    .foregroundStyle(MoriStyle.quiet)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                if inspectorDiffOpen || layer == .diff {
+                    moriDiffBlock
+                }
+            }
             if approval.status == "pending" {
                 Text(isZh ? approval.scopeHintZh : approval.scopeHintEn).font(.system(size: 12)).foregroundStyle(MoriStyle.quiet)
-                approvalControls
+                HStack(spacing: 8) { moriActionButtons }.opacity(isBusy ? 0.65 : 1)
             }
         }
     }

@@ -1,8 +1,18 @@
-# Personal Agent — 最小黄金核功能地图
+# Mori（Personal Agent）— 最小黄金核功能地图
 
-> 本地优先、单用户常驻、零第三方 npm 运行时依赖的个人伴侣与后台事务助理：Bun 后端（~6.5k 行、6 张 SQLite 核心表、4 文件不可自改 Kernel）+ 原生 macOS SwiftUI 客户端（`CompanionKit` + `MacApp`，~6.4k 行）。
+> 本地优先、单用户常驻、零第三方 npm 运行时依赖的个人伴侣与后台事务助理：Bun 后端（~8.5k 行、6 张 SQLite 核心表、4 文件不可自改 Kernel）+ 原生 Apple SwiftUI 客户端（`CompanionKit` + `MacApp`，Mac 59 + 61 版星轨拨盘设计语言）。
 
-[Mori 双端设计规范 · 第一阶段](docs/MORI_DESIGN_SYSTEM.md) — Mac 59 / iPhone 05 的视觉、交互、动效参数与验收清单。仅说明设计目标，不代表功能已上线。
+## 文档导航
+
+| 文档 | 用途 |
+| :--- | :--- |
+| [docs/PROGRESS.md](docs/PROGRESS.md) | **项目进度总览**（当前阶段、已完成里程碑、验证基线与下一步计划） |
+| [docs/MORI_DESIGN_SYSTEM.md](docs/MORI_DESIGN_SYSTEM.md) | **Mori 双端设计规范**（Mac 59 + 61 拨盘 / iPhone 05 视觉、交互与动效标准） |
+| [docs/DISCUSSION_BACKLOG.md](docs/DISCUSSION_BACKLOG.md) | **架构待办与讨论清单**（最小黄金核暂退模块与未拍板演进方向） |
+| [docs/ENGINEERING_RETROSPECTIVE.md](docs/ENGINEERING_RETROSPECTIVE.md) | **全仓工程复盘与 10 条铁律**（防再犯底线） |
+| [docs/WORKER_ORCHESTRATION_PROPOSAL.md](docs/WORKER_ORCHESTRATION_PROPOSAL.md) | **外部 Coding Agent 编排方案**（Backlog #14 专项草案） |
+| [DESIGN.md](DESIGN.md) | **物理冻结采集管线说明**（`pipeline/`、Watch 与 HealthKit 脱敏链路） |
+| [docs/archive/README.md](docs/archive/README.md) | **历史文档归档**（早期 v0.2 / v5.4 架构、圆桌纪要与旧版 UI 规范） |
 
 ---
 
@@ -16,7 +26,7 @@ cd assistant && bun run start
 cd assistant && bun run dev
 cd assistant && bun run backup
 
-# 一键全量确定性门禁（tsc + 轻量 lint + 101 项 bun test 含 arch_guard 契约守卫 + macOS Swift 编译）
+# 一键全量确定性门禁（tsc + 轻量 lint + 199 项 bun test 含 arch_guard 契约守卫 + macOS Swift 编译）
 cd assistant && bun run verify
 
 # 冻结区 Python 音频/脱敏管线回归测试

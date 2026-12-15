@@ -236,15 +236,14 @@ export class KernelGateway {
   }
   public getSlotReasoning(slot: ModelRoleSlot): { reasoningEffort?: ReasoningEffort; reasoningSummary?: boolean } {
     const cfg = this.slots.get(slot), ov = this.slotReasoning.get(slot);
-    // A work session pins the provider, not the companion's reasoning settings.
-    if (slot === "worker") {
+    // Background worker and utility slots pin their provider, never the companion's reasoning depth.
+    if (slot !== "companion") {
       const reasoningEffort = cfg?.reasoningEffort ?? ov?.reasoningEffort ?? "off";
       return { reasoningEffort, reasoningSummary: cfg?.reasoningSummary ?? ov?.reasoningSummary ?? (reasoningEffort !== "off") };
     }
-    const fb = this.slots.get("companion"), fbOv = this.slotReasoning.get("companion");
     return {
-      reasoningEffort: cfg?.reasoningEffort ?? ov?.reasoningEffort ?? fb?.reasoningEffort ?? fbOv?.reasoningEffort,
-      reasoningSummary: cfg?.reasoningSummary ?? ov?.reasoningSummary ?? fb?.reasoningSummary ?? fbOv?.reasoningSummary,
+      reasoningEffort: cfg?.reasoningEffort ?? ov?.reasoningEffort,
+      reasoningSummary: cfg?.reasoningSummary ?? ov?.reasoningSummary,
     };
   }
   public getChannelDataScope(slot: ModelRoleSlot): ChannelDataScope {

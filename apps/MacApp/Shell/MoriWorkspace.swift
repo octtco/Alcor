@@ -157,16 +157,12 @@ struct MoriWorkspace: View {
             HStack(spacing: 0) {
                 filters
                 Spacer(minLength: 6)
-                ViewThatFits(in: .horizontal) {
-                    Text(Date.now, format: .dateTime.month().day().weekday(.wide)).fixedSize()
-                        .font(.system(size: 11.5)).foregroundStyle(MoriStyle.quiet).padding(.trailing, 10)
-                    Color.clear.frame(width: 0)
-                }
                 MoriIconButton(symbol: "calendar.badge.clock", label: zh ? "定时任务" : "Routines") { schedules = true }
             }.frame(height: 52).padding(.horizontal, inset)
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 23) {
+                        Color.clear.frame(height: 0).id("work-top")
                         if store.restorePaused { recovery }
                         if list.visible.isEmpty { empty }
                         ForEach(list.sections) { section in
@@ -183,7 +179,9 @@ struct MoriWorkspace: View {
                         }
                     }.padding(.horizontal, inset).padding(.top, 8).padding(.bottom, 28)
                 }
-                .id(board.filter)
+                .onChange(of: board.filter) { _, _ in
+                    proxy.scrollTo("work-top", anchor: .top)
+                }
                 .onChange(of: board.selection, initial: true) { _, id in
                     if let id, list.visible.contains(where: { $0.id == id }) { proxy.scrollTo(id) }
                 }
@@ -196,7 +194,7 @@ struct MoriWorkspace: View {
     private var filters: some View {
         MoriTabs(titles: MoriWorkFilter.allCases.map { $0.title(zh) }, index: board.filter.rawValue, accent: store.accent.color) { i in
             select(MoriWorkFilter.allCases[i])
-        }.fixedSize().padding(.leading, -4)
+        }.fixedSize()
     }
 
     private func select(_ filter: MoriWorkFilter) {
@@ -207,16 +205,10 @@ struct MoriWorkspace: View {
 
     private func caption(_ section: MoriWorkList.Section) -> some View {
         let past = section.rows.first?.phase == .history
-        let paused = section.rows.filter(\.paused).count
-        return HStack(spacing: 7) {
-            if paused < section.rows.count {
-                Text(section.id)
-                if !past { Text("\(section.rows.count - paused)").monospacedDigit() }
-            }
-            if paused > 0 {
-                if paused < section.rows.count { Text("·") }
-                Text(zh ? "已暂停" : "Paused")
-                Text("\(paused)").monospacedDigit()
+        return HStack(spacing: 6) {
+            Text(section.id)
+            if !past {
+                Text("\(section.rows.count)").monospacedDigit()
             }
             Spacer()
             if past && board.filter == .all {
@@ -235,7 +227,7 @@ struct MoriWorkspace: View {
             if board.filter != .all {
                 Button(zh ? "返回全部" : "Show all") { select(.all) }.buttonStyle(.plain).foregroundStyle(MoriStyle.quiet)
             } else if !store.connectionState.isConnected {
-                Button(zh ? "重新连接" : "Reconnect") { Task { await store.bootstrapAndConnect() } }.buttonStyle(.plain)
+                Button(zh ? "重新连接" : "Reconnect") { Task { await store.bootstrapAndConnect() } }.buttonStyle(.plain).foregroundStyle(store.accent.textColor)
             }
         }.frame(maxWidth: .infinity).padding(.top, 106)
     }
@@ -253,7 +245,7 @@ struct MoriWorkspace: View {
             Text(zh ? "数据库恢复后，后台任务已暂停" : "Background work paused after restore")
             if let reason = store.restorePausedReason { Text(reason).foregroundStyle(MoriStyle.secondary) }
             Button(zh ? "解除暂停" : "Resume") { Task { await store.clearRestorePause() } }
-                .buttonStyle(.plain).foregroundStyle(store.accent.color).disabled(store.isUpdatingSystemState)
+                .buttonStyle(.plain).foregroundStyle(store.accent.textColor).disabled(store.isUpdatingSystemState)
         }
     }
 }
@@ -264,7 +256,9 @@ private struct MoriWorkRow: View {
     let selected: Bool
     let open: () -> Void
     @State private var hover = false
-    @Environment(\.accessibilityReduceMotion) private var still
+    @Environment(\.accessibilityReduceMotion) private var sysReduce
+    @AppStorage("mori.reduceMotion") private var appReduce = false
+    private var still: Bool { sysReduce || appReduce }
     private var zh: Bool { store.language == .zh }
     private var subtitle: String {
         switch item {
@@ -274,6 +268,9 @@ private struct MoriWorkRow: View {
             return a.summary
         case .task(let task):
             let summary = taskSummary(task)
+            if item.phase == .running && !item.paused {
+                return summary ?? item.status(zh)
+            }
             if task.status == "completed", let summary { return summary }
             return [item.status(zh), summary].compactMap { $0 }.joined(separator: " · ")
         }
@@ -314,14 +311,14 @@ private struct MoriWorkRow: View {
                 }.disabled(!store.connectionState.isConnected || store.busyWorkSessionIds.contains(task.id))
             }
         }.padding(.horizontal, 9)
-        .background(selected ? MoriStyle.bubble : hover ? MoriStyle.surface : .clear, in: RoundedRectangle(cornerRadius: 12))
+        .background(selected ? MoriStyle.selected : hover ? MoriStyle.hover : .clear, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .padding(.vertical, 1).padding(.horizontal, -9)
         .onHover { hover = $0 }.animation(still ? nil : .easeOut(duration: 0.17), value: hover)
     }
     @ViewBuilder private var trailing: some View {
         if case .approval(let a) = item, let draft = a.reminderDraft, a.status == "pending" {
             if let date = store.reminderDates[a.id] ?? LocalTimestampFormatter.parse(draft["dueIso"]?.stringValue) {
-                Text(date, format: .dateTime.month().day().hour().minute()).fixedSize()
+                Text(date, format: .dateTime.month().day().hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)).fixedSize()
             }
         } else if item.phase == .history {
             Text(LocalTimestampFormatter.timeOnly(from: item.timestamp))
@@ -337,7 +334,9 @@ private struct MoriWorkRow: View {
 
 private struct MoriPulse: View {
     let accent: Color
-    @Environment(\.accessibilityReduceMotion) private var still
+    @Environment(\.accessibilityReduceMotion) private var sysReduce
+    @AppStorage("mori.reduceMotion") private var appReduce = false
+    private var still: Bool { sysReduce || appReduce }
     var body: some View {
         TimelineView(.animation(minimumInterval: 1 / 16, paused: still)) { timeline in
             Canvas { context, _ in

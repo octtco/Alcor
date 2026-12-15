@@ -23,17 +23,28 @@ struct MoriLibraryState {
     var query = ""
     var selection: String?
     var expanded = false
+    var editing = false
+    var draftDirty = false
+    var confirmDiscard = false
+    var showingChanges = false
     var multiple = false
     var checked: Set<String> = []
 
     mutating func clearSelection() {
-        selection = nil; expanded = false; multiple = false; checked.removeAll()
+        selection = nil; expanded = false; editing = false; draftDirty = false; confirmDiscard = false
+        showingChanges = false; multiple = false; checked.removeAll()
     }
     mutating func closeSearch() {
         query = ""; searching = false
     }
+    mutating func requestExitEdit() {
+        if draftDirty { confirmDiscard = true }
+        else { editing = false }
+    }
     mutating func back() -> Bool {
-        if expanded { expanded = false }
+        if showingChanges { showingChanges = false }
+        else if editing { requestExitEdit() }
+        else if expanded { expanded = false }
         else if multiple { multiple = false; checked.removeAll() }
         else if !query.isEmpty { query = "" }
         else if searching { closeSearch() }
@@ -109,9 +120,16 @@ struct MoriLibraryTools: View {
     let files: Bool
     private var zh: Bool { store.language == .zh }
     var body: some View {
-        if !state.expanded && (files || state.profile == nil) {
-            MoriIconButton(symbol: "magnifyingglass", label: files ? (zh ? "搜索文件" : "Search files") : (zh ? "搜索记忆" : "Search memory")) {
-                if state.searching { state.closeSearch() } else { state.searching = true }
+        if !state.expanded && !state.editing && !state.showingChanges {
+            if files || state.profile == nil {
+                MoriIconButton(symbol: "magnifyingglass", label: files ? (zh ? "搜索文件" : "Search files") : (zh ? "搜索记忆" : "Search memory")) {
+                    if state.searching { state.closeSearch() } else { state.searching = true }
+                }
+            }
+            if !files {
+                MoriIconButton(symbol: "clock.arrow.circlepath", label: zh ? "记忆变化" : "Memory changes") {
+                    state.showingChanges = true
+                }
             }
             if files {
                 MoriIconButton(symbol: state.grid ? "list.bullet" : "square.grid.2x2", label: zh ? "切换视图" : "Toggle grid") { state.grid.toggle() }
@@ -143,30 +161,71 @@ struct MoriLibrary: View {
     private var zh: Bool { store.language == .zh }
     private var titles: [String] {
         if shelf.files { return zh ? ["全部", "文稿", "笔记", "图片", "代码"] : ["All", "Documents", "Notes", "Images", "Code"] }
-        return [MoriProfile.user.title(zh), MoriProfile.soul.title(zh), zh ? "长期记忆" : "Long-term"]
+        return MoriProfile.allCases.map { $0.title(zh) } + [zh ? "长期记忆" : "Long-term"]
     }
-    private var tab: Int { shelf.files ? state.category : shelf.profile == nil ? 2 : shelf.profile == .user ? 0 : 1 }
+    private var tab: Int {
+        if shelf.files { return state.category }
+        guard let profile = shelf.profile else { return MoriProfile.allCases.count }
+        return MoriProfile.allCases.firstIndex(of: profile) ?? 0
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                if state.expanded {
+                if state.showingChanges {
+                    MoriIconButton(symbol: "chevron.left", label: zh ? "返回记忆" : "Back") { state.showingChanges = false }
+                    Text(zh ? "记忆变化" : "Memory changes").foregroundStyle(MoriStyle.secondary)
+                } else if state.editing {
+                    MoriIconButton(symbol: "chevron.left", label: zh ? "返回阅读" : "Back") { state.requestExitEdit() }
+                    Text(editingHeaderTitle).foregroundStyle(MoriStyle.secondary)
+                } else if state.expanded {
                     MoriIconButton(symbol: "chevron.left", label: zh ? "返回列表" : "Back to list") { state.expanded = false }
-                    Text(shelf.files ? (zh ? "文件列表" : "Files") : titles[2]).foregroundStyle(MoriStyle.secondary)
+                    Text(shelf.files ? (zh ? "文件列表" : "Files") : (zh ? "长期记忆" : "Long-term")).foregroundStyle(MoriStyle.secondary)
                 } else if state.searching { search }
                 else { tabs }
                 Spacer(minLength: 0)
-                if let profile = shelf.profile {
-                    MoriEditButton(store: store, target: .profile(profile))
-                } else if shelf.files && store.isLoadingWorkspaceFiles { ProgressView().controlSize(.mini) }
+                if !state.editing && !state.showingChanges {
+                    if let profile = shelf.profile {
+                        MoriIconButton(symbol: "square.and.pencil", label: zh ? "编辑档案" : "Edit profile") {
+                            state.editing = true
+                        }.disabled(store.identityDocs.first(where: { $0.id == profile.id }) == nil)
+                    } else if state.expanded, let file = shelf.file, file.isText {
+                        MoriIconButton(symbol: "square.and.pencil", label: zh ? "编辑文件" : "Edit file") {
+                            state.editing = true
+                        }
+                    } else if state.expanded, shelf.memory != nil {
+                        MoriIconButton(symbol: "square.and.pencil", label: zh ? "纠正记忆" : "Correct memory") {
+                            state.editing = true
+                        }
+                    } else if shelf.files && store.isLoadingWorkspaceFiles {
+                        ProgressView().controlSize(.mini)
+                    }
+                }
             }.font(.system(size: 13)).frame(height: 52).padding(.horizontal, inset)
-            if let profile = shelf.profile {
-                MoriProfilePage(store: store, profile: profile).id(profile).padding(.horizontal, inset)
+
+            if state.showingChanges {
+                MoriMemoryChangesView(store: store).padding(.horizontal, inset)
+            } else if let profile = shelf.profile {
+                if state.editing {
+                    MoriInlineEditor(store: store, target: .profile(profile), state: $state).id("edit-profile-\(profile.id)")
+                        .padding(.horizontal, inset)
+                } else {
+                    MoriProfilePage(store: store, profile: profile).id(profile).padding(.horizontal, inset)
+                }
             } else {
                 listing.opacity(state.expanded ? 0 : 1).disabled(state.expanded).accessibilityHidden(state.expanded)
                     .overlay {
                         if state.expanded {
-                            MoriReader(store: store, shelf: shelf, compact: false).id(shelf.selected).padding(.horizontal, inset)
+                            if state.editing, let file = shelf.file, file.isText {
+                                MoriInlineEditor(store: store, target: .file(file), state: $state).id("edit-file-\(file.path)")
+                                    .padding(.horizontal, inset)
+                            } else if state.editing, let memory = shelf.memory {
+                                MoriInlineEditor(store: store, target: .memory(memory), state: $state).id("edit-memory-\(memory.id)")
+                                    .padding(.horizontal, inset)
+                            } else {
+                                MoriReader(store: store, shelf: shelf, compact: false, onEdit: { state.editing = true })
+                                    .id(shelf.selected).padding(.horizontal, inset)
+                            }
                         }
                     }
                 if state.multiple { multiBar }
@@ -175,21 +234,32 @@ struct MoriLibrary: View {
         .task(id: shelf.files) { if shelf.files { await store.refreshWorkspaceFiles() } }
         .onChange(of: shelf.ids) { _, ids in
             state.checked.formIntersection(ids)
-            if let id = state.selection, state.expanded && !ids.contains(id) { state.expanded = false }
+            if let id = state.selection, state.expanded && !ids.contains(id) {
+                state.expanded = false; state.editing = false; state.draftDirty = false
+            }
         }
+    }
+
+    private var editingHeaderTitle: String {
+        if let profile = shelf.profile { return (zh ? "编辑 · " : "Edit · ") + profile.title(zh) }
+        if let file = shelf.file { return (zh ? "编辑 · " : "Edit · ") + file.basename }
+        return zh ? "纠正记忆" : "Correct memory"
     }
 
     private var tabs: some View {
         MoriTabs(titles: titles, index: tab, accent: store.accent.color) { i in
             state.clearSelection(); state.folder = ""
             if shelf.files { state.category = i }
-            else { state.profile = i == 0 ? .user : i == 1 ? .soul : nil }
+            else {
+                let profiles = MoriProfile.allCases
+                state.profile = i < profiles.count ? profiles[i] : nil
+            }
         }
     }
 
     private var search: some View {
         Group {
-            Image(systemName: "magnifyingglass").foregroundStyle(store.accent.color)
+            Image(systemName: "magnifyingglass").font(.system(size: 13.5, weight: .light)).foregroundStyle(store.accent.color)
             TextField(shelf.files ? (zh ? "搜索文件名或路径" : "Search filenames and paths") : (zh ? "搜索记忆" : "Search memory"), text: $state.query)
                 .textFieldStyle(.plain).focused($focused).onAppear { focused = true }
                 .onSubmit { if let id = shelf.selected { choose(id) } }
@@ -200,7 +270,7 @@ struct MoriLibrary: View {
                 }
                 .onExitCommand { _ = state.back() }
             if !state.query.isEmpty {
-                MoriIconButton(symbol: "xmark.circle.fill", label: zh ? "清空" : "Clear") { state.query = ""; focused = true }
+                MoriIconButton(symbol: "xmark", label: zh ? "清空" : "Clear") { state.query = ""; focused = true }
             }
             Button(zh ? "取消" : "Cancel") { state.closeSearch() }.buttonStyle(.plain).foregroundStyle(MoriStyle.secondary)
         }
@@ -210,6 +280,7 @@ struct MoriLibrary: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 17) {
+                    Color.clear.frame(height: 0).id("lib-top")
                     if !state.folder.isEmpty {
                         Button { state.folder = (state.folder as NSString).deletingLastPathComponent; state.clearSelection() } label: {
                             Label(state.folder, systemImage: "chevron.left").lineLimit(1).truncationMode(.head)
@@ -223,7 +294,8 @@ struct MoriLibrary: View {
                     } else if shelf.files { fileGroups }
                     else { memoryGroup }
                 }.padding(.horizontal, inset).padding(.top, 12).padding(.bottom, 30)
-            }.id("\(tab)/\(state.folder)/\(state.query)")
+            }
+            .onChange(of: "\(tab)/\(state.folder)/\(state.query)") { _, _ in proxy.scrollTo("lib-top", anchor: .top) }
             .onChange(of: shelf.selected) { _, id in if let id { proxy.scrollTo(id) } }
         }
     }
@@ -317,24 +389,28 @@ private struct MoriLibraryFile: View {
     var body: some View {
         Group {
             if grid {
-                VStack(alignment: .leading, spacing: 8) {
-                    thumbnail.frame(maxWidth: .infinity).frame(height: 100).background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 11))
+                VStack(alignment: .leading, spacing: 7) {
+                    thumbnail
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 102)
+                        .background(MoriStyle.surface)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     HStack(spacing: 6) {
                         if multiple { check }
-                        filename.foregroundStyle(selected ? store.accent.color : MoriStyle.ink)
-                    }.padding(.horizontal, 3)
-                    Text(date).font(.caption).foregroundStyle(MoriStyle.quiet).lineLimit(1).padding(.horizontal, 3)
-                }.padding(4)
+                        filename.foregroundStyle(selected ? store.accent.textColor : MoriStyle.ink)
+                    }.padding(.horizontal, 2)
+                    Text(date).font(.caption).foregroundStyle(MoriStyle.quiet).lineLimit(1).padding(.horizontal, 2)
+                }
             } else {
                 HStack(spacing: 14) {
-                    if multiple { check } else { Image(systemName: file.symbol).foregroundStyle(tint).frame(width: 20) }
+                    if multiple { check } else { Image(systemName: file.symbol).font(.system(size: 14, weight: .light)).foregroundStyle(tint).frame(width: 20) }
                     VStack(alignment: .leading, spacing: 4) {
                         filename
                         Text(file.path == file.basename ? ByteFormatHelper.format(file.sizeBytes) : file.path)
                             .lineLimit(1).truncationMode(.middle).font(.caption).foregroundStyle(MoriStyle.quiet)
                     }
                     Spacer(minLength: 0)
-                    Text(date).font(.caption).foregroundStyle(tint).lineLimit(1)
+                    Text(date).font(.caption).foregroundStyle(MoriStyle.quiet).lineLimit(1)
                 }.padding(.horizontal, 10).frame(height: 53)
             }
         }.contentShape(Rectangle())
@@ -343,15 +419,17 @@ private struct MoriLibraryFile: View {
     private var check: some View { Image(systemName: selected ? "checkmark.circle.fill" : "circle").foregroundStyle(tint) }
     private var thumbnail: some View {
         ZStack {
-            if let image { image.resizable().scaledToFit().padding(5) }
-            else if !snippet.isEmpty {
+            if let image {
+                image.resizable().scaledToFill().frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+            } else if !snippet.isEmpty {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text((file.basename as NSString).deletingPathExtension).font(.system(size: 9, weight: .semibold)).lineLimit(1)
-                    Text(snippet).font(.system(size: 7, design: file.category == 4 ? .monospaced : .default)).lineSpacing(2)
+                    Text((file.basename as NSString).deletingPathExtension).font(.system(size: 9.5, weight: .semibold)).lineLimit(1)
+                    Text(snippet).font(.system(size: 7.5, design: file.category == 4 ? .monospaced : .default)).lineSpacing(2)
                         .lineLimit(5).foregroundStyle(MoriStyle.secondary).multilineTextAlignment(.leading)
-                }.padding(9).frame(width: 88, height: 84, alignment: .topLeading)
-                    .background(MoriStyle.canvas, in: RoundedRectangle(cornerRadius: 4)).shadow(color: .black.opacity(0.055), radius: 4, y: 2)
-            } else { Image(systemName: file.symbol).font(.system(size: 28, weight: .thin)).foregroundStyle(tint) }
+                }.padding(10).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            } else {
+                Image(systemName: file.symbol).font(.system(size: 26, weight: .thin)).foregroundStyle(tint)
+            }
         }.accessibilityHidden(true).task(id: file.path) {
             let server = store.serverURL
             if file.isImage, file.sizeBytes <= 8_000_000, let data = try? await store.api.downloadWorkspaceFile(baseURL: server, path: file.path), !Task.isCancelled {
