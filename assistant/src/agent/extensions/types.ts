@@ -25,7 +25,7 @@ export interface MemoryModule {
   add(input: MemoryAddInput): MemoryAddResult;
   list(filter?: { kind?: MemoryKind; status?: MemoryRecord["status"] }): MemoryRecord[];
   search(query: string, options?: { kinds?: MemoryKind[]; maxDataClass?: StoredDataClass; limit?: number }): MemoryRecord[];
-  recall(params: { session: SessionRecord; userQuery: string; scope: ChannelDataScope }): MemoryRecallResult | null;
+  recall(params: { session: SessionRecord; userQuery: string; scope: ChannelDataScope; allowRestricted?: boolean }): MemoryRecallResult | null;
   correct(id: string, input?: { correctedTruth?: string }): { corrected: MemoryRecord; correction: CorrectionRecord; replacement: MemoryRecord | null };
   purge(id: string): { purged: boolean };
   listCorrections(limit?: number): CorrectionRecord[];
@@ -34,7 +34,7 @@ export interface MemoryModule {
 }
 
 // 2. ContextContributor — dynamic context appended after static system prefix
-export interface ContextContributionInput { session: SessionRecord; userQuery: string; scope: ChannelDataScope; }
+export interface ContextContributionInput { session: SessionRecord; userQuery: string; scope: ChannelDataScope; allowRestricted?: boolean; }
 export interface ContextContribution { text: string; dataClass: StoredDataClass; recalledMemoryIds?: string[]; }
 export interface ContextContributor {
   readonly name: string;

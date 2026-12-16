@@ -163,13 +163,15 @@ export function buildStaticInstructions(params: {
 
 export function collectDynamicTurnContext(params: {
   db: KernelDatabase; session: SessionRecord; userMessage: MessageRecord; scope: ChannelDataScope;
+  allowRestricted?: boolean;
   onBeforeBotTurn?: (session: SessionRecord, userContent: string) => string | null;
-  buildLiveWorkMap?: (session: SessionRecord, scope: ChannelDataScope) => string | { text: string; dataClass: StoredDataClass } | null;
+  buildLiveWorkMap?: (session: SessionRecord, scope: ChannelDataScope, allowRestricted?: boolean) => string | { text: string; dataClass: StoredDataClass } | null;
   contextContributors: readonly ContextContributor[];
-  contextAugmenter?: (p: { session: SessionRecord; userQuery: string; scope: ChannelDataScope }) => { text: string; recalledMemoryIds: string[]; dataClass: StoredDataClass } | null;
+  contextAugmenter?: (p: { session: SessionRecord; userQuery: string; scope: ChannelDataScope; allowRestricted?: boolean }) => { text: string; recalledMemoryIds: string[]; dataClass: StoredDataClass } | null;
 }): { blocks: string[]; recalledMemoryIds: string[]; dataClasses: StoredDataClass[] } {
   const blocks: string[] = [], recalledMemoryIds: string[] = [], dataClasses: StoredDataClass[] = [];
   const { db, session, userMessage, scope } = params;
+  const allowRestricted = params.allowRestricted === true;
 
   if (session.kind === "bot" && params.onBeforeBotTurn) {
     try {
@@ -191,6 +193,7 @@ export function collectDynamicTurnContext(params: {
           const idx = parentMsgs.findIndex((m) => m.id === side.anchor_message_id);
           if (idx >= 0) {
             for (const m of parentMsgs.slice(Math.max(0, idx - 1), Math.min(parentMsgs.length, idx + 2))) {
+              if (m.dataClass === "restricted" && !allowRestricted) continue;
               if (m.dataClass === "restricted") anchorClass = "restricted";
               lines.push(`${m.id === side.anchor_message_id ? "[锚定消息]" : "[邻近上文]"} ${m.role === "user" ? "用户" : "助手"}：${m.content.slice(0, 1200)}`);
             }
@@ -203,7 +206,7 @@ export function collectDynamicTurnContext(params: {
   }
 
   if (session.kind === "bot" && scope !== "public_only") {
-    const map = params.buildLiveWorkMap?.(session, scope);
+    const map = params.buildLiveWorkMap?.(session, scope, allowRestricted);
     if (map) {
       blocks.push(typeof map === "string" ? map : map.text);
       dataClasses.push(typeof map === "string" ? "personal" : map.dataClass);
@@ -213,7 +216,7 @@ export function collectDynamicTurnContext(params: {
   if (scope !== "public_only") {
     for (const c of params.contextContributors) {
       try {
-        const extra = c.contribute({ session, userQuery: userMessage.content, scope });
+        const extra = c.contribute({ session, userQuery: userMessage.content, scope, allowRestricted });
         if (extra?.text) {
           blocks.push(extra.text);
           if (extra.recalledMemoryIds?.length) recalledMemoryIds.push(...extra.recalledMemoryIds);
@@ -222,7 +225,7 @@ export function collectDynamicTurnContext(params: {
       } catch { /* Context contributor failure never blocks turn execution. */ }
     }
     if (params.contextAugmenter) {
-      const extra = params.contextAugmenter({ session, userQuery: userMessage.content, scope });
+      const extra = params.contextAugmenter({ session, userQuery: userMessage.content, scope, allowRestricted });
       if (extra?.text) { blocks.push(extra.text); recalledMemoryIds.push(...extra.recalledMemoryIds); dataClasses.push(extra.dataClass); }
     }
   }
@@ -230,7 +233,8 @@ export function collectDynamicTurnContext(params: {
 }
 
 export function selectContextHistory(
-  all: MessageRecord[], upToMessageId: string, scope: ChannelDataScope, afterIndex: number, maxMessages: number
+  all: MessageRecord[], upToMessageId: string, scope: ChannelDataScope, afterIndex: number, maxMessages: number,
+  includeRestricted = false,
 ): ContextMessage[] {
   const cutoff = all.findIndex((m) => m.id === upToMessageId);
   const limit = scope === "work_only" ? 1 : maxMessages;
@@ -240,6 +244,8 @@ export function selectContextHistory(
     if (m.role !== "user" && m.role !== "assistant") continue;
     const interrupted = m.status === "interrupted" && (m.content.trim().length > 0 || (m.role === "assistant" && Boolean(m.metadata.toolTrace?.length)));
     if (m.status !== "committed" && !interrupted) continue;
+    // V1.3 V05: legacy restricted history stays isolated locally unless explicitly opted in (keep current message so egress policy can audit/block it).
+    if (!includeRestricted && m.dataClass === "restricted" && m.id !== upToMessageId) continue;
     ctx.push({ ...m, role: m.role });
   }
   return ctx.reverse().filter((m) => scope !== "public_only" || m.dataClass === "public");

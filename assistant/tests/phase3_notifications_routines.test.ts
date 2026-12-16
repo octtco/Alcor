@@ -75,16 +75,16 @@ describe("Phase 3 Bark", () => {
     }
   });
 
-  test("pending approvals, clarification and worker digests use the expected POST levels and privacy guard", async () => {
+  test("pending approvals, clarification and worker digests send fixed non-sensitive copy and entry-only deep links (V04)", async () => {
     const { notifications, toolGateway, sessionId, runtime, message, pushes, audits } = fixture();
     notifications.updateSettings({ enabled: true, deviceKey: KEY, serverUrl: "https://example.org/bark/", group: "Inbox" });
-    const approval = toolGateway.ledger.createApproval({ sessionId, kind: "tool_approval", title: "请确认", summary: "details", details: {}, bindingHash: "test" });
+    const approval = toolGateway.ledger.createApproval({ sessionId, kind: "tool_approval", title: "请确认敏感标题", summary: "details", details: {}, bindingHash: "test" });
     const event = { type: "tool.completed", sessionId, messageId: "m1", callId: "c1", toolName: "test", status: "awaiting_approval", approval } as const;
     runtime.emit(event);
     runtime.emit(event);
     runtime.emit({ ...event, approval: { ...approval, status: "approved", id: "resolved" } });
-    message("a");
-    for (const state of ["completed", "paused", "unknown", "failed"]) message("work", state, state);
+    message("a", "", "需要细节_PRIVATE_MARKER");
+    for (const state of ["completed", "paused", "unknown", "failed"]) message("work", state, `body_${state}_MARKER`);
     message("b", "completed", "private text", "restricted");
     message("c", "", "sk-proj-abcdefghijklmnopqrstuv");
     runtime.emit({ ...event, approval: { ...approval, id: "sensitive", details: { contextDataClass: "restricted" } } });
@@ -95,19 +95,23 @@ describe("Phase 3 Bark", () => {
       expect(req.headers.get("content-type")).toBe("application/json; charset=utf-8");
     }
     const bodies = await Promise.all(pushes.map((req) => req.json()));
-    expect(bodies[0]).toMatchObject({
-      device_key: KEY, group: "Inbox", title: expect.any(String), body: "请确认", level: "timeSensitive",
-      url: `personalagent://inbox?approvalId=${encodeURIComponent(approval.id)}`,
+    expect(bodies[0]).toEqual({
+      device_key: KEY, group: "Inbox", title: "Mori · 待你确认", body: "有一项受控操作等待你在 App 内确认。",
+      level: "timeSensitive", url: "personalagent://inbox",
     });
-    expect(bodies.slice(1, 6).map((p) => [p.body, p.level, p.url])).toEqual([
-      ["需要细节", "timeSensitive", expect.stringMatching(/^personalagent:\/\/chat\?messageId=msg_/)],
-      ["completed", "active", expect.stringMatching(/^personalagent:\/\/chat\?messageId=msg_/)],
-      ["paused", "timeSensitive", "personalagent://inbox?workId=work"],
-      ["unknown", "timeSensitive", "personalagent://inbox?workId=work"],
-      ["failed", "timeSensitive", "personalagent://inbox?workId=work"],
+    expect(bodies.slice(1, 6).map((p) => [p.title, p.body, p.level, p.url])).toEqual([
+      ["Mori · 需要补充说明", "有一项后台任务等待你在 App 内回复。", "timeSensitive", "personalagent://chat"],
+      ["Mori · 任务已完成", "有一项后台任务已完成，请在 App 内查看结果。", "active", "personalagent://chat"],
+      ["Mori · 任务已暂停", "有一项后台任务暂停或需要核实，请在 App 内查看。", "timeSensitive", "personalagent://inbox"],
+      ["Mori · 任务已暂停", "有一项后台任务暂停或需要核实，请在 App 内查看。", "timeSensitive", "personalagent://inbox"],
+      ["Mori · 任务已暂停", "有一项后台任务暂停或需要核实，请在 App 内查看。", "timeSensitive", "personalagent://inbox"],
     ]);
-    for (const item of bodies.slice(6)) {
-      expect(item).toMatchObject({ title: "Personal Agent · 隐私事务提醒", body: "有一条受限隐私事务或审批需要你在 App 内查看。" });
+    for (const item of bodies) {
+      const payloadText = `${item.title} ${item.body} ${item.url}`;
+      expect(payloadText).not.toContain("请确认敏感标题");
+      expect(payloadText).not.toContain("MARKER");
+      expect(payloadText).not.toContain("private text");
+      expect(payloadText).not.toContain("sk-proj-");
       expect(item.url).toMatch(/^personalagent:\/\/(?:chat|inbox)$/);
     }
     expect(bodies[6].url).toBe("personalagent://chat");
@@ -116,16 +120,24 @@ describe("Phase 3 Bark", () => {
     expect(audits("notification.bark_sent")).toHaveLength(9);
   });
 
-  test("long push bodies are clipped for APNs while still scanning full text for secrets", async () => {
+  test("long or secret-bearing messages still emit fixed short push copy without content leakage (V04)", async () => {
     const { notifications, message, pushes } = fixture();
     notifications.updateSettings({ enabled: true, deviceKey: KEY });
     message("long", "completed", "报告".repeat(200));
     message("late-secret", "completed", `${"摘要".repeat(160)} sk-proj-abcdefghijklmnopqrstuv`);
     const bodies = await Promise.all(pushes.map((req) => req.json()));
     expect(bodies).toHaveLength(2);
-    expect(bodies[0].body.length).toBeLessThanOrEqual(280);
-    expect(bodies[0].body.endsWith("…")).toBe(true);
-    expect(bodies[1]).toMatchObject({ title: "Personal Agent · 隐私事务提醒", body: "有一条受限隐私事务或审批需要你在 App 内查看。" });
+    for (const item of bodies) {
+      expect(item).toMatchObject({
+        title: "Mori · 任务已完成",
+        body: "有一项后台任务已完成，请在 App 内查看结果。",
+        level: "active",
+        url: "personalagent://chat",
+      });
+      expect(item.body.length).toBeLessThanOrEqual(80);
+      expect(item.body).not.toContain("报告");
+      expect(item.body).not.toContain("sk-proj-");
+    }
   });
 
   test("quiet hours, toggles, 60s cooldown and sliding limit apply only to automatic pushes", async () => {

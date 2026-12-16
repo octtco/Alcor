@@ -30,24 +30,20 @@ afterEach(() => {
 });
 
 describe("Zero-overhead local sensitivity classifier & automatic search egress", () => {
-  test("Classifies everyday chat as personal, medical/ID/card as restricted, and API keys/passwords as secret", () => {
+  test("Classifies natural-language chat as personal, hard-blocks structural secrets, and guards outbound search PII (V01)", () => {
     expect(classifyLocalSensitivity("帮我查一下今天 Bun 1.4 的更新说明").level).toBe("personal");
     expect(classifyLocalSensitivity("我的订单号是 123456789012345678").level).toBe("personal");
-
-    // Valid GB 11643-1999 test ID checksum (11010519491231002X)
-    const idRes = classifyLocalSensitivity("我的身份证是 11010519491231002X");
-    expect(idRes.level).toBe("restricted");
-    expect(idRes.matchedSignals).toContain("身份证号");
-
-    const medRes = classifyLocalSensitivity("帮我看看这份体检报告的诊断结果");
-    expect(medRes.level).toBe("restricted");
+    expect(classifyLocalSensitivity("如何设计密码输入框").level).toBe("personal");
+    expect(classifyLocalSensitivity("帮我看看这份体检报告的诊断结果").level).toBe("personal");
+    expect(classifyLocalSensitivity("我的身份证是 11010519491231002X").level).toBe("personal");
 
     const secRes = classifyLocalSensitivity("我的 key 是 sk-proj-abcdefghijklmnopqrstuvwxyz9999");
     expect(secRes.level).toBe("secret");
 
-    // Outbound search query check: clean public query passes; PII query blocked
+    // Outbound search query check: clean public query passes; PII/ID query blocked
     expect(inspectOutboundSearchArg(JSON.stringify({ query: "Bun 1.4 release notes" })).safeForExternalSearch).toBe(true);
     expect(inspectOutboundSearchArg(JSON.stringify({ query: "查一下 13812345678 是谁" })).safeForExternalSearch).toBe(false);
+    expect(inspectOutboundSearchArg(JSON.stringify({ query: "11010519491231002X" })).safeForExternalSearch).toBe(false);
   });
 
   test("Normal personal chat allows clean web_search automatically while blocking PII queries and restricted sessions", async () => {
@@ -95,7 +91,7 @@ describe("Zero-overhead local sensitivity classifier & automatic search egress",
     db.close();
   });
 
-  test("HTTP autoClassify prompts lightweight confirmation on restricted messages and hard-blocks secrets pre-send", async () => {
+  test("HTTP hard-blocks structural secrets pre-send while allowing natural-language messages directly as personal (V01)", async () => {
     const dataDir = makeTempDir("pa-auto-http-");
     const config = loadConfig(["--data-dir", dataDir, "--port", "0", "--provider", "mock"], {});
     const app = bootstrapAssistant(config, {
@@ -108,7 +104,7 @@ describe("Zero-overhead local sensitivity classifier & automatic search egress",
 
     const sessionId = app.db.listSessions("bot")[0]!.id;
 
-    // 1. Secret blocked pre-send (never hits model)
+    // 1. Structural secret hard-blocked pre-send (never hits model)
     const secRes = await fetch(`${app.server.url}/api/sessions/${sessionId}/messages`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -118,30 +114,16 @@ describe("Zero-overhead local sensitivity classifier & automatic search egress",
     const secData = (await secRes.json()) as { blockedSecret: boolean };
     expect(secData.blockedSecret).toBe(true);
 
-    // 2. Restricted triggers lightweight confirmation instead of sending immediately
-    const restRes = await fetch(`${app.server.url}/api/sessions/${sessionId}/messages`, {
+    // 2. Natural-language medical/password prose proceeds directly without needsRestrictedConfirm
+    const okRes = await fetch(`${app.server.url}/api/sessions/${sessionId}/messages?sync=true`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ content: "帮我解读一下我的体检报告和病历", autoClassify: true }),
     });
-    expect(restRes.status).toBe(200);
-    const restData = (await restRes.json()) as { needsRestrictedConfirm: boolean; matchedSignals: string[] };
-    expect(restData.needsRestrictedConfirm).toBe(true);
-    expect(restData.matchedSignals.length).toBeGreaterThan(0);
-
-    // 3. After one-click confirmation, proceeds cleanly
-    const confirmedRes = await fetch(`${app.server.url}/api/sessions/${sessionId}/messages?sync=true`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        content: "帮我解读一下我的体检报告和病历",
-        autoClassify: true,
-        allowRestrictedModelEgress: true,
-      }),
-    });
-    expect(confirmedRes.status).toBe(200);
-    const confData = (await confirmedRes.json()) as { assistantMessage: { status: string; dataClass: string } };
-    expect(confData.assistantMessage.status).toBe("committed");
-    expect(confData.assistantMessage.dataClass).toBe("restricted");
+    expect(okRes.status).toBe(200);
+    const okData = (await okRes.json()) as { needsRestrictedConfirm?: boolean; assistantMessage: { status: string; dataClass: string } };
+    expect(okData.needsRestrictedConfirm).toBeUndefined();
+    expect(okData.assistantMessage.status).toBe("committed");
+    expect(okData.assistantMessage.dataClass).toBe("personal");
   });
 });

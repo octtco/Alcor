@@ -144,27 +144,32 @@ export class SideChatManager {
       try {
         const scope = this.gateway.getChannelDataScope("companion");
         if (scope !== "public_only" || parent.dataClass === "public") {
-          const transcript = committed.filter((m) => scope !== "public_only" || m.dataClass === "public").slice(-24)
+          const transcript = committed
+            .filter((m) => (scope !== "public_only" || m.dataClass === "public") && m.dataClass !== "restricted")
+            .slice(-24)
             .map((m) => `${m.role === "user" ? "用户" : "助手"}：${m.content.slice(0, 600)}`).join("\n");
-          let instructions = this.identity ? this.identity.compileSystemInstructions(COMPANION_PROTOCOL_PREFIX, "bot") : COMPANION_PROTOCOL_PREFIX;
-          if (scope !== "full_trust") instructions = instructions.replace(/(?:^|\n)\[USER\.md\][\s\S]*?(?=\n\[|$)/, "");
-          const prompt = manual
-            ? `旁聊主题「${side.topic}」已完成，用户确认的结论是：\n${manual}\n\n请用自然口吻写一段承接回主对话的话（1-3 句，直接说结论与下一步）。`
-            : `请将以下关于「${side.topic}」的旁聊记录提炼成清晰简洁的结论要点（2-5 句，保留关键决策与遗留问题）：\n\n${transcript}`;
-          let generated = "";
-          for await (const chunk of this.gateway.streamModel({
-            sessionId: parent.id, roleSlot: "companion", taskKind: "side_chat", identityHashes: this.identity?.getHashes(),
-            instructions, messages: [{ role: "user", content: prompt, dataClass: parent.dataClass }], maxOutputTokens: 500,
-            metadata: { cacheLane: "side_distill", trustedConversation: true }, queryPreview: `distill:${side.topic}`,
-            allowRestrictedModelEgress: scope === "full_trust",
-          })) {
-            if (chunk.type === "delta") generated += chunk.text;
-            if (chunk.type === "completed") generated = chunk.text || generated;
-          }
-          const cleaned = generated.trim();
-          if (cleaned) {
-            if (!summary) summary = cleaned.slice(0, 4000);
-            parentMessageText = cleaned.slice(0, 4500);
+          if (manual || transcript) {
+            let instructions = this.identity ? this.identity.compileSystemInstructions(COMPANION_PROTOCOL_PREFIX, "bot") : COMPANION_PROTOCOL_PREFIX;
+            if (scope !== "full_trust") instructions = instructions.replace(/(?:^|\n)\[USER\.md\][\s\S]*?(?=\n\[|$)/, "");
+            const prompt = manual
+              ? `旁聊主题「${side.topic}」已完成，用户确认的结论是：\n${manual}\n\n请用自然口吻写一段承接回主对话的话（1-3 句，直接说结论与下一步）。`
+              : `请将以下关于「${side.topic}」的旁聊记录提炼成清晰简洁的结论要点（2-5 句，保留关键决策与遗留问题）：\n\n${transcript}`;
+            const promptClass: StoredDataClass = parent.dataClass === "public" ? "public" : "personal";
+            let generated = "";
+            for await (const chunk of this.gateway.streamModel({
+              sessionId: parent.id, roleSlot: "companion", taskKind: "side_chat", identityHashes: this.identity?.getHashes(),
+              instructions, messages: [{ role: "user", content: prompt, dataClass: promptClass }], maxOutputTokens: 500,
+              metadata: { cacheLane: "side_distill" }, queryPreview: `distill:${side.topic}`,
+              allowRestrictedModelEgress: false,
+            })) {
+              if (chunk.type === "delta") generated += chunk.text;
+              if (chunk.type === "completed") generated = chunk.text || generated;
+            }
+            const cleaned = generated.trim();
+            if (cleaned) {
+              if (!summary) summary = cleaned.slice(0, 4000);
+              parentMessageText = cleaned.slice(0, 4500);
+            }
           }
         }
       } catch {

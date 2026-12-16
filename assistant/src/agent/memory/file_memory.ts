@@ -172,7 +172,7 @@ export class FileMemory implements MemoryModule {
   public add(input: MemoryAddInput, opts?: { skipPersist?: boolean; ignoreCorrectionId?: string }): MemoryAddResult {
     const content = input.content.trim();
     if (!content || content.length > 4000) return { memory: null, blockedReason: "Memory content must be 1–4000 characters." };
-    if (detectInlineSecretPattern([content])) return { memory: null, blockedReason: "Inline secret detected; refused to persist into memory." };
+    if (detectInlineSecretPattern([content]) || classifyLocalSensitivity(content).level === "secret") return { memory: null, blockedReason: "Inline secret detected; refused to persist into memory." };
     if (INJECTION_PATTERNS.some((re) => re.test(content))) return { memory: null, blockedReason: "Potential prompt injection detected; refused to persist." };
     const revoked = this.matchesRevoked(content, opts?.ignoreCorrectionId);
     if (revoked) return { memory: null, blockedReason: `Blocked resurrection of revoked claim (${revoked.id}).` };
@@ -181,8 +181,7 @@ export class FileMemory implements MemoryModule {
     const existing = this.memories.find((m) => m.status === "active" && normalizeText(m.content) === norm);
     if (existing) return { memory: existing };
 
-    const scan = classifyLocalSensitivity(content);
-    const dataClass: StoredDataClass = scan.level === "restricted" || input.dataClass === "restricted" ? "restricted" : (input.dataClass ?? "personal");
+    const dataClass: StoredDataClass = input.dataClass ?? "personal";
     const now = new Date().toISOString();
     const record: MemoryRecord = {
       id: `mem_${randomUUID().replace(/-/g, "").slice(0, 14)}`, kind: input.kind, content, scope: input.scope ?? null,
@@ -215,9 +214,10 @@ export class FileMemory implements MemoryModule {
       .slice(0, limit).map((e) => e.m);
   }
 
-  public recall(params: { session: SessionRecord; userQuery: string; scope: ChannelDataScope }): MemoryRecallResult | null {
+  public recall(params: { session: SessionRecord; userQuery: string; scope: ChannelDataScope; allowRestricted?: boolean }): MemoryRecallResult | null {
     if (params.scope === "public_only") return null;
-    const maxDataClass: StoredDataClass = params.scope === "full_trust" ? "restricted" : "personal";
+    // V1.3 V05: legacy restricted memories stay isolated locally unless explicitly opted in.
+    const maxDataClass: StoredDataClass = params.scope === "full_trust" && params.allowRestricted === true ? "restricted" : "personal";
     const kinds: MemoryKind[] = params.session.kind === "work" ? ["task_lesson", "fact"] : ["preference", "fact", "hypothesis", "task_lesson"];
     const matches = this.search(params.userQuery, { kinds, maxDataClass, limit: 6 });
     if (params.session.kind === "bot" && matches.length < 6) {

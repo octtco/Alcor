@@ -335,7 +335,7 @@ export class KernelGateway {
     try {
       if (lockedMismatch) throw new Error("Worker model snapshot locked but unavailable; refusing silent provider switch.");
       if (scope === "public_only" && (request.contextDataClasses ?? []).some((c) => c !== "public")) throw new EgressBlockedError("Public-only slot cannot receive private context.", dataClass);
-      const egress = evaluateEgressPolicy(inputClasses, "openai_model", { allowRestrictedModelEgress: request.allowRestrictedModelEgress || (scope === "full_trust" && request.metadata?.trustedConversation === true) });
+      const egress = evaluateEgressPolicy(inputClasses, "openai_model", { allowRestrictedModelEgress: request.allowRestrictedModelEgress === true });
       const crossBlocked = !evaluateCrossProviderEgress({ dataClass, slot, companionVendor: this.slots.get("companion")!.provider.name, targetVendor: provider.name, allowCrossProviderRestricted: selected.allowCrossProviderRestricted });
       if (!egress.allowed || crossBlocked) {
         const reason = crossBlocked ? `Restricted data cannot leave the companion provider for ${slot} without slot authorization.` : (egress.reason ?? "Model egress blocked by Kernel policy.");

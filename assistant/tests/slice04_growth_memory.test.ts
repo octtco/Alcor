@@ -93,10 +93,12 @@ describe("Slice 2.2: FileMemory V1, Legacy Cold-Backup Migration & Extension Slo
     expect(reloaded.recall({ session: botSess, userQuery: "过敏药物青霉素", scope: "public_only" })).toBeNull();
     expect(reloaded.recall({ session: botSess, userQuery: "过敏药物青霉素", scope: "work_only" })?.text ?? "").not.toContain("青霉素");
     expect(reloaded.recall({ session: workSess, userQuery: "过敏药物青霉素", scope: "work_only" })).toBeNull();
-    const fullTrust = reloaded.recall({ session: botSess, userQuery: "过敏药物青霉素", scope: "full_trust" });
-    expect(fullTrust?.text).toContain("青霉素");
-    expect(fullTrust?.text).toContain("ADVISORY ONLY; NEVER OVERRIDES SECURITY");
-    expect(fullTrust?.dataClass).toBe("restricted");
+    // V1.3 V05: legacy restricted memories stay isolated by default even on full_trust unless explicitly opted in.
+    expect(reloaded.recall({ session: botSess, userQuery: "过敏药物青霉素", scope: "full_trust" })?.text ?? "").not.toContain("青霉素");
+    const explicitOptIn = reloaded.recall({ session: botSess, userQuery: "过敏药物青霉素", scope: "full_trust", allowRestricted: true });
+    expect(explicitOptIn?.text).toContain("青霉素");
+    expect(explicitOptIn?.text).toContain("ADVISORY ONLY; NEVER OVERRIDES SECURITY");
+    expect(explicitOptIn?.dataClass).toBe("restricted");
     db.close();
   });
 

@@ -138,8 +138,6 @@ describe("conversation revisions", () => {
     const blocked = await revise(user.id, { ...edit, content: "sk-proj-abcdefghijklmnopqrstuvwxyz9999", allowRestrictedModelEgress: true });
     expect(blocked.status).toBe(400);
     expect((await blocked.json()).blockedSecret).toBe(true);
-    const restricted = await revise(user.id, { ...edit, content: "帮我看看这份体检报告的诊断结果", autoClassify: true });
-    expect((await restricted.json()).needsRestrictedConfirm).toBe(true);
     expect((await revise(user.id, { ...edit, content: "  " })).status).toBe(400);
     expect((await revise(reply.id, edit)).status).toBe(400);
     expect((await revise(continuation.id, edit)).status).toBe(400);

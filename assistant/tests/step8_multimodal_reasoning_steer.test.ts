@@ -466,7 +466,7 @@ describe("Stage 2 steering and reconnect", () => {
       const session = db.createSession({ kind: "bot", dataClass: "public" });
       runtime.subscribe((event) => {
         if (event.type === "message.delta") runtime.steerSession({ sessionId: session.id, content: "绝对私密",
-          allowRestrictedModelEgress });
+          dataClass: "restricted", allowRestrictedModelEgress });
       });
       const result = await runtime.sendMessage({ sessionId: session.id, content: "begin" }).completion;
       expect(result.assistantMessage.dataClass).toBe("restricted");

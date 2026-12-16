@@ -210,9 +210,9 @@ export class WorkSessionManager {
     });
   }
 
-  public buildLiveWorkMap(parentSessionId: string, scope: ChannelDataScope = "full_trust") {
+  public buildLiveWorkMap(parentSessionId: string, scope: ChannelDataScope = "full_trust", allowRestricted = false) {
     const waiting = this.waitingClarifications(parentSessionId)
-      .filter((w) => scope === "full_trust" || w.dataClass !== "restricted");
+      .filter((w) => (allowRestricted && scope === "full_trust") || w.dataClass !== "restricted");
     if (!waiting.length) return null;
     return {
       text: `[LIVE WORK MAP]\n以下事务暂停等待澄清。仅当用户明确回答了对应问题时，调用 work_session(action="resume", workSessionId=对应ID, note=用户答案)。无关或不明确的消息不要恢复事务。\n${JSON.stringify(waiting)}\n[/LIVE WORK MAP]`,
@@ -341,7 +341,7 @@ export class WorkSessionManager {
     if (dataClass !== current.dataClass) this.db.updateSessionDataClass(workSessionId, dataClass);
     const result = await this.executor.execute({
       workSession: this.db.getSession(workSessionId)!, prompt, dataClass,
-      allowRestrictedModelEgress: initSpec.allowRestrictedModelEgress === true || this.gateway?.getChannelDataScope("worker") === "full_trust",
+      allowRestrictedModelEgress: initSpec.allowRestrictedModelEgress === true,
     });
     const latest = this.db.getSession(workSessionId);
     if (this.runTokens.get(workSessionId) !== token || latest?.status !== "active") return;
@@ -413,7 +413,9 @@ export class WorkSessionManager {
       if (scope !== "full_trust") instructions = instructions.replace(/(?:^|\n)\[USER\.md\][\s\S]*?(?=\n\[|$)/, "");
       instructions += "\n\n[WORKER RESULT HANDOFF]\n你的后台 Worker 刚完成一项委派任务。请用你自己的口吻自然向用户汇报核心结论与产出，如实披露失败步骤或副作用，不要说机械模板句。";
       const recent: ModelInputMessage[] = this.db.listMessages(parent.id)
-        .filter((m) => (m.role === "user" || m.role === "assistant") && m.status === "committed" && m.content.trim() && (scope !== "public_only" || m.dataClass === "public"))
+        .filter((m) => (m.role === "user" || m.role === "assistant") && m.status === "committed" && m.content.trim()
+          && (scope !== "public_only" || m.dataClass === "public")
+          && (spec.allowRestrictedModelEgress === true || m.dataClass !== "restricted"))
         .slice(-6).map((m) => ({ role: m.role as "user" | "assistant", content: m.content.slice(0, 1200), dataClass: m.dataClass }));
       const execLines = execs.slice(0, 20).map((e) => `- ${e.toolName} [${e.status}]${e.sideEffect ? " (sideEffect)" : ""}${e.errorText ? ` error=${e.errorText.slice(0, 240)}` : ""}`);
       const body = [
@@ -426,8 +428,8 @@ export class WorkSessionManager {
         sessionId: parent.id, roleSlot: "companion", taskKind: "main_chat", identityHashes: this.identity?.getHashes(),
         instructions, messages: [...recent, { role: "user", content: body, dataClass: work.dataClass }], maxOutputTokens: 1200,
         reasoningEffort: "off", reasoningSummary: false,
-        queryPreview: `handoff:${work.title}`, allowRestrictedModelEgress: scope === "full_trust",
-        metadata: { cacheLane: "digest", trustedConversation: true },
+        queryPreview: `handoff:${work.title}`, allowRestrictedModelEgress: spec.allowRestrictedModelEgress === true,
+        metadata: { cacheLane: "digest" },
       })) {
         if (chunk.type === "delta") generated += chunk.text;
         if (chunk.type === "completed") generated = chunk.text || generated;

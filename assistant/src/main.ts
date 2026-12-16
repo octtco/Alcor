@@ -163,12 +163,12 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
 
   const memoryContributor: ContextContributor = {
     name: memoryStore.name,
-    contribute: ({ session, userQuery, scope }) => memoryStore.recall({ session, userQuery, scope }),
+    contribute: ({ session, userQuery, scope, allowRestricted }) => memoryStore.recall({ session, userQuery, scope, allowRestricted }),
   };
 
   const runtime = new AssistantRuntime({
     db, gateway, workspaceDir: workspace.workspaceDir, identityStore: identity, toolGateway,
-    buildLiveWorkMap: (session, scope) => workSessions.buildLiveWorkMap(session.id, scope),
+    buildLiveWorkMap: (session, scope, allowRestricted) => workSessions.buildLiveWorkMap(session.id, scope, allowRestricted),
     onBeforeBotTurn: (session, userContent) => {
       const resumed = workSessions?.tryResumePendingClarification(session.id, userContent);
       return resumed ? `[CLARIFICATION DELIVERED]\n后台事务「${resumed.title}」(${resumed.resumedWorkSessionId}) 已收到用户回复并恢复执行，请自然确认即可。\n[/CLARIFICATION DELIVERED]` : null;

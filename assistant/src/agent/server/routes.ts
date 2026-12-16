@@ -138,14 +138,11 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
 
 interface EgressOptions { autoClassify?: boolean; allowRestrictedModelEgress?: boolean; }
 
-function checkMessageSensitivity(db: KernelDatabase, sessionId: string, content: string, images: MessageImageAttachment[], b: EgressOptions) {
+function checkMessageSensitivity(db: KernelDatabase, sessionId: string, content: string, images: MessageImageAttachment[], _b: EgressOptions) {
   const scan = classifyLocalSensitivity([content, ...images.map(({ basename }) => basename)].join("\n"));
   if (scan.level === "secret") {
     db.appendAuditEvent({ eventType: "gateway.secret_blocked_pre_send", sessionId, actor: "kernel", dataClass: "restricted", payload: { matchedSignals: scan.matchedSignals } });
     return json({ error: scan.summary ?? "检测到疑似密钥或私钥，已由本机内核拦截。", blockedSecret: true, matchedSignals: scan.matchedSignals }, 400);
-  }
-  if (b.autoClassify === true && scan.level === "restricted" && b.allowRestrictedModelEgress !== true) {
-    return json({ needsRestrictedConfirm: true, matchedSignals: scan.matchedSignals, summary: scan.summary });
   }
   return scan;
 }
@@ -192,7 +189,7 @@ async function reviseMessage(req: Request, url: URL, deps: ApiRouterDeps, sessio
     for (const image of images) readWorkspaceImage(deps.workspace!.workspaceDir, image.workspacePath, false);
     edit = {
       sessionId, content: b.content, images, chat: chatOptions(target.metadata.chat, session, deps.gateway), revisedFromMessageId: target.id, allowRestrictedModelEgress,
-      dataClass: scan.level === "restricted" ? "restricted" : (target.dataClass === "public" ? "public" : "personal"),
+      dataClass: target.dataClass === "public" ? "public" : "personal",
     };
   } else {
     while (trigger >= 0 && messages[trigger]!.role !== "user") trigger--;
@@ -390,7 +387,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       if (!content.trim() && !images.length) return err("Message content cannot be empty.");
       const scan = checkMessageSensitivity(deps.db, sessionId, content, images, b);
       if (scan instanceof Response) return scan;
-      const input = { sessionId, content, images, chat: chatOptions(b.chat, session, deps.gateway), dataClass: scan.level === "restricted" ? ("restricted" as const) : parseClass(b.dataClass), allowRestrictedModelEgress: b.allowRestrictedModelEgress === true };
+      const input = { sessionId, content, images, chat: chatOptions(b.chat, session, deps.gateway), dataClass: parseClass(b.dataClass), allowRestrictedModelEgress: b.allowRestrictedModelEgress === true };
       if (isSteer || (b.steerIfActive === true && deps.runtime.isSessionActive(sessionId))) {
         const { mode, session: steeredSession, userMessage, completion } = deps.runtime.steerSession(input);
         completion?.catch(() => undefined);

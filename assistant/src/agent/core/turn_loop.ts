@@ -106,14 +106,14 @@ export class SessionConcurrencyController {
 
 export interface RuntimeOptions {
   db: KernelDatabase; gateway: KernelGateway; identityStore?: IdentityStore; toolGateway?: KernelToolGateway;
-  buildLiveWorkMap?: (session: SessionRecord, scope: ChannelDataScope) => string | { text: string; dataClass: StoredDataClass } | null;
+  buildLiveWorkMap?: (session: SessionRecord, scope: ChannelDataScope, allowRestricted?: boolean) => string | { text: string; dataClass: StoredDataClass } | null;
   onBeforeBotTurn?: (session: SessionRecord, userContent: string) => string | null;
   workspaceDir?: string; getBudgetSummary?: () => BudgetSummary;
   maxConcurrentSessions?: number; maxOutputTokens?: number; maxContextMessages?: number;
   maxToolSteps?: number; maxWorkerToolSteps?: number; contextWindowTokens?: number;
   compactionReserveTokens?: number; compactionKeepRecentTokens?: number; trustedConversationEgress?: boolean;
   contextContributors?: ContextContributor[]; lifecycleHooks?: LifecycleHooks;
-  contextAugmenter?: (p: { session: SessionRecord; userQuery: string; scope: ChannelDataScope }) => { text: string; recalledMemoryIds: string[]; dataClass: StoredDataClass } | null;
+  contextAugmenter?: (p: { session: SessionRecord; userQuery: string; scope: ChannelDataScope; allowRestricted?: boolean }) => { text: string; recalledMemoryIds: string[]; dataClass: StoredDataClass } | null;
   onTurnCompleted?: (p: { session: SessionRecord; userMessage: MessageRecord; assistantMessage: MessageRecord; toolExecutions: ToolExecutionRecord[] }) => void;
 }
 
@@ -225,7 +225,7 @@ export class AssistantRuntime {
     }
     const scan = classifyLocalSensitivity([trimmed, ...images.map(({ basename }) => basename)].join("\n"));
     if (scan.level === "secret") throw new EgressBlockedError("Message contains sensitive secret patterns and was rejected before storage.", "secret");
-    const dataClass: StoredDataClass = input.dataClass === "restricted" || scan.level === "restricted" ? "restricted" : (input.dataClass ?? session.dataClass);
+    const dataClass: StoredDataClass = input.dataClass ?? session.dataClass;
     return { session, images, content: trimmed, dataClass };
   }
 
@@ -302,7 +302,7 @@ export class AssistantRuntime {
 
     const { instructions, identityHashes } = buildStaticInstructions({ identityStore: opts.identityStore, dataDir: this.db.dataDir, sessionKind: session.kind, scope });
     const dynamic = collectDynamicTurnContext({
-      db: this.db, session, userMessage, scope, onBeforeBotTurn: opts.onBeforeBotTurn,
+      db: this.db, session, userMessage, scope, allowRestricted: initialRestrictedOptIn === true, onBeforeBotTurn: opts.onBeforeBotTurn,
       buildLiveWorkMap: opts.buildLiveWorkMap, contextContributors: opts.contextContributors ?? [], contextAugmenter: opts.contextAugmenter,
     });
     const contextDataClasses = dynamic.dataClasses;
@@ -316,10 +316,13 @@ export class AssistantRuntime {
     const storedCp = canCompact ? this.db.getSessionCompaction(session.id) : null;
     const curIdx = allMessages.findIndex(({ id }) => id === userMessage.id);
     const cpIdx = storedCp ? allMessages.findIndex(({ id }) => id === storedCp.cutoffMessageId) : -1;
-    let checkpoint = storedCp && cpIdx >= 0 && cpIdx < curIdx && (scope !== "public_only" || storedCp.dataClass === "public") ? storedCp : null;
+    let checkpoint = storedCp && cpIdx >= 0 && cpIdx < curIdx
+      && (scope !== "public_only" || storedCp.dataClass === "public")
+      && (initialRestrictedOptIn === true || storedCp.dataClass !== "restricted")
+      ? storedCp : null;
     const includedStart = checkpoint ? cpIdx : -1;
 
-    const history = selectContextHistory(allMessages, userMessage.id, scope, includedStart, maxContextMessages);
+    const history = selectContextHistory(allMessages, userMessage.id, scope, includedStart, maxContextMessages, initialRestrictedOptIn === true);
     const itemMessageIds = new Map<ModelConversationItem, string>();
     const items = buildConversationItems({ db: this.db, toolGateway: opts.toolGateway, session, history, scope, availableTools: replayableTools, itemMessageIds });
     const imageAttachments = new Map(history.filter((m) => m.role === "user" && m.metadata.images?.length).map((m) => [m.id, m.metadata.images!]));

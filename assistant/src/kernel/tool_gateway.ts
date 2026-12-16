@@ -15,12 +15,8 @@ const EXTRA_SECRET_PATTERNS = [
   { label: "GitHub Token", regex: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/ },
   { label: "AWS Access Key", regex: /\bAKIA[0-9A-Z]{16}\b/ },
   { label: "Bearer Token", regex: /\bBearer\s+[A-Za-z0-9._-]{24,}\b/ },
-  { label: "明文口令赋值", regex: /(?:密码|口令|password|passcode)\s*[:：=]\s*[^\s，。；,;"']{6,}/i },
-];
-const RESTRICTED_PATTERNS = [
-  { label: "病历/医疗隐私", regex: /(?:病历|体检报告|诊断结果|化验单|处方药|门诊记录|住院记录|病理报告|确诊)/ },
-  { label: "财务/账户隐私", regex: /(?:银行卡号|工资条|个税申报|税单|银行流水|账户余额|信用卡号|社保卡号|医保卡号)/ },
-  { label: "显式私密声明", regex: /(?:绝对私密|高度机密|仅限本地|不要外传|切勿外发)/ },
+  { label: "明文口令赋值", regex: /(?:密码|口令|\bpassword|\bpasscode)\s*=\s*[\x21-\x7e]{6,}/i },
+  { label: "明文口令赋值", regex: /(?:密码|口令|\bpassword|\bpasscode)\s*[:：]\s*(?=[A-Za-z0-9._!@#$%^&*+-]*[0-9!@#$%^&*_+-])[\x21-\x7e]{6,}/i },
 ];
 const CN_PHONE_RE = /(?<!\d)1[3-9]\d{9}(?!\d)/;
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/;
@@ -47,33 +43,28 @@ export function passesLuhnCheck(digits: string): boolean {
   return sum % 10 === 0;
 }
 
+/** Structural credential/secret scanner only — V1.3 §1.3 removes natural-language restricted classification. */
 export function classifyLocalSensitivity(text: string): LocalSensitivityResult {
   const secrets: string[] = [];
   if (detectInlineSecretPattern([text])) secrets.push("API 密钥或私钥");
   for (const r of EXTRA_SECRET_PATTERNS) if (r.regex.test(text)) secrets.push(r.label);
-  if (secrets.length) return { level: "secret", matchedSignals: secrets, summary: `检测到疑似凭证/密钥（${secrets.join("、")}），已由本机内核直接拦截，禁止外发。` };
-
-  const restricted: string[] = [];
-  for (const m of text.matchAll(/(?<!\d)(\d{17}[\dXx])(?!\d)/g)) if (isValidChineseIdNumber(m[1]!)) { restricted.push("身份证号"); break; }
-  if (/(?:卡号|银行|支付|信用卡|储蓄卡|card)/i.test(text)) {
-    for (const m of text.matchAll(/(?<!\d)(\d{16,19})(?!\d)/g)) if (passesLuhnCheck(m[1]!)) { restricted.push("银行卡号"); break; }
-  }
-  for (const r of RESTRICTED_PATTERNS) if (r.regex.test(text)) restricted.push(r.label);
-  if (CN_PHONE_RE.test(text) && /(?:住址|地址|小区|门牌|身份证)/.test(text)) restricted.push("手机号与住址组合");
-  if (restricted.length) {
-    const uniq = Array.from(new Set(restricted));
-    return { level: "restricted", matchedSignals: uniq, summary: `检测到疑似私密内容（${uniq.join("、")}），默认不外发至云端模型或搜索服务。` };
+  if (secrets.length) {
+    const uniq = Array.from(new Set(secrets));
+    return { level: "secret", matchedSignals: uniq, summary: `检测到疑似凭证/密钥（${uniq.join("、")}），已由本机内核直接拦截，禁止外发。` };
   }
   return { level: "personal", matchedSignals: [], summary: null };
 }
 
 export function inspectOutboundSearchArg(argText: string): { safeForExternalSearch: boolean; matchedSignals: string[]; reason?: string } {
   const base = classifyLocalSensitivity(argText);
-  if (base.level === "secret" || base.level === "restricted") {
+  if (base.level === "secret") {
     return { safeForExternalSearch: false, matchedSignals: base.matchedSignals, reason: base.summary ?? "Outbound search argument contains sensitive data." };
   }
-  const pii = [...(CN_PHONE_RE.test(argText) ? ["手机号"] : []), ...(EMAIL_RE.test(argText) ? ["电子邮箱"] : [])];
-  return pii.length ? { safeForExternalSearch: false, matchedSignals: pii, reason: `搜索或抓取参数包含个人联系方式（${pii.join("、")}），已阻止自动外发。` } : { safeForExternalSearch: true, matchedSignals: [] };
+  const pii: string[] = [];
+  if (CN_PHONE_RE.test(argText)) pii.push("手机号");
+  if (EMAIL_RE.test(argText)) pii.push("电子邮箱");
+  for (const m of argText.matchAll(/(?<!\d)(\d{17}[\dXx])(?!\d)/g)) if (isValidChineseIdNumber(m[1]!)) { pii.push("身份证号"); break; }
+  return pii.length ? { safeForExternalSearch: false, matchedSignals: pii, reason: `搜索或抓取参数包含个人联系方式或证件号（${pii.join("、")}），已阻止自动外发。` } : { safeForExternalSearch: true, matchedSignals: [] };
 }
 
 // Only a named content ID or timestamp in a browser URL is unambiguous enough to exempt.
