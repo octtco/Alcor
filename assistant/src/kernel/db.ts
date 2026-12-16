@@ -4,9 +4,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { DEFAULT_BOT_ID } from "../types.ts";
 import type {
-  AuditActor, AuditEventRecord, BackupInfo, BackupVerificationResult, MessageRecord, MessageRole, MessageStatus,
-  ModelRoleSlot, PermissionMode, RecoveryReport, SessionKind, SessionRecord, SessionStatus, StoredDataClass,
-  TurnOutcomeSignal, TurnTraceRecord,
+  AuditActor, AuditEventRecord, BackupInfo, BackupVerificationResult, BudgetCapMode, CognitiveAudience,
+  CognitiveVisibility, DeliveryFeedbackRecord, LearningOutboxRecord, MessageRecord, MessageRole, MessageStatus,
+  ModelRoleSlot, PermissionMode, PresentedTaskEntry, RecoveryReport, SessionKind, SessionRecord, SessionStatus,
+  StoredDataClass, TurnOutcomeSignal, TurnTraceRecord, WorkAttemptRecord,
 } from "../types.ts";
 
 export interface KernelDatabaseOptions { dataDir: string; migrationsDir: string; maxBackups?: number; }
@@ -67,7 +68,9 @@ function atomicWriteJson(filePath: string, data: unknown): void {
   fs.renameSync(tmp, filePath);
 }
 const listTables = (db: Database) =>
-  db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map((r) => r.name);
+  db.query<{ name: string }, []>(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'cognitive_fts%' ORDER BY name"
+  ).all().map((r) => r.name);
 const hasColumn = (db: Database, table: string, col: string) =>
   db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().some((c) => c.name === col);
 
@@ -398,10 +401,17 @@ export class KernelDatabase {
 
   // --- Sessions, Messages & Turn Traces ---
 
-  public createSession(params: { kind?: SessionKind; title?: string; channel?: string; dataClass?: StoredDataClass; taskSpecJson?: string | null; isPrimary?: boolean } = {}): SessionRecord {
+  public createSession(params: {
+    kind?: SessionKind; title?: string; channel?: string; dataClass?: StoredDataClass; taskSpecJson?: string | null;
+    isPrimary?: boolean; parentSessionId?: string | null; projectId?: string | null; taskKind?: string | null;
+  } = {}): SessionRecord {
     const id = newId("sess"), now = nowIso(), kind = params.kind ?? "bot";
     this.db.query("INSERT INTO sessions (id, kind, title, status, channel, data_class, revision, task_spec_json, is_primary, created_at, updated_at) VALUES (?, ?, ?, 'active', ?, ?, 1, ?, ?, ?, ?)")
       .run(id, kind, params.title?.trim() || (kind === "work" ? "后台工作事务" : "日常对话"), params.channel ?? "native", params.dataClass ?? "personal", params.taskSpecJson ?? null, params.isPrimary ? 1 : 0, now, now);
+    if ((params.parentSessionId !== undefined || params.projectId !== undefined || params.taskKind !== undefined) && hasColumn(this.db, "sessions", "parent_session_id")) {
+      this.db.query("UPDATE sessions SET parent_session_id = ?, project_id = ?, task_kind = ? WHERE id = ?")
+        .run(params.parentSessionId ?? null, params.projectId ?? null, params.taskKind ?? null, id);
+    }
     return this.getSession(id)!;
   }
   public getSession(id: string): SessionRecord | null {
@@ -425,6 +435,30 @@ export class KernelDatabase {
   public updateSessionStatus(id: string, status: SessionStatus): SessionRecord { this.db.query("UPDATE sessions SET status = ?, updated_at = ? WHERE id = ?").run(status, nowIso(), id); return this.getSession(id)!; }
   public updateSessionDataClass(id: string, dataClass: StoredDataClass): SessionRecord { this.db.query("UPDATE sessions SET data_class = ?, updated_at = ? WHERE id = ?").run(dataClass, nowIso(), id); return this.getSession(id)!; }
   public updateSessionTaskSpec(id: string, taskSpecJson: string): SessionRecord { this.db.query("UPDATE sessions SET task_spec_json = ?, revision = revision + 1, updated_at = ? WHERE id = ?").run(taskSpecJson, nowIso(), id); return this.getSession(id)!; }
+  /** V1.3 §04 / Red-Team P0-7: independent semantic revision fence; ONLY bump on user goal/constraint/override/cancel changes. */
+  public bumpSessionTaskRevision(id: string): number {
+    this.db.query("UPDATE sessions SET task_revision = task_revision + 1, updated_at = ? WHERE id = ?").run(nowIso(), id);
+    const row = this.db.query<{ task_revision: number }, [string]>("SELECT task_revision FROM sessions WHERE id = ?").get(id);
+    if (!row) throw new Error(`Session not found: ${id}`);
+    return Number(row.task_revision);
+  }
+  public updateSessionScope(id: string, patch: { parentSessionId?: string | null; projectId?: string | null; taskKind?: string | null }): SessionRecord {
+    const cur = this.getSession(id);
+    if (!cur) throw new Error(`Session not found: ${id}`);
+    this.db.query("UPDATE sessions SET parent_session_id = ?, project_id = ?, task_kind = ?, updated_at = ? WHERE id = ?").run(
+      patch.parentSessionId !== undefined ? patch.parentSessionId : (cur.parentSessionId ?? null),
+      patch.projectId !== undefined ? patch.projectId : (cur.projectId ?? null),
+      patch.taskKind !== undefined ? patch.taskKind : (cur.taskKind ?? null),
+      nowIso(), id,
+    );
+    return this.getSession(id)!;
+  }
+  public setLastPresentedTaskList(id: string, entries: PresentedTaskEntry[]): void {
+    this.db.query("UPDATE sessions SET last_presented_task_list_json = ?, updated_at = ? WHERE id = ?").run(JSON.stringify(entries), nowIso(), id);
+  }
+  public updateSessionWindowAnchor(id: string, anchorMessageId: string | null): void {
+    this.db.query("UPDATE sessions SET window_anchor_message_id = ?, updated_at = ? WHERE id = ?").run(anchorMessageId, nowIso(), id);
+  }
   public updateSessionLockMetadata(id: string, patch: { lockedSlot?: ModelRoleSlot | null; lockedProvider?: string | null; lockedModel?: string | null }): SessionRecord {
     const cur = this.getSession(id);
     if (!cur) throw new Error(`Session not found: ${id}`);
@@ -585,6 +619,124 @@ export class KernelDatabase {
     }
   }
 
+  // --- Work Attempts, Delivery Feedback & Learning Outbox (V1.3 Runtime SoT) ---
+
+  public createWorkAttempt(params: {
+    taskId: string; taskRevision: number; ownerGeneration: number; executorName?: string;
+    budgetCapMode?: BudgetCapMode; briefJson?: string;
+  }): WorkAttemptRecord {
+    const id = newId("att"), now = nowIso();
+    this.db.query(
+      "INSERT INTO work_attempts (id, task_id, task_revision, owner_generation, executor_name, budget_cap_mode, status, brief_json, started_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?)"
+    ).run(id, params.taskId, params.taskRevision, params.ownerGeneration, params.executorName ?? "internal", params.budgetCapMode ?? "hard_cap", params.briefJson ?? "{}", now, now);
+    return this.getWorkAttempt(id)!;
+  }
+  public getWorkAttempt(id: string): WorkAttemptRecord | null {
+    const r = this.db.query<RowObj, [string]>("SELECT * FROM work_attempts WHERE id = ?").get(id);
+    return r ? this.mapWorkAttempt(r) : null;
+  }
+  public listWorkAttempts(taskId: string, limit = 50): WorkAttemptRecord[] {
+    return this.db.query<RowObj, [string, number]>("SELECT * FROM work_attempts WHERE task_id = ? ORDER BY task_revision DESC, started_at DESC LIMIT ?")
+      .all(taskId, boundedInt(limit, 50, 1, 200)).map((r) => this.mapWorkAttempt(r));
+  }
+  public updateWorkAttempt(id: string, patch: {
+    status?: WorkAttemptRecord["status"]; artifactId?: string | null; artifactVersion?: number | null;
+    artifactPath?: string | null; archivedArtifactPath?: string | null; errorText?: string | null; finishedAt?: string | null;
+  }): WorkAttemptRecord {
+    const cur = this.getWorkAttempt(id);
+    if (!cur) throw new Error(`Work attempt not found: ${id}`);
+    const now = nowIso();
+    this.db.query(
+      `UPDATE work_attempts SET status = ?, artifact_id = ?, artifact_version = ?, artifact_path = ?, archived_artifact_path = ?, error_text = ?, finished_at = ?, updated_at = ? WHERE id = ?`
+    ).run(
+      patch.status ?? cur.status,
+      patch.artifactId !== undefined ? patch.artifactId : cur.artifactId,
+      patch.artifactVersion !== undefined ? patch.artifactVersion : cur.artifactVersion,
+      patch.artifactPath !== undefined ? patch.artifactPath : cur.artifactPath,
+      patch.archivedArtifactPath !== undefined ? patch.archivedArtifactPath : cur.archivedArtifactPath,
+      patch.errorText !== undefined ? patch.errorText : cur.errorText,
+      patch.finishedAt !== undefined ? patch.finishedAt : cur.finishedAt,
+      now, id,
+    );
+    return this.getWorkAttempt(id)!;
+  }
+
+  public insertDeliveryFeedback(params: {
+    taskId: string; taskRevision: number; attemptId?: string | null; ruleId?: string | null; ruleVersion?: number | null;
+    audience: CognitiveAudience; decision: DeliveryFeedbackRecord["decision"]; delivered?: boolean;
+    artifactId?: string | null; artifactVersion?: number | null; verifiedFollowed?: boolean | null;
+    userFeedback?: DeliveryFeedbackRecord["userFeedback"]; feedbackNote?: string | null; feedbackAt?: string | null;
+  }): DeliveryFeedbackRecord {
+    const id = newId("dfb"), now = nowIso();
+    this.db.query(
+      `INSERT INTO delivery_feedback (id, task_id, task_revision, attempt_id, rule_id, rule_version, audience, decision, delivered, artifact_id, artifact_version, verified_followed, user_feedback, feedback_note, feedback_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      id, params.taskId, params.taskRevision, params.attemptId ?? null, params.ruleId ?? null, params.ruleVersion ?? null,
+      params.audience, params.decision, params.delivered === false ? 0 : 1, params.artifactId ?? null, params.artifactVersion ?? null,
+      params.verifiedFollowed == null ? null : (params.verifiedFollowed ? 1 : 0), params.userFeedback ?? "unknown",
+      params.feedbackNote ?? null, params.feedbackAt ?? null, now, now,
+    );
+    return this.mapDeliveryFeedback(this.db.query<RowObj, [string]>("SELECT * FROM delivery_feedback WHERE id = ?").get(id)!);
+  }
+  public listDeliveryFeedback(filter: { taskId?: string; artifactId?: string; artifactVersion?: number; ruleId?: string } = {}, limit = 100): DeliveryFeedbackRecord[] {
+    const clauses: string[] = [], args: (string | number)[] = [];
+    if (filter.taskId) { clauses.push("task_id = ?"); args.push(filter.taskId); }
+    if (filter.artifactId) { clauses.push("artifact_id = ?"); args.push(filter.artifactId); }
+    if (filter.artifactVersion !== undefined) { clauses.push("artifact_version = ?"); args.push(filter.artifactVersion); }
+    if (filter.ruleId) { clauses.push("rule_id = ?"); args.push(filter.ruleId); }
+    args.push(boundedInt(limit, 100, 1, 500));
+    return this.db.query<RowObj, (string | number)[]>(
+      `SELECT * FROM delivery_feedback ${clauses.length ? `WHERE ${clauses.join(" AND ")}` : ""} ORDER BY created_at ASC, rowid ASC LIMIT ?`
+    ).all(...args).map((r) => this.mapDeliveryFeedback(r));
+  }
+  public updateDeliveryFeedback(id: string, patch: {
+    artifactId?: string | null; artifactVersion?: number | null; verifiedFollowed?: boolean | null;
+    userFeedback?: DeliveryFeedbackRecord["userFeedback"]; feedbackNote?: string | null; feedbackAt?: string | null;
+  }): DeliveryFeedbackRecord {
+    const row = this.db.query<RowObj, [string]>("SELECT * FROM delivery_feedback WHERE id = ?").get(id);
+    if (!row) throw new Error(`Delivery feedback not found: ${id}`);
+    const cur = this.mapDeliveryFeedback(row), now = nowIso();
+    this.db.query(
+      `UPDATE delivery_feedback SET artifact_id = ?, artifact_version = ?, verified_followed = ?, user_feedback = ?, feedback_note = ?, feedback_at = ?, updated_at = ? WHERE id = ?`
+    ).run(
+      patch.artifactId !== undefined ? patch.artifactId : cur.artifactId,
+      patch.artifactVersion !== undefined ? patch.artifactVersion : cur.artifactVersion,
+      patch.verifiedFollowed !== undefined ? (patch.verifiedFollowed == null ? null : (patch.verifiedFollowed ? 1 : 0)) : (cur.verifiedFollowed == null ? null : (cur.verifiedFollowed ? 1 : 0)),
+      patch.userFeedback ?? cur.userFeedback,
+      patch.feedbackNote !== undefined ? patch.feedbackNote : cur.feedbackNote,
+      patch.feedbackAt !== undefined ? patch.feedbackAt : cur.feedbackAt,
+      now, id,
+    );
+    return this.mapDeliveryFeedback(this.db.query<RowObj, [string]>("SELECT * FROM delivery_feedback WHERE id = ?").get(id)!);
+  }
+
+  public enqueueLearningEvent(params: {
+    eventType: string; idempotencyKey: string; sessionId: string; taskId?: string | null; taskRevision?: number | null;
+    visibility?: CognitiveVisibility; sourceRefs?: string[]; payload?: Record<string, unknown>;
+    pinnedProvider?: string | null; pinnedModel?: string | null; pinnedSlot?: ModelRoleSlot | null;
+  }): { event: LearningOutboxRecord; inserted: boolean } {
+    const existing = this.db.query<RowObj, [string]>("SELECT * FROM learning_outbox WHERE idempotency_key = ?").get(params.idempotencyKey);
+    if (existing) return { event: this.mapLearningOutbox(existing), inserted: false };
+    const id = newId("evt"), now = nowIso();
+    this.db.query(
+      `INSERT INTO learning_outbox (event_id, event_type, idempotency_key, session_id, task_id, task_revision, visibility_json, source_refs_json, payload_json, pinned_provider, pinned_model, pinned_slot, status, retry_count, next_run_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)`
+    ).run(
+      id, params.eventType, params.idempotencyKey, params.sessionId, params.taskId ?? null, params.taskRevision ?? null,
+      JSON.stringify(params.visibility ?? { kind: "global" }), JSON.stringify(params.sourceRefs ?? []), JSON.stringify(params.payload ?? {}),
+      params.pinnedProvider ?? null, params.pinnedModel ?? null, params.pinnedSlot ?? null, now, now, now,
+    );
+    return { event: this.mapLearningOutbox(this.db.query<RowObj, [string]>("SELECT * FROM learning_outbox WHERE event_id = ?").get(id)!), inserted: true };
+  }
+  public listLearningOutbox(status?: LearningOutboxRecord["status"], limit = 100): LearningOutboxRecord[] {
+    const lim = boundedInt(limit, 100, 1, 500);
+    const rows = status
+      ? this.db.query<RowObj, [string, number]>("SELECT * FROM learning_outbox WHERE status = ? ORDER BY created_at ASC, rowid ASC LIMIT ?").all(status, lim)
+      : this.db.query<RowObj, [number]>("SELECT * FROM learning_outbox ORDER BY created_at ASC, rowid ASC LIMIT ?").all(lim);
+    return rows.map((r) => this.mapLearningOutbox(r));
+  }
+
   public replaceDatabaseFile(verifiedBackupPath: string): void {
     // Stage copy before closing live DB so a missing/unreadable source never leaves the daemon DB closed.
     const tmp = `${this.dbPath}.restoring.${randomUUID().slice(0, 8)}.tmp`;
@@ -604,12 +756,60 @@ export class KernelDatabase {
   public close(): void { this.db.close(); }
 
   private mapSession(r: RowObj): SessionRecord {
+    let presented: PresentedTaskEntry[] | null = null;
+    if (typeof r.last_presented_task_list_json === "string" && r.last_presented_task_list_json) {
+      try {
+        const parsed = JSON.parse(r.last_presented_task_list_json);
+        if (Array.isArray(parsed)) presented = parsed as PresentedTaskEntry[];
+      } catch { /* ignore malformed snapshot */ }
+    }
     return {
       id: str(r.id), botId: DEFAULT_BOT_ID, kind: r.kind as SessionKind, title: str(r.title), status: r.status as SessionStatus,
       channel: str(r.channel), dataClass: r.data_class as StoredDataClass, revision: Number(r.revision),
+      taskRevision: r.task_revision != null ? Number(r.task_revision) : 1,
+      parentSessionId: opt(r.parent_session_id),
+      projectId: opt(r.project_id),
+      taskKind: opt(r.task_kind),
+      windowAnchorMessageId: opt(r.window_anchor_message_id),
+      lastPresentedTaskList: presented,
       taskSpecJson: opt(r.task_spec_json), lockedSlot: opt(r.locked_slot) as ModelRoleSlot | null, lockedProvider: opt(r.locked_provider),
       lockedModel: opt(r.locked_model), spaceId: null, isPrimary: Number(r.is_primary) === 1,
       toolClearCutoffMessageId: opt(r.tool_clear_cutoff_message_id), lastModelCallAt: opt(r.last_model_call_at),
+      createdAt: str(r.created_at), updatedAt: str(r.updated_at),
+    };
+  }
+  private mapWorkAttempt(r: RowObj): WorkAttemptRecord {
+    return {
+      id: str(r.id), taskId: str(r.task_id), taskRevision: Number(r.task_revision), ownerGeneration: Number(r.owner_generation),
+      executorName: str(r.executor_name, "internal"), budgetCapMode: str(r.budget_cap_mode, "hard_cap") as BudgetCapMode,
+      status: str(r.status, "running") as WorkAttemptRecord["status"], briefJson: str(r.brief_json, "{}"),
+      artifactId: opt(r.artifact_id), artifactVersion: r.artifact_version != null ? Number(r.artifact_version) : null,
+      artifactPath: opt(r.artifact_path), archivedArtifactPath: opt(r.archived_artifact_path), errorText: opt(r.error_text),
+      startedAt: str(r.started_at), finishedAt: opt(r.finished_at), updatedAt: str(r.updated_at),
+    };
+  }
+  private mapDeliveryFeedback(r: RowObj): DeliveryFeedbackRecord {
+    return {
+      id: str(r.id), taskId: str(r.task_id), taskRevision: Number(r.task_revision), attemptId: opt(r.attempt_id),
+      ruleId: opt(r.rule_id), ruleVersion: r.rule_version != null ? Number(r.rule_version) : null,
+      audience: str(r.audience, "worker") as CognitiveAudience, decision: str(r.decision, "applied") as DeliveryFeedbackRecord["decision"],
+      delivered: Number(r.delivered ?? 1) === 1, artifactId: opt(r.artifact_id),
+      artifactVersion: r.artifact_version != null ? Number(r.artifact_version) : null,
+      verifiedFollowed: r.verified_followed == null ? null : Number(r.verified_followed) === 1,
+      userFeedback: str(r.user_feedback, "unknown") as DeliveryFeedbackRecord["userFeedback"],
+      feedbackNote: opt(r.feedback_note), feedbackAt: opt(r.feedback_at), createdAt: str(r.created_at), updatedAt: str(r.updated_at),
+    };
+  }
+  private mapLearningOutbox(r: RowObj): LearningOutboxRecord {
+    const vis = parseJsonObject(opt(r.visibility_json));
+    return {
+      eventId: str(r.event_id), eventType: str(r.event_type), idempotencyKey: str(r.idempotency_key),
+      sessionId: str(r.session_id), taskId: opt(r.task_id), taskRevision: r.task_revision != null ? Number(r.task_revision) : null,
+      visibility: { kind: (vis.kind === "project" || vis.kind === "side_chat" ? vis.kind : "global"), ...(typeof vis.id === "string" ? { id: vis.id } : {}) },
+      sourceRefs: parseJsonArray(opt(r.source_refs_json)), payload: parseJsonObject(opt(r.payload_json)),
+      pinnedProvider: opt(r.pinned_provider), pinnedModel: opt(r.pinned_model), pinnedSlot: opt(r.pinned_slot) as ModelRoleSlot | null,
+      status: str(r.status, "pending") as LearningOutboxRecord["status"], retryCount: Number(r.retry_count ?? 0),
+      nextRunAt: str(r.next_run_at), leaseUntil: opt(r.lease_until), lastError: opt(r.last_error),
       createdAt: str(r.created_at), updatedAt: str(r.updated_at),
     };
   }
@@ -664,6 +864,9 @@ export class BackupService {
         interruptedStreamingMessages = this.db.raw.query("UPDATE messages SET status = 'interrupted', updated_at = ? WHERE status = 'streaming'").run(now).changes;
         recoveredBudgetReservations = this.db.raw.query("UPDATE budget_ledger SET status = 'stale_recovered', settled_at = ? WHERE status = 'reserved'").run(now).changes;
         this.db.raw.query("UPDATE approvals_executions SET status = 'unknown', error_text = 'Restored from backup while pending', updated_at = ? WHERE record_kind = 'execution' AND status = 'pending'").run(now);
+        if (hasColumn(this.db.raw, "approvals_executions", "execution_state")) {
+          this.db.raw.query("UPDATE approvals_executions SET status = 'unknown', execution_state = 'unknown', error_text = COALESCE(error_text, 'Restored from backup while dispatching'), updated_at = ? WHERE record_kind = 'execution' AND execution_state = 'dispatching'").run(now);
+        }
         this.db.setState("restore_paused", "true");
         this.db.setState("restore_paused_reason", `已于 ${now} 从备份 ${path.basename(resolved)} 恢复；所有未完成后台事务已默认暂停，请核实后手动恢复。`);
         this.db.appendAuditEvent({ eventType: "db.restored_paused", actor: "kernel", dataClass: "public", payload: { restoredFrom: path.basename(resolved), preRestoreBackup: preRestore.filename, pausedWorkSessions, interruptedStreamingMessages, recoveredBudgetReservations } });
@@ -687,7 +890,10 @@ export function runStartupRecovery(db: KernelDatabase): RecoveryReport {
     if (staleBudgetReservationsRecovered > 0) db.appendAuditEvent({ eventType: "recovery.stale_budget_recovered", actor: "kernel", dataClass: "public", payload: { count: staleBudgetReservationsRecovered } });
     pausedWorkSessions = db.raw.query("UPDATE sessions SET status = 'paused', updated_at = ? WHERE kind = 'work' AND status = 'active'").run(now).changes;
     if (pausedWorkSessions > 0) db.appendAuditEvent({ eventType: "recovery.work_sessions_paused", actor: "kernel", dataClass: "public", payload: { count: pausedWorkSessions, reason: "process_restart" } });
-    const pendingTools = db.raw.query("UPDATE approvals_executions SET status = 'unknown', error_text = 'Process restarted while pending', updated_at = ? WHERE record_kind = 'execution' AND status = 'pending'").run(now).changes;
+    let pendingTools = db.raw.query("UPDATE approvals_executions SET status = 'unknown', error_text = 'Process restarted while pending', updated_at = ? WHERE record_kind = 'execution' AND status = 'pending'").run(now).changes;
+    if (hasColumn(db.raw, "approvals_executions", "execution_state")) {
+      pendingTools += db.raw.query("UPDATE approvals_executions SET status = 'unknown', execution_state = 'unknown', error_text = COALESCE(error_text, 'Process restarted while dispatching'), updated_at = ? WHERE record_kind = 'execution' AND execution_state = 'dispatching'").run(now).changes;
+    }
     if (pendingTools > 0) db.appendAuditEvent({ eventType: "recovery.pending_tools_marked_unknown", actor: "kernel", dataClass: "public", payload: { count: pendingTools } });
   })();
   return { interruptedMessagesRecovered, staleBudgetReservationsRecovered, pausedWorkSessions, restorePaused: db.getState("restore_paused") === "true", restorePausedReason: db.getState("restore_paused_reason") || null };

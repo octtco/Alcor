@@ -7,6 +7,10 @@ import { classifyLocalSensitivity, type KernelToolGateway } from "../../kernel/t
 import type { MessageImageAttachment, PermissionMode, RecoveryReport, SessionKind, SessionRecord, StoredDataClass } from "../../types.ts";
 import { readWorkspaceImage, saveUploadedImage } from "../core/context_builder.ts";
 import type { AssistantRuntime, SendMessageInput } from "../core/turn_loop.ts";
+import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
+import { resolveConstraints } from "../cognition/constraint_resolver.ts";
+import type { FeedbackLedger } from "../cognition/feedback_ledger.ts";
+import type { CognitiveAudience, CognitiveIndexRecord, CognitiveScope, CognitiveVisibility } from "../../types.ts";
 import type { NotificationManager } from "../execution/notifications.ts";
 import type { RoutineManager } from "../execution/routines.ts";
 import type { SideChatManager } from "../execution/side_chats.ts";
@@ -29,6 +33,7 @@ export interface ApiRouterDeps {
   db: KernelDatabase; backupService: BackupService; credBroker: CredentialBroker; gateway: KernelGateway;
   toolGateway: KernelToolGateway; runtime: AssistantRuntime; workSessions: WorkSessionManager;
   memoryStore: MemoryModule; identity: IdentityStore; modelSettings: ModelSettingsManager; sideChats: SideChatManager;
+  cognitiveIndex?: CognitiveIndex; feedbackLedger?: FeedbackLedger;
   workspace?: ReversibleWorkspace; browserAdapter?: BrowserAdapter;
   notifications?: NotificationManager; routines?: RoutineManager;
   getConnectionSettings: () => ConnectionSettingsSnapshot;
@@ -575,7 +580,25 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
 
   if (m === "GET" && p === "/api/memories") {
     const q = url.searchParams.get("q"), kind = url.searchParams.get("kind") as MemoryKind | null;
-    const memories = q ? deps.memoryStore.search(q, { kinds: kind ? [kind] : undefined, maxDataClass: "restricted", limit: 30 }) : deps.memoryStore.list({ kind: kind ?? undefined, status: "active" });
+    const baseMemories = q ? deps.memoryStore.search(q, { kinds: kind ? [kind] : undefined, maxDataClass: "restricted", limit: 30 }) : deps.memoryStore.list({ kind: kind ?? undefined, status: "active" });
+    // 2A zero-breakage client bridge: project active non-side-chat Markdown rules into MemoryDTO for untouched Swift Mac/iOS UI.
+    const projectedRules = deps.cognitiveIndex && (!kind || kind === "preference")
+      ? (q ? deps.cognitiveIndex.searchByLexicalTerms(q, 20) : deps.cognitiveIndex.listItems({ kind: "rule", state: "active" }))
+          .filter((r) => r.kind === "rule" && r.visibility.kind !== "side_chat")
+          .map((r: CognitiveIndexRecord) => ({
+            id: r.itemId,
+            kind: "preference" as const,
+            content: r.body,
+            scope: Object.values(r.scope).filter(Boolean).join(" / ") || null,
+            status: "active" as const,
+            dataClass: "personal" as const,
+            sourceRefs: r.sourceRefs,
+            createdAt: r.createdAt,
+            updatedAt: r.updatedAt,
+          }))
+      : [];
+    const seen = new Set(projectedRules.map((r) => r.id));
+    const memories = [...projectedRules, ...baseMemories.filter((m) => !seen.has(m.id))];
     return json({ memories, corrections: deps.memoryStore.listCorrections() });
   }
   if (m === "POST" && p === "/api/memories") {
@@ -585,11 +608,85 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   }
   const memCor = /^\/api\/memories\/([^/]+)\/correct$/.exec(p);
   if (m === "POST" && memCor) {
+    const id = decodeURIComponent(memCor[1]!);
     const b = await readJson<{ correctedTruth?: string }>(req).catch(() => ({ correctedTruth: undefined }));
-    return json(deps.memoryStore.correct(decodeURIComponent(memCor[1]!), { correctedTruth: b.correctedTruth }));
+    const rule = deps.cognitiveIndex?.getItem(id);
+    if (rule && deps.cognitiveIndex) {
+      // 2A bridge (Red-Team P1-2): edit rule in-place preserving stable itemId (no ID swap, no full-text blacklisting).
+      const nextBody = b.correctedTruth?.trim();
+      if (!nextBody) {
+        const res = deps.cognitiveIndex.revokeAndForget(id, "user_ui_removed");
+        return json({ corrected: { id, status: "retired" }, replacement: null, revoked: res.revoked });
+      }
+      const updated = deps.cognitiveIndex.upsertRuleAndSync({
+        id: rule.itemId, key: rule.ruleKey ?? rule.itemId, scope: rule.scope, visibility: rule.visibility,
+        authority: "user_explicit", body: nextBody, sourceRefs: rule.sourceRefs,
+      });
+      if (!updated.ok) return json({ error: updated.reason, conflict: updated.conflict === true }, updated.conflict ? 409 : 400);
+      const projected = {
+        id: updated.document.id, kind: "preference", content: updated.document.body,
+        scope: Object.values(updated.document.scope).filter(Boolean).join(" / ") || null,
+        status: "active", dataClass: "personal", sourceRefs: updated.document.sourceRefs,
+        createdAt: updated.document.createdAt, updatedAt: updated.document.updatedAt,
+      };
+      return json({ corrected: projected, replacement: projected });
+    }
+    return json(deps.memoryStore.correct(id, { correctedTruth: b.correctedTruth }));
   }
   const memPurge = /^\/api\/memories\/([^/]+)\/privacy-purge$/.exec(p);
-  if (m === "DELETE" && memPurge) return json(deps.memoryStore.purge(decodeURIComponent(memPurge[1]!)));
+  if (m === "DELETE" && memPurge) {
+    const id = decodeURIComponent(memPurge[1]!);
+    if (deps.cognitiveIndex?.getItem(id)) {
+      const res = deps.cognitiveIndex.revokeAndForget(id, "user_privacy_purge");
+      return json({ purged: res.revoked });
+    }
+    return json(deps.memoryStore.purge(id));
+  }
+
+  // --- V1.3 1C Cognitive Rules & Artifact Delivery Feedback ---
+  if (deps.cognitiveIndex && p === "/api/rules" && m === "GET") {
+    const projectId = url.searchParams.get("projectId");
+    const taskKind = url.searchParams.get("taskKind");
+    const sideChatId = url.searchParams.get("sideChatId");
+    const audience = (url.searchParams.get("audience") as CognitiveAudience | null) ?? (sideChatId ? "side_chat" : "companion");
+    if (projectId || taskKind || sideChatId) {
+      const resolution = resolveConstraints(deps.cognitiveIndex, {
+        conversationId: sideChatId ?? "primary",
+        sideChatId, projectId, taskKind,
+      }, audience);
+      return json({ rules: deps.cognitiveIndex.listItems({ kind: "rule" }), resolution });
+    }
+    return json({ rules: deps.cognitiveIndex.listItems({ kind: "rule" }) });
+  }
+  if (deps.cognitiveIndex && p === "/api/rules" && m === "POST") {
+    const b = await readJson<{
+      id?: string; key?: string; body?: string; scope?: CognitiveScope; visibility?: CognitiveVisibility;
+      idempotencyKey?: string; expectedHash?: string;
+    }>(req);
+    const res = deps.cognitiveIndex.upsertRuleAndSync({
+      id: b.id, key: String(b.key ?? ""), body: String(b.body ?? ""),
+      scope: b.scope ?? {}, visibility: b.visibility ?? { kind: "global" },
+      authority: "user_explicit", idempotencyKey: b.idempotencyKey, expectedHash: b.expectedHash,
+    });
+    if (!res.ok) return json(res, res.conflict ? 409 : 400);
+    return json(res, res.created ? 201 : 200);
+  }
+  const ruleDel = /^\/api\/rules\/([^/]+)$/.exec(p);
+  if (deps.cognitiveIndex && m === "DELETE" && ruleDel) {
+    return json(deps.cognitiveIndex.revokeAndForget(decodeURIComponent(ruleDel[1]!), "user_api_revoke"));
+  }
+  if (deps.feedbackLedger && m === "POST" && p === "/api/feedback/artifacts") {
+    const b = await readJson<{
+      taskId?: string; taskRevision?: number; artifactId?: string; artifactVersion?: number;
+      userFeedback?: "unknown" | "accepted" | "edited" | "corrected" | "rejected"; feedbackNote?: string; feedbackAt?: string;
+    }>(req);
+    if (!b.taskId || !b.artifactId || typeof b.artifactVersion !== "number") return err("`taskId`, `artifactId`, and `artifactVersion` are required.");
+    const rows = deps.feedbackLedger.appendArtifactFeedback({
+      taskId: b.taskId, taskRevision: b.taskRevision, artifactId: b.artifactId, artifactVersion: b.artifactVersion,
+      userFeedback: b.userFeedback ?? "corrected", feedbackNote: String(b.feedbackNote ?? ""), feedbackAt: b.feedbackAt,
+    });
+    return json({ feedback: rows }, 201);
+  }
 
   return null;
 }

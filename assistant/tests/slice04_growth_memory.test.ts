@@ -156,10 +156,15 @@ describe("Slice 2.2: FileMemory V1, Legacy Cold-Backup Migration & Extension Slo
     expect(db.getTableNames()).toEqual([
       "approvals_executions",
       "budget_ledger",
+      "cognitive_index",
+      "delivery_feedback",
+      "learning_outbox",
+      "lexical_terms",
       "messages",
       "sessions",
       "side_chats",
       "turn_traces",
+      "work_attempts",
     ]);
     expect(db.listMessages("sess_main")[0]?.content).toBe("历史对话必须无损保留");
     expect(db.getState("custom_pref")).toBe("keep_me");

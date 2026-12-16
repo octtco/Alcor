@@ -40,7 +40,7 @@ describe("Step 0: v0.2 kernel, providers and Seatbelt", () => {
     const dir = tempDir();
     const dataDir = path.join(dir, "data");
     const db = new KernelDatabase({ dataDir, migrationsDir });
-    expect(db.getAppliedMigrations().map((migration) => migration.version)).toEqual([1]);
+    expect(db.getAppliedMigrations().map((migration) => migration.version)).toEqual([1, 2]);
     const oldSession = db.createSession({ kind: "bot", title: "Legacy" });
     expect(db.getOrCreatePrimaryBotSession().id).toBe(oldSession.id);
     expect(db.getOrCreatePrimaryBotSession().isPrimary).toBe(true);
@@ -58,7 +58,19 @@ describe("Step 0: v0.2 kernel, providers and Seatbelt", () => {
     db.updateTurnTraceSignal(trace.id, "user_corrected");
     expect(db.listTurnTraces(1, oldSession.id)[0]).toMatchObject({ outcomeSignal: "user_corrected", recalledMemoryIds: ["m1"] });
     const tables = db.getTableNames();
-    expect(tables).toEqual(["approvals_executions", "budget_ledger", "messages", "sessions", "side_chats", "turn_traces"]);
+    expect(tables).toEqual([
+      "approvals_executions",
+      "budget_ledger",
+      "cognitive_index",
+      "delivery_feedback",
+      "learning_outbox",
+      "lexical_terms",
+      "messages",
+      "sessions",
+      "side_chats",
+      "turn_traces",
+      "work_attempts",
+    ]);
     db.close();
   });
 

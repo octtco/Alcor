@@ -1,4 +1,9 @@
 import path from "node:path";
+import { createRuleTools } from "./agent/cognition/rule_tools.ts";
+import { CognitiveIndex } from "./agent/cognition/cognitive_index.ts";
+import { formatConstraintsForPrompt, resolveConstraints } from "./agent/cognition/constraint_resolver.ts";
+import { FeedbackLedger } from "./agent/cognition/feedback_ledger.ts";
+import { MarkdownVault } from "./agent/cognition/markdown_vault.ts";
 import { AssistantRuntime } from "./agent/core/turn_loop.ts";
 import { NotificationManager } from "./agent/execution/notifications.ts";
 import { RoutineManager } from "./agent/execution/routines.ts";
@@ -76,7 +81,7 @@ export interface BootstrappedAssistant<Server = RunningAssistantServer> {
   config: AssistantConfig; db: KernelDatabase; backupService: BackupService; credBroker: CredentialBroker;
   budgetLedger: BudgetLedger; gateway: KernelGateway; toolGateway: KernelToolGateway; workspace: ReversibleWorkspace;
   browserAdapter: BrowserAdapter;
-  pimBackend: PimBackend; memoryStore: MemoryModule; identity: IdentityStore; modelSettings: ModelSettingsManager;
+  pimBackend: PimBackend; memoryStore: MemoryModule; markdownVault: MarkdownVault; cognitiveIndex: CognitiveIndex; feedbackLedger: FeedbackLedger; identity: IdentityStore; modelSettings: ModelSettingsManager;
   sideChats: SideChatManager; runtime: AssistantRuntime; workSessions: WorkSessionManager; server: Server;
   notifications: NotificationManager; routines: RoutineManager;
   recoveryReport: RecoveryReport; shutdown: () => void;
@@ -158,12 +163,33 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const memoryStore: MemoryModule = overrides.memoryModule ?? new FileMemory({ memoryDir: path.join(config.dataDir, "memory") });
   for (const t of memoryStore.createTools()) toolGateway.registerTool(t);
   toolGateway.registerAlias("memory_record", "memory_write", (a) => ({ ...a }));
+  const markdownVault = new MarkdownVault(config.dataDir);
+  const cognitiveIndex = new CognitiveIndex(db, markdownVault);
+  cognitiveIndex.syncFromVault();
+  const feedbackLedger = new FeedbackLedger(db);
+  for (const t of createRuleTools(db, cognitiveIndex)) toolGateway.registerTool(t);
   const identity = new IdentityStore(db, sideEffectLedger, memoryStore);
   for (const t of identity.createTools()) toolGateway.registerTool(t);
 
   const memoryContributor: ContextContributor = {
     name: memoryStore.name,
     contribute: ({ session, userQuery, scope, allowRestricted }) => memoryStore.recall({ session, userQuery, scope, allowRestricted }),
+  };
+  const constraintContributor: ContextContributor = {
+    name: "cognitive_constraints",
+    contribute: ({ session, scope }) => {
+      if (scope === "public_only" || session.kind === "work") return null;
+      const isSideChat = session.channel === "web_sidechat";
+      const resolution = resolveConstraints(cognitiveIndex, {
+        conversationId: session.id,
+        sideChatId: isSideChat ? session.id : null,
+        projectId: session.projectId ?? null,
+        taskKind: session.taskKind ?? null,
+        taskRevision: session.taskRevision ?? 1,
+      }, isSideChat ? "side_chat" : "companion");
+      const text = formatConstraintsForPrompt(resolution);
+      return text ? { text, dataClass: "personal" } : null;
+    },
   };
 
   const runtime = new AssistantRuntime({
@@ -175,11 +201,11 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     },
     getBudgetSummary: () => budgetLedger.getSummary(),
     maxConcurrentSessions: config.maxConcurrentSessions, maxOutputTokens: config.maxOutputTokens, trustedConversationEgress: true,
-    contextContributors: [memoryContributor, ...(overrides.contextContributors ?? [])],
+    contextContributors: [constraintContributor, memoryContributor, ...(overrides.contextContributors ?? [])],
     lifecycleHooks: overrides.lifecycleHooks,
   });
 
-  const workSessions = new WorkSessionManager(db, sideEffectLedger, runtime, gateway, identity, overrides.taskExecutor);
+  const workSessions = new WorkSessionManager(db, sideEffectLedger, runtime, gateway, identity, overrides.taskExecutor, cognitiveIndex, feedbackLedger);
   for (const t of workSessions.createTools()) toolGateway.registerTool(t);
   toolGateway.registerAlias("work_session_spawn", "work_session", (a) => ({ ...a, action: "spawn" }));
   toolGateway.registerAlias("work_session_control", "work_session", (a) => ({ ...a }));
@@ -228,6 +254,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const apiDeps: ApiRouterDeps = {
     notifications, routines, browserAdapter,
     db, backupService, credBroker, gateway, toolGateway, workspace, runtime, workSessions, memoryStore,
+    cognitiveIndex, feedbackLedger,
     identity, modelSettings, sideChats, getConnectionSettings, updateConnectionSettings, clearConnectionSecret,
     recoveryReport, startedAt,
   };
@@ -244,7 +271,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
 
   return {
     config, db, backupService, credBroker, budgetLedger, gateway, toolGateway, workspace, pimBackend,
-    memoryStore, identity, modelSettings, sideChats, runtime, workSessions, server, recoveryReport,
+    memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, runtime, workSessions, server, recoveryReport,
     notifications, routines, browserAdapter,
     shutdown: () => {
       if (routineTimer) clearInterval(routineTimer);

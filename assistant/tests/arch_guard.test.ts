@@ -253,7 +253,7 @@ describe("Architecture Guard (kernel <- agent & TS <-> Swift contract)", () => {
     }
   });
 
-  test("SQLite core schema contains at most 6 runtime tables (exact core set)", () => {
+  test("SQLite V1.3 schema contains exact 9 runtime SoT tables + 2 derived index tables (+ FTS5)", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-arch-db-"));
     try {
       const db = new KernelDatabase({
@@ -261,18 +261,54 @@ describe("Architecture Guard (kernel <- agent & TS <-> Swift contract)", () => {
         migrationsDir: path.join(assistantDir, "migrations"),
       });
       const tables = db.getTableNames();
+      const hasFts = db.raw
+        .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'cognitive_fts'")
+        .get();
       db.close();
-      expect(tables.length).toBeLessThanOrEqual(6);
       expect(tables).toEqual([
         "approvals_executions",
         "budget_ledger",
+        "cognitive_index",
+        "delivery_feedback",
+        "learning_outbox",
+        "lexical_terms",
         "messages",
         "sessions",
         "side_chats",
         "turn_traces",
+        "work_attempts",
       ]);
+      expect(hasFts?.name).toBe("cognitive_fts");
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("L1 cognition/ depends strictly on kernel/ + cognition/ + types.ts and enforces single-writer boundaries", () => {
+    const cognitionDir = path.join(srcDir, "agent", "cognition");
+    const cogFiles = walkTs(cognitionDir);
+    expect(cogFiles.length).toBeGreaterThanOrEqual(4);
+
+    for (const file of cogFiles) {
+      const rel = path.relative(srcDir, file);
+      for (const spec of extractImportSpecifiers(fs.readFileSync(file, "utf8"))) {
+        if (!spec.startsWith(".")) continue;
+        const resolved = path.resolve(path.dirname(file), spec);
+        const relTarget = path.relative(srcDir, resolved);
+        const allowed = relTarget.startsWith(`kernel${path.sep}`)
+          || relTarget.startsWith(`agent${path.sep}cognition${path.sep}`)
+          || relTarget === "types.ts";
+        expect({ file: rel, spec, allowed }).toEqual({ file: rel, spec, allowed: true });
+      }
+    }
+
+    // Single-writer guard: ONLY cognitive_index.ts may mutate cognitive_index / lexical_terms / cognitive_fts in src/.
+    for (const file of walkTs(srcDir)) {
+      const base = path.basename(file);
+      if (base === "cognitive_index.ts") continue;
+      const content = fs.readFileSync(file, "utf8");
+      const writesDerived = /\b(?:INSERT|UPDATE|DELETE)\s+(?:OR\s+\w+\s+)?(?:INTO|FROM)?\s*(?:cognitive_index|lexical_terms|cognitive_fts)\b/i.test(content);
+      expect({ file: path.relative(srcDir, file), writesDerived }).toEqual({ file: path.relative(srcDir, file), writesDerived: false });
     }
   });
 });

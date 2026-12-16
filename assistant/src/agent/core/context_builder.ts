@@ -119,8 +119,8 @@ const RECENT_TOOL_TRACE_MESSAGES = 4;
 const PROMPT_CACHE_WARM_WINDOW_MS = 5 * 60_000;
 const TOOL_CLEAR_HOT_THRESHOLD_CHARS = 40_000;
 const EXCLUDE_CLEAR_TOOLS = new Set(["memory_search"]);
-export const PRIVATE_SCOPE_TOOLS = new Set(["memory_search", "memory_write", "memory_save_raw", "runtime_audit_inspect", "browser_read", "browser_act"]);
-const COMPANION_ONLY_TOOLS = new Set(["identity_write", "memory_save_raw"]);
+export const PRIVATE_SCOPE_TOOLS = new Set(["memory_search", "memory_write", "memory_save_raw", "rule_write", "rule_revoke", "runtime_audit_inspect", "browser_read", "browser_act"]);
+const COMPANION_ONLY_TOOLS = new Set(["identity_write", "memory_save_raw", "rule_write", "rule_revoke"]);
 export type ContextMessage = MessageRecord & { role: ModelInputMessage["role"] };
 
 export function toolAllowedInSession(name: string, kind: SessionRecord["kind"]): boolean {

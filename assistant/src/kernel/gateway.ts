@@ -71,10 +71,16 @@ export class BudgetLedger {
 
   public getSummary(dayUtc = new Date().toISOString().slice(0, 10)): BudgetSummary {
     const dayStart = `${dayUtc}T00:00:00.000Z`, nextDay = new Date(Date.parse(dayStart) + 86_400_000).toISOString();
-    type Row = { pool: BudgetPool; settled_usd: number | null; reserved_usd: number | null; input_tokens: number | null; cached_tokens: number | null; output_tokens: number | null };
+    type Row = {
+      pool: BudgetPool; settled_usd: number | null; reserved_usd: number | null;
+      pending_settlement_usd: number | null; pending_settlement_count: number | null;
+      input_tokens: number | null; cached_tokens: number | null; output_tokens: number | null;
+    };
     const rows = this.db.raw.query<Row, [string, string]>(
       `SELECT pool, COALESCE(SUM(CASE WHEN status='settled' THEN actual_usd ELSE 0 END),0) AS settled_usd,
          COALESCE(SUM(CASE WHEN status='reserved' THEN reserved_usd ELSE 0 END),0) AS reserved_usd,
+         COALESCE(SUM(CASE WHEN status='stale_recovered' THEN reserved_usd ELSE 0 END),0) AS pending_settlement_usd,
+         COALESCE(SUM(CASE WHEN status='stale_recovered' THEN 1 ELSE 0 END),0) AS pending_settlement_count,
          COALESCE(SUM(CASE WHEN status='settled' THEN input_tokens ELSE 0 END),0) AS input_tokens,
          COALESCE(SUM(CASE WHEN status='settled' THEN cached_tokens ELSE 0 END),0) AS cached_tokens,
          COALESCE(SUM(CASE WHEN status='settled' THEN output_tokens ELSE 0 END),0) AS output_tokens
@@ -88,15 +94,20 @@ export class BudgetLedger {
     const rawCap = this.db.getState("research_daily_budget_usd"), parsedCap = rawCap === null ? NaN : Number(rawCap);
     const researchLimit = Number.isFinite(parsedCap) && parsedCap >= 0 ? parsedCap : (this.limits.researchDailyLimitUsd ?? 0.20);
     const settledUsd = usd(sum("settled_usd")), reservedUsd = usd(sum("reserved_usd"));
+    const pendingSettlementUsd = usd(sum("pending_settlement_usd"));
+    const pendingSettlementCount = Math.trunc(sum("pending_settlement_count"));
     const researchPool: BudgetPoolSummary = {
       dailyLimitUsd: researchLimit, settledUsd: usd(res?.settled_usd ?? 0), reservedUsd: usd(res?.reserved_usd ?? 0),
       remainingUsd: usd(Math.max(0, researchLimit - (res?.settled_usd ?? 0) - (res?.reserved_usd ?? 0))),
+      pendingSettlementUsd: usd(res?.pending_settlement_usd ?? 0),
+      pendingSettlementCount: Math.trunc(Number(res?.pending_settlement_count ?? 0)),
       totalInputTokens: res?.input_tokens ?? 0, totalCachedTokens: res?.cached_tokens ?? 0, totalOutputTokens: res?.output_tokens ?? 0,
       promptCacheHitRate: rate(res?.cached_tokens ?? 0, res?.input_tokens ?? 0),
     };
     return {
       dayUtc, dailyLimitUsd: this.limits.dailyLimitUsd, turnLimitUsd: this.limits.turnLimitUsd, settledUsd, reservedUsd,
       remainingUsd: usd(Math.max(0, this.limits.dailyLimitUsd - settledUsd - reservedUsd)),
+      pendingSettlementUsd, pendingSettlementCount,
       totalInputTokens: sum("input_tokens"), totalCachedTokens: sum("cached_tokens"), totalOutputTokens: sum("output_tokens"),
       promptCacheHitRate: rate(sum("cached_tokens"), sum("input_tokens")), researchPool,
     };

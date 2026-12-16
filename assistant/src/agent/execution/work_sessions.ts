@@ -5,6 +5,9 @@ import type { KernelDatabase } from "../../kernel/db.ts";
 import { resolveEffectiveDataClass, type KernelGateway } from "../../kernel/gateway.ts";
 import type { SideEffectLedger, ToolHandler } from "../../kernel/tool_gateway.ts";
 import type { ChannelDataScope, ModelInputMessage, SessionRecord, StoredDataClass, StructuredFactCard } from "../../types.ts";
+import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
+import { formatConstraintsForPrompt, resolveConstraints, type TemporaryConstraintOverride } from "../cognition/constraint_resolver.ts";
+import type { FeedbackLedger } from "../cognition/feedback_ledger.ts";
 import { COMPANION_PROTOCOL_PREFIX, type AssistantRuntime } from "../core/turn_loop.ts";
 import type { TaskExecutionRequest, TaskExecutionResult, TaskExecutor } from "../extensions/types.ts";
 import type { IdentityStore } from "../identity/identity_store.ts";
@@ -17,6 +20,8 @@ export interface ArtifactRecord {
 export interface WorkTaskSpec {
   goal: string; parentSessionId: string | null; pendingUpdates: Array<{ text: string; createdAt: string }>;
   confirmedNotes?: string[]; pauseReason?: string;
+  projectId?: string | null; taskKind?: string | null; domain?: string | null;
+  temporaryOverrides?: TemporaryConstraintOverride[]; sharedSideChatRuleIds?: string[];
   profile?: "general" | "coding"; clarificationCount?: number; allowRestrictedModelEgress?: boolean;
   pendingClarification?: { question: string; requestedAt: string } | null;
 }
@@ -29,6 +34,11 @@ function parseTaskSpec(raw: string | null): WorkTaskSpec {
       goal: typeof p.goal === "string" ? p.goal : "", parentSessionId: typeof p.parentSessionId === "string" ? p.parentSessionId : null,
       pendingUpdates: Array.isArray(p.pendingUpdates) ? p.pendingUpdates : [], profile: p.profile === "coding" ? "coding" : "general",
       pauseReason: typeof p.pauseReason === "string" ? p.pauseReason : undefined,
+      projectId: typeof p.projectId === "string" && p.projectId.trim() ? p.projectId.trim().toLowerCase() : null,
+      taskKind: typeof p.taskKind === "string" && p.taskKind.trim() ? p.taskKind.trim().toLowerCase() : null,
+      domain: typeof p.domain === "string" && p.domain.trim() ? p.domain.trim().toLowerCase() : null,
+      temporaryOverrides: Array.isArray(p.temporaryOverrides) ? p.temporaryOverrides : [],
+      sharedSideChatRuleIds: Array.isArray(p.sharedSideChatRuleIds) ? p.sharedSideChatRuleIds.map(String) : [],
       confirmedNotes: Array.isArray(p.confirmedNotes) ? p.confirmedNotes.filter((n) => typeof n === "string").slice(-12) : [],
       clarificationCount: p.clarificationCount ?? 0, allowRestrictedModelEgress: p.allowRestrictedModelEgress === true,
       pendingClarification: p.pendingClarification && typeof p.pendingClarification.question === "string"
@@ -82,6 +92,7 @@ export class WorkSessionManager {
   constructor(
     private readonly db: KernelDatabase, private readonly sideEffects: SideEffectLedger, private readonly runtime: AssistantRuntime,
     private readonly gateway?: KernelGateway, private readonly identity?: IdentityStore, executor?: TaskExecutor,
+    private readonly cognitiveIndex?: CognitiveIndex, private readonly feedbackLedger?: FeedbackLedger,
   ) {
     this.executor = executor ?? new RuntimeTaskExecutor(runtime);
     this.artifactsPath = path.join(db.dataDir, "work_artifacts", "index.json");
@@ -143,6 +154,9 @@ export class WorkSessionManager {
 
   public spawnWorkSession(params: {
     parentSessionId?: string | null; title: string; goal: string; dataClass?: StoredDataClass;
+    projectId?: string | null; taskKind?: string | null; domain?: string | null;
+    temporaryOverrides?: Array<Omit<TemporaryConstraintOverride, "taskRevision"> & { taskRevision?: number }>;
+    sharedSideChatRuleIds?: string[];
     profile?: "general" | "coding"; fromCompanionTool?: boolean; allowRestrictedModelEgress?: boolean;
   }): { workSession: SessionRecord; completion: Promise<void> } {
     if (this.db.getState("restore_paused") === "true") throw new Error("数据库恢复暂停期间禁止新建后台事务，请先核实并解除暂停。");
@@ -150,8 +164,21 @@ export class WorkSessionManager {
 
     const dataClass: StoredDataClass = params.dataClass ?? "personal";
     const safeTitle = dataClass === "restricted" ? `受限事务 #${randomUUID().slice(0, 4)}` : params.title.trim().slice(0, 80);
-    const spec: WorkTaskSpec = { goal: params.goal.trim(), parentSessionId: params.parentSessionId ?? null, pendingUpdates: [], profile: params.profile ?? "general", clarificationCount: 0, allowRestrictedModelEgress: params.allowRestrictedModelEgress === true };
-    const workSession = this.db.createSession({ kind: "work", title: safeTitle, channel: "work", dataClass, taskSpecJson: JSON.stringify(spec) });
+    const projectId = params.projectId?.trim() ? params.projectId.trim().toLowerCase() : null;
+    const taskKind = params.taskKind?.trim() ? params.taskKind.trim().toLowerCase() : null;
+    const domain = params.domain?.trim() ? params.domain.trim().toLowerCase() : null;
+    const temporaryOverrides: TemporaryConstraintOverride[] = (params.temporaryOverrides ?? []).map((ov) => ({
+      ...ov, taskRevision: ov.taskRevision ?? 1,
+    }));
+    const spec: WorkTaskSpec = {
+      goal: params.goal.trim(), parentSessionId: params.parentSessionId ?? null, pendingUpdates: [],
+      projectId, taskKind, domain, temporaryOverrides, sharedSideChatRuleIds: params.sharedSideChatRuleIds ?? [],
+      profile: params.profile ?? "general", clarificationCount: 0, allowRestrictedModelEgress: params.allowRestrictedModelEgress === true,
+    };
+    const workSession = this.db.createSession({
+      kind: "work", title: safeTitle, channel: "work", dataClass, taskSpecJson: JSON.stringify(spec),
+      parentSessionId: params.parentSessionId ?? null, projectId, taskKind,
+    });
     this.gateway?.pinWorkerSession(workSession.id);
     const locked = this.db.getSession(workSession.id) ?? workSession;
     this.runtime.emit({ type: "work.updated", sessionId: locked.id, status: "active" });
@@ -256,7 +283,12 @@ export class WorkSessionManager {
     return { resumed: true, status: session.status };
   }
 
-  public controlWorkSession(workSessionId: string, action: "update" | "pause" | "cancel" | "resume", note?: string) {
+  public controlWorkSession(
+    workSessionId: string,
+    action: "update" | "pause" | "cancel" | "resume",
+    note?: string,
+    options?: { bumpTaskRevision?: boolean; temporaryOverride?: Omit<TemporaryConstraintOverride, "taskRevision"> },
+  ) {
     const session = this.db.getSession(workSessionId);
     if (!session || session.kind !== "work") throw new Error(`Work session not found: ${workSessionId}`);
     if (session.status === "cancelled" && action !== "cancel") throw new Error("已取消的事务不可再变更状态。");
@@ -270,8 +302,18 @@ export class WorkSessionManager {
     }
     const running = this.running.get(workSessionId);
     const activeRun = running && running.token === this.runTokens.get(workSessionId);
+    let nextTaskRevision = session.taskRevision ?? 1;
+    if (action === "cancel" || options?.bumpTaskRevision === true || options?.temporaryOverride) {
+      nextTaskRevision = this.db.bumpSessionTaskRevision(workSessionId);
+    }
     const spec = parseTaskSpec(session.taskSpecJson);
     if (action !== "update") spec.pauseReason = action === "pause" ? note?.trim() : undefined;
+    if (options?.temporaryOverride) {
+      spec.temporaryOverrides = [
+        ...(spec.temporaryOverrides ?? []),
+        { ...options.temporaryOverride, taskRevision: nextTaskRevision },
+      ];
+    }
     if ((action === "update" || action === "resume") && note?.trim()) {
       const text = spec.pendingClarification ? `用户已回复澄清问题「${spec.pendingClarification.question}」：${note.trim()}` : note.trim();
       spec.pendingClarification = null;
@@ -330,9 +372,27 @@ export class WorkSessionManager {
     const current = this.db.getSession(workSessionId);
     if (!current || current.status !== "active") return;
     const initSpec = parseTaskSpec(current.taskSpecJson);
+    const taskRevision = current.taskRevision ?? 1;
     const updates = initSpec.pendingUpdates.splice(0).map((u) => u.text);
     const prior = this.sideEffects.listExecutions(workSessionId, 12);
-    const prompt = initial && !updates.length ? `任务目标：${initSpec.goal}` : composeWorkPrompt(initSpec, prior, updates);
+    const resolution = this.cognitiveIndex
+      ? resolveConstraints(this.cognitiveIndex, {
+          conversationId: initSpec.parentSessionId ?? workSessionId,
+          projectId: initSpec.projectId ?? current.projectId ?? null,
+          taskKind: initSpec.taskKind ?? current.taskKind ?? null,
+          domain: initSpec.domain ?? null,
+          taskId: workSessionId,
+          taskRevision,
+          temporaryOverrides: initSpec.temporaryOverrides,
+          sharedSideChatRuleIds: initSpec.sharedSideChatRuleIds,
+        }, "worker")
+      : null;
+    if (resolution && this.feedbackLedger) {
+      this.feedbackLedger.recordResolutionDelivery({ taskId: workSessionId, taskRevision, resolution });
+    }
+    const briefBlock = resolution ? formatConstraintsForPrompt(resolution) : "";
+    const basePrompt = initial && !updates.length ? `任务目标：${initSpec.goal}` : composeWorkPrompt(initSpec, prior, updates);
+    const prompt = briefBlock ? `${briefBlock}\n\n${basePrompt}` : basePrompt;
     if (updates.length) {
       rememberNotes(initSpec, updates);
       this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(initSpec));
@@ -362,6 +422,14 @@ export class WorkSessionManager {
     const savedArtifact = !result.aborted && !result.error && result.outputText.trim()
       ? this.saveArtifact({ sessionId: workSessionId, title: `${latest.title} · 产出报告`, kind: "markdown", content: result.outputText, dataClass: effectiveDataClass })
       : null;
+    if (savedArtifact && this.feedbackLedger) {
+      this.feedbackLedger.recordArtifactOutcome({
+        taskId: workSessionId,
+        taskRevision: latest.taskRevision ?? taskRevision,
+        artifactId: savedArtifact.id,
+        artifactVersion: savedArtifact.version,
+      });
+    }
     const parent = spec.parentSessionId ? this.db.getSession(spec.parentSessionId) : null;
     let digested = null;
     if (parent && !reason) {
@@ -474,25 +542,73 @@ export class WorkSessionManager {
       {
         descriptor: {
           name: "work_session", description: "管理后台 Worker 事务：action=spawn 启动新任务；list 列出事务；update/pause/resume/cancel 控制事务。",
-          parameters: { type: "object", properties: { action: { type: "string", enum: ["spawn", "list", "update", "pause", "resume", "cancel"] }, workSessionId: { type: "string", minLength: 3, maxLength: 80 }, title: { type: "string", minLength: 1, maxLength: 80 }, goal: { type: "string", minLength: 1, maxLength: 2000 }, note: { type: "string", maxLength: 1000 } }, required: ["action"], additionalProperties: false },
+          parameters: {
+            type: "object",
+            properties: {
+              action: { type: "string", enum: ["spawn", "list", "update", "pause", "resume", "cancel"] },
+              workSessionId: { type: "string", minLength: 3, maxLength: 80 },
+              title: { type: "string", minLength: 1, maxLength: 80 },
+              goal: { type: "string", minLength: 1, maxLength: 2000 },
+              projectId: { type: "string", maxLength: 80 },
+              taskKind: { type: "string", maxLength: 80 },
+              domain: { type: "string", maxLength: 80 },
+              temporaryOverride: { type: "string", maxLength: 600 },
+              overrideKey: { type: "string", maxLength: 120 },
+              suppressKeys: { type: "array", items: { type: "string" } },
+              note: { type: "string", maxLength: 1000 },
+            },
+            required: ["action"],
+            additionalProperties: false,
+          },
           defaultPermission: "auto_allow", sideEffect: true, egressTarget: "local", resultDataClass: "personal",
         },
         execute: async (args, ctx) => {
           const action = String(args.action);
           if (action === "list") {
             const workers = this.db.listSessions("work").map((w) => ({ id: w.id, title: w.title, status: w.status, updatedAt: w.updatedAt }));
+            const presentedAt = new Date().toISOString();
+            this.db.setLastPresentedTaskList(ctx.sessionId, workers.map((w, i) => ({ index: i + 1, taskId: w.id, title: w.title, presentedAt })));
             return { output: { count: workers.length, workers }, dataClass: "personal" };
           }
           if (action === "spawn") {
             const title = String(args.title ?? "").trim(), goal = String(args.goal ?? "").trim();
             if (!title || !goal) throw new Error("`title` and `goal` are required for action=spawn.");
-            const { workSession, completion } = this.spawnWorkSession({ parentSessionId: ctx.sessionId, title, goal, dataClass: ctx.contextDataClass ?? "personal", fromCompanionTool: true });
+            const temporaryOverrides = typeof args.temporaryOverride === "string" && args.temporaryOverride.trim()
+              ? [{
+                  instruction: args.temporaryOverride.trim(),
+                  key: typeof args.overrideKey === "string" && args.overrideKey.trim() ? args.overrideKey.trim() : undefined,
+                  suppressKeys: Array.isArray(args.suppressKeys) ? args.suppressKeys.map(String) : undefined,
+                }]
+              : undefined;
+            const { workSession, completion } = this.spawnWorkSession({
+              parentSessionId: ctx.sessionId, title, goal,
+              projectId: typeof args.projectId === "string" ? args.projectId : undefined,
+              taskKind: typeof args.taskKind === "string" ? args.taskKind : undefined,
+              domain: typeof args.domain === "string" ? args.domain : undefined,
+              temporaryOverrides,
+              dataClass: ctx.contextDataClass ?? "personal", fromCompanionTool: true,
+            });
             completion.catch(() => undefined);
             return { output: { workSessionId: workSession.id, title: workSession.title, status: workSession.status }, dataClass: "personal" };
           }
           const workerId = String(args.workSessionId ?? "").trim();
           if (!workerId) throw new Error("`workSessionId` is required.");
-          return { output: this.controlWorkSession(workerId, action as "update" | "pause" | "resume" | "cancel", typeof args.note === "string" ? args.note : undefined), dataClass: "personal" };
+          const temporaryOverride = typeof args.temporaryOverride === "string" && args.temporaryOverride.trim()
+            ? {
+                instruction: args.temporaryOverride.trim(),
+                key: typeof args.overrideKey === "string" && args.overrideKey.trim() ? args.overrideKey.trim() : undefined,
+                suppressKeys: Array.isArray(args.suppressKeys) ? args.suppressKeys.map(String) : undefined,
+              }
+            : undefined;
+          return {
+            output: this.controlWorkSession(
+              workerId,
+              action as "update" | "pause" | "resume" | "cancel",
+              typeof args.note === "string" ? args.note : undefined,
+              temporaryOverride ? { temporaryOverride } : undefined,
+            ),
+            dataClass: "personal",
+          };
         },
       },
       {

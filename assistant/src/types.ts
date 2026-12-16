@@ -18,6 +18,120 @@ export type SupportedImageMime = "image/png" | "image/jpeg" | "image/gif" | "ima
 export type ReasoningEffort = "off" | "low" | "medium" | "high";
 export type PermissionMode = "auto_allow" | "scoped" | "single_approval" | "deny";
 export type ToolExecutionStatus = "planned" | "awaiting_approval" | "approved" | "pending" | "completed" | "failed" | "unknown" | "rejected";
+export type ApprovalState = "not_required" | "waiting" | "approved" | "rejected" | "expired" | "revoked";
+export type ExecutionState = "not_started" | "dispatching" | "succeeded" | "failed" | "unknown" | "cancelled";
+export type BudgetCapMode = "hard_cap" | "observable" | "unknown";
+export type CognitiveAudience = "companion" | "side_chat" | "worker" | "external_executor";
+export type CognitiveKind = "rule" | "episode" | "note" | "side_chat" | "candidate" | "skill";
+export type CognitiveAuthority = "user_explicit" | "inferred" | "external_untrusted";
+export type CognitiveState = "active" | "candidate" | "disabled" | "superseded" | "paused_external_edit" | "paused_external_delete" | "malformed";
+
+export interface CognitiveVisibility {
+  kind: "global" | "project" | "side_chat";
+  id?: string;
+}
+
+export interface CognitiveScope {
+  projectId?: string;
+  taskKind?: string;
+  domain?: string;
+  audience?: string;
+  [key: string]: string | undefined;
+}
+
+export interface PresentedTaskEntry {
+  index: number;
+  taskId: string;
+  title: string;
+  presentedAt: string;
+}
+
+export interface WorkAttemptRecord {
+  id: string;
+  taskId: string;
+  taskRevision: number;
+  ownerGeneration: number;
+  executorName: string;
+  budgetCapMode: BudgetCapMode;
+  status: "running" | "completed" | "paused" | "failed" | "cancelled" | "superseded";
+  briefJson: string;
+  artifactId: string | null;
+  artifactVersion: number | null;
+  artifactPath: string | null;
+  archivedArtifactPath: string | null;
+  errorText: string | null;
+  startedAt: string;
+  finishedAt: string | null;
+  updatedAt: string;
+}
+
+export interface DeliveryFeedbackRecord {
+  id: string;
+  taskId: string;
+  taskRevision: number;
+  attemptId: string | null;
+  ruleId: string | null;
+  ruleVersion: number | null;
+  audience: CognitiveAudience;
+  decision: "applied" | "suppressed" | "conflict" | "candidate" | "excluded";
+  delivered: boolean;
+  artifactId: string | null;
+  artifactVersion: number | null;
+  verifiedFollowed: boolean | null;
+  userFeedback: "unknown" | "accepted" | "edited" | "corrected" | "rejected";
+  feedbackNote: string | null;
+  feedbackAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LearningOutboxRecord {
+  eventId: string;
+  eventType: string;
+  idempotencyKey: string;
+  sessionId: string;
+  taskId: string | null;
+  taskRevision: number | null;
+  visibility: CognitiveVisibility;
+  sourceRefs: string[];
+  payload: Record<string, unknown>;
+  pinnedProvider: string | null;
+  pinnedModel: string | null;
+  pinnedSlot: ModelRoleSlot | null;
+  status: "pending" | "leased" | "completed" | "failed" | "skipped_model_unavailable" | "dead_letter";
+  retryCount: number;
+  nextRunAt: string;
+  leaseUntil: string | null;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CognitiveIndexRecord {
+  itemId: string;
+  version: number;
+  kind: CognitiveKind;
+  ruleKey: string | null;
+  entityKey: string | null;
+  scope: CognitiveScope;
+  visibility: CognitiveVisibility;
+  authority: CognitiveAuthority;
+  state: CognitiveState;
+  currentStatus: string | null;
+  classification: string | null;
+  validFrom: string | null;
+  validTo: string | null;
+  title: string;
+  body: string;
+  filePath: string;
+  contentHash: string;
+  sourceRefs: string[];
+  supersedes: string | null;
+  promotedTo: string | null;
+  diagnostic: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
 
 export interface IdentityRevisionRecord {
   id: string; botId: string; docKey: "SOUL.md" | "STYLE.md" | "USER.md" | "AGENTS.md"; version: number;
@@ -50,6 +164,12 @@ export interface SessionRecord {
   channel: string;
   dataClass: StoredDataClass;
   revision: number;
+  taskRevision?: number;
+  parentSessionId?: string | null;
+  projectId?: string | null;
+  taskKind?: string | null;
+  windowAnchorMessageId?: string | null;
+  lastPresentedTaskList?: PresentedTaskEntry[] | null;
   taskSpecJson: string | null;
   lockedSlot: ModelRoleSlot | null;
   lockedProvider: string | null;
@@ -103,6 +223,13 @@ export interface ApprovalRequestRecord {
   details: Record<string, unknown>;
   bindingHash: string;
   status: "pending" | "approved" | "rejected" | "resolved" | "expired";
+  approvalState?: ApprovalState;
+  operationId?: string | null;
+  taskId?: string | null;
+  taskRevision?: number | null;
+  attemptId?: string | null;
+  targetVersion?: string | null;
+  expiresAt?: string | null;
   decisionNote: string | null;
   createdAt: string;
   resolvedAt: string | null;
@@ -143,11 +270,13 @@ export interface BudgetLedgerRecord {
 
 export interface BudgetPoolSummary {
   dailyLimitUsd: number; settledUsd: number; reservedUsd: number; remainingUsd: number;
+  pendingSettlementUsd?: number; pendingSettlementCount?: number;
   totalInputTokens: number; totalCachedTokens: number; totalOutputTokens: number; promptCacheHitRate: number;
 }
 
 export interface BudgetSummary {
   dayUtc: string; dailyLimitUsd: number; turnLimitUsd: number; settledUsd: number; reservedUsd: number; remainingUsd: number;
+  pendingSettlementUsd?: number; pendingSettlementCount?: number;
   totalInputTokens: number; totalCachedTokens: number; totalOutputTokens: number; promptCacheHitRate: number;
   researchPool: BudgetPoolSummary;
 }
@@ -235,6 +364,9 @@ export interface ModelProvider {
 export interface ToolExecutionRecord {
   id: string; sessionId: string; messageId: string | null; toolName: string; args: Record<string, unknown>;
   argsHash: string; idempotencyKey: string | null; permissionMode: PermissionMode; status: ToolExecutionStatus;
+  approvalState?: ApprovalState; executionState?: ExecutionState;
+  operationId?: string | null; taskId?: string | null; taskRevision?: number | null; attemptId?: string | null;
+  targetVersion?: string | null; expiresAt?: string | null;
   sideEffect: boolean; dataClass: StoredDataClass; result: unknown; errorText: string | null;
   createdAt: string; updatedAt: string;
 }
