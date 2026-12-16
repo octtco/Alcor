@@ -1,9 +1,9 @@
 import SwiftUI
 
-// Window-local references only. Never persist file contents, memory text or search results here.
+// Durable right-rail ordering backed by Phase 1.5 `object_registry` + `rail_user_prefs` (survives restarts & file renames).
 struct MoriRecentOrder: Equatable {
-    var pins: [MoriVisit] = []
-    var hidden: Set<MoriVisit> = []
+    var pinnedObjectIds: [String] = []
+    var hiddenObjectIds: Set<String> = []
     var visits: [MoriVisit] = []
 
     mutating func visit(_ key: MoriVisit) {
@@ -12,9 +12,35 @@ struct MoriRecentOrder: Equatable {
         visits = Array(visits.prefix(64))
     }
 
-    mutating func togglePin(_ key: MoriVisit) {
-        if pins.contains(key) { pins.removeAll { $0 == key } }
-        else { hidden.remove(key); pins.insert(key, at: 0) }
+    func isPinned(_ objectId: String) -> Bool { pinnedObjectIds.contains(objectId) }
+    func isHidden(_ objectId: String) -> Bool { hiddenObjectIds.contains(objectId) }
+
+    mutating func togglePin(_ objectId: String) -> Bool {
+        if pinnedObjectIds.contains(objectId) {
+            pinnedObjectIds.removeAll { $0 == objectId }
+            return false
+        } else {
+            hiddenObjectIds.remove(objectId)
+            pinnedObjectIds.insert(objectId, at: 0)
+            return true
+        }
+    }
+
+    mutating func toggleHidden(_ objectId: String) -> Bool {
+        if hiddenObjectIds.contains(objectId) {
+            hiddenObjectIds.remove(objectId)
+            return false
+        } else {
+            hiddenObjectIds.insert(objectId)
+            return true
+        }
+    }
+
+    mutating func syncFromBackend(prefs: [RailUserPrefDTO]) {
+        pinnedObjectIds = prefs.filter(\.pinned)
+            .sorted { a, b in a.pinOrder != b.pinOrder ? a.pinOrder < b.pinOrder : a.updatedAt > b.updatedAt }
+            .map(\.objectId)
+        hiddenObjectIds = Set(prefs.filter { $0.hidden && !$0.pinned }.map(\.objectId))
     }
 }
 
@@ -45,10 +71,20 @@ struct MoriRecents: View {
     private var inspectedTask: SessionDTO? { inspectingTaskId.flatMap { id in store.workSessions.first { $0.id == id } } }
     private var inspectedApproval: ApprovalDTO? { inspectingApprovalId.flatMap { id in store.approvals.first { $0.id == id } } }
     private var hasDetail: Bool { memoryID != nil || store.inspectorPath != nil || inspectedTask != nil || inspectedApproval != nil }
-    private var activeDetailVisit: MoriVisit? {
-        if let path = store.inspectorPath { return .file(path) }
-        if let id = memoryID { return .memory(id) }
-        if let id = inspectingTaskId { return .work(id) }
+    private var activeDetailDescriptor: (objectId: String, kind: String, stableKey: String, path: String?, title: String)? {
+        if let path = store.inspectorPath {
+            let match = files.first { $0.path == path } ?? store.workspaceFiles.first { $0.path == path }
+            let oid = match?.objectId ?? store.registeredObjects.first { $0.kind == "file" && $0.currentPath == path }?.objectId ?? "file:\(path)"
+            return (oid, "file", path, path, match?.basename ?? (path as NSString).lastPathComponent)
+        }
+        if let id = memoryID {
+            let title = store.memories.first { $0.id == id }?.content.prefix(40).description ?? id
+            return ("memory:\(id)", "memory", id, nil, title)
+        }
+        if let id = inspectingTaskId {
+            let title = store.workSessions.first { $0.id == id }?.title ?? id
+            return ("work:\(id)", "work", id, nil, title)
+        }
         return nil
     }
     @FocusState private var focusedPaper: MoriVisit?
@@ -66,6 +102,22 @@ struct MoriRecents: View {
             case .side(let side): return .side(side.sessionId)
             case .work(let work): return .work(work.id)
             case .memory(let memory): return .memory(memory.id)
+            }
+        }
+        var stableObjectId: String {
+            switch self {
+            case .file(let file): return file.objectId ?? "file:\(file.path)"
+            case .side(let side): return "side_chat:\(side.sessionId)"
+            case .work(let work): return "work:\(work.id)"
+            case .memory(let memory): return "memory:\(memory.id)"
+            }
+        }
+        var registryMeta: (kind: String, stableKey: String, path: String?) {
+            switch self {
+            case .file(let file): return ("file", file.path, file.path)
+            case .side(let side): return ("side_chat", side.sessionId, nil)
+            case .work(let work): return ("work", work.id, nil)
+            case .memory(let memory): return ("memory", memory.id, nil)
             }
         }
         var title: String {
@@ -132,10 +184,17 @@ struct MoriRecents: View {
                 Text(headerTitle).font(.system(size: 13.5, weight: .medium))
                 Spacer(minLength: 0)
                 if hasDetail {
-                    if let visitKey = activeDetailVisit {
-                        let pinned = order.pins.contains(visitKey)
+                    if let desc = activeDetailDescriptor {
+                        let pinned = order.isPinned(desc.objectId)
                         MoriIconButton(symbol: pinned ? "pin.fill" : "pin", label: pinned ? (zh ? "取消固定" : "Unpin") : (zh ? "固定到顶部" : "Pin")) {
-                            order.togglePin(visitKey)
+                            let nextPinned = order.togglePin(desc.objectId)
+                            Task {
+                                await store.updateRailPref(
+                                    objectId: desc.objectId.hasPrefix("obj_") ? desc.objectId : nil,
+                                    kind: desc.kind, stableKey: desc.stableKey, currentPath: desc.path, title: desc.title,
+                                    pinned: nextPinned
+                                )
+                            }
                         }
                     }
                     if store.inspectorPath != nil || memoryID != nil {
@@ -181,6 +240,12 @@ struct MoriRecents: View {
         .onChange(of: store.memories, initial: true) { updateGroups() }
         .onChange(of: store.sideChats) { updateGroups() }
         .onChange(of: store.workSessions) { updateGroups() }
+        .onChange(of: store.railPrefs, initial: true) { _, prefs in
+            if !prefs.isEmpty || !order.pinnedObjectIds.isEmpty || !order.hiddenObjectIds.isEmpty {
+                order.syncFromBackend(prefs: prefs)
+            }
+            updateGroups()
+        }
         .onChange(of: order) { updateGroups() }
         .onChange(of: managing) { updateGroups() }
         .task(id: fileRequest) {
@@ -204,15 +269,15 @@ struct MoriRecents: View {
     // Rebuild only for object or ordering changes, never for each streamed token.
     private func updateGroups() {
         let rank = Dictionary(uniqueKeysWithValues: order.visits.enumerated().map { ($1, $0) })
-        let pins = Set(order.pins)
-        var pinned: [MoriVisit: Item] = [:]
+        let pins = Set(order.pinnedObjectIds)
+        var pinned: [String: Item] = [:]
         func recent(_ items: [Item], limit: Int) -> [Item] {
-            var seen: Set<MoriVisit> = []
+            var seen: Set<String> = []
             let visible = items.filter {
-                guard seen.insert($0.id).inserted else { return false }
-                if pins.contains($0.id) { pinned[$0.id] = $0; return false }
+                guard seen.insert($0.stableObjectId).inserted else { return false }
+                if pins.contains($0.stableObjectId) { pinned[$0.stableObjectId] = $0; return false }
                 if $0.isActiveWork { return true }
-                return managing || !order.hidden.contains($0.id)
+                return managing || !order.isHidden($0.stableObjectId)
             }
             let sorted = visible.sorted { a, b in
                 let lhs = rank[a.id] ?? .max, rhs = rank[b.id] ?? .max
@@ -225,7 +290,7 @@ struct MoriRecents: View {
         next.sides = recent(store.sideChats.map(Item.side), limit: 3)
         next.work = recent(store.workSessions.map(Item.work), limit: 4)
         next.memory = recent(store.memories.map(Item.memory), limit: 2)
-        next.pins = order.pins.compactMap { pinned[$0] }
+        next.pins = order.pinnedObjectIds.compactMap { pinned[$0] }
         groups = next
     }
 
@@ -233,7 +298,7 @@ struct MoriRecents: View {
         let pendingApprovals = store.approvals.filter { $0.status == "pending" }
         return LazyVStack(alignment: .leading, spacing: 23) {
             if managing {
-                Text(zh ? "固定或移出本窗口的最近使用，不会删除原内容。" : "Pin or hide items in this window. Originals are not deleted.")
+                Text(zh ? "耐久固定或移出右栏，文件重命名不丢失固定状态，不会删除原内容。" : "Durable pins survive restarts and file renames. Originals are never deleted.")
                     .font(.system(size: 12)).foregroundStyle(MoriStyle.quiet)
             }
             group(zh ? "已固定" : "Pinned", groups.pins)
@@ -339,13 +404,31 @@ struct MoriRecents: View {
                         }
                     }
                 }.frame(maxWidth: .infinity, minHeight: item.rowHeight, alignment: .leading).padding(.horizontal, 4).padding(.vertical, 1).contentShape(Rectangle())
-            }.buttonStyle(MoriRowStyle()).opacity(!item.isActiveWork && order.hidden.contains(item.id) ? 0.45 : 1)
+            }.buttonStyle(MoriRowStyle()).opacity(!item.isActiveWork && order.isHidden(item.stableObjectId) ? 0.45 : 1)
             if managing {
-                let pinned = order.pins.contains(item.id), hidden = order.hidden.contains(item.id)
-                MoriIconButton(symbol: pinned ? "pin.slash" : "pin", label: pinned ? (zh ? "取消固定" : "Unpin") : (zh ? "固定" : "Pin")) { order.togglePin(item.id) }
+                let oid = item.stableObjectId
+                let meta = item.registryMeta
+                let pinned = order.isPinned(oid), hidden = order.isHidden(oid)
+                MoriIconButton(symbol: pinned ? "pin.slash" : "pin", label: pinned ? (zh ? "取消固定" : "Unpin") : (zh ? "固定" : "Pin")) {
+                    let nextPinned = order.togglePin(oid)
+                    Task {
+                        await store.updateRailPref(
+                            objectId: oid.hasPrefix("obj_") ? oid : nil,
+                            kind: meta.kind, stableKey: meta.stableKey, currentPath: meta.path, title: item.title,
+                            pinned: nextPinned
+                        )
+                    }
+                }
                 if !pinned && !item.isActiveWork {
                     MoriIconButton(symbol: hidden ? "plus" : "minus", label: hidden ? (zh ? "恢复" : "Restore") : (zh ? "移出" : "Hide")) {
-                        if hidden { order.hidden.remove(item.id) } else { order.hidden.insert(item.id) }
+                        let nextHidden = order.toggleHidden(oid)
+                        Task {
+                            await store.updateRailPref(
+                                objectId: oid.hasPrefix("obj_") ? oid : nil,
+                                kind: meta.kind, stableKey: meta.stableKey, currentPath: meta.path, title: item.title,
+                                hidden: nextHidden
+                            )
+                        }
                     }
                 }
             }

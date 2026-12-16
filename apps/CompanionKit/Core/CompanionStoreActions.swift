@@ -317,10 +317,11 @@ public extension CompanionStore {
 
         let active = isSide ? sendingSideSessionIds.contains(sessionId) : isSendingMain
         if !active { if isSide { setSendingSide(true, for: sessionId) } else { isSendingMain = true } }
+        let mutationKey = "mut_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased()
         do {
             let res = active
-                ? try await api.steerSession(baseURL: serverURL, sessionId: sessionId, content: text, images: images, chat: chat)
-                : try await api.sendMessage(baseURL: serverURL, sessionId: sessionId, content: text, images: images, chat: chat)
+                ? try await api.steerSession(baseURL: serverURL, sessionId: sessionId, content: text, images: images, chat: chat, idempotencyKey: mutationKey)
+                : try await api.sendMessage(baseURL: serverURL, sessionId: sessionId, content: text, images: images, chat: chat, idempotencyKey: mutationKey)
             if let userMsg = res.userMessage { upsertMessage(sessionId: sessionId, message: userMsg) }
             if active {
                 if res.mode == "steered" { showToast(language == .zh ? "已插话排队，当前步骤完成后立即切入" : "Steer queued for next step") }
@@ -338,7 +339,7 @@ public extension CompanionStore {
                 if !active { isSendingMain = false }
             }
             let errorId = appendLocalSystemError(sessionId: sessionId, detail: error.localizedDescription)
-            failedSends[errorId] = FailedSend(prompt: raw, content: text, images: images, filePaths: Set(attachments.map(\.workspacePath)))
+            failedSends[errorId] = FailedSend(prompt: raw, content: text, images: images, filePaths: Set(attachments.map(\.workspacePath)), idempotencyKey: mutationKey)
             return false
         }
     }
@@ -393,7 +394,10 @@ public extension CompanionStore {
                     return false
                 }
                 let images = failed?.images ?? previous?.attachedImages ?? []
-                res = try await api.sendMessage(baseURL: serverURL, sessionId: sid, content: text, images: images, chat: optionsForTurn(sid))
+                res = try await api.sendMessage(
+                    baseURL: serverURL, sessionId: sid, content: text, images: images,
+                    chat: optionsForTurn(sid), idempotencyKey: failed?.idempotencyKey
+                )
                 removeMessages(sessionId: sid, ids: [message.id])
                 if let failed {
                     let paths = Set(images.map(\.workspacePath))
@@ -1048,5 +1052,186 @@ public extension CompanionStore {
             restorePaused = false; restorePausedReason = nil
             showToast(language == .zh ? "已解除恢复暂停状态" : "Restore pause cleared")
         } catch { showToast(error.localizedDescription) }
+    }
+
+    // MARK: - Phase 1.5 Follow-Up Queue (Steer vs Follow-Up)
+
+    func enqueueFollowUp(_ content: String, sessionId: String? = nil) {
+        guard let sid = sessionId ?? mainSession?.id else { return }
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var list = queuedFollowUpsBySession[sid] ?? []
+        list.append(QueuedFollowUpItem(content: trimmed))
+        queuedFollowUpsBySession[sid] = list
+    }
+
+    func removeQueuedFollowUp(id: String, sessionId: String? = nil) {
+        guard let sid = sessionId ?? mainSession?.id, var list = queuedFollowUpsBySession[sid] else { return }
+        list.removeAll { $0.id == id }
+        queuedFollowUpsBySession[sid] = list.isEmpty ? nil : list
+    }
+
+    @discardableResult
+    func pullQueuedFollowUpForEdit(id: String, sessionId: String? = nil) -> String? {
+        guard let sid = sessionId ?? mainSession?.id, var list = queuedFollowUpsBySession[sid],
+              let idx = list.firstIndex(where: { $0.id == id }) else { return nil }
+        let item = list.remove(at: idx)
+        queuedFollowUpsBySession[sid] = list.isEmpty ? nil : list
+        return item.content
+    }
+
+    func promoteFollowUpToSteer(id: String, sessionId: String? = nil) async {
+        guard let sid = sessionId ?? mainSession?.id,
+              let content = pullQueuedFollowUpForEdit(id: id, sessionId: sid) else { return }
+        if sid == mainSession?.id { _ = await sendMainMessage(content) }
+        else { _ = await sendSideMessage(content, sessionId: sid) }
+    }
+
+    // MARK: - Phase 1.5 If-Match Conflict-Aware Saves, 1C Vault, Learning Switch, Rail Prefs & Sync
+
+    func saveWorkspaceFileChecked(path: String, content: String, expectedHash: String?, force: Bool = false) async -> SaveEditOutcome {
+        guard busyWorkspacePaths.insert(path).inserted else { return .failed("正在保存中") }
+        defer { busyWorkspacePaths.remove(path) }
+        do {
+            _ = try await api.updateWorkspaceFile(baseURL: serverURL, path: path, content: content, expectedHash: expectedHash, force: force)
+            isLoadingWorkspaceFiles = false
+            await refreshWorkspaceFiles(query: workspaceQuery)
+            return .saved
+        } catch let AssistantAPIError.conflict(payload) {
+            return .conflict(payload)
+        } catch {
+            showToast(error.localizedDescription)
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    func saveIdentityDocChecked(docKey: String, content: String, expectedHash: String?, force: Bool = false) async -> SaveEditOutcome {
+        guard !isSavingIdentityDoc else { return .failed("正在保存中") }
+        isSavingIdentityDoc = true
+        defer { isSavingIdentityDoc = false }
+        do {
+            try await api.updateIdentityDoc(baseURL: serverURL, docKey: docKey, content: content, expectedHash: expectedHash, force: force)
+            if let docs = try? await api.listIdentity(baseURL: serverURL) {
+                identityDocs = docs
+                hydrateCompanionProfile(from: docs)
+            } else if let i = identityDocs.firstIndex(where: { $0.docKey == docKey }) {
+                identityDocs[i].content = content
+            }
+            return .saved
+        } catch let AssistantAPIError.conflict(payload) {
+            return .conflict(payload)
+        } catch {
+            showToast(error.localizedDescription)
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    func refreshCognitiveVault() async {
+        let base = serverURL
+        isLoadingCognitiveVault = true
+        defer { isLoadingCognitiveVault = false }
+        if let bundle = try? await api.listCognitiveVault(baseURL: base), base == serverURL {
+            cognitiveDocs = bundle.docs
+            cognitiveConflicts = bundle.conflicts
+        }
+    }
+
+    func saveCognitiveDocChecked(id: String, title: String? = nil, body: String, expectedHash: String?, force: Bool = false) async -> SaveEditOutcome {
+        do {
+            let updated = try await api.updateCognitiveDoc(baseURL: serverURL, id: id, title: title, body: body, expectedHash: expectedHash, force: force)
+            if let i = cognitiveDocs.firstIndex(where: { $0.id == updated.id }) { cognitiveDocs[i] = updated }
+            else { cognitiveDocs.insert(updated, at: 0) }
+            await refreshCognitiveVault()
+            return .saved
+        } catch let AssistantAPIError.conflict(payload) {
+            await refreshCognitiveVault()
+            return .conflict(payload)
+        } catch {
+            showToast(error.localizedDescription)
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    @discardableResult
+    func resolveCognitiveConflict(relPath: String, action: String, mergedBody: String? = nil) async -> Bool {
+        do {
+            try await api.resolveCognitiveConflict(baseURL: serverURL, conflictRelPath: relPath, action: action, mergedBody: mergedBody)
+            await refreshCognitiveVault()
+            if let bundle = try? await api.listMemoryBundle(baseURL: serverURL) {
+                memories = bundle.memories
+                memoryCorrections = bundle.corrections ?? memoryCorrections
+            }
+            return true
+        } catch {
+            showToast(error.localizedDescription)
+            return false
+        }
+    }
+
+    func refreshLearningSettings() async {
+        let base = serverURL
+        if let res = try? await api.getLearningSettings(baseURL: base), base == serverURL {
+            autoLearningEnabled = res.autoLearningEnabled
+            learningOutboxPending = res.outboxPending ?? 0
+        }
+    }
+
+    func setAutoLearning(enabled: Bool) async {
+        guard !isSavingLearningSettings else { return }
+        isSavingLearningSettings = true
+        let prev = autoLearningEnabled
+        autoLearningEnabled = enabled
+        defer { isSavingLearningSettings = false }
+        do {
+            let res = try await api.updateLearningSettings(baseURL: serverURL, autoLearningEnabled: enabled)
+            autoLearningEnabled = res.autoLearningEnabled
+            learningOutboxPending = res.outboxPending ?? 0
+        } catch {
+            autoLearningEnabled = prev
+            showToast(error.localizedDescription)
+        }
+    }
+
+    func refreshRailPrefs() async {
+        let base = serverURL
+        if let res = try? await api.getRailPrefs(baseURL: base), base == serverURL {
+            railPrefs = res.prefs
+            registeredObjects = res.objects
+        }
+    }
+
+    func updateRailPref(
+        objectId: String? = nil, kind: String? = nil, stableKey: String? = nil, currentPath: String? = nil,
+        title: String? = nil, pinned: Bool? = nil, hidden: Bool? = nil, markVisited: Bool = false
+    ) async {
+        let base = serverURL
+        if let res = try? await api.updateRailPref(
+            baseURL: base, objectId: objectId, kind: kind, stableKey: stableKey, currentPath: currentPath,
+            title: title, pinned: pinned, hidden: hidden, markVisited: markVisited
+        ), base == serverURL {
+            railPrefs = res.prefs
+            registeredObjects = res.objects
+        }
+    }
+
+    func refreshSyncStatus() async {
+        let base = serverURL
+        if let st = try? await api.getSyncStatus(baseURL: base), base == serverURL {
+            syncStatus = st
+        }
+    }
+
+    func createManifestBackup(reason: String = "manual") async -> ManifestBackupSnapshotDTO? {
+        guard !isManagingBackups else { return nil }
+        isManagingBackups = true
+        defer { isManagingBackups = false }
+        do {
+            let snap = try await api.createManifestBackup(baseURL: serverURL, reason: reason)
+            await refreshBackups()
+            return snap
+        } catch {
+            showToast(error.localizedDescription)
+            return nil
+        }
     }
 }

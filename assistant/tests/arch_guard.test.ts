@@ -253,7 +253,7 @@ describe("Architecture Guard (kernel <- agent & TS <-> Swift contract)", () => {
     }
   });
 
-  test("SQLite V1.3 schema contains exact 9 runtime SoT tables + 2 derived index tables (+ FTS5)", () => {
+  test("SQLite V1.3 Phase 1.5 schema contains exact 12 runtime SoT tables + 2 derived index tables (+ FTS5)", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-arch-db-"));
     try {
       const db = new KernelDatabase({
@@ -273,6 +273,9 @@ describe("Architecture Guard (kernel <- agent & TS <-> Swift contract)", () => {
         "learning_outbox",
         "lexical_terms",
         "messages",
+        "object_links",
+        "object_registry",
+        "rail_user_prefs",
         "sessions",
         "side_chats",
         "turn_traces",

@@ -45,18 +45,38 @@ export interface ExecutorCapabilities {
   supportsReadOnlyMcp?: boolean;
 }
 
-/** Reserved Phase 1.5 stable object identity & right-rail preference contracts (zero tables in Phase 1). */
-export interface ObjectRefPlaceholder {
+/** Phase 1.5 stable object identity, links & durable right-rail preference records. */
+export type RegisteredObjectKind = "file" | "artifact" | "rule" | "wiki" | "note" | "candidate" | "memory" | "side_chat" | "work";
+
+export interface ObjectRegistryRecord {
   objectId: string;
-  kind: "file" | "artifact" | "rule" | "wiki" | "task" | "side_chat";
-  stablePath?: string;
+  kind: RegisteredObjectKind;
+  stableKey: string;
+  currentPath: string | null;
+  inodeKey: string | null;
+  contentHash: string | null;
+  title: string;
+  updatedAt: string;
 }
 
-export interface RailUserPrefPlaceholder {
+export interface ObjectLinkRecord {
+  fromObjectId: string;
+  toObjectId: string;
+  relation: string;
+  createdAt: string;
+}
+
+export interface RailUserPrefRecord {
   objectId: string;
   pinned: boolean;
+  pinOrder: number;
   hidden: boolean;
+  lastVisitedAt: string | null;
+  updatedAt: string;
 }
+
+export type ObjectRefPlaceholder = ObjectRegistryRecord;
+export type RailUserPrefPlaceholder = RailUserPrefRecord;
 
 /**
  * Reserved Phase 3 Soft Topic reranking & diversity contract (V1.3 §3.3).
@@ -126,6 +146,9 @@ export const SYNC_DOMAIN_POLICY: Readonly<Record<string, SyncEntityClass>> = {
   "messages": "syncable_append_log",
   "side_chats": "syncable_append_log",
   "delivery_feedback": "syncable_append_log",
+  "object_registry": "syncable_asset",
+  "object_links": "syncable_asset",
+  "rail_user_prefs": "syncable_asset",
   "assistant.sqlite": "device_local_only",
   "cognitive_index": "device_local_only",
   "lexical_terms": "device_local_only",

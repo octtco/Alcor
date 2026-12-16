@@ -35,6 +35,7 @@ public struct DialogueStreamView: View {
     private var isZh: Bool { store.language == .zh }
     private var canSubmit: Bool { !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.pendingMainAttachments.isEmpty || !store.pendingMainImages.isEmpty }
     private var pendingSteers: Int { store.mainSession.flatMap { store.pendingSteerCountBySession[$0.id] } ?? 0 }
+    private var queuedFollowUps: [QueuedFollowUpItem] { store.mainSession.flatMap { store.queuedFollowUpsBySession[$0.id] } ?? [] }
 
     #if os(macOS)
     private let columnWidth = MoriStyle.readingWidth
@@ -359,6 +360,49 @@ public struct DialogueStreamView: View {
                 #endif
             }
 
+            if !queuedFollowUps.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(queuedFollowUps) { item in
+                        HStack(spacing: 8) {
+                            Image(systemName: "text.append").font(.system(size: 10.5, weight: .medium)).foregroundStyle(store.accent.color)
+                            Text(isZh ? "排队接力" : "Follow-up")
+                                .font(.system(size: 10.5, weight: .semibold)).foregroundStyle(store.accent.color)
+                            Text(item.content).font(.system(size: 12)).foregroundStyle(ChromaticPalette.fgSecondary).lineLimit(1)
+                            Spacer(minLength: 4)
+                            Button {
+                                Task { await store.promoteFollowUpToSteer(id: item.id) }
+                            } label: {
+                                Image(systemName: "arrow.turn.down.right").font(.system(size: 10.5, weight: .medium)).foregroundStyle(store.accent.color)
+                            }
+                            .buttonStyle(.plain).help(isZh ? "改为立即插话" : "Send now as steer")
+                            Button {
+                                if let pulled = store.pullQueuedFollowUpForEdit(id: item.id) {
+                                    draftText = draftText.isEmpty ? pulled : draftText + "\n" + pulled
+                                    composerFocused = true
+                                }
+                            } label: {
+                                Image(systemName: "arrow.uturn.backward").font(.system(size: 10.5, weight: .medium)).foregroundStyle(ChromaticPalette.fgMuted)
+                            }
+                            .buttonStyle(.plain).help(isZh ? "撤回编辑" : "Edit in composer")
+                            Button {
+                                store.removeQueuedFollowUp(id: item.id)
+                            } label: {
+                                Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(ChromaticPalette.fgMuted)
+                            }
+                            .buttonStyle(.plain).help(isZh ? "移出队列" : "Remove")
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        #if os(macOS)
+                        .background(MoriStyle.surface, in: Capsule())
+                        .overlay(Capsule().strokeBorder(MoriStyle.line, lineWidth: 0.7))
+                        #else
+                        .porcelainSurface(.tactile, radius: 999, accent: store.accent)
+                        #endif
+                    }
+                }
+                .frame(maxWidth: columnWidth).padding(.horizontal, horizontalInset)
+            }
+
             if !store.pendingMainImages.isEmpty || !store.pendingMainAttachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -433,11 +477,23 @@ public struct DialogueStreamView: View {
     @ViewBuilder private var sendControls: some View {
         if store.isSendingMain {
             if canSubmit {
+                Button { queueMainFollowUp() } label: {
+                    Image(systemName: "text.append").font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(ChromaticPalette.fgSecondary)
+                        .frame(width: 30, height: 30)
+                        #if os(macOS)
+                        .background(MoriStyle.bubble, in: Circle())
+                        #else
+                        .background(Circle().fill(ChromaticPalette.bgWell))
+                        #endif
+                }
+                .buttonStyle(.plain).help(isZh ? "加入排队：等本轮结束后接力 (⌥↩)" : "Queue follow-up after this turn (⌥↩)")
+
                 Button { submitMainMessage() } label: {
                     Image(systemName: "arrow.turn.down.right").font(.system(size: 11.5, weight: .bold)).foregroundStyle(ChromaticPalette.fgOnAccent)
                         .frame(width: 32, height: 32).background(Circle().fill(store.accent.color))
                 }
-                .buttonStyle(.plain).help(isZh ? "插话转向" : "Steer mid-turn")
+                .buttonStyle(.plain).help(isZh ? "立即插话转向 (↩)" : "Steer mid-turn (↩)")
             }
             Button { Task { await store.abortMainStream() } } label: {
                 Image(systemName: "stop.fill").font(.system(size: 10, weight: .bold))
@@ -481,6 +537,10 @@ public struct DialogueStreamView: View {
                         if editor.hasMarkedText() { return .ignored }
                         if key.modifiers.contains(.shift) { editor.insertNewlineIgnoringFieldEditor(nil); return .handled }
                     }
+                    if key.modifiers.contains(.option), store.isSendingMain, canSubmit {
+                        queueMainFollowUp()
+                        return .handled
+                    }
                     return .ignored
                 }
                 .onSubmit { submitMainMessage() }
@@ -518,6 +578,20 @@ public struct DialogueStreamView: View {
         .porcelainSurface(.card, radius: 23, accent: store.accent)
         .overlay(RoundedRectangle(cornerRadius: 23, style: .continuous).strokeBorder(isDropTargeted ? store.accent.color.opacity(0.65) : (composerFocused ? store.accent.color.opacity(0.32) : .clear), lineWidth: isDropTargeted ? 1.75 : 1.25))
         #endif
+    }
+
+    private func queueMainFollowUp() {
+        let content = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !content.isEmpty else { return }
+        #if os(macOS)
+        let quote = store.quotedText
+        let payload = quote.map { "> " + $0.replacingOccurrences(of: "\n", with: "\n> ") + "\n\n" + content } ?? content
+        store.quotedText = nil
+        #else
+        let payload = content
+        #endif
+        draftText = ""; ChromaticHaptics.light()
+        store.enqueueFollowUp(payload)
     }
 
     private func submitMainMessage() {

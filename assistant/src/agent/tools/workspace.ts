@@ -118,13 +118,24 @@ export class ReversibleWorkspace {
     const { full, stat } = this.checkedFile(relativePath), rel = path.relative(this.workspaceDir, full);
     const mimeType = mimeTypes[path.extname(full).toLowerCase()] ?? "application/octet-stream";
     const isImage = mimeType.startsWith("image/") && mimeType !== "image/svg+xml";
+    const data = bytes ?? (stat.size <= 512 * 1024 ? this.readFileBytes(rel) : undefined);
     let isText = !isImage && mimeType !== "application/pdf";
     if (mimeType === "application/octet-stream") {
-      const data = bytes ?? this.readFileBytes(rel);
-      isText = !data.includes(0) && isUtf8(data);
+      const checkBytes = data ?? this.readFileBytes(rel);
+      isText = !checkBytes.includes(0) && isUtf8(checkBytes);
     }
+    const contentHash = data ? crypto.createHash("sha256").update(data).digest("hex") : null;
+    const inodeKey = `${stat.dev}:${stat.ino}`;
     return { path: rel, basename: path.basename(full), sizeBytes: stat.size, updatedAt: stat.mtime.toISOString(),
-      mimeType, isText, isImage, snapshotsCount: this.listSnapshots(rel).length };
+      mimeType, isText, isImage, snapshotsCount: this.listSnapshots(rel).length, contentHash, inodeKey };
+  }
+
+  public writeConflictCopy(relativePath: string, content: string): { path: string; sizeBytes: number } {
+    const ext = path.extname(relativePath);
+    const stem = ext ? relativePath.slice(0, -ext.length) : relativePath;
+    const conflictRel = `${stem}.conflict.${Date.now()}${ext || ".txt"}`;
+    const written = this.writeFile(conflictRel, content);
+    return { path: written.path, sizeBytes: written.sizeBytes };
   }
 
   public listFilesDetailed(subDir = ".") {

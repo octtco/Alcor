@@ -15,6 +15,9 @@ enum MoriProfile: String, CaseIterable, Identifiable {
 
 struct MoriLibraryState {
     var profile: MoriProfile? = .user
+    var vaultMode = false
+    var vaultFilter = "all"
+    var activeConflict: CognitiveConflictDTO?
     var category = 0
     var folder = ""
     var sort = 0
@@ -68,19 +71,23 @@ private extension WorkspaceFileItemDTO {
 struct MoriShelf {
     let files: Bool
     let profile: MoriProfile?
+    let vaultMode: Bool
     var items: [WorkspaceFileItemDTO] = []
     var folders: [String] = []
     var memories: [MemoryDTO] = []
+    var cognitiveDocs: [CognitiveDocDTO] = []
     var mixed = false
     let ids: [String]
     let selected: String?
     var current: Int? { selected.flatMap { ids.firstIndex(of: $0) } }
     var file: WorkspaceFileItemDTO? { items.first { $0.path == selected } }
     var memory: MemoryDTO? { memories.first { $0.id == selected } }
+    var cognitiveDoc: CognitiveDocDTO? { cognitiveDocs.first { $0.id == selected } }
 
     @MainActor init(store: CompanionStore, state: MoriLibraryState, files: Bool) {
         self.files = files
         profile = files ? nil : state.profile
+        vaultMode = !files && state.profile == nil && state.vaultMode
         let q = state.query.trimmingCharacters(in: .whitespacesAndNewlines)
         if files {
             let prefix = state.folder.isEmpty ? "" : state.folder + "/"
@@ -105,6 +112,17 @@ struct MoriShelf {
                 }
             }
             ids = items.map(\.path)
+        } else if vaultMode {
+            cognitiveDocs = store.cognitiveDocs.filter { doc in
+                let kindOk = state.vaultFilter == "all" || doc.kind == state.vaultFilter
+                let qOk = q.isEmpty
+                    || doc.title.localizedCaseInsensitiveContains(q)
+                    || doc.body.localizedCaseInsensitiveContains(q)
+                    || doc.relPath.localizedCaseInsensitiveContains(q)
+                    || (doc.key?.localizedCaseInsensitiveContains(q) == true)
+                return kindOk && qOk
+            }
+            ids = cognitiveDocs.map(\.id)
         } else {
             memories = store.memories.filter { q.isEmpty || $0.content.localizedCaseInsensitiveContains(q) || $0.kind?.localizedCaseInsensitiveContains(q) == true }
                 .sorted { ($0.createdAt ?? "") > ($1.createdAt ?? "") }
@@ -161,12 +179,12 @@ struct MoriLibrary: View {
     private var zh: Bool { store.language == .zh }
     private var titles: [String] {
         if shelf.files { return zh ? ["全部", "文稿", "笔记", "图片", "代码"] : ["All", "Documents", "Notes", "Images", "Code"] }
-        return MoriProfile.allCases.map { $0.title(zh) } + [zh ? "长期记忆" : "Long-term"]
+        return MoriProfile.allCases.map { $0.title(zh) } + [zh ? "规则与 Wiki" : "Rules & Wiki", zh ? "长期记忆" : "Long-term"]
     }
     private var tab: Int {
         if shelf.files { return state.category }
-        guard let profile = shelf.profile else { return MoriProfile.allCases.count }
-        return MoriProfile.allCases.firstIndex(of: profile) ?? 0
+        if let profile = shelf.profile { return MoriProfile.allCases.firstIndex(of: profile) ?? 0 }
+        return state.vaultMode ? MoriProfile.allCases.count : MoriProfile.allCases.count + 1
     }
 
     var body: some View {
@@ -180,7 +198,7 @@ struct MoriLibrary: View {
                     Text(editingHeaderTitle).foregroundStyle(MoriStyle.secondary)
                 } else if state.expanded {
                     MoriIconButton(symbol: "chevron.left", label: zh ? "返回列表" : "Back to list") { state.expanded = false }
-                    Text(shelf.files ? (zh ? "文件列表" : "Files") : (zh ? "长期记忆" : "Long-term")).foregroundStyle(MoriStyle.secondary)
+                    Text(shelf.files ? (zh ? "文件列表" : "Files") : shelf.vaultMode ? (zh ? "规则与 Wiki" : "Rules & Wiki") : (zh ? "长期记忆" : "Long-term")).foregroundStyle(MoriStyle.secondary)
                 } else if state.searching { search }
                 else { tabs }
                 Spacer(minLength: 0)
@@ -193,11 +211,15 @@ struct MoriLibrary: View {
                         MoriIconButton(symbol: "square.and.pencil", label: zh ? "编辑文件" : "Edit file") {
                             state.editing = true
                         }
+                    } else if state.expanded, shelf.cognitiveDoc != nil {
+                        MoriIconButton(symbol: "square.and.pencil", label: zh ? "编辑 Markdown" : "Edit Markdown") {
+                            state.editing = true
+                        }
                     } else if state.expanded, shelf.memory != nil {
                         MoriIconButton(symbol: "square.and.pencil", label: zh ? "纠正记忆" : "Correct memory") {
                             state.editing = true
                         }
-                    } else if shelf.files && store.isLoadingWorkspaceFiles {
+                    } else if (shelf.files && store.isLoadingWorkspaceFiles) || (shelf.vaultMode && store.isLoadingCognitiveVault) {
                         ProgressView().controlSize(.mini)
                     }
                 }
@@ -219,6 +241,9 @@ struct MoriLibrary: View {
                             if state.editing, let file = shelf.file, file.isText {
                                 MoriInlineEditor(store: store, target: .file(file), state: $state).id("edit-file-\(file.path)")
                                     .padding(.horizontal, inset)
+                            } else if state.editing, let doc = shelf.cognitiveDoc {
+                                MoriInlineEditor(store: store, target: .cognitiveDoc(doc), state: $state).id("edit-cog-\(doc.id)")
+                                    .padding(.horizontal, inset)
                             } else if state.editing, let memory = shelf.memory {
                                 MoriInlineEditor(store: store, target: .memory(memory), state: $state).id("edit-memory-\(memory.id)")
                                     .padding(.horizontal, inset)
@@ -231,7 +256,13 @@ struct MoriLibrary: View {
                 if state.multiple { multiBar }
             }
         }
-        .task(id: shelf.files) { if shelf.files { await store.refreshWorkspaceFiles() } }
+        .task(id: shelf.files) {
+            if shelf.files { await store.refreshWorkspaceFiles() }
+            else { await store.refreshCognitiveVault() }
+        }
+        .sheet(item: $state.activeConflict) { conflict in
+            MoriVaultConflictSheet(store: store, conflict: conflict)
+        }
         .onChange(of: shelf.ids) { _, ids in
             state.checked.formIntersection(ids)
             if let id = state.selection, state.expanded && !ids.contains(id) {
@@ -243,6 +274,7 @@ struct MoriLibrary: View {
     private var editingHeaderTitle: String {
         if let profile = shelf.profile { return (zh ? "编辑 · " : "Edit · ") + profile.title(zh) }
         if let file = shelf.file { return (zh ? "编辑 · " : "Edit · ") + file.basename }
+        if let doc = shelf.cognitiveDoc { return (zh ? "编辑 · " : "Edit · ") + doc.title }
         return zh ? "纠正记忆" : "Correct memory"
     }
 
@@ -252,7 +284,14 @@ struct MoriLibrary: View {
             if shelf.files { state.category = i }
             else {
                 let profiles = MoriProfile.allCases
-                state.profile = i < profiles.count ? profiles[i] : nil
+                if i < profiles.count {
+                    state.profile = profiles[i]; state.vaultMode = false
+                } else if i == profiles.count {
+                    state.profile = nil; state.vaultMode = true
+                    Task { await store.refreshCognitiveVault() }
+                } else {
+                    state.profile = nil; state.vaultMode = false
+                }
             }
         }
     }
@@ -286,12 +325,13 @@ struct MoriLibrary: View {
                             Label(state.folder, systemImage: "chevron.left").lineLimit(1).truncationMode(.head)
                         }.buttonStyle(.plain).foregroundStyle(MoriStyle.secondary)
                     }
-                    if shelf.items.isEmpty && shelf.folders.isEmpty && shelf.memories.isEmpty {
-                        if !store.isLoadingWorkspaceFiles {
-                            Text(!state.query.isEmpty ? (zh ? "没有匹配的结果" : "No results") : shelf.files ? (zh ? "这里还没有文件" : "No files here") : (zh ? "还没有长期记忆" : "No memories yet"))
+                    if shelf.items.isEmpty && shelf.folders.isEmpty && shelf.memories.isEmpty && shelf.cognitiveDocs.isEmpty && (!shelf.vaultMode || store.cognitiveConflicts.isEmpty) {
+                        if !store.isLoadingWorkspaceFiles && !store.isLoadingCognitiveVault {
+                            Text(!state.query.isEmpty ? (zh ? "没有匹配的结果" : "No results") : shelf.files ? (zh ? "这里还没有文件" : "No files here") : shelf.vaultMode ? (zh ? "还没有 Markdown 规则或 Wiki 页" : "No rules or Wiki pages yet") : (zh ? "还没有长期记忆" : "No memories yet"))
                                 .foregroundStyle(MoriStyle.quiet).frame(maxWidth: .infinity).padding(.top, 90)
                         }
                     } else if shelf.files { fileGroups }
+                    else if shelf.vaultMode { cognitiveVaultGroup }
                     else { memoryGroup }
                 }.padding(.horizontal, inset).padding(.top, 12).padding(.bottom, 30)
             }
@@ -340,6 +380,107 @@ struct MoriLibrary: View {
             }
         }
     }
+    private var cognitiveVaultGroup: some View {
+        let filters: [(String, String)] = [
+            ("all", zh ? "全部" : "All"),
+            ("rule", zh ? "规则" : "Rules"),
+            ("episode", zh ? "Wiki" : "Wiki"),
+            ("note", zh ? "笔记" : "Notes"),
+            ("candidate", zh ? "候选" : "Candidates"),
+        ]
+        return LazyVStack(alignment: .leading, spacing: 10) {
+            if !store.cognitiveConflicts.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(zh ? "外部/多设备编辑冲突（\(store.cognitiveConflicts.count)）" : "Conflicts to review (\(store.cognitiveConflicts.count))")
+                        .font(.system(size: 12, weight: .semibold)).foregroundStyle(MoriStyle.danger)
+                    ForEach(store.cognitiveConflicts) { conflict in
+                        Button { state.activeConflict = conflict } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "exclamationmark.triangle").foregroundStyle(MoriStyle.danger)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(conflict.title).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                                    Text(conflict.relPath).font(.system(size: 11, design: .monospaced)).foregroundStyle(MoriStyle.quiet).lineLimit(1)
+                                }
+                                Spacer()
+                                Text(zh ? "对比解决" : "Compare").font(.system(size: 12, weight: .medium)).foregroundStyle(store.accent.textColor)
+                            }
+                            .padding(11).background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(MoriStyle.danger.opacity(0.35), lineWidth: 0.8))
+                        }.buttonStyle(.plain)
+                    }
+                }.padding(.bottom, 4)
+            }
+
+            HStack(spacing: 8) {
+                ForEach(filters, id: \.0) { key, title in
+                    let selected = state.vaultFilter == key
+                    Button { state.vaultFilter = key; state.selection = nil } label: {
+                        Text(title)
+                            .font(.system(size: 12, weight: selected ? .medium : .regular))
+                            .padding(.horizontal, 10).frame(height: 26)
+                            .foregroundStyle(selected ? store.accent.textColor : MoriStyle.secondary)
+                            .background(selected ? store.accent.color.opacity(0.12) : MoriStyle.surface, in: Capsule())
+                    }.buttonStyle(.plain)
+                }
+                Spacer()
+                MoriIconButton(symbol: "arrow.clockwise", label: zh ? "刷新记忆库" : "Refresh vault") {
+                    Task { await store.refreshCognitiveVault() }
+                }
+            }
+
+            ForEach(shelf.cognitiveDocs) { doc in
+                let active = shelf.selected == doc.id
+                Button { choose(doc.id) } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        Image(systemName: cognitiveKindSymbol(doc.kind))
+                            .foregroundStyle(active ? store.accent.color : MoriStyle.quiet).frame(width: 18)
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text(doc.title).font(.system(size: 13.5, weight: .medium)).lineLimit(1)
+                                Text(cognitiveKindLabel(doc.kind, zh: zh))
+                                    .font(.system(size: 10.5)).foregroundStyle(MoriStyle.quiet)
+                                    .padding(.horizontal, 6).padding(.vertical, 1.5)
+                                    .background(MoriStyle.surface, in: Capsule())
+                                if let status = doc.currentStatus, !status.isEmpty {
+                                    Text(status).font(.system(size: 10.5)).foregroundStyle(store.accent.textColor)
+                                }
+                            }
+                            Text(doc.body.replacingOccurrences(of: "\n", with: " "))
+                                .font(.system(size: 12.5)).foregroundStyle(MoriStyle.secondary).lineLimit(2)
+                        }
+                        Spacer(minLength: 6)
+                        VStack(alignment: .trailing, spacing: 3) {
+                            Text("v\(doc.version)").font(.system(size: 11, design: .monospaced)).foregroundStyle(MoriStyle.quiet)
+                            Text(LocalTimestampFormatter.dialogueHeader(from: doc.updatedAt, isZh: zh)).font(.caption).foregroundStyle(MoriStyle.quiet)
+                        }
+                    }.padding(12).contentShape(Rectangle())
+                }.buttonStyle(MoriRowStyle(selected: active)).id(doc.id)
+            }
+        }
+    }
+
+    private func cognitiveKindSymbol(_ kind: String) -> String {
+        switch kind {
+        case "rule": return "checkmark.shield"
+        case "episode": return "book.pages"
+        case "note": return "note.text"
+        case "candidate": return "sparkles"
+        case "skill": return "wrench.and.screwdriver"
+        default: return "doc.text"
+        }
+    }
+
+    private func cognitiveKindLabel(_ kind: String, zh: Bool) -> String {
+        switch kind {
+        case "rule": return zh ? "规则" : "Rule"
+        case "episode": return "Wiki"
+        case "note": return zh ? "笔记" : "Note"
+        case "candidate": return zh ? "候选" : "Candidate"
+        case "skill": return zh ? "技能" : "Skill"
+        default: return kind
+        }
+    }
+
     private var memoryGroup: some View {
         LazyVStack(alignment: .leading, spacing: 5) {
             caption(zh ? "最近整理" : "Recently added")

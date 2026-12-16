@@ -1190,4 +1190,152 @@ export class MarkdownVault {
       reason: `Concurrent offline edit on ${parsed.id}; preserved local copy and saved peer copy at ${path.basename(conflictPath)}.`,
     };
   }
+
+  /** Lists non-destructive `.conflict.*.md` files inside `memory/` for Phase 1.5 Conflict Diff UI. */
+  public listConflictFiles(): Array<{
+    conflictPath: string;
+    relPath: string;
+    baseRelPath: string;
+    itemId: string | null;
+    title: string;
+    body: string;
+    rawMarkdown: string;
+    contentHash: string;
+    updatedAt: string;
+  }> {
+    const roots = [this.rulesDir, this.sideChatsDir, this.wikiDir, this.notesDir, this.candidatesDir, this.skillsDir];
+    const results: Array<{
+      conflictPath: string; relPath: string; baseRelPath: string; itemId: string | null;
+      title: string; body: string; rawMarkdown: string; contentHash: string; updatedAt: string;
+    }> = [];
+    const walkConflicts = (dir: string) => {
+      if (!fs.existsSync(dir)) return;
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.isSymbolicLink()) continue;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) walkConflicts(full);
+        else if (entry.isFile() && /\.conflict\.[^/]+\.md$/.test(entry.name)) {
+          const raw = fs.readFileSync(full, "utf8");
+          const parsed = parseVaultMarkdown(raw, full);
+          const relPath = path.relative(this.memoryDir, full).split(path.sep).join("/");
+          const baseRelPath = relPath.replace(/\.conflict\.[^/]+\.md$/, ".md");
+          results.push({
+            conflictPath: full,
+            relPath,
+            baseRelPath,
+            itemId: parsed.state === "malformed" ? null : parsed.id,
+            title: parsed.title || path.basename(baseRelPath, ".md"),
+            body: parsed.body,
+            rawMarkdown: raw,
+            contentHash: sha256(raw),
+            updatedAt: fs.statSync(full).mtime.toISOString(),
+          });
+        }
+      }
+    };
+    for (const r of roots) walkConflicts(r);
+    return results.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  /**
+   * Phase 1.5 UI in-place edit for any 1C Markdown Vault document (`rule`, `episode`, `note`, `candidate`, `skill`),
+   * enforcing `If-Match` / `expectedHash` unless `force: true` is explicitly passed after user conflict review.
+   */
+  public updateDocumentBody(params: {
+    id: string;
+    title?: string;
+    body: string;
+    expectedHash?: string;
+    force?: boolean;
+  }): VaultWriteResult {
+    const existing = this.readDocumentById(params.id);
+    if (!existing) return { ok: false, reason: `Cognitive document not found: ${params.id}` };
+    const nextBody = params.body.trim();
+    if (!nextBody) return { ok: false, reason: "Document body cannot be empty." };
+    const now = new Date().toISOString();
+    const nextDoc: Omit<VaultDocument, "filePath" | "contentHash" | "diagnostic"> = {
+      id: existing.id,
+      version: existing.version + 1,
+      kind: existing.kind,
+      key: existing.key,
+      entityKey: existing.entityKey,
+      scope: existing.scope,
+      visibility: existing.visibility,
+      authority: existing.authority === "external_untrusted" ? "user_explicit" : existing.authority,
+      state: existing.state === "paused_external_edit" ? "active" : existing.state,
+      currentStatus: existing.currentStatus,
+      classification: existing.classification,
+      validFrom: existing.validFrom,
+      validTo: existing.validTo,
+      title: params.title !== undefined ? params.title.trim() : existing.title,
+      body: nextBody,
+      sourceRefs: existing.sourceRefs,
+      ...(existing.evidence ? { evidence: existing.evidence } : {}),
+      ...(existing.triggerScope ? { triggerScope: existing.triggerScope } : {}),
+      ...(existing.forbidWhen ? { forbidWhen: existing.forbidWhen } : {}),
+      supersedes: `${existing.id}@${existing.version}`,
+      promotedTo: existing.promotedTo,
+      lastEventKey: null,
+      createdAt: existing.createdAt,
+      updatedAt: now,
+    };
+    return this.writeGenericDocument(existing.filePath, existing, nextDoc, params.force ? undefined : params.expectedHash);
+  }
+
+  /** Resolves a `.conflict.*.md` copy after side-by-side comparison in Mac UI. */
+  public resolveConflictFile(params: {
+    conflictRelPath: string;
+    action: "keep_local" | "use_conflict" | "save_merged";
+    mergedBody?: string;
+  }): { ok: boolean; reason?: string; resolvedDoc?: VaultDocument | null } {
+    const cleanRel = params.conflictRelPath.replace(/\\/g, "/").replace(/^\/+/, "");
+    if (!cleanRel || cleanRel.includes("..") || !/\.conflict\.[^/]+\.md$/.test(cleanRel)) {
+      return { ok: false, reason: "Invalid conflict relative path." };
+    }
+    const conflictFull = path.resolve(this.memoryDir, cleanRel);
+    if (!conflictFull.startsWith(`${this.memoryDir}${path.sep}`) || !fs.existsSync(conflictFull)) {
+      return { ok: false, reason: "Conflict file not found." };
+    }
+    const baseRel = cleanRel.replace(/\.conflict\.[^/]+\.md$/, ".md");
+    const baseFull = path.resolve(this.memoryDir, baseRel);
+    if (!baseFull.startsWith(`${this.memoryDir}${path.sep}`)) {
+      return { ok: false, reason: "Resolved base path escapes memory directory." };
+    }
+
+    const conflictRaw = fs.readFileSync(conflictFull, "utf8");
+    const conflictDoc = parseVaultMarkdown(conflictRaw, conflictFull);
+    const baseExists = fs.existsSync(baseFull);
+    const baseRaw = baseExists ? fs.readFileSync(baseFull, "utf8") : null;
+    const baseDoc = baseRaw !== null ? parseVaultMarkdown(baseRaw, baseFull) : null;
+
+    if (params.action === "keep_local") {
+      fs.unlinkSync(conflictFull);
+      return { ok: true, resolvedDoc: baseDoc };
+    }
+
+    if (params.action === "use_conflict") {
+      if (baseDoc && baseRaw !== null) this.saveItemSnapshot(baseDoc.id, baseDoc.version, baseRaw);
+      const nextBody = conflictDoc.body;
+      if (baseDoc && baseDoc.state !== "malformed") {
+        const res = this.updateDocumentBody({ id: baseDoc.id, title: conflictDoc.title || baseDoc.title, body: nextBody, force: true });
+        if (!res.ok) return { ok: false, reason: res.reason };
+        fs.unlinkSync(conflictFull);
+        return { ok: true, resolvedDoc: res.document };
+      }
+      atomicWriteFile(baseFull, conflictRaw);
+      fs.unlinkSync(conflictFull);
+      return { ok: true, resolvedDoc: parseVaultMarkdown(conflictRaw, baseFull) };
+    }
+
+    // save_merged
+    const merged = (params.mergedBody ?? "").trim();
+    if (!merged) return { ok: false, reason: "Merged body cannot be empty." };
+    if (baseDoc && baseDoc.state !== "malformed") {
+      const res = this.updateDocumentBody({ id: baseDoc.id, body: merged, force: true });
+      if (!res.ok) return { ok: false, reason: res.reason };
+      fs.unlinkSync(conflictFull);
+      return { ok: true, resolvedDoc: res.document };
+    }
+    return { ok: false, reason: "Base document could not be parsed for merge." };
+  }
 }

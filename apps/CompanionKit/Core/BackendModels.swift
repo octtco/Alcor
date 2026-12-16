@@ -63,6 +63,142 @@ public struct StatusResponseDTO: Codable, Equatable, Sendable {
     public let pendingInboxCount: Int?
     public let chatControls: Bool?
     public let lastBackupAt: String?
+    public let device: LocalDeviceIdentityDTO?
+    public let latestEventSeq: Int?
+    public let connectedDevices: [ConnectedDeviceDTO]?
+}
+
+public struct LocalDeviceIdentityDTO: Codable, Equatable, Sendable {
+    public let deviceId: String
+    public let label: String
+    public let platform: String
+    public let createdAt: String?
+}
+
+public struct DeviceContextDTO: Codable, Equatable, Sendable {
+    public let deviceId: String
+    public let platform: String
+    public let label: String?
+    public let clientVersion: String?
+}
+
+public struct ConnectedDeviceDTO: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { connectionId }
+    public let connectionId: String
+    public let device: DeviceContextDTO
+    public let connectedAt: String
+    public let lastSeenAt: String
+    public let focused: Bool
+    public let activeSessionId: String?
+}
+
+public struct SyncStatusDTO: Codable, Equatable, Sendable {
+    public let device: LocalDeviceIdentityDTO
+    public let latestSyncClock: String?
+    public let latestEventSeq: Int
+    public let connectedDevices: [ConnectedDeviceDTO]
+    public let transport: String?
+}
+
+public struct ConflictPayloadDTO: Codable, Equatable, Sendable {
+    public let conflict: Bool?
+    public let error: String?
+    public let expectedHash: String?
+    public let diskHash: String?
+    public let diskContent: String?
+    public let conflictPath: String?
+}
+
+public struct LearningSettingsDTO: Codable, Equatable, Sendable {
+    public let autoLearningEnabled: Bool
+    public let outboxPending: Int?
+}
+
+public struct CognitiveVisibilityDTO: Codable, Equatable, Sendable {
+    public let kind: String
+    public let id: String?
+}
+
+public struct CognitiveDocDTO: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let version: Int
+    public let kind: String
+    public let key: String?
+    public let entityKey: String?
+    public let title: String
+    public let body: String
+    public let state: String
+    public let currentStatus: String?
+    public let scope: [String: String]?
+    public let visibility: CognitiveVisibilityDTO?
+    public let authority: String?
+    public let sourceRefs: [String]?
+    public let contentHash: String
+    public let relPath: String
+    public let originDeviceId: String?
+    public let syncClock: String?
+    public let createdAt: String?
+    public let updatedAt: String
+    public let diagnostic: String?
+}
+
+public struct CognitiveConflictDTO: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { relPath }
+    public let relPath: String
+    public let baseRelPath: String
+    public let itemId: String?
+    public let title: String
+    public let conflictBody: String
+    public let localBody: String
+    public let localHash: String
+    public let conflictHash: String
+    public let updatedAt: String
+}
+
+public struct CognitiveVaultBundleDTO: Codable, Equatable, Sendable {
+    public let docs: [CognitiveDocDTO]
+    public let conflicts: [CognitiveConflictDTO]
+}
+
+public struct CognitiveDocUpdateResponseDTO: Codable, Sendable {
+    public let document: CognitiveDocDTO
+}
+
+public struct ObjectRegistryEntryDTO: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { objectId }
+    public let objectId: String
+    public let kind: String
+    public let stableKey: String
+    public let currentPath: String?
+    public let contentHash: String?
+    public let title: String
+    public let updatedAt: String
+}
+
+public struct RailUserPrefDTO: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { objectId }
+    public let objectId: String
+    public let pinned: Bool
+    public let pinOrder: Int
+    public let hidden: Bool
+    public let lastVisitedAt: String?
+    public let updatedAt: String
+}
+
+public struct RailPrefsBundleDTO: Codable, Equatable, Sendable {
+    public let prefs: [RailUserPrefDTO]
+    public let objects: [ObjectRegistryEntryDTO]
+}
+
+public struct ManifestBackupSnapshotDTO: Codable, Equatable, Sendable {
+    public let snapshotDir: String
+    public let manifestPath: String
+    public let fileCount: Int
+    public let createdAt: String
+}
+
+public struct ManifestBackupResponseDTO: Codable, Sendable {
+    public let snapshot: ManifestBackupSnapshotDTO
 }
 
 // MARK: - Core Wire DTOs (Guarded 1-field-per-line by arch_guard.test.ts)
@@ -425,6 +561,8 @@ public struct WorkspaceFileItemDTO: Codable, Identifiable, Sendable {
     public let isText: Bool
     public let isImage: Bool
     public let snapshotsCount: Int
+    public let objectId: String?
+    public let contentHash: String?
 }
 
 public struct WorkspaceFileDetailDTO: Codable, Sendable {
@@ -438,6 +576,8 @@ public struct WorkspaceFileDetailDTO: Codable, Sendable {
     public let content: String?
     public let truncated: Bool?
     public let snapshotsCount: Int?
+    public let objectId: String?
+    public let contentHash: String?
 }
 
 public struct SendMessageResponseDTO: Codable, Sendable {
@@ -626,6 +766,7 @@ public struct IdentityDocDTO: Codable, Identifiable, Equatable, Sendable {
     public var id: String { docKey }
     public let docKey: String
     public var content: String
+    public var contentHash: String?
 }
 public struct IdentityListResponseDTO: Codable, Sendable { public let documents: [IdentityDocDTO] }
 
@@ -892,5 +1033,6 @@ public enum RuntimeStreamEvent: Sendable {
     case identityUpdated(docKey: String)
     case inboxUpdated(approvalId: String)
     case workUpdated(sessionId: String, status: String)
+    case syncResyncRequired(reason: String, oldestEventSeq: Int, latestEventSeq: Int)
     case systemStatus
 }

@@ -1,5 +1,6 @@
 import { cancelReminder, chatOptions, confirmReminder, proposeReminder, reminderReceipt } from "../core/chat_controls.ts";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import path from "node:path";
 import type { CredentialBroker, ProviderSecretName } from "../../kernel/cred_broker.ts";
 import type { BackupService, KernelDatabase } from "../../kernel/db.ts";
 import type { KernelGateway } from "../../kernel/gateway.ts";
@@ -12,13 +13,14 @@ import { resolveConstraints } from "../cognition/constraint_resolver.ts";
 import type { FeedbackLedger } from "../cognition/feedback_ledger.ts";
 import type {
   CognitiveAudience, CognitiveIndexRecord, CognitiveScope, CognitiveVisibility, ConnectedDeviceSnapshot,
-  DeviceContext, DevicePlatform, SyncDeltaBundle,
+  DeviceContext, DevicePlatform, RegisteredObjectKind, SyncDeltaBundle,
 } from "../../types.ts";
 import { SYNC_DOMAIN_POLICY } from "../../types.ts";
 import type { CompanionOrchestrator } from "../orchestration/companion_orchestrator.ts";
 import type { ForgetAndBackupService } from "../orchestration/forget_and_backup.ts";
 import type { LearningWorker } from "../orchestration/learning_worker.ts";
 import type { MultiDeviceSyncService } from "../orchestration/multi_device_sync.ts";
+import type { ObjectRegistryService } from "../orchestration/object_registry.ts";
 import type { RecoveryWatchdog } from "../orchestration/recovery_watchdog.ts";
 import type { NotificationManager } from "../execution/notifications.ts";
 import type { RoutineManager } from "../execution/routines.ts";
@@ -45,7 +47,8 @@ export interface ApiRouterDeps {
   memoryStore: MemoryModule; identity: IdentityStore; modelSettings: ModelSettingsManager; sideChats: SideChatManager;
   cognitiveIndex?: CognitiveIndex; feedbackLedger?: FeedbackLedger;
   learningWorker?: LearningWorker; recoveryWatchdog?: RecoveryWatchdog; forgetAndBackup?: ForgetAndBackupService;
-  multiDeviceSync?: MultiDeviceSyncService; getConnectedDevices?: () => ConnectedDeviceSnapshot[];
+  multiDeviceSync?: MultiDeviceSyncService; objectRegistry?: ObjectRegistryService;
+  getConnectedDevices?: () => ConnectedDeviceSnapshot[];
   workspace?: ReversibleWorkspace; browserAdapter?: BrowserAdapter;
   notifications?: NotificationManager; routines?: RoutineManager;
   getConnectionSettings: () => ConnectionSettingsSnapshot;
@@ -54,9 +57,19 @@ export interface ApiRouterDeps {
   recoveryReport: RecoveryReport; startedAt: string;
 }
 
-const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json; charset=utf-8" } });
+const json = (data: unknown, status = 200, extraHeaders?: Record<string, string>) =>
+  new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json; charset=utf-8", ...extraHeaders } });
 const err = (message: string, status = 400) => json({ error: message }, status);
 const parseClass = (v: unknown): StoredDataClass | undefined => (v === "public" || v === "personal" || v === "restricted" ? v : undefined);
+const sha256Text = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
+
+function parseIfMatch(req: Request, bodyExpectedHash?: unknown): string | undefined {
+  const fromBody = typeof bodyExpectedHash === "string" ? bodyExpectedHash.trim() : "";
+  if (fromBody) return fromBody;
+  const header = req.headers.get("If-Match")?.trim() ?? "";
+  if (!header || header === "*") return undefined;
+  return header.replace(/^W\//i, "").replace(/^"|"$/g, "").trim() || undefined;
+}
 
 const VALID_PLATFORMS = new Set<DevicePlatform>(["macos", "ios", "ipados", "watchos", "linux", "web", "cli", "unknown"]);
 
@@ -118,7 +131,10 @@ function chatResponse(deps: ApiRouterDeps, session: SessionRecord, params: URLSe
 export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDeps): Promise<Response | null> {
   const p = url.pathname, m = req.method.toUpperCase();
 
-  if (p === "/api/identity" && m === "GET") return json({ documents: deps.identity.listDocuments() });
+  if (p === "/api/identity" && m === "GET") {
+    const documents = deps.identity.listDocuments().map((d) => ({ ...d, contentHash: sha256Text(d.content) }));
+    return json({ documents });
+  }
   const prop = /^\/api\/identity\/proposals\/([^/]+)\/(approve|reject)$/.exec(p);
   if (prop && m === "POST") {
     const revision = deps.identity.resolveProposal(prop[1]!, prop[2] === "approve" ? "approved" : "rejected");
@@ -134,12 +150,28 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
     return json({ revision });
   }
   const doc = /^\/api\/identity\/([^/]+)$/.exec(p);
-  if (doc && m === "GET") return json({ docKey: doc[1], content: deps.identity.read(doc[1]! as DocKey), versions: deps.identity.listVersions(doc[1]! as DocKey) });
+  if (doc && m === "GET") {
+    const content = deps.identity.read(doc[1]! as DocKey);
+    const contentHash = sha256Text(content);
+    return json({ docKey: doc[1], content, contentHash, versions: deps.identity.listVersions(doc[1]! as DocKey) }, 200, { ETag: `"${contentHash}"` });
+  }
   if (doc && m === "PUT") {
-    const body = await readJson<{ content?: string; rationale?: string }>(req);
+    const body = await readJson<{ content?: string; rationale?: string; expectedHash?: string; force?: boolean }>(req);
+    const expectedHash = body.force === true ? undefined : parseIfMatch(req, body.expectedHash);
+    const currentContent = deps.identity.read(doc[1]! as DocKey);
+    const diskHash = sha256Text(currentContent);
+    if (expectedHash && expectedHash !== diskHash) {
+      return json({
+        conflict: true,
+        error: "Identity document changed externally on disk.",
+        expectedHash,
+        diskHash,
+        diskContent: currentContent,
+      }, 409);
+    }
     const revision = deps.identity.update(doc[1]! as DocKey, String(body.content ?? ""), "user_ui", body.rationale, []);
     deps.runtime.emit({ type: "identity.updated", docKey: revision.docKey, revision });
-    return json({ revision });
+    return json({ revision, contentHash: sha256Text(String(body.content ?? "")) });
   }
 
   if (p === "/api/settings/models" && m === "GET") return json({ settings: deps.modelSettings.getSettings() });
@@ -300,15 +332,22 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   if (m === "GET" && p === "/api/workspace/files") {
     if (!deps.workspace) return err("Workspace unavailable.", 503);
     const q = url.searchParams.get("q")?.trim().toLowerCase();
-    const files = deps.workspace.listFilesDetailed(url.searchParams.get("dir") ?? ".");
+    const rawFiles = deps.workspace.listFilesDetailed(url.searchParams.get("dir") ?? ".");
+    const registered = deps.objectRegistry ? deps.objectRegistry.reconcileWorkspaceFiles(rawFiles) : null;
+    const files = rawFiles.map((f) => ({
+      path: f.path, basename: f.basename, sizeBytes: f.sizeBytes, updatedAt: f.updatedAt,
+      mimeType: f.mimeType, isText: f.isText, isImage: f.isImage, snapshotsCount: f.snapshotsCount,
+      contentHash: f.contentHash,
+      ...(registered?.get(f.path) ? { objectId: registered.get(f.path)!.objectId } : {}),
+    }));
     return json({ workspaceRoot: deps.workspace.workspaceDir, files: q ? files.filter((f) => f.path.toLowerCase().includes(q)) : files });
   }
   if (m === "GET" && (p === "/api/workspace/file" || p === "/api/workspace/file/download")) {
     if (!deps.workspace) return err("Workspace unavailable.", 503);
-    const path = url.searchParams.get("path");
-    if (!path) return err("A file path is required.");
+    const filePath = url.searchParams.get("path");
+    if (!filePath) return err("A file path is required.");
     try {
-      const bytes = deps.workspace.readFileBytes(path), file = deps.workspace.inspectFile(path, bytes);
+      const bytes = deps.workspace.readFileBytes(filePath), file = deps.workspace.inspectFile(filePath, bytes);
       if (p.endsWith("/download")) {
         const name = encodeURIComponent(file.basename).replace(/['()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
         return new Response(bytes, { headers: {
@@ -316,10 +355,20 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
           "Cache-Control": "private, no-store", "Vary": "Authorization", "X-Content-Type-Options": "nosniff",
         } });
       }
-      if (!file.isText) return json(file);
+      const obj = deps.objectRegistry?.ensureObject({
+        kind: "file", stableKey: file.path, currentPath: file.path,
+        inodeKey: file.inodeKey, contentHash: file.contentHash, title: file.basename,
+      });
+      const etagHeaders = file.contentHash ? { ETag: `"${file.contentHash}"` } : undefined;
+      const baseDto = {
+        path: file.path, basename: file.basename, sizeBytes: file.sizeBytes, updatedAt: file.updatedAt,
+        mimeType: file.mimeType, isText: file.isText, isImage: file.isImage, snapshotsCount: file.snapshotsCount,
+        contentHash: file.contentHash, ...(obj ? { objectId: obj.objectId } : {}),
+      };
+      if (!file.isText) return json(baseDto, 200, etagHeaders);
       const max = 512 * 1024, truncated = bytes.length > max;
       const content = new TextDecoder().decode(bytes.subarray(0, max), { stream: truncated });
-      return json({ ...file, content, truncated });
+      return json({ ...baseDto, content, truncated }, 200, etagHeaders);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return err("File not found.", 404);
       return err("Invalid workspace file path or file.");
@@ -327,13 +376,42 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   }
   if (m === "PUT" && p === "/api/workspace/file") {
     if (!deps.workspace) return err("Workspace unavailable.", 503);
-    const body = await readJson<{ path?: unknown; content?: unknown }>(req);
+    const body = await readJson<{ path?: unknown; content?: unknown; expectedHash?: unknown; force?: unknown }>(req);
     if (typeof body?.path !== "string" || !body.path.trim()) return err("A file path is required.");
     if (typeof body?.content !== "string" || body.content.includes("\0")) return err("Text content without NUL bytes is required.");
+    const expectedHash = body.force === true ? undefined : parseIfMatch(req, body.expectedHash);
+    if (expectedHash) {
+      try {
+        const diskBytes = deps.workspace.readFileBytes(body.path);
+        const diskInfo = deps.workspace.inspectFile(body.path, diskBytes);
+        if (diskInfo.contentHash && diskInfo.contentHash !== expectedHash) {
+          const conflictCopy = deps.workspace.writeConflictCopy(body.path, body.content);
+          return json({
+            conflict: true,
+            error: "Workspace file changed externally on disk; preserved external version and saved draft copy.",
+            expectedHash,
+            diskHash: diskInfo.contentHash,
+            diskContent: new TextDecoder().decode(diskBytes),
+            conflictPath: conflictCopy.path,
+          }, 409);
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
     const written = deps.workspace.writeFile(body.path, body.content);
     const bytes = deps.workspace.readFileBytes(written.path);
     const file = deps.workspace.inspectFile(written.path, bytes);
-    return json({ ...file, content: body.content, truncated: false });
+    const obj = deps.objectRegistry?.ensureObject({
+      kind: "file", stableKey: file.path, currentPath: file.path,
+      inodeKey: file.inodeKey, contentHash: file.contentHash, title: file.basename,
+    });
+    return json({
+      path: file.path, basename: file.basename, sizeBytes: file.sizeBytes, updatedAt: file.updatedAt,
+      mimeType: file.mimeType, isText: file.isText, isImage: file.isImage, snapshotsCount: file.snapshotsCount,
+      contentHash: file.contentHash, ...(obj ? { objectId: obj.objectId } : {}),
+      content: body.content, truncated: false,
+    }, 200, file.contentHash ? { ETag: `"${file.contentHash}"` } : undefined);
   }
   if (m === "POST" && p === "/api/workspace/file/undo") {
     if (!deps.workspace) return err("Workspace unavailable.", 503);
@@ -793,6 +871,84 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   if (deps.forgetAndBackup && p === "/api/backups/manifest" && m === "POST") {
     const b = req.headers.get("content-length") === "0" ? {} : await readJson<{ reason?: string }>(req).catch(() => ({ reason: "manual" }));
     return json({ snapshot: deps.forgetAndBackup.createManifestBackup(b.reason || "manual") }, 201);
+  }
+
+  // --- Phase 1.5 1C Cognitive Vault Docs, Conflict Resolution & Durable Right-Rail Prefs ---
+  if (deps.cognitiveIndex && p === "/api/cognitive/docs" && m === "GET") {
+    deps.cognitiveIndex.syncFromVault();
+    const kindFilter = url.searchParams.get("kind")?.trim();
+    const vault = deps.cognitiveIndex.vault;
+    const docs = vault.scanAll()
+      .filter((d) => !kindFilter || d.kind === kindFilter)
+      .map((d) => ({
+        id: d.id, version: d.version, kind: d.kind, key: d.key, entityKey: d.entityKey,
+        title: d.title || d.key || d.id, body: d.body, state: d.state, currentStatus: d.currentStatus,
+        scope: d.scope, visibility: d.visibility, authority: d.authority, sourceRefs: d.sourceRefs,
+        contentHash: d.contentHash,
+        relPath: path.relative(vault.memoryDir, d.filePath).split(path.sep).join("/"),
+        originDeviceId: d.originDeviceId ?? null, syncClock: d.syncClock ?? null,
+        createdAt: d.createdAt, updatedAt: d.updatedAt, diagnostic: d.diagnostic,
+      }))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    const conflicts = vault.listConflictFiles().map((c) => {
+      const base = docs.find((d) => d.relPath === c.baseRelPath || (c.itemId && d.id === c.itemId));
+      return {
+        relPath: c.relPath, baseRelPath: c.baseRelPath, itemId: c.itemId, title: c.title,
+        conflictBody: c.body, localBody: base?.body ?? "", localHash: base?.contentHash ?? "",
+        conflictHash: c.contentHash, updatedAt: c.updatedAt,
+      };
+    });
+    return json({ docs, conflicts });
+  }
+  const cogDocM = /^\/api\/cognitive\/docs\/([^/]+)$/.exec(p);
+  if (deps.cognitiveIndex && cogDocM && m === "PUT") {
+    const id = decodeURIComponent(cogDocM[1]!);
+    const b = await readJson<{ title?: string; body?: string; expectedHash?: string; force?: boolean }>(req);
+    if (typeof b?.body !== "string" || !b.body.trim()) return err("`body` is required.");
+    const expectedHash = b.force === true ? undefined : parseIfMatch(req, b.expectedHash);
+    const res = deps.cognitiveIndex.vault.updateDocumentBody({
+      id, title: typeof b.title === "string" ? b.title : undefined, body: b.body, expectedHash, force: b.force === true,
+    });
+    if (!res.ok) {
+      if (res.conflict) {
+        return json({
+          conflict: true, error: res.reason, expectedHash: res.expectedHash, diskHash: res.diskHash,
+          diskContent: res.externalDocument?.body ?? "",
+          conflictPath: path.relative(deps.cognitiveIndex.vault.memoryDir, res.conflictPath).split(path.sep).join("/"),
+        }, 409);
+      }
+      return err(res.reason, 400);
+    }
+    deps.cognitiveIndex.syncFromVault();
+    return json({
+      document: {
+        ...res.document,
+        relPath: path.relative(deps.cognitiveIndex.vault.memoryDir, res.document.filePath).split(path.sep).join("/"),
+      },
+    });
+  }
+  if (deps.cognitiveIndex && p === "/api/cognitive/conflicts/resolve" && m === "POST") {
+    const b = await readJson<{ conflictRelPath?: string; action?: "keep_local" | "use_conflict" | "save_merged"; mergedBody?: string }>(req);
+    if (!b?.conflictRelPath || !b.action || !["keep_local", "use_conflict", "save_merged"].includes(b.action)) {
+      return err("`conflictRelPath` and valid `action` ('keep_local' | 'use_conflict' | 'save_merged') are required.");
+    }
+    const res = deps.cognitiveIndex.vault.resolveConflictFile({
+      conflictRelPath: b.conflictRelPath, action: b.action, mergedBody: b.mergedBody,
+    });
+    if (!res.ok) return err(res.reason ?? "Conflict resolution failed.", 400);
+    deps.cognitiveIndex.syncFromVault();
+    return json({ ok: true, resolvedDoc: res.resolvedDoc ?? null });
+  }
+  if (deps.objectRegistry && p === "/api/rail/prefs" && m === "GET") {
+    return json(deps.objectRegistry.listRailPrefs());
+  }
+  if (deps.objectRegistry && p === "/api/rail/prefs" && m === "PUT") {
+    const b = await readJson<{
+      objectId?: string; kind?: RegisteredObjectKind; stableKey?: string; currentPath?: string | null; title?: string;
+      pinned?: boolean; hidden?: boolean; markVisited?: boolean;
+    }>(req);
+    const saved = deps.objectRegistry.upsertRailPref(b);
+    return json({ ...saved, ...deps.objectRegistry.listRailPrefs() });
   }
 
   // --- Reserved Multi-Device Offline-First & Bidirectional Sync Endpoints ---

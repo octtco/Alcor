@@ -87,6 +87,7 @@ struct MoriMacShell: View {
             openLibrarySelection(newValue)
             store.inspectorMemory = nil; store.inspectorPath = nil
             if store.isSideChatOpen { closeSide() }
+            if newValue == .cognitive { Task { await store.refreshCognitiveVault() } }
         }
     }
 

@@ -14,9 +14,13 @@ struct PersonalAgentMacApp: App {
                 .preferredColorScheme(scheme)
                 .frame(minWidth: 680, minHeight: 560)
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    store.handleAppFocusChanged(isFocused: true)
                     if !store.connectionState.isConnected {
                         Task { await store.bootstrapAndConnect() }
                     }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+                    store.handleAppFocusChanged(isFocused: false)
                 }
         }
         .windowStyle(.hiddenTitleBar)

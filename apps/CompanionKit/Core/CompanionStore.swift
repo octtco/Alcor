@@ -23,6 +23,24 @@ public enum ActiveModal: Equatable, Identifiable {
 public enum ApprovalLayer: String, CaseIterable { case summary, diff }
 public enum AppLanguage: String, CaseIterable { case zh, en }
 
+public struct QueuedFollowUpItem: Identifiable, Equatable, Sendable {
+    public let id: String
+    public var content: String
+    public let createdAt: Date
+
+    public init(id: String = UUID().uuidString, content: String, createdAt: Date = Date()) {
+        self.id = id
+        self.content = content
+        self.createdAt = createdAt
+    }
+}
+
+public enum SaveEditOutcome: Sendable {
+    case saved
+    case conflict(ConflictPayloadDTO)
+    case failed(String)
+}
+
 /// Lightweight no-op shim keeping frozen iOS CompanionApp source-compatible after telemetry retirement.
 @MainActor
 public final class TelemetryTracker {
@@ -49,6 +67,9 @@ public final class CompanionStore: ObservableObject {
                 isUpdatingBrowserPolicy = false
                 barkSettings = nil; routines = []; unseenWorkNoticeIds.removeAll()
                 workspaceRoot = nil; workspaceFiles = []; searchResults = []
+                cognitiveDocs = []; cognitiveConflicts = []; railPrefs = []; registeredObjects = []; syncStatus = nil
+                queuedFollowUpsBySession.removeAll()
+                ws.resetCursor()
                 workspaceSeq &+= 1; searchSeq &+= 1; historySeq &+= 1
                 isLoadingWorkspaceFiles = false; isSearchingMessages = false
             }
@@ -131,6 +152,7 @@ public final class CompanionStore: ObservableObject {
         let content: String
         let images: [MessageImageAttachmentDTO]
         let filePaths: Set<String>
+        let idempotencyKey: String
     }
     var failedSends: [String: FailedSend] = [:]
     @Published public var sideMessagesBySession: [String: [MessageDTO]] = [:]
@@ -146,6 +168,17 @@ public final class CompanionStore: ObservableObject {
     @Published public var selectedIdentityDocKey: String = "SOUL.md"
     @Published public var memories: [MemoryDTO] = []
     @Published public var memoryCorrections: [MemoryCorrectionDTO] = []
+    // MARK: - Phase 1.5 1C Cognitive Vault, Learning Switch, Durable Rail Prefs & Sync Status
+    @Published public var cognitiveDocs: [CognitiveDocDTO] = []
+    @Published public var cognitiveConflicts: [CognitiveConflictDTO] = []
+    @Published public var isLoadingCognitiveVault = false
+    @Published public var autoLearningEnabled: Bool = true
+    @Published public var learningOutboxPending: Int = 0
+    @Published public var isSavingLearningSettings = false
+    @Published public var railPrefs: [RailUserPrefDTO] = []
+    @Published public var registeredObjects: [ObjectRegistryEntryDTO] = []
+    @Published public var syncStatus: SyncStatusDTO?
+    @Published public var queuedFollowUpsBySession: [String: [QueuedFollowUpItem]] = [:]
     @Published public var primaryModelName: String = "未连接"
     @Published public var modelSlots: [String: ModelSlotInfoDTO] = [:]
     @Published public var providerSecrets: [String: ProviderSecretStatusDTO] = [:]
@@ -183,7 +216,11 @@ public final class CompanionStore: ObservableObject {
     @Published public var macQuietHoursEnd = UserDefaults.standard.string(forKey: "mori.quietHoursEnd") ?? "08:00" {
         didSet { UserDefaults.standard.set(macQuietHoursEnd, forKey: "mori.quietHoursEnd") }
     }
+    @Published public var macNotificationHysteresisSeconds: Double = UserDefaults.standard.object(forKey: "mori.notifyHysteresisSeconds") as? Double ?? 6.0 {
+        didSet { UserDefaults.standard.set(macNotificationHysteresisSeconds, forKey: "mori.notifyHysteresisSeconds") }
+    }
     private var notifiedIds: Set<String> = []
+    private var pendingMacNotifications: [String: Task<Void, Never>] = [:]
     #endif
     @Published public var unseenWorkNoticeIds: Set<String> = []
     @Published public var browserStatus: BrowserStatusDTO?
@@ -340,8 +377,15 @@ public final class CompanionStore: ObservableObject {
             reconnectAttempt = 0
             connectionState = .connected
             startWebSocket(generation: myGen, baseURL: base, apiToken: token)
+            #if os(macOS)
+            ws.sendPresence(focused: NSApp?.isActive == true, activeSessionId: main.session.id)
+            #endif
             Task { await refreshRoutines() }
             Task { await refreshBrowserSettings() }
+            Task { await refreshCognitiveVault() }
+            Task { await refreshLearningSettings() }
+            Task { await refreshRailPrefs() }
+            Task { await refreshSyncStatus() }
             Task {
                 let previous = barkSettings
                 if let settings = try? await api.getNotificationSettings(baseURL: base),
@@ -449,20 +493,43 @@ public final class CompanionStore: ObservableObject {
     }
     #endif
 
+    public func handleAppFocusChanged(isFocused: Bool) {
+        ws.sendPresence(focused: isFocused, activeSessionId: mainSession?.id)
+        #if os(macOS)
+        if isFocused {
+            for task in pendingMacNotifications.values { task.cancel() }
+            pendingMacNotifications.removeAll()
+        }
+        #endif
+    }
+
     private func postMacNotificationIfNeeded(id: String, title: String, body: String, isRestricted: Bool, kind: MacNotificationKind) {
         #if os(macOS)
         guard macNotificationsEnabled, Bundle.main.bundleURL.pathExtension == "app", Bundle.main.bundleIdentifier != nil,
-              NSApp?.isActive != true, !isInsideMacQuietHours(), notifiedIds.insert(id).inserted else { return }
+              !isInsideMacQuietHours(), notifiedIds.insert(id).inserted else { return }
         if kind == .approval && !macNotifyApprovals { return }
         if kind == .work && !macNotifyWorkEvents { return }
+        // Immediate suppression when user is actively looking at Mori; otherwise apply 6s focus hysteresis
+        // (V1.3 Phase 1.5) so quick switches or approvals handled on another device never cause redundant alerts.
+        if NSApp?.isActive == true { return }
+        let delaySeconds = max(0, macNotificationHysteresisSeconds)
         let hideBody = isRestricted || !macNotifyShowPreview
-        Task {
+        pendingMacNotifications[id]?.cancel()
+        pendingMacNotifications[id] = Task { [weak self] in
+            if delaySeconds > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+            }
+            guard let self, !Task.isCancelled else { return }
+            defer { self.pendingMacNotifications.removeValue(forKey: id) }
+            guard self.macNotificationsEnabled, NSApp?.isActive != true, !self.isInsideMacQuietHours() else { return }
+            if kind == .approval, let current = self.approvals.first(where: { $0.id == id }), current.status != "pending" { return }
+            if kind == .work, !self.unseenWorkNoticeIds.contains(id) { return }
             let center = UNUserNotificationCenter.current()
             guard (try? await center.requestAuthorization(options: [.alert, .sound])) == true,
-                  macNotificationsEnabled, NSApp?.isActive != true else { return }
+                  self.macNotificationsEnabled, NSApp?.isActive != true else { return }
             let content = UNMutableNotificationContent()
             content.title = title
-            content.body = hideBody ? (language == .zh ? "请在 Mori 内查看详情。" : "Open Mori to view details.") : String(body.prefix(180))
+            content.body = hideBody ? (self.language == .zh ? "请在 Mori 内查看详情。" : "Open Mori to view details.") : String(body.prefix(180))
             content.sound = .default
             try? await center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
         }
@@ -560,6 +627,9 @@ public final class CompanionStore: ObservableObject {
             Task { await self.refreshInbox() }
         case .workUpdated(let id, _):
             Task { await refreshWork(id) }
+        case .syncResyncRequired:
+            ws.resetCursor()
+            Task { await bootstrapAndConnect() }
         case .systemStatus:
             if isHubOpen && hubSection == .inbox { Task { await refreshRoutines() } }
             Task { if let st = try? await api.getStatus(baseURL: serverURL) { applyStatus(st) } }
@@ -578,6 +648,16 @@ public final class CompanionStore: ObservableObject {
         turnFinishSeqBySession[sessionId, default: 0] &+= 1
         if sessionId == mainSession?.id { isSendingMain = false }
         else { setSendingSide(false, for: sessionId) }
+
+        // Auto-dispatch next queued Follow-Up item cleanly when a turn completes normally (not on error).
+        if message.status != "error", var queue = queuedFollowUpsBySession[sessionId], !queue.isEmpty {
+            let next = queue.removeFirst()
+            queuedFollowUpsBySession[sessionId] = queue.isEmpty ? nil : queue
+            Task {
+                if sessionId == self.mainSession?.id { _ = await self.sendMainMessage(next.content) }
+                else { _ = await self.sendSideMessage(next.content, sessionId: sessionId) }
+            }
+        }
     }
 
     func refreshInbox() async {

@@ -43,15 +43,59 @@ public enum KeychainTokenStore {
     }
 }
 
+public enum ClientDeviceIdentity {
+    private static let key = "mori.client.deviceId"
+
+    public static var deviceId: String {
+        if let saved = UserDefaults.standard.string(forKey: key), !saved.isEmpty { return saved }
+        #if os(macOS)
+        let prefix = "cli_mac_"
+        #elseif os(iOS)
+        let prefix = "cli_ios_"
+        #else
+        let prefix = "cli_"
+        #endif
+        let generated = prefix + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
+        UserDefaults.standard.set(generated, forKey: key)
+        return generated
+    }
+
+    public static var platform: String {
+        #if os(macOS)
+        return "macos"
+        #elseif os(iOS)
+        return "ios"
+        #else
+        return "unknown"
+        #endif
+    }
+
+    public static var deviceName: String {
+        #if os(macOS)
+        return Host.current().localizedName ?? "Mac"
+        #elseif os(iOS)
+        return "iPhone"
+        #else
+        return "Mori Client"
+        #endif
+    }
+
+    public static var clientVersion: String {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.2.0"
+    }
+}
+
 public enum AssistantAPIError: LocalizedError, Sendable {
     case invalidURL(String)
     case httpError(statusCode: Int, message: String)
+    case conflict(ConflictPayloadDTO)
     case decodingError(String)
 
     public var errorDescription: String? {
         switch self {
         case .invalidURL(let raw): return "无效服务地址：\(raw)"
         case .httpError(let code, let msg): return "服务返回 \(code)：\(msg)"
+        case .conflict(let payload): return payload.error ?? "文件内容已在外部更新，请先对比差异。"
         case .decodingError(let msg): return "数据解析失败：\(msg)"
         }
     }
@@ -131,19 +175,29 @@ public final class AssistantAPIClient: @unchecked Sendable {
 
     private func encodePath(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? s }
 
-    private func request<T: Decodable>(baseURL: String, path: String, method: String = "GET", body: [String: Any]? = nil) async throws -> T {
-        let data = try await authorizedRequest(baseURL: baseURL, path: path, method: method, body: body)
+    private func request<T: Decodable>(
+        baseURL: String, path: String, method: String = "GET", body: [String: Any]? = nil, extraHeaders: [String: String] = [:]
+    ) async throws -> T {
+        let data = try await authorizedRequest(baseURL: baseURL, path: path, method: method, body: body, extraHeaders: extraHeaders)
         do { return try decoder.decode(T.self, from: data) }
         catch { throw AssistantAPIError.decodingError(error.localizedDescription) }
     }
 
-    private func authorizedRequest(baseURL: String, path: String, method: String = "GET", body: [String: Any]? = nil, accept: String = "application/json") async throws -> Data {
+    private func authorizedRequest(
+        baseURL: String, path: String, method: String = "GET", body: [String: Any]? = nil,
+        accept: String = "application/json", extraHeaders: [String: String] = [:]
+    ) async throws -> Data {
         let root = try normalizedBase(baseURL)
         guard let url = URL(string: path, relativeTo: root) else { throw AssistantAPIError.invalidURL("\(baseURL)\(path)") }
         var req = URLRequest(url: url)
         req.httpMethod = method
         if path.hasPrefix("/api/inbox/"), path.hasSuffix("/approve") { req.timeoutInterval = 80 }
         req.setValue(accept, forHTTPHeaderField: "Accept")
+        req.setValue(ClientDeviceIdentity.deviceId, forHTTPHeaderField: "X-Mori-Device-Id")
+        req.setValue(ClientDeviceIdentity.platform, forHTTPHeaderField: "X-Mori-Platform")
+        req.setValue(ClientDeviceIdentity.deviceName, forHTTPHeaderField: "X-Mori-Device-Name")
+        req.setValue(ClientDeviceIdentity.clientVersion, forHTTPHeaderField: "X-Mori-Client-Version")
+        for (k, v) in extraHeaders where !v.isEmpty { req.setValue(v, forHTTPHeaderField: k) }
         let tok = currentToken()
         if !tok.isEmpty { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
         if let body {
@@ -152,6 +206,11 @@ public final class AssistantAPIClient: @unchecked Sendable {
         }
         let (data, response) = try await session(for: url).data(for: req)
         guard let http = response as? HTTPURLResponse else { throw AssistantAPIError.httpError(statusCode: 0, message: "无响应") }
+        if http.statusCode == 409,
+           let payload = try? decoder.decode(ConflictPayloadDTO.self, from: data),
+           payload.conflict == true {
+            throw AssistantAPIError.conflict(payload)
+        }
         guard (200..<300).contains(http.statusCode) else {
             let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
                 ?? String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
@@ -193,12 +252,17 @@ public final class AssistantAPIClient: @unchecked Sendable {
         return response.results
     }
 
-    public func sendMessage(baseURL: String, sessionId: String, content: String, images: [MessageImageAttachmentDTO] = [], steerIfActive: Bool = false, chat: [String: String]? = nil) async throws -> SendMessageResponseDTO {
+    public func sendMessage(
+        baseURL: String, sessionId: String, content: String, images: [MessageImageAttachmentDTO] = [],
+        steerIfActive: Bool = false, chat: [String: String]? = nil, idempotencyKey: String? = nil
+    ) async throws -> SendMessageResponseDTO {
         var body: [String: Any] = ["content": content]
         if let chat { body["chat"] = chat }
         if !images.isEmpty { body["images"] = imageBody(images) }
         if steerIfActive { body["steerIfActive"] = true }
-        return try await request(baseURL: baseURL, path: "/api/sessions/\(encodePath(sessionId))/messages", method: "POST", body: body)
+        var headers: [String: String] = [:]
+        if let key = idempotencyKey, !key.isEmpty { headers["Idempotency-Key"] = key }
+        return try await request(baseURL: baseURL, path: "/api/sessions/\(encodePath(sessionId))/messages", method: "POST", body: body, extraHeaders: headers)
     }
 
     public func reviseMessage(baseURL: String, sessionId: String, messageId: String, action: String, content: String? = nil) async throws -> SendMessageResponseDTO {
@@ -207,11 +271,16 @@ public final class AssistantAPIClient: @unchecked Sendable {
         return try await request(baseURL: baseURL, path: "/api/sessions/\(encodePath(sessionId))/messages/\(encodePath(messageId))/revise", method: "POST", body: body)
     }
 
-    public func steerSession(baseURL: String, sessionId: String, content: String, images: [MessageImageAttachmentDTO] = [], chat: [String: String]? = nil) async throws -> SendMessageResponseDTO {
+    public func steerSession(
+        baseURL: String, sessionId: String, content: String, images: [MessageImageAttachmentDTO] = [],
+        chat: [String: String]? = nil, idempotencyKey: String? = nil
+    ) async throws -> SendMessageResponseDTO {
         var body: [String: Any] = ["content": content]
         if let chat { body["chat"] = chat }
         if !images.isEmpty { body["images"] = imageBody(images) }
-        return try await request(baseURL: baseURL, path: "/api/sessions/\(encodePath(sessionId))/steer", method: "POST", body: body)
+        var headers: [String: String] = [:]
+        if let key = idempotencyKey, !key.isEmpty { headers["Idempotency-Key"] = key }
+        return try await request(baseURL: baseURL, path: "/api/sessions/\(encodePath(sessionId))/steer", method: "POST", body: body, extraHeaders: headers)
     }
 
     public func abortSession(baseURL: String, sessionId: String) async throws -> Bool {
@@ -387,8 +456,15 @@ public final class AssistantAPIClient: @unchecked Sendable {
         let _: JSONValue = try await request(baseURL: baseURL, path: "/api/workspace/file/undo", method: "POST", body: ["path": path])
     }
 
-    public func updateWorkspaceFile(baseURL: String, path: String, content: String) async throws -> WorkspaceFileDetailDTO {
-        try await request(baseURL: baseURL, path: "/api/workspace/file", method: "PUT", body: ["path": path, "content": content])
+    public func updateWorkspaceFile(
+        baseURL: String, path: String, content: String, expectedHash: String? = nil, force: Bool = false
+    ) async throws -> WorkspaceFileDetailDTO {
+        var body: [String: Any] = ["path": path, "content": content]
+        if let expectedHash, !expectedHash.isEmpty, !force { body["expectedHash"] = expectedHash }
+        if force { body["force"] = true }
+        var headers: [String: String] = [:]
+        if let expectedHash, !expectedHash.isEmpty, !force { headers["If-Match"] = "\"\(expectedHash)\"" }
+        return try await request(baseURL: baseURL, path: "/api/workspace/file", method: "PUT", body: body, extraHeaders: headers)
     }
 
     // MARK: - Identity, FileMemory, Models & System Controls
@@ -397,8 +473,15 @@ public final class AssistantAPIClient: @unchecked Sendable {
         (try await request(baseURL: baseURL, path: "/api/identity") as IdentityListResponseDTO).documents
     }
 
-    public func updateIdentityDoc(baseURL: String, docKey: String, content: String) async throws {
-        let _: JSONValue = try await request(baseURL: baseURL, path: "/api/identity/\(encodePath(docKey))", method: "PUT", body: ["content": content, "rationale": "Updated from native app"])
+    public func updateIdentityDoc(
+        baseURL: String, docKey: String, content: String, expectedHash: String? = nil, force: Bool = false
+    ) async throws {
+        var body: [String: Any] = ["content": content, "rationale": "Updated from native app"]
+        if let expectedHash, !expectedHash.isEmpty, !force { body["expectedHash"] = expectedHash }
+        if force { body["force"] = true }
+        var headers: [String: String] = [:]
+        if let expectedHash, !expectedHash.isEmpty, !force { headers["If-Match"] = "\"\(expectedHash)\"" }
+        let _: JSONValue = try await request(baseURL: baseURL, path: "/api/identity/\(encodePath(docKey))", method: "PUT", body: body, extraHeaders: headers)
     }
 
     public func getIdentityDocDetail(baseURL: String, docKey: String) async throws -> IdentityDocDetailDTO {
@@ -470,6 +553,72 @@ public final class AssistantAPIClient: @unchecked Sendable {
     public func clearRestorePause(baseURL: String) async throws {
         let _: JSONValue = try await request(baseURL: baseURL, path: "/api/system/clear-restore-pause", method: "POST", body: [:])
     }
+
+    // MARK: - Phase 1.5 1C Cognitive Vault, Durable Rail Prefs, Learning & Multi-Device Sync
+
+    public func listCognitiveVault(baseURL: String, kind: String? = nil) async throws -> CognitiveVaultBundleDTO {
+        let q = kind.flatMap { $0.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) }.map { "?kind=\($0)" } ?? ""
+        return try await request(baseURL: baseURL, path: "/api/cognitive/docs\(q)")
+    }
+
+    public func updateCognitiveDoc(
+        baseURL: String, id: String, title: String? = nil, body content: String, expectedHash: String? = nil, force: Bool = false
+    ) async throws -> CognitiveDocDTO {
+        var payload: [String: Any] = ["body": content]
+        if let title { payload["title"] = title }
+        if let expectedHash, !expectedHash.isEmpty, !force { payload["expectedHash"] = expectedHash }
+        if force { payload["force"] = true }
+        var headers: [String: String] = [:]
+        if let expectedHash, !expectedHash.isEmpty, !force { headers["If-Match"] = "\"\(expectedHash)\"" }
+        let res: CognitiveDocUpdateResponseDTO = try await request(
+            baseURL: baseURL, path: "/api/cognitive/docs/\(encodePath(id))", method: "PUT", body: payload, extraHeaders: headers
+        )
+        return res.document
+    }
+
+    public func resolveCognitiveConflict(
+        baseURL: String, conflictRelPath: String, action: String, mergedBody: String? = nil
+    ) async throws {
+        var payload: [String: Any] = ["conflictRelPath": conflictRelPath, "action": action]
+        if let mergedBody { payload["mergedBody"] = mergedBody }
+        let _: JSONValue = try await request(baseURL: baseURL, path: "/api/cognitive/conflicts/resolve", method: "POST", body: payload)
+    }
+
+    public func getLearningSettings(baseURL: String) async throws -> LearningSettingsDTO {
+        try await request(baseURL: baseURL, path: "/api/learning/settings")
+    }
+
+    public func updateLearningSettings(baseURL: String, autoLearningEnabled: Bool) async throws -> LearningSettingsDTO {
+        try await request(baseURL: baseURL, path: "/api/learning/settings", method: "PUT", body: ["autoLearningEnabled": autoLearningEnabled])
+    }
+
+    public func getRailPrefs(baseURL: String) async throws -> RailPrefsBundleDTO {
+        try await request(baseURL: baseURL, path: "/api/rail/prefs")
+    }
+
+    public func updateRailPref(
+        baseURL: String, objectId: String? = nil, kind: String? = nil, stableKey: String? = nil,
+        currentPath: String? = nil, title: String? = nil, pinned: Bool? = nil, hidden: Bool? = nil, markVisited: Bool = false
+    ) async throws -> RailPrefsBundleDTO {
+        var payload: [String: Any] = [:]
+        if let objectId { payload["objectId"] = objectId }
+        if let kind { payload["kind"] = kind }
+        if let stableKey { payload["stableKey"] = stableKey }
+        if let currentPath { payload["currentPath"] = currentPath }
+        if let title { payload["title"] = title }
+        if let pinned { payload["pinned"] = pinned }
+        if let hidden { payload["hidden"] = hidden }
+        if markVisited { payload["markVisited"] = true }
+        return try await request(baseURL: baseURL, path: "/api/rail/prefs", method: "PUT", body: payload)
+    }
+
+    public func getSyncStatus(baseURL: String) async throws -> SyncStatusDTO {
+        try await request(baseURL: baseURL, path: "/api/sync/status")
+    }
+
+    public func createManifestBackup(baseURL: String, reason: String = "manual") async throws -> ManifestBackupSnapshotDTO {
+        (try await request(baseURL: baseURL, path: "/api/backups/manifest", method: "POST", body: ["reason": reason]) as ManifestBackupResponseDTO).snapshot
+    }
 }
 
 // MARK: - Live WebSocket Event Stream
@@ -481,6 +630,7 @@ public final class AssistantWebSocketClient: @unchecked Sendable {
     private let remoteSession: URLSession
     private var listenTask: Task<Void, Never>?
     private var activeConnectionId: UInt64 = 0
+    private var lastEventSeq: Int = 0
 
     public init() {
         let directCfg = URLSessionConfiguration.default
@@ -495,13 +645,41 @@ public final class AssistantWebSocketClient: @unchecked Sendable {
 
     private func isCurrent(_ id: UInt64) -> Bool { lock.lock(); defer { lock.unlock() }; return activeConnectionId == id }
 
-    public func connect(baseURL: String, apiToken: String = "", onEvent: @escaping @Sendable (RuntimeStreamEvent) -> Void, onDisconnect: @escaping @Sendable () -> Void) {
+    public func resetCursor() { lock.lock(); lastEventSeq = 0; lock.unlock() }
+
+    public func sendPresence(focused: Bool, activeSessionId: String? = nil) {
+        lock.lock()
+        let activeTask = self.task
+        lock.unlock()
+        guard let activeTask else { return }
+        var payload: [String: Any] = ["type": "client.presence", "focused": focused]
+        if let activeSessionId { payload["activeSessionId"] = activeSessionId }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let text = String(data: data, encoding: .utf8) else { return }
+        activeTask.send(.string(text)) { _ in }
+    }
+
+    public func connect(baseURL: String, apiToken: String = "", afterEventSeq: Int? = nil, onEvent: @escaping @Sendable (RuntimeStreamEvent) -> Void, onDisconnect: @escaping @Sendable () -> Void) {
         let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let wsBase: String
         if trimmed.hasPrefix("https://") { wsBase = "wss://" + trimmed.dropFirst(8) }
         else if trimmed.hasPrefix("http://") { wsBase = "ws://" + trimmed.dropFirst(7) }
         else { disconnect(); return }
-        guard let url = URL(string: "\(wsBase)/ws") else { disconnect(); return }
+
+        lock.lock()
+        let cursor = afterEventSeq ?? lastEventSeq
+        lock.unlock()
+
+        var comps = URLComponents(string: "\(wsBase)/ws")
+        var queryItems = [
+            URLQueryItem(name: "deviceId", value: ClientDeviceIdentity.deviceId),
+            URLQueryItem(name: "platform", value: ClientDeviceIdentity.platform),
+            URLQueryItem(name: "deviceName", value: ClientDeviceIdentity.deviceName),
+            URLQueryItem(name: "clientVersion", value: ClientDeviceIdentity.clientVersion),
+        ]
+        if cursor > 0 { queryItems.append(URLQueryItem(name: "afterEventSeq", value: String(cursor))) }
+        comps?.queryItems = queryItems
+        guard let url = comps?.url else { disconnect(); return }
 
         var wsRequest = URLRequest(url: url)
         let cleanToken = apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -520,7 +698,14 @@ public final class AssistantWebSocketClient: @unchecked Sendable {
                     let message = try await wsTask.receive()
                     guard self.isCurrent(myId) else { break }
                     let text: String? = switch message { case .string(let s): s; case .data(let d): String(data: d, encoding: .utf8); @unknown default: nil }
-                    if let data = text?.data(using: .utf8), let event = Self.parseEvent(data: data, decoder: decoder) { onEvent(event) }
+                    if let data = text?.data(using: .utf8) {
+                        if let seq = Self.extractEventSeq(data: data), seq > 0 {
+                            self.lock.lock()
+                            if seq > self.lastEventSeq { self.lastEventSeq = seq }
+                            self.lock.unlock()
+                        }
+                        if let event = Self.parseEvent(data: data, decoder: decoder) { onEvent(event) }
+                    }
                 } catch {
                     if self.isCurrent(myId) { onDisconnect() }
                     break
@@ -531,6 +716,13 @@ public final class AssistantWebSocketClient: @unchecked Sendable {
         oldListen?.cancel()
         oldTask?.cancel(with: .normalClosure, reason: nil)
         wsTask.resume()
+    }
+
+    private static func extractEventSeq(data: Data) -> Int? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        if let seq = root["eventSeq"] as? Int { return seq }
+        if let status = root["status"] as? [String: Any], let seq = status["latestEventSeq"] as? Int { return seq }
+        return nil
     }
 
     public func disconnect() {
@@ -592,6 +784,12 @@ public final class AssistantWebSocketClient: @unchecked Sendable {
             return .inboxUpdated(approvalId: (root["approvalId"] as? String) ?? "")
         case "work.updated":
             return .workUpdated(sessionId: (root["sessionId"] as? String) ?? "", status: (root["status"] as? String) ?? "")
+        case "sync.resync_required":
+            return .syncResyncRequired(
+                reason: (root["reason"] as? String) ?? "cursor_evicted",
+                oldestEventSeq: (root["oldestEventSeq"] as? Int) ?? 0,
+                latestEventSeq: (root["latestEventSeq"] as? Int) ?? 0
+            )
         case "system.status":
             return .systemStatus
         default:

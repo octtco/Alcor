@@ -40,7 +40,7 @@ describe("Step 0: v0.2 kernel, providers and Seatbelt", () => {
     const dir = tempDir();
     const dataDir = path.join(dir, "data");
     const db = new KernelDatabase({ dataDir, migrationsDir });
-    expect(db.getAppliedMigrations().map((migration) => migration.version)).toEqual([1, 2]);
+    expect(db.getAppliedMigrations().map((migration) => migration.version)).toEqual([1, 2, 3]);
     const oldSession = db.createSession({ kind: "bot", title: "Legacy" });
     expect(db.getOrCreatePrimaryBotSession().id).toBe(oldSession.id);
     expect(db.getOrCreatePrimaryBotSession().isPrimary).toBe(true);
@@ -66,6 +66,9 @@ describe("Step 0: v0.2 kernel, providers and Seatbelt", () => {
       "learning_outbox",
       "lexical_terms",
       "messages",
+      "object_links",
+      "object_registry",
+      "rail_user_prefs",
       "sessions",
       "side_chats",
       "turn_traces",

@@ -188,7 +188,8 @@ struct MoriSettings: View {
         .onAppear { server = store.serverURL }
         .onChange(of: store.serverURL) { server = store.serverURL; token = ""; editing = nil; editingProvider = nil; pending = [:]; backupMessage = nil; backupVerifications = [:] }
         .onChange(of: page) { _, next in
-            if next == .device { Task { await store.refreshBackups() } }
+            if next == .memory { Task { await store.refreshLearningSettings(); await store.refreshCognitiveVault() } }
+            if next == .device { Task { await store.refreshBackups(); await store.refreshSyncStatus() } }
             if next == .privacy { Task { await store.refreshBrowserSettings() } }
         }
         .sheet(item: $editing) { role in MoriProviderEditor(store: store, role: role) }
@@ -545,6 +546,17 @@ struct MoriSettings: View {
                 }.buttonStyle(MoriRowStyle()).padding(.horizontal, -8)
             }
             heading(zh ? "主动关怀与记忆" : "Outreach & Memory", top: 22)
+            row(
+                zh ? "自动学习与 Wiki 整理" : "Auto-learning & Wiki compiler",
+                subtitle: store.learningOutboxPending > 0
+                    ? (zh ? "后台待整理事件：\(store.learningOutboxPending) 条（关闭后仅停止自动提炼，已确认规则继续生效）" : "\(store.learningOutboxPending) pending events; confirmed rules remain active")
+                    : (zh ? "关闭后立即停止后台自动归纳新候选，现有规则和 Wiki 不受影响" : "Pause background learning; existing rules and Wiki remain active")
+            ) {
+                Toggle("", isOn: Binding(
+                    get: { store.autoLearningEnabled },
+                    set: { next in Task { await store.setAutoLearning(enabled: next) } }
+                )).labelsHidden()
+            }.disabled(!store.connectionState.isConnected || store.isSavingLearningSettings)
             row(zh ? "允许 Mori 主动发起关怀" : "Proactive outreach", subtitle: zh ? "在合适时机主动跟进未完成事项或日常关心" : "Let Mori proactively follow up when appropriate") {
                 Toggle("", isOn: Binding(
                     get: { store.proactiveOutreachEnabled },
@@ -730,6 +742,17 @@ struct MoriSettings: View {
                     row(zh ? "通知中显示内容摘要" : "Show preview in notifications", subtitle: zh ? "关闭后仅显示通知类型，隐私事务始终脱敏" : "Hide message bodies when off; private items are always masked") {
                         Toggle("", isOn: $store.macNotifyShowPreview).labelsHidden()
                     }
+                    let hysteresisChoices = [
+                        ("0", zh ? "立即" : "Immediate"),
+                        ("3", zh ? "3 秒" : "3s"),
+                        ("6", zh ? "6 秒（推荐）" : "6s (Recommended)"),
+                        ("10", zh ? "10 秒" : "10s"),
+                    ]
+                    row(zh ? "焦点通知迟滞" : "Focus notification delay", subtitle: zh ? "窗口失焦且超过此时长仍未处理时才弹出桌面提醒，避免盯屏骚扰" : "Wait while unfocused before alerting so active work is never interrupted") {
+                        choice("\(Int(store.macNotificationHysteresisSeconds.rounded()))", hysteresisChoices) { val in
+                            if let sec = Double(val) { store.macNotificationHysteresisSeconds = sec }
+                        }
+                    }
                     row(zh ? "安静时段" : "Quiet hours", subtitle: zh ? "定时静音桌面推送（到点提醒不受影响）" : "Mute desktop notifications during scheduled hours") {
                         Toggle("", isOn: $store.macQuietHoursEnabled).labelsHidden()
                     }
@@ -775,6 +798,15 @@ struct MoriSettings: View {
                     Circle().fill(store.connectionState.isConnected ? store.accent.color : MoriStyle.quiet).frame(width: 6, height: 6)
                     Text(store.connectionState.isConnected ? (store.isLocalBackend ? (zh ? "本地运行" : "Local") : (zh ? "已连接" : "Connected")) : store.connectionState == .connecting ? (zh ? "连接中" : "Connecting") : (zh ? "离线" : "Offline"))
                         .foregroundStyle(MoriStyle.secondary)
+                }
+            }
+            if let sync = store.syncStatus {
+                row(zh ? "节点副本 ID" : "Node replica ID", subtitle: zh ? "用于多设备离线双向同步与冲突溯源" : "Replica identity for multi-device offline sync") {
+                    Text(sync.device.deviceId).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(MoriStyle.secondary).textSelection(.enabled)
+                }
+                row(zh ? "在线客户端与事件游标" : "Connected clients & cursor") {
+                    Text(zh ? "\(sync.connectedDevices.count) 台在线 · seq #\(sync.latestEventSeq)" : "\(sync.connectedDevices.count) online · seq #\(sync.latestEventSeq)")
+                        .font(.system(size: 12)).foregroundStyle(MoriStyle.secondary)
                 }
             }
             heading(zh ? "服务地址" : "Server URL", top: 14)
@@ -828,6 +860,19 @@ struct MoriSettings: View {
                         Text(zh ? "立即备份" : "Back up now")
                     }
                     .font(.system(size: 12.5, weight: .medium)).foregroundStyle(store.accent.textColor)
+                }.buttonStyle(.plain).disabled(!store.connectionState.isConnected || store.isManagingBackups)
+            }
+            row(zh ? "一致性清单备份（T6）" : "Manifest snapshot (T6)", subtitle: zh ? "连同 SQLite、1C Markdown 记忆与产物一起做 SHA-256 打包（不含墓碑）" : "Bundles SQLite, Markdown memory & artifacts with SHA-256 manifest") {
+                Button {
+                    backupMessage = nil
+                    Task {
+                        if let snap = await store.createManifestBackup(reason: "mac_manual") {
+                            backupMessage = zh ? "已生成清单快照（\(snap.fileCount) 个文件）" : "Manifest snapshot created (\(snap.fileCount) files)"
+                        }
+                    }
+                } label: {
+                    Text(zh ? "生成清单快照" : "Create manifest")
+                        .font(.system(size: 12.5, weight: .medium)).foregroundStyle(store.accent.textColor)
                 }.buttonStyle(.plain).disabled(!store.connectionState.isConnected || store.isManagingBackups)
             }
             if let backupMessage {
