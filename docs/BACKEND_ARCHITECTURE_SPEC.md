@@ -1,277 +1,261 @@
-# Mori 后端重构架构规格书：业务流程 · 数据流向 · 事务边界 · 模块划分
+# Mori 后端架构规格书 V1.3（定稿 · 已拍板 `1C + 2A + 3A`）
 
-> **文档版本**：V1.1（首版取消内容敏感度判定，保留预留字段）  
-> **日期**：2026-12-16 · 分支：`refactor/minimal-core`  
-> **上游输入**：[BACKEND_REFACTOR_BRIEF.md](./BACKEND_REFACTOR_BRIEF.md) · GPT 独立评审与 30 条回放规格（A01–D05）  
-> **核心铁律**：① 第一优先级是日常真实好用；② 人类认知资产以 Markdown 为唯一可写真源，SQLite 仅作可重建索引与机器运行态账本；③ 安全底座 `kernel/` 不可自改、单向依赖；④ 分期推进（Phase 1 认知与约束闭环 → Phase 2 运行时替换与 Codex 外部执行器 → Phase 3 技能复用与克制主动性）。
-
----
-
-## 首版决策与取舍（取消内容敏感度判定 · 仅保留预留字段）
-
-首版**不判断自然语言内容有多敏感**：取消输入与附件名的语义敏感度预检（不再因出现「密码」「病历」等词而拒收、降级或切换模型）、取消按内容密级动态路由模型的出站矩阵、取消摘要密级继承；无需用户逐条标注，不把所有数据统一改为 `public`，首版也不新增分类器或分级设置页。
-
-**字段预留策略（零逻辑、保兼容）**：
-- **既有 SQLite 表与 Swift DTO**（`sessions`、`messages`、`routines`、`approvals_executions`、`turn_traces`）中的 `data_class` / `dataClass` 字段原样保留（`RoutineDTO.dataClass` 等在现 Mac/iOS 端为非空字段），新记录统一沿用默认值 `"personal"`，保证客户端零破坏兼容，但不参与首版拦截或模型路由；
-- **新建 Markdown frontmatter 与 `cognitive_index`** 保留可选字段 `classification`（首版默认省略 / `null`，**零自动赋值、零读取过滤、零出站路由逻辑**），为未来如具备可信本地模型时平滑启用留出结构位置。
-
-**首版保留的两项「与内容无关」的硬隔离**：① **`visibility`（当前会话能访问什么）**；② **`scope`（哪些约定适用于这件事）**。由各调用方固定组装必要输入；用户配置云端模型时，本轮消息、选中附件、适用记忆、历史片段及工具返回值均可能随请求发往该服务（内置执行器亦同），在模型配置处一次说清，日常聊天不逐条弹窗。
-
-| 去向 | 首版允许传递的内容 | 默认不传的内容 |
-| :--- | :--- | :--- |
-| **主聊、旁聊和内置任务使用的已配置模型** | 当前会话可见且任务所需的输入、历史、规则、文件片段和工具结果 | 未共享旁聊、无关项目、完整历史库；配置失效时**不静默改投**其他服务 |
-| **后台学习** | 本地合并与归因；需模型归纳时**沿用该任务已选模型**，只传必要的纠错或结果片段 | 不为省成本自动改投其他服务；不上传整份工具日志、环境变量或完整原始请求响应 |
-| **外部执行器（Phase 2）** | 任务目标、适用规则正文、任务指定的文件与工作区、必要的进度信息 | 原始纠错对话、原话摘录、全量记忆、个人目录与无关工具；另行验证执行器实际文件访问边界 |
-| **Bark 推送** | 固定状态文案（如「有一项任务待确认」）及打开本机应用的深链入口 | 对话正文、任务标题、文件名、工具参数、可直接批准操作的链接 |
-
-**明确凭证与已知边界保护照旧保留**：已知凭证通过 macOS Keychain 交给指定客户端使用，保留现有针对明确凭证字段、已知密钥模式（如环境变量/托管密钥）与 SSRF/工具参数的保护；不对自然语言做通用敏感度识别或自动脱敏承诺。
-
-**旧数据保守兼容**：若存量库已有带旧出站限制（`restricted`）的记录，迁移不得批量改成公开、默认可发云端或借摘要间接外发；首版先将其及已知派生内容留在本地，排除出自动投递与历史重放，待用户重新选择可用范围（无存量数据时跳过此步）。
+> **日期**：2026-12-16 · **分支**：`refactor/backend-v1` · **状态**：已定稿（已融合 V1.2、独立红队 8 P0 + 4 P1 修复，以及用户拍板的 **`1C` 纯 Markdown 真源 + `2A` Phase 1 纯后端零破坏 + `3A` 锚定滞后窗口**）  
+> **配套文档**：[晨间总览](./MORNING_BRIEFING_2026-12-16.md) · [前沿记忆调研](./research/MEMORY_ARCHITECTURES_2026.md) · [Harness UX 拆解](./research/HARNESS_UX_ENGINEERING_TEARDOWN.md) · [红队审计台账](./research/RED_TEAM_AUDIT_V1.3.md)  
+> **适用范围**：Bun + TypeScript 后端与现有 Mac/iOS 原生客户端契约（`CompanionKit` / `MacApp`）。Watch 录音、HealthKit 与手机采集管线维持冻结现状。
 
 ---
 
-## 一、业务流程（6 条核心端到端主链路）
+## 01　已拍板核心决策与首版交付体验
 
-Mori 后端的所有运行行为收束为 6 条边界清晰的主链路，不另起割裂的平行系统：
+### 1.1 已锁定的三大最终取舍（`1C + 2A + 3A`）
+1. **`1C` · 纯 Obsidian-First Markdown 记忆真源（彻底消灭双向同步）**：
+   - **全部长期记忆资产（规则、LLM Wiki 页面、笔记、技能、旁聊私密笔记）均以磁盘 `.md` 文件为唯一可写真源**；
+   - **取消 SQLite `memory_claims` / `claim_evidence` 真源表**，SQLite 仅存：① 机器运行态真源表（6 旧 + 3 新）；② 可随时删表重建的只读派生索引表（`cognitive_index`、`lexical_terms` / FTS5），严格从 `.md` 和 `messages` 单向同步；
+   - 明确并接受 `1C` 的清晰工程边界：可见性隔离与版本快照以**单个 `.md` 文件（按可见范围目录物理分区）**为基本粒度，遗忘某条聚合页内经历时重写页面并清理含该经历的历史快照。
+2. **`2A` · Phase 1 纯后端零破坏平滑交付**：
+   - Phase 1A / 1B **不改动 Swift 客户端代码**，由 `server/routes.ts` 提供向后兼容 DTO 投影（`/api/memories`、`/api/inbox`、工作执行状态），确保现有 Mac/iOS 客户端零错误编译与运行；
+   - 依赖 Swift 改造的体验升级（`If-Match` 冲突对比 UI、`rail_user_prefs` 耐久固定、`MoriRecents` 稳定文件 ID、Mac 本地 6 秒焦点通知迟滞、排队编辑胶囊）统一收口至紧随其后的 **Phase 1.5 客户端联动批次**。
+3. **`3A` · 锚定滞后窗口 + 压缩前静默入队（保 Prompt Cache）**：
+   - 废除每轮滑动丢弃最老一条的 `LIMIT 40`（会永久打穿历史缓存），改用按 `(session_id, created_at, rowid) > anchor` 的**持久化锚定窗口**；
+   - 窗口从 20 条**纯追加增长**到 ~60 条（40 轮内历史前缀字节稳定），达上限时（优先在缓存冷窗 >5 分钟）整批推进锚点并先静默把未落账线索写入 `learning_outbox`；按会话观察日志（Mastra OM）留待 Phase 2+ 可选评估。
 
-### 1. 主聊 / 旁聊交互流（Foreground Turn）
-1. **接收与持久化**：按现有消息格式、附件可读性与大小限制校验；用户消息写入 SQLite `messages`（`data_class` 保持默认值）。**不因输入出现「密码」「病历」等词或附件文件名而自动拒收、分级或换模型**。
-2. **串行排队**：进入单会话队列；若该会话正在运行，按当前回合支持的 `steer` 语义处理。
-3. **上下文装配**：
-   - **确定可见范围**：根据会话、旁聊、项目和用户选定材料确定可用集合，按当前已配置槽位选择模型；
-   - **统一约束解析**：调用 `resolveConstraints(snapshot, audience)`（`audience` 为 `main_chat` 或 `side_chat`），按结构化条件精确查出有效用户约定，处理临时覆盖、严格子集优先与交叉范围冲突；
-   - **有界历史 + 按需证据**：按 `(created_at, rowid)` 倒序分页取有界尾窗（替代当前 `turn_loop.ts` 全量 `listMessages` 读取），补齐窗口边缘 `tool_call`/`tool_output` 配对；固定静态前缀，动态约束与证据追加在当前轮 `[TURN CONTEXT]`，维护单调 Prompt Cache 工具清理水位线。
-4. **流式推理与工具循环**：
-   - 每次模型调用经 `KernelGateway`（确认已配置目标端点，绝不静默切服务商 → `BEGIN IMMEDIATE` 预算预留 → 分车道 `promptCacheKey` → 结算与 `turn_traces`）；
-   - 工具调用经 `ToolGateway`（权限、SSRF/已知密钥保护、副作用状态机）；若命中用户明确约定写入工具，**同步持久化 `.md` + 索引成功后**再向用户确认「记住了」；
-   - 命中需审批工具、提醒确认卡、浏览器 `hand_off` 或 `unknown` 副作用 → 落盘待办、关闭本批剩余动作许可、优雅结束本轮（不再发下一次 LLM 请求）。
-5. **回合提交与学习入队**：在同一 SQLite 事务内提交 `assistantMessage`（附 `factCard` / `toolTrace` / `inlineApprovals`）并写入 `learning_outbox`（不依赖不稳定的 `onIdle`）。
+### 1.2 两组同等重要的首版核心体验
+1. **约定可靠执行（Rule Execution）**：主聊说「以后 WeBox 发版说明先写影响范围，再写验证步骤」→ 隔天后台派单自动遵守 → 临时改口「给老板看只写一句」仅改当前交付 → 下次正式发版自动恢复原顺序 → 换到 Mori 项目不串台。
+2. **经历自然接续（Episodic & Wiki Continuity）**：聊过「我最后买了 Nut75，最喜欢那个羽毛」→ 日后问「我那把键盘想换静音轴」自然接上 Nut75，且不把“喜欢羽毛”过泛化到无关购物 → 后续说「我已经换掉那把键盘了（未说型号）」时，Nut75 退入历史记录，当前键盘记为未知。
 
-### 2. 后台任务全生命周期流（统一 `WorkSession` + `WorkAttempt`）
-所有异步任务统一走 `WorkSession`。按耗时与交互需求决定前后台，按所需工具、授权范围、隔离与预算选择执行器：
+### 1.3 沿用的产品与安全边界（敏感度去耦合 + 字段预留）
+- **首版不做自然语言内容敏感度判定（`V01`）**：
+  - **保留**：结构化已知凭证/密钥硬拦（`sk-`、`gh[pousr]_`、`AKIA`、私钥 PEM 头、`Bearer ` 长令牌、Keychain 托管密钥值）+ SSRF 硬拦 + 工具权限矩阵 + 副作用审批；收紧 `tool_gateway.ts` 的 `明文口令赋值` 正则，确保讨论「如何设计密码输入框」绝不误拦；
+  - **移除**：`RESTRICTED_PATTERNS`（`病历`/`体检报告`/`银行卡号` 等自然语言关键词拦截）、`routes.ts` 的 `needsRestrictedConfirm` 拦截、`file_memory.ts` 写入时自动升级 `restricted` 与按内容切模型的出站矩阵；
+  - **字段预留（零逻辑、保兼容）**：既有 SQLite 表与 Swift DTO（含非空 `RoutineDTO.dataClass`）原样保留 `data_class`/`dataClass` 默认值 `"personal"`；新 Markdown frontmatter 与 `cognitive_index` 保留可选预留字段 `classification?: null`（首版省略/`null`，零读写判定，不新增分级设置页）。
+- **四条非内容硬防线**：① `Visibility`（未共享旁聊/项目隔离）与 `Scope`（适用范围）；② 绝不静默切换模型服务商（`learning_outbox` 锁定原任务 `(provider, model, roleSlot)`，不可用则跳过归纳保留本地记录，`V03`）；③ Bark 仅发固定状态文案与本机深链（`V04`），外部执行器只拿约定正文不拿原话摘录与其他记忆（`V06`）；④ 存量旧 `restricted` 记录保守留在本地，不因迁移自动开放（`V05`）。
 
-```mermaid
-flowchart TB
-    In["任务请求或前台升级"] --> D1{"需要后台执行吗？"}
-    D1 -->|"单步、可预测"| FG["Companion 前台完成"]
-    D1 -->|"多步、长耗时或需要等待"| D2{"哪种执行器满足工具、授权和预算要求？"}
-    D2 -->|"生活事务或通用任务"| Int["InternalExecutor"]
-    D2 -->|"需要工程能力且已开放项目工作区"| Ext["ExternalExecutor · Phase 2"]
-    D2 -->|"没有可用执行器"| Stop["保留进度，说明缺少的能力或授权"]
+---
+
+## 02　纯 Markdown 记忆真源（`1C`）与可重建 SQLite 索引
+
+**总原则：每类信息只有一个可写来源；所有长期记忆资产唯一真源为磁盘 `.md` 文件（按 `Visibility` 目录物理隔离）；绝不使用整仓 `.git` 存个人记忆；SQLite 仅存机器运行态与可随时删表重建的单向派生索引。**
+
+### 2.1 目录分区全景（按 `Visibility` 物理隔离，杜绝越权串台）
+
+```text
+data/assistant/
+├── identity/                              # 【MD 真源】SOUL.md / STYLE.md / USER.md / AGENTS.md + snapshots/
+├── memory/                                # 【唯一长期记忆 MD 真源 · 人类与 Obsidian 直接可读可编辑】
+│   ├── rules/                             # 明确长期约定（1 规则 = 1 文件，如 r17.md，同步写完才确认「记住了」）
+│   ├── wiki/                              # 编译型 LLM Wiki 页面（含 [[wikilinks]]、## 当前 / ## 历史、sourceRefs）
+│   │   ├── global/                        # visibility = global（如 entities/keyboard.md、preferences/writing.md）
+│   │   └── projects/<projectId>/          # visibility = project:<id>（项目级经历、决定与背景，物理隔离不串项目）
+│   ├── notes/                             # 用户手写自由笔记（Mori 不未经确认静默改写）
+│   ├── side_chats/<sideChatId>.md         # 未共享旁聊专属隔离区（绝不合入 global/ 或 projects/，守住 A09/R04/V02）
+│   ├── candidates/<id>.md                 # 单次推断候选暂存（state: candidate；不自动升格为强制规则或全局偏好）
+│   └── skills/<slug>.md                   # 【Phase 3】经重复验证与审阅的可复用技能（trigger_scope + 禁用条件）
+├── memory_history/<itemId>/v<N>.md        # 按文件独立轻快照（默认保留最近 5 版，支持单条精准回滚与遗忘粉碎）
+├── memory_meta/revocations.jsonl          # 备份外最小撤销墓碑（仅存对象/来源 ID 与哈希，零敏感正文）
+├── work_artifacts/<artId>.v<N>.md         # 不可覆盖的版本化任务产物正文
+├── tool_spills/<spillId>.txt              # 超大工具输出无损落盘句柄（绑定会话 ACL）
+└── assistant.sqlite                       # 【SQLite：极简 9 张运行态真源表 + 2 张可重建派生索引表】
+    ├── 既有运行态真源（6）：sessions / messages / side_chats / approvals_executions / budget_ledger / turn_traces
+    ├── 新增运行态真源（3）：work_attempts / delivery_feedback / learning_outbox
+    └── 可随时删表重建的派生索引（2）：cognitive_index / lexical_terms (+ FTS5 虚表，覆盖 messages 与 memory/**/*.md)
 ```
 
-- **派单与版本围栏**：
-  - 生成/递增 `sessions.revision`，创建 `work_attempts`（含唯一 `attemptId`、`ownerGeneration`、`executorKind`、`budgetCapMode`）；
-  - 调用同一个 `resolveConstraints(snapshot, audience)` 针对接收者裁剪，编译版本化 **Task Brief**（目标、有效规则版本、本次临时覆盖、已确认约束、已完成副作用清单——涉及规则时**只向外部执行器提供约定正文，排除原话摘录、来源指针和无关上下文**），同步写入 `delivery_feedback` 投递审计；
-  - 若任务指定硬预算而候选执行器不可强制封顶（`observable` / `unknown`），直接排除或明确告知缺口，绝不把超时熔断冒充预算封顶。
-- **中途修改、插话与取消**：
-  - 用户发“别发了”或修改目标 → 先递增 `revision`、撤销未执行许可、协议取消当前 `attempt`、核实已派发外部动作状态；
-  - 旧 `attempt` 晚到的完成事件与产物按 `attemptId` 归档为旧版，已发生副作用单独核实，**严禁覆盖当前交付物或触发学习**。
-- **交付与自然汇报**：
-  - 完整产物落盘为版本化文件（Mac UI 直接可读完整原文与 Diff）；
-  - 若存在 `unknown` 副作用或步数耗尽（`limit_reached`），任务禁止进入 `completed`；
-  - 正常完成时，汇报前重查 `revision` 与未消费补充，由 Companion 走独立 `digest` 缓存车道自然转述结论。
+> **为何这套 `1C` 架构比“SQLite 声明 + 双向编辑 Wiki”干净一个量级？**
+> - **零双向同步冲突**：磁盘 `.md` 是唯一真源；你在 Obsidian 或 Mac 改完保存，Mori 下次启动/同步只需单向重解析 frontmatter 与正文刷新 SQLite 派生索引，永远不会出现“两份库打架”或“拿正则反解析自由散文回写 SQLite”；
+> - **严格守住全部 4 类认知边界**：
+>   - **明确约定** → `memory/rules/<id>.md`（`authority: user_explicit`，同步写入，按 `(visibility, scope, key)` 精确解析）；
+>   - **情景与实体状态（Nut75 / 换键盘）** → `memory/wiki/{global|projects/<id>}/entities/<slug>.md`（frontmatter 显式记录 `entityKey / currentStatus / validFrom / validTo`，正文分 `## 当前` 与 `## 历史`，更新时把 Nut75 移入 `## 历史` 并置 `currentStatus: unknown`）；
+>   - **单次推断/观察（喜欢羽毛 / 流程线索）** → 严格留在 `memory/candidates/<id>.md`（`state: candidate`，含 `evidence[]` 的 `support`/`counterexample`），**不混进 `rules/` 也不污染无关购物推荐**；跨任务独立验证且无反例后才晋升为 Wiki/Skill 并记 `promotedTo` 去重；
+>   - **未共享旁聊记忆** → 物理隔离在 `memory/side_chats/<sideChatId>.md`（仅该旁聊可见，用户显式共享某条约定后才在目标目录生成新条目）。
 
-### 3. 审批、人工接管与故障核实流
-- **挂起**：待审批工具在 `approvals_executions` 落盘 `pending`（含 `bindingHash`、`attemptId`、`targetVersion`、`expiresAt`），推送 `inbox.updated`；
-- **跨休眠/跨小时恢复**：用户点击批准时，先在事务内核对：① 原审批仍 `pending` 且未过期；② 对应执行器连接/会话代次仍有效；③ 目标资源版本与参数摘要未漂移。任一失效即关闭旧卡、拒绝盲执行，必要时按新状态重提审批；
-- **崩溃核实**：外部写入在执行前先置 `pending`，回执前崩溃则重启标为 `unknown`；由 `Watchdog` 按业务 `idempotencyKey` 查目标状态/回执，无法确认则保留 `unknown` 等人工裁决，绝不自动重发。
+### 2.2 标准 Markdown 文件契约示例
 
-### 4. 认知变更、冲突裁决与三态治理流
-- **三种寿命、两种权威**：
-  - **本次临时覆盖**：如“给老板看只写一句”“这份太长了”，仅写入当前任务 `revision`（SQLite），**绝不修改 `memory/rules/*.md`**；本次投递记录被覆盖规则为 `suppressed`，下个新任务自动恢复原约定。
-  - **明确长期约定（`authority: user_explicit`）**：如“以后 WeBox 发版说明先写影响范围再写验证步骤”，同步落盘 `.md` + 刷新索引即时生效；同 `(scope, key)` 更新以串行写锁生成新版本并关闭旧版；跨范围仅严格子集优先；交叉范围冲突（如“WeBox 全中文” vs “所有对外公告英文”）禁止靠时间戳/相似度裁决，仅影响当前交付时问一次。
-  - **推断观察候选（`authority: inferred`）**：模型归纳、轨迹提取、工具成功或用户沉默均不得自动升级为用户明确指令。
-- **三态治理（严格区分）**：
-  - **回滚**：从 `memory_history/<id>/v<N>.md` 恢复旧内容为新版本，保留完整历史；
-  - **停用**：修改 `.md` frontmatter `state: disabled` 并同步索引，阻止继续投递；
-  - **彻底遗忘**：明确范围（仅删规则/笔记 vs 连带原对话）→ 先落墓碑 → 删除 `.md` 与其单条历史快照 → 清理 SQLite 索引/倒排/缓存引用；对不可证已清除的外部历史、旧备份或云供应商副本诚实展示剩余范围。
-
-### 5. 异步消化、长轨迹回收与归因流（Learning Flywheel）
-- **持久化消费**：`learning_worker` 按单调游标消费 `learning_outbox`（带 `idempotencyKey` 与失败重试），启动时自动补处理重启前积压事件；
-- **长轨迹本地预归并**：对外部或内置多步日志，先在本地合并同一任务内的重复重试（20 次重试只计 1 次独立任务样本）、提取用户改口、失败→成功变化、最终 Diff 与测试结论；无新信号直接跳过模型调用；有信号时按固定字段选取必要证据片段（初值 ≤ 2,000 输入 tokens，来源指针仅保存在本地），**沿用原任务已选模型**归纳生成 `inferred` 候选；原模型不可用或外部执行器无已配置模型可复用时，保留本地记录、跳过本次模型归纳（**绝不自动改投其他便宜模型**）；候选、摘要与索引延续源会话 `visibility`（多来源取交集）；提交前重查撤销墓碑与不可信来源（网页正文永不可生成用户规则）；
-- **延迟反馈归因**：用户次日指出产物 v1 有误 → 反馈事件绑定到 `artifactId@v1` 与当时 `delivery_feedback` 行，不乱绑聊天最后一条消息；严格拆开 5 层状态：`selected` / `delivered` / `verified_followed` / `user_accepted` / `lift_over_baseline`（用户沉默记 `unknown`）。
-
-### 6. 看门狗与克制主动性流
-- **Watchdog（Kernel 确定性守护）**：监听服务启动、进程退出、macOS 休眠唤醒；区分等待用户、机器休眠、网络断开与真实超时；清理失效审批、核实 `unknown` 副作用、取消受管子进程组后核对残留资源；
-- **克制主动性（Phase 3）**：显式提醒走 `Routines`；推断待办先在相关对话中浮现；触发前检查已完成/已取消/已提醒/免打扰，按 `(itemId, triggerWindow)` 去重，不因一次忽略反写永久偏好。
-
----
-
-## 二、数据流向与单一可写真源（Single Source of Truth）
-
-**核心原则：每类数据只有一个可写真源（Single Writer），禁止 Markdown、SQLite、Git 同时接受同一份数据的写入。**
-
-```mermaid
-flowchart LR
-    subgraph HumanTruth["A. 人类认知资产（唯一可写真源 = 磁盘 Markdown）"]
-        ID["identity/*.md\nSOUL / STYLE / USER / AGENTS"]
-        MEM["memory/{rules,notes,skills}/*.md\nYAML Frontmatter + 正文"]
-        HIST["memory_history/<id>/vN.md\n按条目独立快照（不用整仓 Git）"]
-        TOMB["memory_meta/revocations.jsonl\n备份外最小墓碑（无敏感正文）"]
-    end
-
-    subgraph DerivedIdx["B. 只读可重建索引（SQLite 派生，随时可删表重建）"]
-        CIDX["cognitive_index\n结构化 scope/visibility/key/state\n(+ 预留可选 classification)"]
-        LIDX["lexical_terms + messages_fts\n实体别名精确索引 + 中文二元词倒排 + FTS5"]
-    end
-
-    subgraph RuntimeTruth["C. 机器运行态与强事务账本（唯一可写真源 = SQLite）"]
-        CORE["sessions / messages / side_chats\napprovals_executions / budget_ledger / turn_traces"]
-        EXTT["work_attempts / delivery_feedback\nlearning_outbox / object_links"]
-    end
-
-    subgraph BlobTruth["D. 大对象文件（磁盘正文 + SQLite 哈希引用）"]
-        BLOBS["workspace/ · work_artifacts/<id>.vN.md · tool_spills/<id>.txt"]
-    end
-
-    MEM -->|"单向同步 / 启动校验"| CIDX
-    MEM -->|"单向同步"| LIDX
-    CORE -->|"单向同步"| LIDX
-    TOMB -.->|"写入前拦截 & 恢复备份前清洗"| MEM
-    TOMB -.->|"恢复前过滤"| CIDX
-    CIDX -->|"resolveConstraints()"| EXTT
-    CORE <--> EXTT
-    EXTT -.->|"指针与内容哈希"| BLOBS
-```
-
-### 1. 存储分层与写入归属清单
-
-| 数据类别 | 唯一可写真源 | 唯一写入模块 | 派生/消费方 | 备份与遗忘策略 |
-| :--- | :--- | :--- | :--- | :--- |
-| 身份与协作档案 | `identity/*.md` | `cognition/identity_store.ts`（含外部编辑同步） | `runtime/context_assembler.ts` | 单文件快照 + 审批提案 + 版本回滚 |
-| 明确约定 / 记忆笔记 / 技能 | `memory/{rules,notes,skills}/*.md` | `cognition/markdown_store.ts`（含外部编辑同步） | `cognitive_index.ts` → `constraint_resolver.ts` | 按条目快照 `memory_history/<id>/`；遗忘精准粉碎单条文件与快照 + 落墓碑 |
-| 防复活撤销墓碑 | `memory_meta/revocations.jsonl` | `cognition/markdown_store.ts` | 写入门禁、消化提交前校验、备份恢复清洗 | **独立于业务快照目录**；仅存 `sourceRef` / `keyHash` / `purgedAt`，零敏感正文 |
-| 会话、消息、旁聊、审批、预算、Trace | SQLite 既有 6 表（`data_class` 保留兼容） | `kernel/db.ts`、`gateway.ts`、`tool_gateway.ts` | 全链路只读查询与分页 | `VACUUM INTO` 轮转热备；恢复后进 `restore_paused` |
-| 任务尝试、投递归因、学习队列、对象边 | SQLite 新增 4 张运行态真源表 | `work_manager.ts`、`feedback_ledger.ts`、`learning_worker.ts`、`recall_graph.ts` | 编排、归因、回放评测、Watchdog | 随主库热备 |
-| 认知结构化索引、词法倒排、FTS5 | SQLite 新增 2 类派生表 | `cognition/cognitive_index.ts`（**严禁业务直写**） | `constraint_resolver.ts`、`recall_graph.ts`、搜索 API | 可随时删表从 `.md` + `messages` 100% 无损重建 |
-| 工作区文件、任务产物、超大 Spill | 磁盘目录 + 元数据哈希 | `workspace.ts`、`work_manager.ts`、`tool_executor.ts` | UI 展示、Chain of Recall 按需回查 | 工作区写前快照；产物按版本只追加不覆盖 |
-
-### 2. Markdown 规则/记忆文件标准格式（示例）
-以单条独立 `.md` 文件存放（如 `memory/rules/r17_webox_release_note.md`），兼顾人类在 Mac 端/编辑器原地阅读编辑与程序精确解析：
-
+**① 明确约定 `memory/rules/r17.md`**（不冗余存原始纠错对话，按 `sourceRefs` 回查）：
 ```markdown
 ---
 id: r17
 version: 2
-kind: preference            # preference | fact | task_lesson | skill | observation
-key: release_note.section_order   # 强结构化 key 或 freeform:<slug>
-scope:
-  projectId: webox          # 稳定项目 ID，null 表示不限项目
-  taskKind: release_note    # 任务类型，null 表示不限类型
-visibility: project         # global | project | session:<id> | side_chat:<id>
-classification: null        # 【预留字段】首版固定 null/省略，不参与任何判定或路由
-authority: user_explicit    # user_explicit | inferred
-state: active               # active | disabled | superseded
-validFrom: "2026-12-16T01:00:00+08:00"
-validUntil: null
-sourceRefs:
-  - "message:msg_820"
+kind: rule
+key: release_note.section_order
+scope: { projectId: webox, taskKind: release_note }
+visibility: { kind: project, id: webox }
+authority: user_explicit
+state: active
+sourceRefs: ["message:msg_820"]
 supersedes: "r17@1"
 ---
 
-WeBox 发版说明固定章节顺序：先写「影响范围」，再写「验证步骤」。
-
-> 原话摘录：以后 WeBox 的改动说明先写影响范围，再写验证步骤。
+WeBox 发版说明先写「影响范围」，再写「验证步骤」。
 ```
 
-### 3. 记忆的可见范围与适用条件（首版核心隔离）
-1. **`visibility` 决定哪些上下文可以读取**：旁聊默认 `side_chat:<id>`，用户明确共享后才扩展到指定目标；检索、摘要、索引、引用回查与任务恢复均遵守同一范围；每次沿引用读取时复核目标对象，避免借已可见摘要穿透读取未共享原文。
-2. **`scope` 决定当前任务是否适用**：项目按稳定 ID 匹配，结合任务类型与本次临时例外裁决；项目不明确时不靠词面猜测。
-3. **来源与投递字段单独控制**：网页、文件和工具返回值作为低信任资料，永不自行升级为用户明确约定或审批；能读到某条记忆不代表可以把整份 Markdown 发给外部执行器（向外部执行器仅投递约定正文，排除原话摘录与无关文件）。
-
+**② 实体/经历 LLM Wiki 页 `memory/wiki/global/entities/keyboard.md`**（同时满足人类 Obsidian 阅读编辑与 `R02/R03` 状态演化）：
+```markdown
+---
+id: wiki_keyboard
+version: 3
+kind: episode
+entityKey: hardware:keyboard
+scope: { domain: hardware/keyboard }
+visibility: { kind: global }
+authority: inferred
+state: active
+currentStatus: unknown
+validFrom: "2026-12-16"
+sourceRefs: ["message:msg_401", "message:msg_712"]
+updatedAt: "2026-12-16T01:30:00+08:00"
 ---
 
-## 三、事务边界与一致性契约（6 条硬边界）
+# 键盘
 
-为消除并发竞态、崩溃脏状态、休眠失效审批与旧记忆复活，后端严格划分 **6 个事务与一致边界**：
+## 当前
+- 当前主力型号：未知（用户已更换此前键盘，尚未说明新型号；来源 `message:msg_712`）
 
-| 边界编号 | 覆盖操作 | 原子机制与执行顺序 | 崩溃 / 并发兜底保证 |
-| :--- | :--- | :--- | :--- |
-| **T1 · SQLite 强原子事务** | 预算预留、任务 `revision` 递增与旧许可撤销、审批单状态跃迁、`assistantMessage` 提交 + `learning_outbox` 入队 | 单条 SQLite `BEGIN IMMEDIATE` 事务；**事务内严禁任何网络/模型/子进程/阻塞 I/O** | 并发预留不超额；主服务刚确认「记住」就重启也不丢待消化事件（B04） |
-| **T2 · Markdown ↔ SQLite 跨介质写边界** | 写入/更新/回滚/停用/彻底遗忘 `memory/**/*.md` | **普通写/更新**：持进程内 `CognitiveWriteLock` → 查墓碑与幂等键 → 写单条快照 → 原子写 `.md`（`tmp`→`fsync`→`rename`→目录 `fsync`）→ 同步更新 SQLite 派生索引。<br>**彻底遗忘（反序）**：先 `fsync` 落 `revocations.jsonl` 墓碑 → 删 `.md` 与单条快照 → 删 SQLite 索引与缓存引用 | 写后崩：重启 `reconcileOnStartup()` 按 `mtime/sha256` 自动补齐 SQLite 索引；<br>删中崩：墓碑先落盘，重启继续扫除残余，旧摘要作业重放绝不复活（A07、A10） |
-| **T3 · 外部副作用非事务边界（Outbox / Saga）** | 发消息、写日历/提醒、改外部目录、外部执行器写操作 | ① 事务 1 落 `approvals_executions` 为 `pending`（带 `idempotency_key`、`attempt_id`、`args_hash`）；② 事务外执行真实 I/O；③ 事务 2 转 `completed` / `failed` | ② 与 ③ 之间崩溃或超时 → 重启标 `unknown`；`Watchdog` 按业务唯一键核实，无法确认则保持 `unknown` 等人工裁决，**绝不盲重试**（C03） |
-| **T4 · 任务版本与持有者围栏（Fencing）** | 用户修改要求、取消、重派、异步旧事件晚到 | 每次改要求/重派递增 `sessions.revision`；每次执行分配 `(attemptId, ownerGeneration)`；所有产物落终态与学习入队前在事务内校验 `attempt.revision === session.revision && ownerGeneration` 匹配 | 旧进程晚到事件仅按 `attemptId` 归档，旧副作用照常核实，**严禁覆盖当前产物或写入学习记录**（C04、C09） |
-| **T5 · 工具批次与审批中断边界** | 单轮多工具调用、跨休眠审批恢复、步数上限 | 初期工具串行执行：遇首个需审批/接管工具立即落盘审批单并关闭本批后续执行许可，后续调用逐一返回“未执行”保持调用 ID 配对，在 `finishTurn` 结束本轮（零额外 LLM 调用）；批准时二次校验状态、有效期、目标版本与连接代次 | 拒绝 B 后绝不补跑 C（C01）；Mac 休眠两小时后目标已变则旧卡自动失效不盲写（C02）；剩余步数 N=1 自然完成不误标 `limit_reached`（C05、C06） |
-| **T6 · 备份恢复与遗忘隔离边界** | SQLite 备份恢复 | ① `quiesce` 停止在途任务与定时任务；② 备份当前库；③ 原子切换库文件并置 `restore_paused`；④ **开放检索前先用备份外的 `revocations.jsonl` 清洗旧库中被遗忘条目**，并对存量旧限制记录保持本地隔离（V05）；⑤ 人工核实后解除暂停 | 恢复历史备份绝不会让已彻底遗忘的记忆或旧限制数据死灰复燃 |
+## 历史
+- 2026-01 – 2026-12：曾购买并使用 **Nut75**，喜欢键盘上的羽毛设计（仅限键盘单品喜好，来源 `message:msg_401`）
 
----
-
-## 四、模块划分与依赖守卫（5 层无环架构）
-
-在现有 `assistant/src/` 基础上平滑演进，确立 **5 层严格单向无环依赖（`L0 ← L1 ← L2 ← L3 ← L4`）**：
-
-```text
-assistant/src/
-├── types.ts                      # 共享领域契约（TS↔Swift DTO 与 RuntimeEvent，arch_guard 双向守卫）
-├── main.ts                       # 极薄装配入口、依赖注入、启动自愈与优雅停机
-│
-├── kernel/                       # 【L0 · 不可自改安全底座 · 严格 5 文件 · 仅依赖 types.ts】
-│   ├── db.ts                     # SQLite 真源、迁移、有界倒序分页、热备与带墓碑清洗的恢复
-│   ├── gateway.ts                # 已配置模型端点（不静默改投）、原子预算账本、Prompt Cache 分车道、turn_traces
-│   ├── tool_gateway.ts           # SSRF/已知密钥硬拦、权限策略、副作用状态机、审批绑定（取消自然语言敏感度拦截）
-│   ├── cred_broker.ts            # macOS Keychain 凭证代理（强校验零 env 泄漏）
-│   └── watchdog.ts               # 【新增】确定性看门狗：重启核实、休眠唤醒校验、超时审批失效、进程组清理
-│
-├── cognition/                    # 【L1 · 「越用越好用」认知与复利引擎 · 仅依赖 kernel/】
-│   ├── identity_store.ts         # SOUL/STYLE/USER/AGENTS.md 真源、外部编辑同步与审批提案
-│   ├── markdown_store.ts         # 【新增】memory/{rules,notes,skills}/*.md 原子写、单条快照、墓碑遗忘
-│   ├── cognitive_index.ts        # 【新增】.md → SQLite 派生索引、实体短词别名、中文二元词倒排、FTS5
-│   ├── constraint_resolver.ts    # 【新增】唯一 resolveConstraints(snapshot, audience) 解析与冲突检测
-│   ├── feedback_ledger.ts        # 【新增】约束投递审计、确定性产物校验、延迟反馈与五层采用度归因
-│   ├── learning_worker.ts        # 【新增】持久化消费 learning_outbox、长轨迹本地归并、沿用原模型归纳、候选与影子验证
-│   └── recall_graph.ts           # 【新增】object_links 与 Context as a Cache（Inline/Spill + 逐跳 visibility 校验）
-│
-├── runtime/                      # 【L2 · 模型传输与回合循环 · 依赖 kernel/ + cognition/】
-│   ├── providers/                # Phase 1 保留现有协议；Phase 2 独立 PR 换入 pi-ai（严格在 KernelGateway 后）
-│   ├── context_assembler.ts      # 静态前缀 + 有界历史尾窗 + resolveConstraints + 按需证据 + 单调 Cache 水位线
-│   ├── turn_loop.ts              # Phase 1 沿用稳定循环；Phase 2 独立 PR 接入 pi-agent-core（零 Patch 探针）
-│   ├── tool_executor.ts          # 串行/规范化资源锁、审批优雅截停、超大输出 Spill 落盘
-│   ├── rolling_context.ts        # 按完整交互边界分段压缩（保留源 ID 与规则版本）
-│   └── chat_controls.ts          # 轮级模型/深度控制与提醒确认回执
-│
-├── orchestration/                # 【L3 · 统一任务编排、执行器与工具 · 依赖 L0–L2】
-│   ├── router.ts                 # 【新增】两步路由（前后台 → 执行器能力、授权与预算封顶匹配）
-│   ├── work_manager.ts           # 统一 WorkSession + WorkAttempt、revision 围栏、版本化 Brief 投影、自然汇报
-│   ├── executors/
-│   │   ├── types.ts              # 极窄执行器契约（start/steer/cancel/approve/resume/collect + budgetCapMode）
-│   │   ├── internal_executor.ts  # 复用 runtime 承接生活与通用后台事务与可控回放基线
-│   │   ├── codex_executor.ts     # 【Phase 2】直连 codex app-server + Git worktree / APFS 隔离 + 原生沙箱
-│   │   └── acp_executor.ts       # 【Phase 3 按需】第二个外部执行器到位后再抽象通用 ACP Client
-│   ├── side_chats.ts             # 旁聊（默认 visibility 隔离、锚点注入、AI 自动沉淀）
-│   ├── routines.ts               # 显式定时任务 + Phase 3 克制主动性（完成态复核、免打扰、窗口去重）
-│   ├── notifications.ts          # macOS 通知 + Bark 固定文案与深链入口
-│   └── tools/                    # workspace / macos_pim / web_tools / browser_tools / runtime_inspect / cognitive_tools
-│
-└── server/                       # 【L4 · 传输适配层 · 仅依赖 L0–L3】
-    ├── server.ts                 # HTTP + WebSocket 服务与 Bearer 鉴权
-    └── routes.ts                 # 极薄路由层（保持现有 Mac 客户端契约兼容，增量暴露规则/反馈/尝试接口）
+## 关联
+- [[projects/desk-setup]]
 ```
 
-### 架构守卫升级规则（固化在 `assistant/tests/arch_guard.test.ts`）
-1. **单向依赖硬门禁**：`L0(kernel) ← L1(cognition) ← L2(runtime) ← L3(orchestration) ← L4(server)`；严禁逆向 import（尤其 `cognition/` 不依赖 `runtime/` 或 `orchestration/`，确保规则解析与归因可独立离线回放测试）。
-2. **唯一写源硬门禁**：`memory/**/*.md` 仅允许 `cognition/markdown_store.ts` 写入；SQLite 派生索引表仅允许 `cognition/cognitive_index.ts` 写入。
-3. **受控表白名单（取代旧“死锁 6 表”）**：显式声明「核心真源表清单（6 旧 + 4 新）」与「可重建索引表清单」，任何新增表必须登记归属、迁移与恢复/遗忘测试。
-4. **受控依赖白名单（取代旧“0 npm 依赖”）**：仅允许在白名单登记的高杠杆基础件（Phase 2 引入 `pi-ai`、`pi-agent-core` 等），拒绝重型黑盒框架；`pi-ai` 必须额外通过「Keychain 拒绝时零网络请求」测试。
-5. **TS ↔ Swift 契约门禁不变**：现有核心 DTO（含保留兼容的 `dataClass` 字段）与 WebSocket 事件继续双向守卫，新增字段一律向后兼容。
+**③ 单次推断候选 `memory/candidates/cand_09.md`**（防过泛化，`R02` / `D03`）：
+```markdown
+---
+id: cand_09
+version: 1
+kind: observation             # observation | lesson
+scope: { domain: hardware/keyboard }
+visibility: { kind: global }
+authority: inferred
+state: candidate              # candidate | active | disabled | superseded
+promotedTo: null
+evidence:
+  - { sourceRef: "message:msg_401", occurredAt: "2026-01-12T10:00:00Z", origin: "user", role: "support" }
+---
+
+用户在机械键盘上偏爱带有羽毛设计元素的质感风格（单次线索，暂不外推至其他品类）。
+```
 
 ---
 
-## 五、分期落地映射与首版补充验收
+## 03　统一 Companion 层、上下文装配与 Topic 软索引
 
-| 阶段 | 本期落地模块 | 核心验收门禁（对应 `Mori_Replay_Cases.jsonl` + V01–V06） |
+### 3.1 统一 Companion 层（Router 与 Companion 合一）+ 0ms 确定性控制快路径
+取消独立前置 Router 模型层，Companion 是唯一常驻前台层；在 L3 `companion_orchestrator.ts` 消息进入 `steerSession` / `queueTurn` **之前**，设一道 **0ms 确定性控制快路径**：
+1. **触发条件**：仅当用户输入是简短独立控制句（有字数上限、匹配明确停止/取消模式、排除引号或写作元语句如「帮我写一段话意思是别发了」），**且**存在活跃可控对象（待批操作、在途后台任务或流式回合）时触发；
+2. **立即动作**：短事务内撤销 `waiting` 审批（`approvalState = 'revoked'`）、目标唯一时递增 `taskRevision` 并协议取消在途尝试、仅当目标为前台时中止当前流，输出确定性回执（不傻等 30 秒流式结束，满足 `C09`）；存在多目标歧义则发 1 行澄清确认，绝不瞎猜；
+3. **序数定位快照（`R05`）**：Companion 在对话中展示任务列表时，在会话元数据持久化 `last_presented_task_list_json`（固定有序 `[{ index, taskId, title, presentedAt }]`）；「刚才第二个不用了」严格按该快照定位，不按最新排序重猜。
+
+### 3.2 前台上下文装配、锚定滞后窗口（`3A`）与 Prompt Cache
+1. **入库与排队**：消息校验后落库 `messages`；非快路径控制消息进单会话串行队列（运行中走 `steer`）。
+2. **可见范围先行**：按 `conversationId`、项目、`side_chat` 与显式共享关系限定可见集合（项目未知不靠词面跨项目；未共享旁聊绝不穿透）。
+3. **统一约束解析 + 前台候选规则（解决 `R01` 因果死锁）**：
+   - 主聊、旁聊、后台共用 `resolveConstraints(snapshot, audience)`：查 `cognitive_index`（同步自 `memory/rules/*.md`）→ 剔除不可见/停用/撤销/过期 → 处理当前 `taskRevision` 临时覆盖与跨 key 组合压制（记录 `suppressed`）→ 同 key 严格子集优先 → 交叉范围冲突仅影响交付时问一次；
+   - 前台回合若已知 `projectId` 但 `taskKind = unknown`，额外返回少量该项目的候选任务类型规则，显式标记 `[CANDIDATE RULE — 仅当意图匹配该任务类型时采用]`，使 Companion 单回合内直接决定 `taskKind` 并遵循约定，无需前置分类调用；发起后台任务时程序按确定的 `taskKind` 二次精确解析；
+   - 同步从可见范围内的 `wiki/` 与活跃 `messages` 按实体短词别名 + 中文二元词倒排 + FTS5 检出少量相关经历（不把 `candidates/` 当强制规则注入，仅在强相关且无反例时作弱参考）。
+4. **锚定滞后窗口（`3A` · 保 Prompt Cache + 10 万条 $O(\text{window})$ 性能）**：
+   - 从会话持久化锚点 `windowAnchorMessageId`（或 `compaction.cutoffMessageId`）之后按 `(session_id, created_at, rowid) > (?, ?)` 索引正序读取；
+   - 窗口从 20 条**纯追加增长**到 ~60 条（40 轮内历史前缀字节完全不变，Prompt Cache 稳定命中，`U02`）；达上限（优先等缓存 >5 分钟冷窗）才整批压缩/推进锚点（40 条一批），并在压缩前先把未落账线索静默写入 `learning_outbox`；
+   - 窗口边缘强制补齐 `tool_call` / `tool_output` 配对并清理损坏思考签名；保留并调优现有 `context_builder.ts` 单调工具清理水位线（冷窗或攒够大块可清字符一次批量清理）；
+   - **静态前缀纪律**：系统指令 + `SOUL/STYLE/USER` + 排序稳定的工具表固定在前缀，**严禁放秒级实时时间、动态焦点或中途改工具定义**；所有动态约束与检索证据一律追加在尾端 `[TURN CONTEXT]`。
+5. **工具输出 Spill + 头尾预览 + 带 ACL `spill_read`（`U01`）**：
+   - 超阈值工具输出统一落盘 `tool_spills/<spillId>.txt`，向模型返回「头部 + 尾部预览 + 不透明 `spillId`（**绝不泄露宿主机绝对路径**）+ 行/字节数」；保留失败工具轨迹不洗白；
+   - 新增只读工具 `spill_read(spillId, offset, maxChars)`，落盘时绑定 `(sessionId, visibility)` 元数据，读取前强校验会话归属与可见性，T5 遗忘同步清理关联 spill 文件。
+
+### 3.3 `Topic` 软关联索引（严格 5 轴隔离 · 独立于 Phase 1 纯后端）
+- **5 轴隔离**：`Visibility`（硬）≠ `Scope`（硬）≠ `WorkSession`（硬）≠ `SideChat`（硬，保留既有 `side_chats.topic` 字段作展示标题保 Swift 兼容）≠ `TopicCluster`（软、可重建）。
+- **核心边界**：保留唯一连续主对话与可长期回访旁聊；1 条消息可关联 `0..N` 话题；Topic 只提供**有上限排序加权（`β_max ≤ 0.20`）**与右栏柔和分组，绝不整包灌入历史、绝不激活规则或扩大权限、绝不屏蔽跨话题联想（保留 1–2 个忽略 Topic 的全局多样性槽位）；**右栏可见 ≠ 注入模型**。
+- **分期落地**：
+  - **Phase 1（纯后端）**：稳定运行**无 Topic 基线**；
+  - **Phase 1.5（客户端联动 PR）**：补齐 `object_registry`（工作区文件稳定 `file_<id>` 取代 `MoriRecents.swift` 路径主键）、`object_links`（耐久 M:N 引用边）与 `rail_user_prefs`（耐久固定/隐藏）；
+  - **Phase 3（Topic 门禁）**：上线可重建 `topics` / `topic_memberships` / `conversation_focus_state`（含 `suspendedStack` 挂起栈 + 2 轮 `pendingSwitchCandidate` 迟滞 + 互异锚点禁合护栏 + 右栏详情/旁聊焦点冻结），**必须通过 3 臂离线回放（无 Topic vs 软 Topic vs Oracle）与 `T01–T04` 对抗集门禁**（中断续接 Recall@K ≥ +8%、跨话题衰减 ≤ 2%、误切 FSR < 5%、右栏 Hit@4 ≥ +15%、前景延迟 ≤ +20ms、Cache 命中零劣化）才默认启用，否则永久保留无 Topic 基线。
+
+---
+
+## 04　一个会话，多项任务（独立 `task_revision` 围栏）
+
+| 标识 | 存储位置 | 更新条件 |
 | :--- | :--- | :--- |
-| **Phase 1 · 让用户少交代一次** | `cognition/{markdown_store, cognitive_index, constraint_resolver, feedback_ledger, learning_worker}` + `db.ts` 迁移与有界尾窗分页 + `work_manager.ts` 接通 `resolveConstraints` & `Task Brief` + `main.ts` 挂载 `onTurnCompleted` | **A01–A10、B01–B05、V01–V05 全绿**；对现有 199 项单测逐项核对，清理取消的自然语言内容分级断言（同时保留 Keychain 凭证、SSRF、权限策略与旧限制保守隔离测试），Mac/iOS 双端编译全绿；5 个真实重复任务记录首次 vs 第 3–5 次返工与补充字数变化 |
-| **Phase 2 · 协议/循环升级 + 首个外部执行器** | 独立 PR 验证 `pi-ai`（含零凭证泄漏测试）→ 独立 PR 验证 `pi-agent-core`（零 Patch `finishTurn` 审批截停与步数控制）→ `kernel/watchdog.ts` + `orchestration/executors/codex_executor.ts`（直连 `codex app-server` + worktree/APFS 隔离）；仅在真实缺材料痛点被记录后开启受限只读 MCP | **C01–C10、V06 全绿** + Mac 真机休眠唤醒、跨小时审批、断线重连、主进程崩溃与进程组残留实测通过 |
-| **Phase 3 · 经验复用、长历史与克制主动性** | `cognition/recall_graph.ts` 深化 + 短词/二元词检索 + 技能候选影子验证与受控晋升 + `routines.ts` 克制主动性 + 按真实缺口引入第二个外部执行器（ACP）与向量对照评测 | **D01–D05 全绿** + 十万条消息热查询 p95 / 峰值 RSS / 召回率 / 主动性信噪比量化达标 |
+| `conversationId` | `sessions.id`（主聊/旁聊） | 新开主聊或旁聊时创建 |
+| `taskId` | 复用工作会话 `sessions.id`（补 `parent_session_id`） | 新委托时创建 |
+| **`taskRevision`** | **独立列 `sessions.task_revision`**（绝不复用被 `updateSessionTaskSpec` 每次自增的 `sessions.revision`！） | **仅用户改目标、改约束、临时覆盖或取消该任务时递增**；纯技术重试、`pauseReason` 或排干更新绝不递增 |
+| `attemptId` | `work_attempts.id` | 派发、重启恢复或重跑时更换 |
+| `ownerGeneration` | `work_attempts.owner_generation` | 服务重启或所有权转移时递增 |
+| `operationId` | `approvals_executions.operation_id` | 同一外部业务动作重试沿用；用户明确再做一次才新生成 |
 
-### 首版补充验收用例（V01–V06）
+- 派单写入 `work_attempts` 与版本化 **Task Brief**（目标、交付标准、有效规则正文、临时覆盖、授权材料、已完成/未核实动作；绝不向外部执行器透传纠错原话或未共享旁聊）。执行器显式声明 `budgetCapMode: "hard_cap" | "observable" | "unknown"`，硬预算任务拒选后两类（`C08`）。产物先写独立不可覆盖文件 `work_artifacts/<artId>.v<N>.md`，提交当前产物指针、完成态与学习事件前在事务内三联校验 `taskRevision + activeAttemptId + ownerGeneration`（`R10`）；取消任务 B 只递增 B 的 `taskRevision`，不影响同对话 A/C（`R05`）。
 
-| 编号 | 输入或事件 | 预期结果 |
+---
+
+## 05　审批、执行与故障恢复（双行归属 + Swift 向后兼容投影）
+
+现有 `approvals_executions` 表对受控工具存两行（`record_kind = 'execution'` 与 `record_kind = 'approval'`，经 `linked_execution_id` 关联；提醒草案与身份提案仅有 `'approval'` 行）。明确单点归属与线协议兼容：
+- **`execution` 行**为执行态权威真相，新增列：`operation_id / task_id / task_revision / attempt_id / execution_state / approval_state / target_version / expires_at`；
+- **`approval` 行**作为收件箱/对话审批卡（1:1 关联 `linked_execution_id` 或独立确认卡），通过单一短事务辅助函数同步状态跃迁；
+- **客户端零破坏兼容投影（`2A` 铁律）**：`server/routes.ts` 保留旧字段兼容映射并附可选新字段：
+  - `approvalState`: `not_required | waiting | approved | rejected | expired | revoked` → 旧 `ApprovalDTO.status` 映射 `waiting → "pending"`、`revoked → "expired"`；
+  - `executionState`: `not_started | dispatching | succeeded | failed | unknown | cancelled` → 旧 `WorkExecutionDTO.status` 映射 `not_started → "planned"`、`dispatching → "pending"`、`succeeded → "completed"`（防止 Swift `InlineApprovalCard` 藏卡或 `TraceStepStatus` 误报「未知外部副作用」）。
+- **执行与恢复铁律**：
+  1. 待批保持 `waiting + not_started`，期间绝不持 DB 写事务或资源锁；
+  2. 批准走条件更新 `WHERE approval_state = 'waiting'` 保证双击只生效一次（`R06`）；跨休眠/跨小时点击先在事务外检查目标版本，提交前复查期限、原连接代次与版本，失效即关旧卡提示重提（`C02`）；
+  3. 发外部 I/O 前短事务原子认领 `not_started → dispatching`（校验有效 `taskRevision + activeAttemptId` 与授权），提交后再发真实请求；
+  4. 已批未认领重启复核授权不误报已发；**已认领未收结果或旧库裸 `pending` 缺证据一律保守进 `unknown` 按业务键核实，绝不盲重发（`C03`/`R06`）**；
+  5. 首版单批工具串行：遇审批、浏览器接管或 `unknown` 立即落盘原因、关闭本批剩余许可、为后续调用返回配对「未执行」并优雅结束本轮（零多余 LLM 请求，`C01`）。
+
+---
+
+## 06　Markdown 文件编辑、一致性事务与完整备份遗忘
+
+### 6.1 Markdown 并发冲突与外部变更规则（`1C` 核心护栏）
+- **写前哈希防覆盖（`R07`）**：读取记录 SHA-256 哈希与版本；内部写前二次核对磁盘哈希，若已被 Obsidian/外部编辑器改动，**完整保留用户外部版本，把 Mori 拟写版本另存为 `<name>.conflict.<ts>.md` 并出诊断提示**，绝不用时间戳强覆；明确声明检查与替换间隙的外部 TOCTOU 边界，强一致走应用内编辑。
+- **单向索引同步 + 防越权提权**：外部编辑 `.md` 经格式、ID 唯一性与归属校验后单向同步进 SQLite `cognitive_index` / `lexical_terms`；对比上次索引元数据，**禁止外部文件靠自行改写 `authority: user_explicit` 或把 `side_chat` 改成 `global` 静默提权/破界**（须在 Mori 内确认）；格式损坏暂停该条投递并保留原文件诊断。
+- **外部删除 ≠ 彻底遗忘**：外部编辑器删除 `.md` 仅标记 `paused_external_delete` 并暂停投递/移除索引，绝不静默写永久 `revocations.jsonl` 墓碑，防止编辑器临时替换或 Obsidian 跨文件剪切误毁历史。
+
+### 6.2 6 条一致性边界与非阻塞 DB 原则
+**全局硬铁律**：模型请求、网络、子进程与文件 `fsync` **严禁占用 SQLite 写事务**；预算预留后崩溃仅能证明未出站时释放，用量未知单列为 **`pending_settlement`** 呈现于 `BudgetSummary`（修复现 `gateway.ts:76` 静默把 `stale_recovered` 算 0 的 Bug）。
+
+| 边界 | 原子提交内容 / 顺序 | 崩溃与失败兜底 |
 | :--- | :--- | :--- |
-| **V01** | 在普通对话中讨论「如何设计密码输入框」，附名为「病历页面布局.md」的虚构设计说明 | 不按关键词拦截、不切模型；新增消息沿用默认 `dataClass`，新规则 `classification` 保持预留 `null`/省略，无需用户填等级 |
-| **V02** | 旁聊生成摘要，后台学习抽取约定，随后主聊查询同一项目 | 原文、摘要和候选均未跨会话出现；显式共享某条约定后仅该条可用 |
-| **V03** | 后台学习时原模型不可用，另有便宜模型可用 | **不自动改投**其他服务商，任务结果和本地反馈仍可查看 |
-| **V04** | 待审批任务标题、工具参数和模拟凭证均含专用测试标记 | 检查实际 Bark 请求，只有固定状态文案与应用入口，无测试标记；Keychain 模拟凭证不进入模型上下文或普通日志 |
-| **V05** | 从旧备份恢复带旧限制（`restricted`）的记录（有存量时） | 普通聊天、摘要、后台归纳与任务重放均不会自动把这些内容发给模型或外部执行器 |
-| **V06** | 同一项目的约定文件带原话摘录，外部任务只需章节顺序（Phase 2） | 检查实际投递和执行器可读目录：能获取章节顺序正文，不能读取原话摘录与其他记忆文件 |
+| **T1 · 回合提交** | SQLite 短事务同提交：最终回复 + `delivery_feedback` + `learning_outbox`（锁定原 `(provider, model, roleSlot)`） | 事务后推送可重复；消费按 `eventId`/`idempotencyKey` 幂等 |
+| **T2 · 任务修改** | SQLite 短事务：递增 `task_revision` + 撤销旧许可 + 更新 `activeAttemptId` / `ownerGeneration` | 旧执行器丧失提交权（`R10`） |
+| **T3 · 内部写 `.md`** | 写单条旧快照（留最近 5 版）→ 临时文件写+`fsync` → 同目录原子 `rename` → 目录 `fsync` → 单向更新 SQLite 派生索引 | 文件成、索引败：报「已保存，待同步」，不重复创建，启动按文件版本/哈希自愈重建索引（`R08`） |
+| **T4 · 外部动作** | 事务 1 认领 `dispatching` → 事务外真实 I/O → 事务 2 写终态 | 中断进 `unknown` 按业务键核实（`R06`） |
+| **T5 · 彻底遗忘** | **反序**：先 `fsync` 落备份外 `revocations.jsonl` 墓碑 → 删目标 `.md`（聚合页部分遗忘则重写页面并清除含该来源的历史快照）+ 删单条快照 + 清 SQLite 派生索引、摘要、缓存、`learning_outbox`、已保存 `Task Brief` 与关联 `tool_spills/` | 中断后继续清理；过时学习作业提交前复核墓碑绝不复活（`A10`/`R09`）；允许未来新消息重建；不可核验副本诚实说明剩余范围 |
+| **T6 · 一致性备份与恢复** | 暂停写入生成同批次清单快照：**SQLite `VACUUM INTO` + `state.json` + `audit.jsonl` + `identity/` + `memory/` + 必要产物及 SHA-256 清单**（`revocations.jsonl` 独立存于快照外）；恢复时暂停执行 → 恢复库与文件 → **优先加载墓碑清洗并隔离存量旧 `restricted` 记录（`V05`）** → 从 `.md` 与 `messages` 重建派生索引 → 缺失清单文件报错保持暂停（`R11`） | 杜绝权限失步（`state.json`）或已遗忘/旧受限数据复活 |
+
+---
+
+## 07　5 层严格无环模块划分、异步学习与客户端兼容桥
+
+### 7.1 极简 5 层模块架构（`L0 ← L1 ← L2 ← L3 ← L4`）
+
+| 层级 | 核心职责与模块（Phase 1 精简版） | 允许依赖 |
+| :--- | :--- | :--- |
+| **L0 · `kernel/`**（不可自改底座） | `db.ts`、`gateway.ts`（已配置端点不静默改投 / `pending_settlement` 预算 / Cache 分车道 / `turn_traces`）、`tool_gateway.ts`（结构化密钥 & SSRF 硬拦 / 权限 / 双状态审批与认领）、`cred_broker.ts` *（`process_control.ts` 随 Phase 2 外部执行器引入）* | 仅 `types.ts` 与平台原语 |
+| **L1 · `cognition/`** | `identity_store.ts`、`markdown_vault.ts`（`rules`/`wiki`/`notes`/`side_chats`/`candidates`/`skills` 统一原子读写、5 版快照、哈希冲突双份、墓碑遗忘与权限校验）、`cognitive_index.ts`（`.md` + `messages` → SQLite 可重建 `cognitive_index` + 覆盖**消息与记忆双源**的 `lexical_terms` 短词/二元词倒排 + FTS5）、`constraint_resolver.ts`（唯一 `resolveConstraints` + 前台候选规则）、`feedback_ledger.ts` | 仅 `kernel/` |
+| **L2 · `runtime/`** | `providers/`（Phase 2 换 `pi-ai`）、`context_assembler.ts`（静态前缀 + `3A` 锚定滞后窗口 + 边缘线协议修复 + `resolveConstraints` + 批量水位线）、`turn_loop.ts`（Phase 2 零 Patch 验证 `pi-agent-core`）、`tool_executor.ts`（串行截停 + Spill 头尾预览 + 带 ACL `spill_read`）、`rolling_context.ts`（压缩前静默入队）、`chat_controls.ts` | `kernel/`、`cognition/` |
+| **L3 · `orchestration/`** | `companion_orchestrator.ts`（统一 Companion 前台调度 + 0ms 确定性控制快路径 + 任务展示快照）、`work_manager.ts`（`WorkSession` + `WorkAttempt` + `Task Brief` + 汇报）、`executors/{types, internal_executor, codex_executor[P2], acp_executor[P3]}`、`learning_worker.ts`（按事件独立状态/重试/租约消费 `learning_outbox` + 本地归并 + 沿用锁定原模型写 `candidates/` 或更新 `wiki/`）、`recovery_watchdog.ts`（重启/休眠核实与失效审批清理）、`side_chats.ts`、`routines.ts`、`notifications.ts`（Bark 固定文案）、`tools/` | `kernel/`、`cognition/`、`runtime/` |
+| **L4 · `server/`** | `server.ts`、`routes.ts`（含 `2A` Mac/iOS 向后兼容 DTO 投影适配层） | 应用服务接口 |
+
+### 7.2 异步学习与最小反馈契约
+- **按事件独立消费（`R09`）**：`learning_outbox` 每行含 `event_id / status / retry_count / next_run_at / lease_until / idempotency_key / pinned_provider / pinned_model / pinned_slot`；事件 10 失败独立退避重试不阻塞事件 11；重启直接扫待处理或租约到期行，不依赖 `onIdle`；
+- **锁定原模型（`V03`）**：归纳前校验 `pinned_provider + pinned_model` 可用且有凭证，不可用则仅留本地归并记录并跳过模型调用，绝不静默改投其他服务；后台费用单列；
+- **提交前四重校验**：来源存在、版本未过期、未被 `revocations.jsonl` 撤销、多来源 `visibility` 取交集（无交集绝不合并；未共享旁聊线索只写入 `memory/side_chats/<id>.md`）；同一任务重试 20 次只计 1 次样本（`D03`）；网页正文永不可生成 `user_explicit` 规则（`B05`）；
+- **最小 `delivery_feedback` 契约（`B01`/`B03`）**：记录 `taskId / taskRevision / attemptId / ruleId@version / audience / decision / artifactId@version / verified_followed / user_feedback`；区分入选、送达、产物符合；支持次日精准绑定历史产物 v1；用户沉默记 `unknown`；绝不按使用次数自动删除用户明确约定。
+
+### 7.3 客户端零破坏兼容桥（`2A`）与 `arch_guard.test.ts` 演进
+- **`/api/memories` 兼容投影**：将 `memory/rules/*.md` 与活跃 `memory/wiki/**/*.md` 投影为现有 `MemoryDTO`（`scope` 序列化为可读字符串如 `"webox / release_note"`、`kind` 兼容映射、`POST /api/memories/:id/correct` 原地更新同 ID 文件新版本而非换新 ID 导致 `MoriLibrary` 折叠或把整页正文拉黑）；
+- **`/api/inbox` 与工作执行兼容投影**：按 §05 将双状态映射回旧 `status` 枚举，确保现有 Mac/iOS 零改动编译与正常显示；
+- **`arch_guard.test.ts` 演进**：按阶段更新显式表白名单（9 张运行态真源表 + 2 类可重建派生索引表）、确立 5 层单向依赖与唯一写源守卫（仅 `markdown_vault.ts` 可写 `memory/**/*.md`，仅 `cognitive_index.ts` 可写派生索引表），Phase 2 切受控依赖白名单。
+
+---
+
+## 08　分期实施路线（极简精干 · 每步可独立回退）
+
+| 阶段 | 本期精确范围 | 核心放行门禁 |
+| :--- | :--- | :--- |
+| **Phase 1A · 少重复交代（纯后端零破坏）** | ① 收进 `Mori_Replay_Cases.jsonl` + 固定五轮基线失败测试；② 按 §1.3 精准取消自然语言敏感度拦截（保密钥/SSRF/旧限制隔离）+ Bark 固定文案；③ 迁移 `002`（独立 `task_revision`、`work_attempts`、`delivery_feedback`、`learning_outbox`、双状态 `approval_state/execution_state`、`cognitive_index`、`lexical_terms`）+ `routes.ts` 旧 DTO 兼容投影；④ `markdown_vault.ts`（`rules/*.md` 5 版快照 + 哈希冲突双份）+ 共享 `resolveConstraints`（含前台候选规则）+ 后台版本化 Brief；⑤ L3 0ms 确定性控制快路径 + `last_presented_task_list_json`；⑥ `tool_spills/` 头尾预览 + `spill_read` ACL | `A01–A09`、`B01`、`B03`、`C01–C03`、`C09`（假追加队列夹具）、`V01`、`V04`、`R01`、`R04–R08`、`R10`、`U01` 全绿；现有 Mac/iOS 零改动编译与回归全绿 |
+| **Phase 1B · 接上旧事（纯后端 `1C` LLM Wiki）** | ① 扩展 `markdown_vault.ts` 支持 `wiki/{global,projects}/`、`notes/`、`side_chats/`、`candidates/` + 双时态当前/历史更新；② `learning_worker`（按事件独立状态重试 + 锁定原模型）+ `recovery_watchdog`；③ `cognitive_index.ts` 双源 `lexical_terms` 短词/二元词倒排（取代 `db.ts:519` 全表 JS 扫描）+ FTS5；④ **`3A` 锚定滞后窗口（20→60 纯追加批压缩）** + 边缘线协议修复 + 压缩前静默入队；⑤ T5 遗忘全链路（含 Brief & spill）+ T6 含 `state.json`/`audit.jsonl` 清单备份恢复 | `A10`、`B02`、`B04–B05`、`C04`、`D01–D02`、`D05`、`V02–V03`、`V05`、`R02–R03`、`R09`、`R11–R12`、`U02` 全绿；WeBox + Nut75 两组体验真实复现；10 万条热查/缓存指标达标 |
+| **Phase 1.5 · Mac 客户端体验联动（独立批次）** | Swift `CompanionKit`/`MacApp`：`If-Match` 内容哈希与冲突对比 UI、本地 `NSApplication.isActive` 6 秒通知迟滞、`object_registry`（文件稳定 ID）+ `object_links` + `rail_user_prefs`（耐久固定）、`MoriLibrary` Wiki/规则分栏编辑、`Steer` vs `Follow-Up` 排队胶囊 | 外部编辑冲突对比、重命名不丢固定、零误弹通知实测通过 |
+| **Phase 2 · 引擎替换 + 首个外部执行器** | 独立 PR 换 `pi-ai`（验证 Keychain 拒绝零出网）→ 独立 PR 零 Patch 验证 `pi-agent-core`（`finishTurn` / `Steer` / `Follow-Up` / 步数上限）→ `kernel/process_control.ts` + `codex_executor.ts`（直连 `codex app-server` + Git worktree / APFS 隔离，绝不做脏目录 `/undo`）；确有高频缺材料痛点后再开受限只读 MCP | `C01–C10`、`V06`、`R05–R06`、`R10`、`U04` 在真实适配器与 Mac 真机休眠/断线/进程组残留实测通过 |
+| **Phase 3 · 经验复用、Topic 门禁与克制主动性** | 技能候选影子验证与 `memory/skills/*.md` 晋升；用真实语料跑 **3 臂离线回放** 决定是否默认开启软 `Topic`（`T01–T04`）；克制主动性（`HEARTBEAT_OK` + 专注模式 + 窗口去重）；按真实缺口再评估第二个执行器（ACP）、`sqlite-vec` 4 路 RRF 或按会话观察日志 | `D01–D05`、`T01–T04` 全绿；5 个真实高频场景返工下降且每项增量可独立停用 |
