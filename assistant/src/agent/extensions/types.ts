@@ -1,6 +1,6 @@
 import type { ToolHandler } from "../../kernel/tool_gateway.ts";
 import type {
-  BudgetCapMode, ChannelDataScope, DevicePlatform, ExecutorCapabilities, MessageRecord, SessionRecord,
+  BudgetCapMode, ChannelDataScope, CognitiveVisibility, DevicePlatform, ExecutorCapabilities, MessageRecord, SessionRecord,
   StoredDataClass, SyncCursor, SyncDeltaBundle, SyncMergeReport, ToolExecutionRecord,
 } from "../../types.ts";
 
@@ -10,6 +10,7 @@ export type MemoryKind = "fact" | "preference" | "hypothesis" | "task_lesson";
 export interface MemoryRecord {
   id: string; kind: MemoryKind; content: string; scope: string | null;
   status: "active" | "corrected" | "retired"; dataClass: StoredDataClass;
+  visibility?: CognitiveVisibility;
   sourceRefs: string[]; createdAt: string; updatedAt: string;
 }
 
@@ -18,7 +19,8 @@ export interface CorrectionRecord {
 }
 
 export interface MemoryAddInput {
-  kind: MemoryKind; content: string; scope?: string | null; dataClass?: StoredDataClass; sourceRefs?: string[];
+  kind: MemoryKind; content: string; scope?: string | null; dataClass?: StoredDataClass;
+  visibility?: CognitiveVisibility; sourceRefs?: string[];
 }
 export interface MemoryAddResult { memory: MemoryRecord | null; blockedReason?: string; }
 export interface MemoryRecallResult { text: string; recalledMemoryIds: string[]; dataClass: StoredDataClass; }
@@ -26,8 +28,8 @@ export interface MemoryRecallResult { text: string; recalledMemoryIds: string[];
 export interface MemoryModule {
   readonly name: string;
   add(input: MemoryAddInput): MemoryAddResult;
-  list(filter?: { kind?: MemoryKind; status?: MemoryRecord["status"] }): MemoryRecord[];
-  search(query: string, options?: { kinds?: MemoryKind[]; maxDataClass?: StoredDataClass; limit?: number }): MemoryRecord[];
+  list(filter?: { kind?: MemoryKind; status?: MemoryRecord["status"]; sessionId?: string; includeSideChats?: boolean }): MemoryRecord[];
+  search(query: string, options?: { kinds?: MemoryKind[]; maxDataClass?: StoredDataClass; limit?: number; sessionId?: string; includeSideChats?: boolean }): MemoryRecord[];
   recall(params: { session: SessionRecord; userQuery: string; scope: ChannelDataScope; allowRestricted?: boolean }): MemoryRecallResult | null;
   correct(id: string, input?: { correctedTruth?: string }): { corrected: MemoryRecord; correction: CorrectionRecord; replacement: MemoryRecord | null };
   purge(id: string): { purged: boolean };
@@ -65,6 +67,8 @@ export interface TaskExecutionRequest {
   worktreePath?: string | null;
   attemptId?: string;
   requireHardBudgetCap?: boolean;
+  /** Synchronous authorization check (taskRevision + attemptId + active status) invoked before dispatching external prompts. */
+  isAuthorized?: () => boolean;
   onProgress?: (event: { textDelta?: string; thoughtDelta?: string; toolName?: string; stepState?: string; conversationId?: string }) => void;
 }
 export interface ExternalExecutorUsage {
@@ -76,6 +80,8 @@ export interface ExternalExecutorUsage {
 }
 export interface TaskExecutionResult {
   outputText: string; toolExecutions: ToolExecutionRecord[]; aborted: boolean; exhaustedSteps?: boolean; error?: string;
+  pauseDetail?: string;
+  stopReason?: string;
   externalConversationId?: string | null;
   worktreePath?: string | null;
   changedFiles?: string[];

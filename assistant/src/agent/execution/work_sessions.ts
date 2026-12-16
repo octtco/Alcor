@@ -21,7 +21,7 @@ export type WorkExecutorChoice = "internal" | "acp" | "agy_cli" | "agy" | "claud
 const VALID_EXECUTOR_CHOICES = new Set<string>(["internal", "acp", "agy_cli", "agy", "claude_code", "codex", "opencode", "custom"]);
 
 export interface WorkTaskSpec {
-  goal: string; parentSessionId: string | null; pendingUpdates: Array<{ text: string; createdAt: string }>;
+  goal: string; parentSessionId: string | null; pendingUpdates: Array<{ id?: string; text: string; createdAt: string }>;
   confirmedNotes?: string[]; pauseReason?: string;
   projectId?: string | null; taskKind?: string | null; domain?: string | null;
   temporaryOverrides?: TemporaryConstraintOverride[]; sharedSideChatRuleIds?: string[];
@@ -105,6 +105,7 @@ export class WorkSessionManager {
   private readonly running = new Map<string, { token: number; promise: Promise<void> }>();
   private readonly runTokens = new Map<string, number>();
   private readonly activeAttempts = new Map<string, string>();
+  private readonly inFlightSteers = new Map<string, Set<Promise<void>>>();
   private ownerGeneration = 1;
   private executor: TaskExecutor;
 
@@ -129,6 +130,22 @@ export class WorkSessionManager {
   public getOwnerGeneration(): number { return this.ownerGeneration; }
   public bumpOwnerGeneration(): number { this.ownerGeneration += 1; return this.ownerGeneration; }
   public getActiveAttemptId(workSessionId: string): string | null { return this.activeAttempts.get(workSessionId) ?? null; }
+  public isRunning(workSessionId: string): boolean {
+    const cur = this.running.get(workSessionId);
+    return Boolean(cur && cur.token === this.runTokens.get(workSessionId));
+  }
+  public reloadArtifactsFromDisk(): void {
+    if (!fs.existsSync(this.artifactsPath)) { this.artifacts = []; return; }
+    try {
+      const p = JSON.parse(fs.readFileSync(this.artifactsPath, "utf8"));
+      this.artifacts = Array.isArray(p) ? p : [];
+    } catch { this.artifacts = []; }
+  }
+  private async awaitPendingSteers(workSessionId: string): Promise<void> {
+    const set = this.inFlightSteers.get(workSessionId);
+    if (!set || set.size === 0) return;
+    await Promise.allSettled(Array.from(set));
+  }
   public async quiesce(timeoutMs = 5000): Promise<boolean> {
     for (const id of this.running.keys()) { this.runTokens.set(id, (this.runTokens.get(id) ?? 0) + 1); this.executor.cancel?.(id); }
     if (!this.running.size) return true;
@@ -425,29 +442,42 @@ export class WorkSessionManager {
     }
     const targetInfo = this.executor.resolveExecutionTarget?.({ profile: spec.profile ?? "general", explicitExecutor: spec.executor });
     const canLiveSteerExternal = action === "update" && session.status === "active" && Boolean(activeRun) && Boolean(note?.trim())
-      && targetInfo?.isExternal === true && typeof this.executor.steer === "function";
+      && targetInfo?.isExternal === true && typeof this.executor.steer === "function" && !options?.temporaryOverride && !options?.bumpTaskRevision;
 
+    let updateId: string | null = null;
     if ((action === "update" || action === "resume") && note?.trim()) {
       const text = spec.pendingClarification ? `用户已回复澄清问题「${spec.pendingClarification.question}」：${note.trim()}` : note.trim();
       spec.pendingClarification = null;
-      if (canLiveSteerExternal) {
-        rememberNotes(spec, [text]);
-      } else {
-        spec.pendingUpdates.push({ text, createdAt: new Date().toISOString() });
-      }
+      updateId = `upd_${randomUUID().replace(/-/g, "").slice(0, 10)}`;
+      // Always persist the update BEFORE attempting any async steer so rejection/disconnect NEVER drops user input!
+      spec.pendingUpdates.push({ id: updateId, text, createdAt: new Date().toISOString() });
     }
     this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(spec));
     if (action === "update") {
-      if (canLiveSteerExternal && note?.trim()) {
+      if (canLiveSteerExternal && note?.trim() && updateId) {
         const steerText = note.trim();
-        void this.executor.steer?.(workSessionId, steerText).then((steered) => {
-          if (steered) return;
-          const latestSession = this.db.getSession(workSessionId);
-          if (!latestSession || latestSession.status === "cancelled") return;
-          const latestSpec = parseTaskSpec(latestSession.taskSpecJson);
-          latestSpec.pendingUpdates.push({ text: steerText, createdAt: new Date().toISOString() });
-          this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(latestSpec));
-        }).catch(() => undefined);
+        const trackedId = updateId;
+        const steerPromise = Promise.resolve(this.executor.steer!(workSessionId, steerText))
+          .then((accepted) => {
+            if (!accepted) return; // Rejected or busy -> keep queued in pendingUpdates for next pass!
+            const latestSession = this.db.getSession(workSessionId);
+            if (!latestSession) return;
+            const latestSpec = parseTaskSpec(latestSession.taskSpecJson);
+            const idx = latestSpec.pendingUpdates.findIndex((u) => u.id === trackedId);
+            if (idx !== -1) {
+              latestSpec.pendingUpdates.splice(idx, 1);
+              rememberNotes(latestSpec, [steerText]);
+              this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(latestSpec));
+            }
+          })
+          .catch(() => undefined);
+        let set = this.inFlightSteers.get(workSessionId);
+        if (!set) { set = new Set(); this.inFlightSteers.set(workSessionId, set); }
+        set.add(steerPromise);
+        void steerPromise.finally(() => {
+          set?.delete(steerPromise);
+          if (set && set.size === 0) this.inFlightSteers.delete(workSessionId);
+        });
       } else if (session.status === "active" && !activeRun && note?.trim()) {
         this.startWorkPass(workSessionId).catch(() => undefined);
       }
@@ -457,7 +487,7 @@ export class WorkSessionManager {
         session: updated,
         disclosedSideEffects,
         effectTiming: canLiveSteerExternal
-          ? "已通过 ACP 协议实时纠偏（Steer）运行中的外部编码代理。"
+          ? "已收到补充要求并已持久化排队，正在转发给运行中的外部编码代理；若代理繁忙或拒绝插话，将在本轮结束后自动继续执行。"
           : "已即时记录补充要求，将在下一个安全执行边界生效。",
       };
     }
@@ -568,17 +598,36 @@ export class WorkSessionManager {
       worktreePath: initSpec.worktreePath ?? null,
       attemptId: attempt.id,
       requireHardBudgetCap: initSpec.requireHardBudgetCap === true,
+      isAuthorized: () => {
+        try {
+          const cur = this.db.getSession(workSessionId);
+          return this.runTokens.get(workSessionId) === token
+            && Boolean(cur && cur.status === "active")
+            && (cur!.taskRevision ?? 1) === taskRevision
+            && this.activeAttempts.get(workSessionId) === attempt.id
+            && this.ownerGeneration === ownerGeneration;
+        } catch {
+          return false;
+        }
+      },
     });
-    if (result.externalConversationId || result.worktreePath) {
-      const curForMeta = this.db.getSession(workSessionId);
-      if (curForMeta) {
-        const nextMetaSpec = parseTaskSpec(curForMeta.taskSpecJson);
-        if (result.externalConversationId) nextMetaSpec.externalConversationId = result.externalConversationId;
-        if (result.worktreePath) nextMetaSpec.worktreePath = result.worktreePath;
-        this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(nextMetaSpec));
+    // Await any in-flight ACP steer attempts BEFORE deciding completion so rejected steers stay queued!
+    await this.awaitPendingSteers(workSessionId);
+    let latest: SessionRecord | null;
+    try {
+      if (result.externalConversationId || result.worktreePath) {
+        const curForMeta = this.db.getSession(workSessionId);
+        if (curForMeta) {
+          const nextMetaSpec = parseTaskSpec(curForMeta.taskSpecJson);
+          if (result.externalConversationId) nextMetaSpec.externalConversationId = result.externalConversationId;
+          if (result.worktreePath) nextMetaSpec.worktreePath = result.worktreePath;
+          this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(nextMetaSpec));
+        }
       }
+      latest = this.db.getSession(workSessionId);
+    } catch {
+      return; // Database closed during shutdown
     }
-    const latest = this.db.getSession(workSessionId);
     const staleFence = this.runTokens.get(workSessionId) !== token
       || !latest
       || latest.status !== "active"
@@ -595,8 +644,20 @@ export class WorkSessionManager {
       } else {
         this.db.updateWorkAttempt(attempt.id, { status: "superseded", finishedAt: new Date().toISOString() });
       }
+      // If a live update / temporaryOverride bumped taskRevision while active, atomically claim the next pass
+      // instead of stranding the session permanently in `active` with zero runners!
+      if (
+        latest
+        && latest.status === "active"
+        && this.runTokens.get(workSessionId) === token
+        && !this.backgroundPaused()
+        && parseTaskSpec(latest.taskSpecJson).pendingUpdates.length > 0
+      ) {
+        return this.runWorkPass(workSessionId, token, false);
+      }
       return;
     }
+    if (!latest) return;
 
     const spec = parseTaskSpec(latest.taskSpecJson);
     const effectiveDataClass = resolveEffectiveDataClass([latest.dataClass, ...result.toolExecutions.map((e) => e.dataClass)]) as StoredDataClass;
@@ -604,7 +665,9 @@ export class WorkSessionManager {
     let state = this.workState(workSessionId, result.toolExecutions);
     const pauseReason = () => [
       state.blocker,
-      result.exhaustedSteps ? "已达到本轮操作步数上限，任务未完成，进度已保存，可以恢复继续。" : "",
+      result.pauseDetail
+        ? result.pauseDetail
+        : result.exhaustedSteps ? "已达到本轮操作步数上限，任务未完成，进度已保存，可以恢复继续。" : "",
       result.error || (result.aborted ? "执行已中断。" : ""),
       this.backgroundPaused() ? "后台执行已暂停。" : "",
     ].filter(Boolean).join("");
@@ -631,6 +694,7 @@ export class WorkSessionManager {
       this.feedbackLedger.recordArtifactOutcome({
         taskId: workSessionId,
         taskRevision: latest.taskRevision ?? taskRevision,
+        attemptId: attempt.id,
         artifactId: savedArtifact.id,
         artifactVersion: savedArtifact.version,
       });

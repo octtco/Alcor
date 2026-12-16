@@ -479,19 +479,32 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     const limit = Number(url.searchParams.get("limit") ?? 30);
     const includeSideChats = url.searchParams.get("includeSideChats") !== "false";
     if (deps.cognitiveIndex && query.trim()) {
+      const indexComplete = deps.cognitiveIndex.isMessageIndexComplete();
       const indexed = deps.cognitiveIndex.searchMessagesIndexed({ sessionId, query, includeSideChats, limit });
-      if (indexed.totalMatches > 0) {
-        const results = indexed.messages.map((message) => {
-          const sess = deps.db.getSession(message.sessionId);
-          return {
-            message,
-            sessionId: message.sessionId,
-            sessionTitle: sess?.title ?? "",
-            isSideChat: sess?.channel === "web_sidechat",
-            snippet: message.content.replace(/\s+/gu, " ").trim().slice(0, 120),
-          };
-        });
-        return json({ query, totalMatches: indexed.totalMatches, results });
+      const toHit = (message: (typeof indexed.messages)[number]) => {
+        const sess = deps.db.getSession(message.sessionId);
+        return {
+          message,
+          sessionId: message.sessionId,
+          sessionTitle: sess?.title ?? "",
+          isSideChat: sess?.channel === "web_sidechat",
+          snippet: message.content.replace(/\s+/gu, " ").trim().slice(0, 120),
+        };
+      };
+      if (indexComplete) {
+        if (indexed.totalMatches > 0) {
+          return json({ query, totalMatches: indexed.totalMatches, results: indexed.messages.map(toHit) });
+        }
+      } else {
+        // Backfill still incomplete or legacy unindexed rows present: merge fallback (authoritative createdAt DESC, rowid DESC) + indexed hits deduplicated by message.id!
+        const fallback = deps.db.searchMessages(sessionId, query, { limit, includeSideChats });
+        const merged = new Map<string, ReturnType<typeof toHit>>();
+        for (const hit of fallback) merged.set(hit.message.id, hit);
+        for (const msg of indexed.messages) if (!merged.has(msg.id)) merged.set(msg.id, toHit(msg));
+        const results = Array.from(merged.values())
+          .sort((a, b) => b.message.createdAt.localeCompare(a.message.createdAt))
+          .slice(0, limit);
+        return json({ query, totalMatches: Math.max(indexed.totalMatches, results.length), results });
       }
     }
     const results = deps.db.searchMessages(sessionId, query, { limit, includeSideChats });
@@ -771,7 +784,9 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
 
   if (m === "GET" && p === "/api/memories") {
     const q = url.searchParams.get("q"), kind = url.searchParams.get("kind") as MemoryKind | null;
-    const baseMemories = q ? deps.memoryStore.search(q, { kinds: kind ? [kind] : undefined, maxDataClass: "restricted", limit: 30 }) : deps.memoryStore.list({ kind: kind ?? undefined, status: "active" });
+    const baseMemories = q
+      ? deps.memoryStore.search(q, { kinds: kind ? [kind] : undefined, maxDataClass: "restricted", limit: 30, includeSideChats: false })
+      : deps.memoryStore.list({ kind: kind ?? undefined, status: "active", includeSideChats: false });
     // 2A zero-breakage client bridge: project active non-side-chat Markdown rules into MemoryDTO for untouched Swift Mac/iOS UI.
     const projectedRules = deps.cognitiveIndex && (!kind || kind === "preference")
       ? (q ? deps.cognitiveIndex.searchByLexicalTerms(q, 20) : deps.cognitiveIndex.listItems({ kind: "rule", state: "active" }))

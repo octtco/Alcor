@@ -9,6 +9,7 @@ export interface WatchdogSweepReport {
   expiredLeasesRecovered: number;
   expiredApprovalsCleaned: number;
   orphanedAcpPermissionsCleaned: number;
+  stalledActiveWorkPaused: number;
   unknownExecutionsChecked: number;
 }
 
@@ -35,6 +36,9 @@ export class RecoveryWatchdog {
 
   public async runSweep(nowDate = new Date()): Promise<WatchdogSweepReport> {
     const sync = this.cognitiveIndex.syncFromVault();
+    if (!this.cognitiveIndex.isMessageIndexComplete()) {
+      this.cognitiveIndex.backfillMessages({ batchSize: 500 });
+    }
     const expiredLeasesRecovered = this.db.recoverExpiredLearningLeases(nowDate);
     const orphanedAcpPermissionsCleaned = this.expireOrphanedAcpPermissions ? this.expireOrphanedAcpPermissions() : 0;
 
@@ -58,6 +62,14 @@ export class RecoveryWatchdog {
       }
     }
 
+    // Detect orphaned `active` work sessions that have no live runner (e.g. after stall/crash)
+    let stalledActiveWorkPaused = 0;
+    for (const w of this.db.listSessions("work")) {
+      if (w.status !== "active" || this.workSessions.isRunning(w.id)) continue;
+      this.db.updateSessionStatus(w.id, "paused");
+      stalledActiveWorkPaused += 1;
+    }
+
     // Re-verify unknown side effects without blind retries (C03)
     const unknowns = this.toolGateway.ledger.listUnknownExecutions();
     for (const ex of unknowns) {
@@ -69,6 +81,7 @@ export class RecoveryWatchdog {
       expiredLeasesRecovered,
       expiredApprovalsCleaned,
       orphanedAcpPermissionsCleaned,
+      stalledActiveWorkPaused,
       unknownExecutionsChecked: unknowns.length,
     };
   }

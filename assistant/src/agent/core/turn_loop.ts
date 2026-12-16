@@ -3,6 +3,7 @@ import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import { BudgetExceededError, EgressBlockedError, resolveEffectiveDataClass, type KernelGateway } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity, type KernelToolGateway } from "../../kernel/tool_gateway.ts";
+import { hasNaturalLearningSignal } from "../cognition/learning_extractor.ts";
 import type {
   ActiveTurnSnapshot, ApprovalRequestRecord, BudgetSummary, ChannelDataScope, DeviceContext, MessageImageAttachment,
   MessageRecord, ModelConversationItem, ModelStreamRequest, ModelToolCall, ModelUsage, PersistedToolTraceEntry,
@@ -634,6 +635,38 @@ export class AssistantRuntime {
         status: "committed",
         metadata: { ...(exhaustedSteps ? { stepLimitReached: true } : {}), usage: aggregateUsage, responseId: lastResponseId, factCard: factCard ?? null, toolExecutionIds: executedTools.map((e) => e.id), inlineApprovals: turnApprovals, toolTrace: turnToolTrace.length ? turnToolTrace : undefined, reasoningSummary: reasoningSummary(), taskKind },
       });
+
+      // T1 Real Turn Learning Producer: enqueue revocable per-message extraction when natural user message carries personal/entity/preference signal
+      if (
+        session.kind === "bot"
+        && userMessage.dataClass !== "restricted"
+        && !userMessage.content.trim().startsWith("[系统通知：")
+        && !userMessage.content.trim().startsWith("/tool")
+        && !opts.toolGateway?.isUntrustedTurn(session.id, assistantMessage.id)
+        && hasNaturalLearningSignal(userMessage.content)
+      ) {
+        const isSideChat = session.channel === "web_sidechat";
+        this.db.enqueueLearningEvent({
+          eventType: "turn_learning_extract",
+          idempotencyKey: `turn_learn:${userMessage.id}`,
+          sessionId: session.id,
+          visibility: isSideChat
+            ? { kind: "side_chat", id: session.id }
+            : session.projectId ? { kind: "project", id: session.projectId } : { kind: "global" },
+          sourceRefs: [`message:${userMessage.id}`],
+          payload: {
+            userMessageId: userMessage.id,
+            userText: userMessage.content.slice(0, 2000),
+            projectId: session.projectId ?? null,
+            taskKind: session.taskKind ?? null,
+            origin: "user",
+          },
+          pinnedProvider: providerInfo.name,
+          pinnedModel: providerInfo.model,
+          pinnedSlot: roleSlot,
+        });
+      }
+
       this.emit({ type: "message.completed", sessionId: session.id, message: assistantMessage, usage: aggregateUsage });
 
       const completedEvent = { session, userMessage, assistantMessage, toolExecutions: executedTools };

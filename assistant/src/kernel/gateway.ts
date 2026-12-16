@@ -98,7 +98,7 @@ export class BudgetLedger {
     const pendingSettlementCount = Math.trunc(sum("pending_settlement_count"));
     const researchPool: BudgetPoolSummary = {
       dailyLimitUsd: researchLimit, settledUsd: usd(res?.settled_usd ?? 0), reservedUsd: usd(res?.reserved_usd ?? 0),
-      remainingUsd: usd(Math.max(0, researchLimit - (res?.settled_usd ?? 0) - (res?.reserved_usd ?? 0))),
+      remainingUsd: usd(Math.max(0, researchLimit - (res?.settled_usd ?? 0) - (res?.reserved_usd ?? 0) - (res?.pending_settlement_usd ?? 0))),
       pendingSettlementUsd: usd(res?.pending_settlement_usd ?? 0),
       pendingSettlementCount: Math.trunc(Number(res?.pending_settlement_count ?? 0)),
       totalInputTokens: res?.input_tokens ?? 0, totalCachedTokens: res?.cached_tokens ?? 0, totalOutputTokens: res?.output_tokens ?? 0,
@@ -106,7 +106,7 @@ export class BudgetLedger {
     };
     return {
       dayUtc, dailyLimitUsd: this.limits.dailyLimitUsd, turnLimitUsd: this.limits.turnLimitUsd, settledUsd, reservedUsd,
-      remainingUsd: usd(Math.max(0, this.limits.dailyLimitUsd - settledUsd - reservedUsd)),
+      remainingUsd: usd(Math.max(0, this.limits.dailyLimitUsd - settledUsd - reservedUsd - pendingSettlementUsd)),
       pendingSettlementUsd, pendingSettlementCount,
       totalInputTokens: sum("input_tokens"), totalCachedTokens: sum("cached_tokens"), totalOutputTokens: sum("output_tokens"),
       promptCacheHitRate: rate(sum("cached_tokens"), sum("input_tokens")), researchPool,
@@ -128,12 +128,17 @@ export class BudgetLedger {
       if (turnSpent + reserveUsd > this.limits.turnLimitUsd + 1e-9) {
         throw new BudgetExceededError(`Cumulative turn cost ($${(turnSpent + reserveUsd).toFixed(4)}) exceeds turn limit ($${this.limits.turnLimitUsd.toFixed(4)}).`, summary);
       }
-      const projected = summary.settledUsd + summary.reservedUsd + reserveUsd;
+      const pendingDaily = summary.pendingSettlementUsd ?? 0;
+      const projected = summary.settledUsd + summary.reservedUsd + pendingDaily + reserveUsd;
       if (projected > this.limits.dailyLimitUsd + 1e-9) {
-        throw new BudgetExceededError(`Daily budget exceeded: projected $${projected.toFixed(4)} > limit $${this.limits.dailyLimitUsd.toFixed(4)}.`, summary);
+        throw new BudgetExceededError(`Daily budget exceeded: projected $${projected.toFixed(4)} > limit $${this.limits.dailyLimitUsd.toFixed(4)} (including $${pendingDaily.toFixed(4)} pending settlement).`, summary);
       }
       const pool = params.pool ?? "foreground";
-      if (pool === "background_research" && summary.researchPool.settledUsd + summary.researchPool.reservedUsd + reserveUsd > summary.researchPool.dailyLimitUsd + 1e-9) {
+      const pendingResearch = summary.researchPool.pendingSettlementUsd ?? 0;
+      if (
+        pool === "background_research"
+        && summary.researchPool.settledUsd + summary.researchPool.reservedUsd + pendingResearch + reserveUsd > summary.researchPool.dailyLimitUsd + 1e-9
+      ) {
         throw new BudgetExceededError("Background research daily budget exceeded.", summary);
       }
       const record: BudgetLedgerRecord = {
@@ -154,6 +159,17 @@ export class BudgetLedger {
   }
   public release(reservationId: string): void {
     this.db.raw.query("UPDATE budget_ledger SET status='released', actual_usd=0, settled_at=? WHERE id=? AND status='reserved'").run(new Date().toISOString(), reservationId);
+  }
+
+  /** Explicitly reconciles `stale_recovered` reservations once verified against provider billing, releasing or settling held cap. */
+  public reconcilePendingSettlement(options: { reservationId?: string; actualUsd?: number } = {}): number {
+    const now = new Date().toISOString();
+    const actual = Number(Math.max(0, options.actualUsd ?? 0).toFixed(6));
+    const nextStatus = actual > 0 ? "settled" : "released";
+    const res = options.reservationId
+      ? this.db.raw.query("UPDATE budget_ledger SET status=?, actual_usd=?, settled_at=? WHERE id=? AND status='stale_recovered'").run(nextStatus, actual, now, options.reservationId)
+      : this.db.raw.query("UPDATE budget_ledger SET status=?, actual_usd=?, settled_at=? WHERE status='stale_recovered'").run(nextStatus, actual, now);
+    return Number(res.changes ?? 0);
   }
 }
 

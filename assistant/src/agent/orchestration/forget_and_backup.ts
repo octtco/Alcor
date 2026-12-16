@@ -89,6 +89,7 @@ export class ForgetAndBackupService {
   constructor(
     private readonly db: KernelDatabase,
     private readonly cognitiveIndex: CognitiveIndex,
+    private readonly onArtifactsRestored?: () => void,
   ) {}
 
   /**
@@ -308,6 +309,9 @@ export class ForgetAndBackupService {
     if (fs.existsSync(path.join(resolved, "audit.jsonl"))) {
       fs.copyFileSync(path.join(resolved, "audit.jsonl"), this.db.auditPath);
     }
+    // CRITICAL: Reload state.json from disk into memory BEFORE writing restore_paused,
+    // so stale pre-restore in-memory settings NEVER clobber the restored snapshot!
+    this.db.reloadStateFromDisk({ preserveLocalDeviceIdentity: true });
 
     for (const dirName of ["identity", "memory", "work_artifacts"] as const) {
       const src = path.join(resolved, dirName);
@@ -331,9 +335,16 @@ export class ForgetAndBackupService {
     // CRITICAL (R11 / A10): Apply external revocations.jsonl BEFORE rebuilding index so forgotten items NEVER resurrect!
     const scrubbed = this.cognitiveIndex.vault.enforceRevocationsOnDisk();
     for (const tomb of this.cognitiveIndex.vault.readRevocations()) {
-      for (const ref of tomb.sourceRefs) this.db.deleteLearningEventsBySourceRef(ref);
+      const kind = tomb.scopeKind ?? (tomb.itemId.startsWith("source:") ? "source" : "item");
+      if (kind === "source") {
+        for (const ref of tomb.sourceRefs) {
+          if (!ref.startsWith("session:")) this.db.deleteLearningEventsBySourceRef(ref);
+        }
+      }
     }
     const rebuilt = this.cognitiveIndex.rebuildFromScratch();
+    this.cognitiveIndex.backfillMessages({ reset: true, batchSize: 1000 });
+    this.onArtifactsRestored?.();
 
     this.db.appendAuditEvent({
       eventType: "db.manifest_restored", actor: "kernel", dataClass: "public",

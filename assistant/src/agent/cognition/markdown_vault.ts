@@ -128,6 +128,8 @@ export interface UpsertSkillInput {
 
 export interface RevocationTombstone {
   revokedAt: string;
+  /** Distinguishes single-item forget ("item") from surgical source forget ("source"). */
+  scopeKind?: "item" | "source";
   itemId: string;
   sourceRefs: string[];
   contentHash: string;
@@ -450,13 +452,29 @@ export class MarkdownVault {
     return out;
   }
 
-  public isRevoked(params: { itemId?: string; sourceRefs?: readonly string[]; contentHash?: string }): RevocationTombstone | null {
+  public isRevoked(params: {
+    itemId?: string;
+    sourceRefs?: readonly string[];
+    contentHash?: string;
+    /** Only true for async `learning_outbox` replay checks (A10), NEVER for sibling documents or new explicit writes. */
+    matchItemDerivedSources?: boolean;
+  }): RevocationTombstone | null {
     const tombstones = this.readRevocations();
-    const refSet = new Set(params.sourceRefs ?? []);
+    const refSet = new Set((params.sourceRefs ?? []).filter((r) => Boolean(r) && !r.startsWith("session:")));
     for (const t of tombstones) {
+      const kind: "item" | "source" = t.scopeKind ?? (t.itemId.startsWith("source:") ? "source" : "item");
       if (params.itemId && t.itemId === params.itemId) return t;
-      if (params.contentHash && t.contentHash === params.contentHash) return t;
-      if (refSet.size > 0 && t.sourceRefs.some((r) => refSet.has(r))) return t;
+      if (kind === "source") {
+        // Source-level tombstones revoke items/jobs tied to that specific non-session sourceRef.
+        if (refSet.size > 0 && t.sourceRefs.some((r) => !r.startsWith("session:") && refSet.has(r))) return t;
+      } else {
+        if (params.itemId && params.contentHash && t.itemId === params.itemId && t.contentHash === params.contentHash) return t;
+        // A10: Prevent stale queued background learning jobs from re-deriving a revoked rule from the same message sourceRef
+        // WITHOUT ever revoking sibling items or blocking explicit user writes.
+        if (params.matchItemDerivedSources === true && !params.itemId && refSet.size > 0) {
+          if (t.sourceRefs.some((r) => !r.startsWith("session:") && refSet.has(r))) return t;
+        }
+      }
     }
     return null;
   }
@@ -981,7 +999,7 @@ export class MarkdownVault {
     });
   }
 
-  /** T5 Forget: write fsync'd tombstone FIRST, then delete target `.md` and all item snapshots. */
+  /** T5 Item-Only Forget: writes item-scoped fsync'd tombstone FIRST (never revoking sibling items in the same session), then deletes target `.md` and snapshots. */
   public revokeAndForget(itemId: string, reason = "user_revoked"): { revoked: boolean; tombstone: RevocationTombstone | null } {
     const existing = this.readDocumentById(itemId);
     if (!existing) return { revoked: false, tombstone: null };
@@ -989,8 +1007,10 @@ export class MarkdownVault {
     const syncClock = this.syncOptions.nextSyncClock?.();
     const tombstone: RevocationTombstone = {
       revokedAt: new Date().toISOString(),
+      scopeKind: "item",
       itemId: existing.id,
-      sourceRefs: existing.sourceRefs,
+      // Keep only fine-grained non-session source refs (for A10 async outbox dedupe); NEVER store coarse `session:` refs!
+      sourceRefs: existing.sourceRefs.filter((r) => Boolean(r) && !r.startsWith("session:")),
       contentHash: existing.contentHash,
       reason,
       ...(originDeviceId ? { originDeviceId } : {}),
@@ -1017,6 +1037,7 @@ export class MarkdownVault {
     const syncClock = this.syncOptions.nextSyncClock?.();
     const tombstone: RevocationTombstone = {
       revokedAt: new Date().toISOString(),
+      scopeKind: "source",
       itemId: `source:${ref}`,
       sourceRefs: [ref],
       contentHash: sha256(ref),

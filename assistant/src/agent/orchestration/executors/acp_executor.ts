@@ -43,6 +43,14 @@ export interface AcpExecutorConfig {
   env?: NodeJS.ProcessEnv;
 }
 
+interface StartingAcpAttempt {
+  workSessionId: string;
+  attemptId: string;
+  cancelled: boolean;
+  client: AcpStdioClient | null;
+  worktree: WorktreeHandle | null;
+}
+
 interface PooledAcpSession {
   workSessionId: string;
   agentId: AcpAgentPresetId;
@@ -115,8 +123,10 @@ function choosePermissionResponse(
  * Drives `agy acp --process-per-session` by default and supports any registered ACP CLI
  * (`claude-agent-acp`, `codex-acp`, `opencode acp`, or custom ACP command) with:
  * - L0 `process_control.ts` detached process-group kill (C06) + V06 credential scrubbing + Git Worktree isolation
+ * - Pre-await cancellable startup tracking (zero prompt dispatch if cancelled during initialize/session setup!)
  * - Per-task warm session pool with idle TTL eviction + cross-restart `session/load` resume
- * - Real-time in-flight `steer()` via concurrent ACP `session/prompt`
+ * - Real-time in-flight `steer()` returning true ONLY after the ACP agent genuinely accepts the steer RPC
+ * - Explicit `stopReason` mapping (`end_turn` vs `max_tokens` / `max_turn_requests` / `refusal` / unknown)
  * - `session/request_permission` bridged directly to Mori Inbox approval cards (zero DB locks held)
  */
 export class AcpExecutor implements TaskExecutor {
@@ -131,6 +141,7 @@ export class AcpExecutor implements TaskExecutor {
 
   private config: AcpExecutorConfig;
   private permissionBridge?: AcpPermissionBridge;
+  private readonly starting = new Map<string, StartingAcpAttempt>();
   private readonly pool = new Map<string, PooledAcpSession>();
   private readonly pendingPermissions = new Map<string, PendingPermissionEntry>();
 
@@ -175,16 +186,13 @@ export class AcpExecutor implements TaskExecutor {
   }
 
   public getActiveSessionIds(): string[] {
-    return Array.from(this.pool.keys());
+    return Array.from(new Set([...this.starting.keys(), ...this.pool.keys()]));
   }
 
   public hasPendingPermission(approvalId: string): boolean {
     return this.pendingPermissions.has(approvalId);
   }
 
-  /**
-   * Resolves an in-flight ACP `session/request_permission` card triggered from `/api/inbox/:id/approve|reject`.
-   */
   public resolvePermission(
     approvalId: string,
     decision: "approved" | "rejected" | "cancelled",
@@ -197,9 +205,6 @@ export class AcpExecutor implements TaskExecutor {
     return true;
   }
 
-  /**
-   * Called by RecoveryWatchdog to expire stale ACP permission cards left behind by a previous process/crash.
-   */
   public expireOrphanedPermissions(): number {
     if (!this.permissionBridge) return 0;
     let cleaned = 0;
@@ -241,11 +246,11 @@ export class AcpExecutor implements TaskExecutor {
     if (pooled.idleTimer) { clearTimeout(pooled.idleTimer); pooled.idleTimer = null; }
     const ttl = this.config.idleTtlMs ?? 10 * 60_000;
     if (ttl <= 0) {
-      void this.evictSession(pooled.workSessionId, false);
+      void this.evictSession(pooled.workSessionId, true);
       return;
     }
     pooled.idleTimer = setTimeout(() => {
-      if (!pooled.busy) void this.evictSession(pooled.workSessionId, false);
+      if (!pooled.busy) void this.evictSession(pooled.workSessionId, true);
     }, ttl);
     pooled.idleTimer.unref?.();
   }
@@ -263,19 +268,20 @@ export class AcpExecutor implements TaskExecutor {
   }
 
   /**
-   * Real-time in-flight Steering (ACP native): sends a prompt directly to the active ACP session
-   * while a turn is running so the agent adjusts course without restarting.
+   * Real-time in-flight Steering (ACP native): awaits the actual ACP RPC verdict and returns
+   * `true` ONLY if the agent accepted the steer without error; returns `false` if busy/rejected/disconnected
+   * so the caller keeps the update queued for the next pass and NEVER silently drops it.
    */
   public async steer(workSessionId: string, note: string): Promise<boolean> {
     const pooled = this.pool.get(workSessionId);
-    if (!pooled || !pooled.busy || !pooled.client.isAlive()) return false;
+    if (!pooled || !pooled.busy || pooled.cancelled || !pooled.client.isAlive()) return false;
     const text = note.trim();
     if (!text) return false;
     try {
-      // Fire-and-observe steering prompt on live session (ACP steers active turn or queues cleanly)
-      void pooled.client.prompt(pooled.acpSessionId, [{ type: "text", text }], {
-        timeoutMs: Math.max(30, this.config.timeoutSec ?? 900) * 1000,
-      }).catch(() => undefined);
+      const res = await pooled.client.prompt(pooled.acpSessionId, [{ type: "text", text }], {
+        timeoutMs: Math.min(30_000, Math.max(5_000, (this.config.timeoutSec ?? 900) * 1000)),
+      });
+      if (!res || res.stopReason === "cancelled" || res.stopReason === "refusal") return false;
       return true;
     } catch {
       return false;
@@ -283,16 +289,39 @@ export class AcpExecutor implements TaskExecutor {
   }
 
   public cancel(workSessionId: string): boolean {
+    let matched = false;
+    const starting = this.starting.get(workSessionId);
+    if (starting) {
+      matched = true;
+      starting.cancelled = true;
+      this.starting.delete(workSessionId);
+      this.cancelPendingPermissionsForSession(workSessionId, "Work session cancelled during ACP startup.");
+      if (starting.client) {
+        void starting.client.close(1000);
+      }
+      if (starting.worktree?.isolated) {
+        cleanupWorktreeIsolation(starting.worktree, { force: false });
+      }
+    }
+
     const pooled = this.pool.get(workSessionId);
-    if (!pooled) return false;
-    pooled.cancelled = true;
-    this.cancelPendingPermissionsForSession(workSessionId, "Work session cancelled by user.");
-    try { pooled.client.cancel(pooled.acpSessionId); } catch { /* ignore */ }
-    void this.evictSession(workSessionId, true);
-    return true;
+    if (pooled) {
+      matched = true;
+      pooled.cancelled = true;
+      this.cancelPendingPermissionsForSession(workSessionId, "Work session cancelled by user.");
+      try { pooled.client.cancel(pooled.acpSessionId); } catch { /* ignore */ }
+      void this.evictSession(workSessionId, true);
+    }
+    return matched;
   }
 
   public async dispose(): Promise<void> {
+    for (const [id, starting] of Array.from(this.starting.entries())) {
+      starting.cancelled = true;
+      this.starting.delete(id);
+      if (starting.client) await starting.client.close(1000);
+      if (starting.worktree?.isolated) cleanupWorktreeIsolation(starting.worktree, { force: false });
+    }
     const ids = Array.from(this.pool.keys());
     await Promise.allSettled(ids.map((id) => this.evictSession(id, true)));
   }
@@ -369,20 +398,29 @@ export class AcpExecutor implements TaskExecutor {
     });
   }
 
+  private isAttemptStillAuthorized(starting: StartingAcpAttempt, request: TaskExecutionRequest): boolean {
+    if (starting.cancelled) return false;
+    if (request.isAuthorized && !request.isAuthorized()) return false;
+    return true;
+  }
+
   private async acquireOrCreateSession(
     request: TaskExecutionRequest,
     agentId: AcpAgentPresetId,
-  ): Promise<{ pooled: PooledAcpSession; effectiveMode: AcpExecutionMode }> {
+    starting: StartingAcpAttempt,
+  ): Promise<{ pooled: PooledAcpSession; effectiveMode: AcpExecutionMode } | { aborted: true }> {
     const workSessionId = request.workSession.id;
     const existing = this.pool.get(workSessionId);
-    if (existing && existing.agentId === agentId && existing.client.isAlive()) {
+    if (existing && existing.agentId === agentId && existing.client.isAlive() && !existing.cancelled) {
       if (existing.idleTimer) { clearTimeout(existing.idleTimer); existing.idleTimer = null; }
+      if (!this.isAttemptStillAuthorized(starting, request)) return { aborted: true };
       const effectiveMode = this.computeEffectiveMode(Boolean(existing.worktree?.isolated));
       return { pooled: existing, effectiveMode };
     }
     if (existing) {
       await this.evictSession(workSessionId, true);
     }
+    if (!this.isAttemptStillAuthorized(starting, request)) return { aborted: true };
 
     const baseEnv = this.config.env ?? process.env;
     const isCurrentAgent = agentId === (this.config.agentId ?? "agy");
@@ -413,6 +451,12 @@ export class AcpExecutor implements TaskExecutor {
       worktree = prepareWorktreeIsolation({ targetDir: requestedCwd, worktreesBaseDir: wtBase, label: wtId });
       execCwd = worktree.worktreePath;
     }
+    starting.worktree = worktree;
+
+    if (!this.isAttemptStillAuthorized(starting, request)) {
+      if (worktree?.isolated) cleanupWorktreeIsolation(worktree, { force: false });
+      return { aborted: true };
+    }
 
     const client = new AcpStdioClient({
       command: launch.binaryPath,
@@ -429,9 +473,18 @@ export class AcpExecutor implements TaskExecutor {
         }
       },
     });
+    starting.client = client;
+
+    const abortStartup = async () => {
+      await client.close(1000);
+      if (worktree?.isolated) cleanupWorktreeIsolation(worktree, { force: false });
+      return { aborted: true as const };
+    };
 
     try {
       const init = await client.initialize();
+      if (!this.isAttemptStillAuthorized(starting, request)) return await abortStartup();
+
       const mcpServers = this.config.mcpServers ?? [];
       let acpSessionId: string | null = null;
 
@@ -444,27 +497,32 @@ export class AcpExecutor implements TaskExecutor {
           });
           acpSessionId = loaded.sessionId || request.externalConversationId;
         } catch (err) {
-          // Graceful fallback to new session if old session expired (-32002) or loadSession unsupported (-32601)
           if (err instanceof AcpRpcError && (err.code === -32002 || err.code === -32601)) {
             acpSessionId = null;
           } else {
             throw err;
           }
         }
+        if (!this.isAttemptStillAuthorized(starting, request)) return await abortStartup();
       }
 
       if (!acpSessionId) {
         const created = await client.newSession({ cwd: execCwd, mcpServers });
         acpSessionId = created.sessionId;
+        if (!this.isAttemptStillAuthorized(starting, request)) return await abortStartup();
       }
 
       const effectiveMode = this.computeEffectiveMode(Boolean(worktree?.isolated));
       await client.setMode(acpSessionId, effectiveMode).catch(() => undefined);
+      if (!this.isAttemptStillAuthorized(starting, request)) return await abortStartup();
+
       if (this.config.model?.trim()) {
         await client.setConfigOption(acpSessionId, "model", this.config.model.trim()).catch(() => undefined);
+        if (!this.isAttemptStillAuthorized(starting, request)) return await abortStartup();
       }
       if (this.config.effort && EFFORT_TO_THOUGHT_LEVEL[this.config.effort]) {
         await client.setConfigOption(acpSessionId, "thought_level", EFFORT_TO_THOUGHT_LEVEL[this.config.effort]).catch(() => undefined);
+        if (!this.isAttemptStillAuthorized(starting, request)) return await abortStartup();
       }
 
       const pooled: PooledAcpSession = {
@@ -481,6 +539,9 @@ export class AcpExecutor implements TaskExecutor {
       this.pool.set(workSessionId, pooled);
       return { pooled, effectiveMode };
     } catch (err) {
+      if (!this.isAttemptStillAuthorized(starting, request)) {
+        return await abortStartup();
+      }
       await client.close(1000);
       if (worktree?.isolated) cleanupWorktreeIsolation(worktree, { force: false });
       throw err;
@@ -490,13 +551,12 @@ export class AcpExecutor implements TaskExecutor {
   private computeEffectiveMode(isWorktreeIsolated: boolean): AcpExecutionMode {
     const configured = this.config.mode ?? "accept-edits";
     if (this.config.dangerouslySkipPermissions === true) return configured;
-    // Safety guardrail: direct edits outside an isolated Git Worktree default to explicit permission approval (`default`)
     if (!isWorktreeIsolated && configured !== "plan") return "default";
     return configured;
   }
 
   public async execute(request: TaskExecutionRequest): Promise<TaskExecutionResult> {
-    // C08 Hard-budget gate: external ACP agents run on external plans/meters -> observable only
+    // C08 Hard-budget gate
     if (request.requireHardBudgetCap) {
       return {
         outputText: "",
@@ -518,22 +578,48 @@ export class AcpExecutor implements TaskExecutor {
     const workSessionId = request.workSession.id;
     const taskRevision = request.workSession.taskRevision ?? 1;
     const agentId = this.resolveAgentId(request.agentId);
+    const attemptId = request.attemptId ?? crypto.randomUUID().slice(0, 10);
+
+    // Register cancellable startup record BEFORE the very first await so cancel() during initialize ALWAYS wins!
+    const starting: StartingAcpAttempt = {
+      workSessionId,
+      attemptId,
+      cancelled: false,
+      client: null,
+      worktree: null,
+    };
+    this.starting.set(workSessionId, starting);
 
     let pooled: PooledAcpSession;
     try {
-      const acquired = await this.acquireOrCreateSession(request, agentId);
+      const acquired = await this.acquireOrCreateSession(request, agentId, starting);
+      if ("aborted" in acquired) {
+        return { outputText: "", toolExecutions: [], aborted: true };
+      }
       pooled = acquired.pooled;
     } catch (err) {
+      if (starting.cancelled || (request.isAuthorized && !request.isAuthorized())) {
+        return { outputText: "", toolExecutions: [], aborted: true };
+      }
       return {
         outputText: "",
         toolExecutions: [],
         aborted: false,
         error: err instanceof Error ? err.message : String(err),
       };
+    } finally {
+      if (this.starting.get(workSessionId) === starting) {
+        this.starting.delete(workSessionId);
+      }
+    }
+
+    // Final synchronous fence RIGHT BEFORE sending `session/prompt` (never dispatch after cancel/supersede!)
+    if (starting.cancelled || pooled.cancelled || (request.isAuthorized && !request.isAuthorized())) {
+      await this.evictSession(workSessionId, true);
+      return { outputText: "", toolExecutions: [], aborted: true };
     }
 
     pooled.busy = true;
-    pooled.cancelled = false;
     const textParts: string[] = [];
     const diffPaths = new Set<string>();
     const toolMap = new Map<string, ToolExecutionRecord>();
@@ -582,7 +668,7 @@ export class AcpExecutor implements TaskExecutor {
           toolName,
           args: u.rawInput ?? prev?.args ?? {},
           argsHash: crypto.createHash("sha256").update(JSON.stringify(u.rawInput ?? {})).digest("hex").slice(0, 16),
-          idempotencyKey: `${workSessionId}:${request.attemptId ?? "acp"}:${id}`,
+          idempotencyKey: `${workSessionId}:${attemptId}:${id}`,
           permissionMode: "auto_allow",
           sideEffect: u.kind !== "read" && u.kind !== "search",
           status,
@@ -605,7 +691,7 @@ export class AcpExecutor implements TaskExecutor {
         workSessionId,
         agentId,
         taskRevision,
-        request.attemptId,
+        attemptId,
         request.dataClass,
         permReq,
       ),
@@ -613,7 +699,7 @@ export class AcpExecutor implements TaskExecutor {
 
     const timeoutMs = Math.max(30, this.config.timeoutSec ?? 900) * 1000;
     let promptError: string | undefined;
-    let stopReason = "end_turn";
+    let stopReason = "unknown";
     let usage: ExternalExecutorUsage | undefined;
 
     try {
@@ -622,7 +708,9 @@ export class AcpExecutor implements TaskExecutor {
         [{ type: "text", text: request.prompt }],
         { timeoutMs },
       );
-      stopReason = promptRes?.stopReason || "end_turn";
+      stopReason = typeof promptRes?.stopReason === "string" && promptRes.stopReason.trim()
+        ? promptRes.stopReason.trim()
+        : "unknown";
       usage = normalizeUsage(promptRes?.usage);
     } catch (err) {
       if (!pooled.cancelled) {
@@ -643,6 +731,7 @@ export class AcpExecutor implements TaskExecutor {
         outputText: textParts.join("").trim(),
         toolExecutions: Array.from(toolMap.values()),
         aborted: true,
+        stopReason,
         externalConversationId: pooled.acpSessionId,
         worktreePath: pooled.worktree?.isolated && wtSummary?.hasChanges ? pooled.worktree.worktreePath : null,
         changedFiles: changedFiles.length ? changedFiles : undefined,
@@ -657,6 +746,7 @@ export class AcpExecutor implements TaskExecutor {
         outputText: textParts.join("").trim(),
         toolExecutions: Array.from(toolMap.values()),
         aborted: false,
+        stopReason,
         error: promptError || "ACP agent exited before completing turn.",
         externalConversationId: pooled.acpSessionId,
         worktreePath: pooled.worktree?.isolated && wtSummary?.hasChanges ? pooled.worktree.worktreePath : null,
@@ -666,7 +756,6 @@ export class AcpExecutor implements TaskExecutor {
       };
     }
 
-    // Keep warm session pooled for fast Steer / Follow-Up until idleTtlMs expires
     this.scheduleIdleEviction(pooled);
 
     let finalText = textParts.join("").trim();
@@ -675,10 +764,47 @@ export class AcpExecutor implements TaskExecutor {
       finalText = `${finalText}${wtFooter}`.trim();
     }
 
+    // Explicit ACP stopReason classification — ONLY explicit `end_turn` completes cleanly!
+    if (stopReason === "refusal") {
+      return {
+        outputText: finalText,
+        toolExecutions: Array.from(toolMap.values()),
+        aborted: false,
+        stopReason,
+        error: "外部编码代理拒绝执行当前请求（stopReason=refusal）。",
+        externalConversationId: pooled.acpSessionId,
+        worktreePath: pooled.worktree?.isolated && wtSummary?.hasChanges ? pooled.worktree.worktreePath : null,
+        changedFiles: changedFiles.length ? changedFiles : undefined,
+        diffSummary,
+        externalUsage: usage,
+      };
+    }
+    if (stopReason !== "end_turn") {
+      const pauseDetail = stopReason === "max_tokens"
+        ? "外部编码代理因输出 token 上限（max_tokens）截断，任务未完整交付，已保留部分产物，可恢复继续。"
+        : stopReason === "max_turn_requests"
+          ? "外部编码代理达到单轮请求上限（max_turn_requests），任务未完成，已保留进度，可恢复继续。"
+          : `外部编码代理以非完成状态结束（stopReason=${stopReason}），请核实部分产物后再决定是否继续。`;
+      return {
+        outputText: finalText,
+        toolExecutions: Array.from(toolMap.values()),
+        aborted: false,
+        exhaustedSteps: true,
+        stopReason,
+        pauseDetail,
+        externalConversationId: pooled.acpSessionId,
+        worktreePath: pooled.worktree?.isolated && wtSummary?.hasChanges ? pooled.worktree.worktreePath : null,
+        changedFiles: changedFiles.length ? changedFiles : undefined,
+        diffSummary,
+        externalUsage: usage,
+      };
+    }
+
     return {
       outputText: finalText,
       toolExecutions: Array.from(toolMap.values()),
       aborted: false,
+      stopReason,
       externalConversationId: pooled.acpSessionId,
       worktreePath: pooled.worktree?.isolated && wtSummary?.hasChanges ? pooled.worktree.worktreePath : null,
       changedFiles: changedFiles.length ? changedFiles : undefined,

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import type { ToolHandler } from "../../kernel/tool_gateway.ts";
 import type { CognitiveScope, CognitiveVisibility } from "../../types.ts";
@@ -54,13 +55,16 @@ export function createRuleTools(db: KernelDatabase, cognitiveIndex: CognitiveInd
           visibility = { kind: "global" };
         }
 
+        const sourceRef = ctx.messageId
+          ? `message:${ctx.messageId}`
+          : `rule_call:${ctx.sessionId}:${randomUUID().replace(/-/g, "").slice(0, 10)}`;
         const res = cognitiveIndex.upsertRuleAndSync({
           key: String(args.key),
           body: String(args.body),
           scope,
           visibility,
           authority: "user_explicit",
-          sourceRefs: [`session:${ctx.sessionId}`],
+          sourceRefs: [sourceRef],
           idempotencyKey: typeof args.idempotencyKey === "string" ? args.idempotencyKey : undefined,
         });
         if (!res.ok) throw new Error(res.reason);

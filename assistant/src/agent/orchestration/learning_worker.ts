@@ -5,6 +5,7 @@ import type {
 } from "../../types.ts";
 import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
 import type { FeedbackLedger } from "../cognition/feedback_ledger.ts";
+import { extractNaturalLearningClues } from "../cognition/learning_extractor.ts";
 import { normalizeScope, normalizeVisibility } from "../cognition/markdown_vault.ts";
 
 export interface LearningSweepReport {
@@ -90,7 +91,7 @@ export class LearningWorker {
 
   private validateFourGates(event: LearningOutboxRecord): { ok: true; visibility: CognitiveVisibility } | { ok: false; reason: "revoked" | "stale_source" | "disjoint_visibility"; detail: string } {
     // Gate 1: Not revoked in external revocations.jsonl (A10 / R09)
-    const revoked = this.cognitiveIndex.vault.isRevoked({ sourceRefs: event.sourceRefs });
+    const revoked = this.cognitiveIndex.vault.isRevoked({ sourceRefs: event.sourceRefs, matchItemDerivedSources: true });
     if (revoked) {
       return { ok: false, reason: "revoked", detail: `Source revoked (${revoked.itemId}).` };
     }
@@ -264,12 +265,99 @@ export class LearningWorker {
       return;
     }
 
+    if (event.eventType === "turn_learning_extract") {
+      if (origin === "web") return;
+      const msgId = typeof p.userMessageId === "string" ? p.userMessageId : "";
+      const userText = typeof p.userText === "string" ? p.userText : (msgId ? this.db.getMessage(msgId)?.content ?? "" : "");
+      const sourceRef = msgId ? `message:${msgId}` : (event.sourceRefs[0] ?? `event:${event.eventId}`);
+      this.persistExtractedClues({
+        text: userText,
+        sourceRef,
+        idempotencyBase: event.idempotencyKey,
+        visibility,
+        projectId: typeof p.projectId === "string" ? p.projectId : null,
+        taskKind: typeof p.taskKind === "string" ? p.taskKind : null,
+        occurredAt: event.createdAt,
+        origin,
+      });
+      return;
+    }
+
     if (event.eventType === "pre_compaction_flush") {
-      // Local durable audit record of flushed clues prior to hysteresis anchor advance (3A).
+      // Extract any un-extracted user messages before they leave the active hysteresis window (3A -> 1C)
+      let extractedCount = 0;
+      const session = this.db.getSession(event.sessionId);
+      for (const ref of event.sourceRefs) {
+        if (!ref.startsWith("message:")) continue;
+        const msgId = ref.slice("message:".length);
+        const msg = this.db.getMessage(msgId);
+        if (!msg || msg.role !== "user" || msg.dataClass === "restricted" || msg.metadata.superseded === true) continue;
+        if (this.cognitiveIndex.vault.isRevoked({ sourceRefs: [ref] })) continue;
+        extractedCount += this.persistExtractedClues({
+          text: msg.content,
+          sourceRef: ref,
+          idempotencyBase: `turn_learn:${msg.id}`,
+          visibility,
+          projectId: session?.projectId ?? null,
+          taskKind: session?.taskKind ?? null,
+          occurredAt: msg.createdAt,
+          origin: "user",
+        });
+      }
       this.db.appendAuditEvent({
         eventType: "learning.pre_compaction_flushed", sessionId: event.sessionId, actor: "system", dataClass: "public",
-        payload: { eventId: event.eventId, compactedCount: p.compactedCount ?? 0, sourceRefCount: event.sourceRefs.length },
+        payload: { eventId: event.eventId, compactedCount: p.compactedCount ?? 0, sourceRefCount: event.sourceRefs.length, extractedCount },
       });
     }
+  }
+
+  private persistExtractedClues(params: {
+    text: string;
+    sourceRef: string;
+    idempotencyBase: string;
+    visibility: CognitiveVisibility;
+    projectId: string | null;
+    taskKind: string | null;
+    occurredAt: string;
+    origin: CognitiveEvidenceEntry["origin"];
+  }): number {
+    const extracted = extractNaturalLearningClues(params.text, { projectId: params.projectId, taskKind: params.taskKind });
+    let written = 0;
+    for (const ent of extracted.entityTransitions) {
+      const res = this.cognitiveIndex.transitionEntityStateAndSync({
+        entityKey: ent.entityKey,
+        slug: ent.slug,
+        title: ent.title,
+        scope: normalizeScope({ domain: ent.domain, ...(params.projectId ? { projectId: params.projectId } : {}) }),
+        visibility: params.visibility,
+        nextStatus: ent.nextStatus,
+        nextCurrentSummary: ent.nextCurrentSummary,
+        historyNoteForPrevious: ent.historyNoteForPrevious,
+        occurredAt: params.occurredAt,
+        sourceRef: params.sourceRef,
+        idempotencyKey: `${params.idempotencyBase}:entity:${ent.slug}`,
+        category: ent.category,
+      });
+      if (res.ok && !res.unchanged) written += 1;
+    }
+    for (let i = 0; i < extracted.preferenceCandidates.length; i += 1) {
+      const cand = extracted.preferenceCandidates[i]!;
+      const res = this.cognitiveIndex.upsertCandidateAndSync({
+        scope: normalizeScope(cand.scope),
+        visibility: params.visibility,
+        authority: "inferred",
+        title: cand.title,
+        body: cand.body,
+        evidence: {
+          sourceRef: params.sourceRef,
+          occurredAt: params.occurredAt,
+          origin: params.origin,
+          role: "support",
+        },
+        idempotencyKey: `${params.idempotencyBase}:cand:${i}`,
+      });
+      if (res.ok && !res.unchanged) written += 1;
+    }
+    return written;
   }
 }

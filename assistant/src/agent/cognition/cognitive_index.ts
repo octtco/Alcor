@@ -323,6 +323,73 @@ export class CognitiveIndex {
   }
 
   /**
+   * Resumable incremental message lexical backfill (`state.json` cursor + completion marker).
+   * Ensures upgraded databases index all historical committed messages without losing pre-upgrade records.
+   */
+  public backfillMessages(options: { batchSize?: number; reset?: boolean } = {}): { indexed: number; done: boolean; cursorRowId: number } {
+    const batchSize = Math.min(Math.max(50, options.batchSize ?? 500), 5000);
+    if (options.reset) {
+      this.db.deleteState("message_lexical_backfill_cursor");
+      this.db.deleteState("message_lexical_backfill_complete");
+    }
+    const rawCursor = Number(this.db.getState("message_lexical_backfill_cursor") ?? "0");
+    const cursor = Number.isFinite(rawCursor) && rawCursor > 0 ? Math.floor(rawCursor) : 0;
+
+    type BackfillRow = { rowid: number; id: string; session_id: string; content: string; data_class: string; metadata_json: string; created_at: string };
+    const rows = this.db.raw.query<BackfillRow, [number, number]>(
+      `SELECT rowid, id, session_id, content, data_class, metadata_json, created_at
+       FROM messages
+       WHERE rowid > ?
+         AND status IN ('committed', 'interrupted')
+       ORDER BY rowid ASC
+       LIMIT ?`
+    ).all(cursor, batchSize);
+
+    if (rows.length === 0) {
+      this.db.setState("message_lexical_backfill_complete", "true");
+      return { indexed: 0, done: true, cursorRowId: cursor };
+    }
+
+    const toIndex: Array<Pick<MessageRecord, "id" | "sessionId" | "content" | "dataClass" | "createdAt">> = [];
+    let lastRowId = cursor;
+    for (const r of rows) {
+      lastRowId = r.rowid;
+      if (r.data_class === "restricted") continue;
+      let superseded = false;
+      try { superseded = (JSON.parse(r.metadata_json || "{}") as { superseded?: boolean }).superseded === true; } catch { /* ignore */ }
+      if (superseded) continue;
+      if (r.content.trim()) {
+        const dc = r.data_class === "public" ? "public" : "personal";
+        toIndex.push({ id: r.id, sessionId: r.session_id, content: r.content, dataClass: dc, createdAt: r.created_at });
+      }
+    }
+
+    const indexed = toIndex.length ? this.indexMessagesBatch(toIndex) : 0;
+    this.db.setState("message_lexical_backfill_cursor", String(lastRowId));
+    const done = rows.length < batchSize;
+    this.db.setState("message_lexical_backfill_complete", done ? "true" : "false");
+    return { indexed, done, cursorRowId: lastRowId };
+  }
+
+  /**
+   * Verifies that historical message backfill completed AND no committed non-restricted messages
+   * are missing from `lexical_terms` (so search never drops unindexed legacy messages!).
+   */
+  public isMessageIndexComplete(): boolean {
+    if (this.db.getState("message_lexical_backfill_complete") !== "true") return false;
+    const missing = this.db.raw.query<{ id: string }, []>(
+      `SELECT m.id FROM messages m
+       WHERE m.status IN ('committed', 'interrupted')
+         AND m.data_class != 'restricted'
+         AND LENGTH(TRIM(m.content)) >= 2
+         AND (m.metadata_json IS NULL OR m.metadata_json NOT LIKE '%"superseded":true%')
+         AND NOT EXISTS (SELECT 1 FROM lexical_terms lt WHERE lt.source_kind = 'message' AND lt.source_id = m.id)
+       LIMIT 1`
+    ).get();
+    return !missing;
+  }
+
+  /**
    * D01: Indexed short-token / 2-gram Chinese message search (`星轨` across 100k messages).
    * Counts exact total matches via SQL index BEFORE applying bounded first-page window — never scans all rows in JS!
    */

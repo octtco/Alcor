@@ -195,6 +195,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   });
   const cognitiveIndex = new CognitiveIndex(db, markdownVault);
   cognitiveIndex.syncFromVault();
+  cognitiveIndex.backfillMessages({ batchSize: 1000 });
   const feedbackLedger = new FeedbackLedger(db);
   for (const t of createRuleTools(db, cognitiveIndex)) toolGateway.registerTool(t);
 
@@ -320,7 +321,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const recoveryWatchdog = new RecoveryWatchdog(
     db, toolGateway, cognitiveIndex, workSessions, () => acpExecutor.expireOrphanedPermissions(),
   );
-  const forgetAndBackup = new ForgetAndBackupService(db, cognitiveIndex);
+  const forgetAndBackup = new ForgetAndBackupService(db, cognitiveIndex, () => workSessions.reloadArtifactsFromDisk());
   const multiDeviceSync = new MultiDeviceSyncService(db, cognitiveIndex, overrides.syncAdapter);
   const objectRegistry = new ObjectRegistryService(db);
   for (const t of workSessions.createTools()) toolGateway.registerTool(t);
@@ -423,6 +424,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       if (routineTimer) clearInterval(routineTimer);
       if (watchdogTimer) clearInterval(watchdogTimer);
       if (learningTimer) clearInterval(learningTimer);
+      void workSessions.quiesce(500);
       void executorRouter.dispose();
       notifications.dispose();
       void browserAdapter.dispose?.();

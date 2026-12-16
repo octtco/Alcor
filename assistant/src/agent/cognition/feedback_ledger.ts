@@ -81,17 +81,24 @@ export class FeedbackLedger {
     return created;
   }
 
-  /** Attaches produced artifact version & deterministic compliance check results (B01). */
+  /** Attaches produced artifact version & deterministic compliance check results strictly to this attempt (B01 / #11). */
   public recordArtifactOutcome(params: {
     taskId: string;
     taskRevision: number;
+    attemptId?: string | null;
     artifactId: string;
     artifactVersion: number;
     checks?: readonly ComplianceCheckResult[];
   }): DeliveryFeedbackRecord[] {
     const checkMap = new Map((params.checks ?? []).map((c) => [c.ruleId, c.followed]));
-    const rows = this.db.listDeliveryFeedback({ taskId: params.taskId })
-      .filter((r) => r.taskRevision === params.taskRevision);
+    const rows = this.db.listDeliveryFeedback({ taskId: params.taskId }).filter((r) => {
+      if (r.taskRevision !== params.taskRevision) return false;
+      if (params.attemptId && r.attemptId !== params.attemptId) return false;
+      // Never overwrite a row already bound to another artifact version or already annotated with user feedback!
+      if (r.artifactId && (r.artifactId !== params.artifactId || r.artifactVersion !== params.artifactVersion)) return false;
+      if (r.userFeedback !== "unknown") return false;
+      return true;
+    });
     const updated: DeliveryFeedbackRecord[] = [];
     for (const row of rows) {
       const followed = row.ruleId && checkMap.has(row.ruleId) ? checkMap.get(row.ruleId)! : row.verifiedFollowed;

@@ -416,6 +416,32 @@ export class KernelDatabase {
   public setState(key: string, value: string): void { this.state.kv[key] = value; this.hlcDirty = false; this.saveStateFile(); }
   public deleteState(key: string): void { delete this.state.kv[key]; this.hlcDirty = false; this.saveStateFile(); }
 
+  /**
+   * Reloads `state.json` from disk into memory (used after manifest backup restore so stale in-memory
+   * settings NEVER overwrite the restored snapshot!), optionally preserving this node's local replica identity.
+   */
+  public reloadStateFromDisk(options: { preserveLocalDeviceIdentity?: boolean } = {}): void {
+    const preservedIdentityKeys = ["local_device_id", "local_device_label", "local_device_platform", "local_device_created_at"] as const;
+    const savedIdentity: Partial<Record<(typeof preservedIdentityKeys)[number], string>> = {};
+    if (options.preserveLocalDeviceIdentity !== false) {
+      for (const k of preservedIdentityKeys) {
+        if (this.state.kv[k]) savedIdentity[k] = this.state.kv[k];
+      }
+    }
+    this.state = this.loadStateFile();
+    for (const k of preservedIdentityKeys) {
+      if (savedIdentity[k]) this.state.kv[k] = savedIdentity[k];
+    }
+    const savedHlc = parseHlc(this.state.kv.sync_hlc_last);
+    if (savedHlc) {
+      this.hlcMs = savedHlc.ms;
+      this.hlcCounter = savedHlc.counter;
+    }
+    this.hlcDirty = false;
+    this.auditSeq = this.readLastAuditSeq();
+    this.saveStateFile();
+  }
+
   // --- Multi-Device Local Replica Identity, Hybrid Logical Clock (HLC) & Peer Cursors (state.json; zero extra tables) ---
 
   public ensureLocalDeviceIdentity(overrides?: Partial<Pick<LocalDeviceIdentity, "deviceId" | "label" | "platform">>): LocalDeviceIdentity {

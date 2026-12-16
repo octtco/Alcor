@@ -510,7 +510,7 @@ describe("Phase 2 — Unified ACP Orchestration Layer, Phase 1B Startup & FileMe
 
       // 3. Send real-time in-flight Steer via `controlWorkSession("update")` while turn is still active!
       const ctrl = app.workSessions.controlWorkSession(workSession.id, "update", "Also include rollback SQL");
-      expect(ctrl.effectTiming).toContain("Steer");
+      expect(ctrl.effectTiming).toContain("已收到补充要求并已持久化排队");
 
       await completion;
       const detail = app.workSessions.getWorkSessionDetail(workSession.id);

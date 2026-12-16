@@ -4,9 +4,9 @@ import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import { detectInlineSecretPattern, resolveEffectiveDataClass } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity, type ToolHandler } from "../../kernel/tool_gateway.ts";
-import type { ChannelDataScope, SessionRecord, StoredDataClass } from "../../types.ts";
+import type { ChannelDataScope, CognitiveVisibility, SessionRecord, StoredDataClass } from "../../types.ts";
 import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
-import type { VaultDocument } from "../cognition/markdown_vault.ts";
+import { normalizeVisibility, type VaultDocument } from "../cognition/markdown_vault.ts";
 import type {
   CorrectionRecord, MemoryAddInput, MemoryAddResult, MemoryKind, MemoryModule, MemoryRecallResult, MemoryRecord,
 } from "../extensions/types.ts";
@@ -101,7 +101,7 @@ function parseLegacyCorrectionsFile(raw: string): CorrectionRecord[] {
   return out;
 }
 
-function docToMemoryRecord(doc: VaultDocument): MemoryRecord | null {
+function docToMemoryRecord(doc: VaultDocument, db: KernelDatabase): MemoryRecord | null {
   if (doc.kind !== "note") return null;
   const domain = doc.scope.domain ?? "";
   if (!domain.startsWith("memory:")) return null;
@@ -115,6 +115,21 @@ function docToMemoryRecord(doc: VaultDocument): MemoryRecord | null {
     : doc.state === "superseded"
       ? "corrected"
       : "retired";
+
+  // Guard legacy notes previously written as global whose sourceRef points to an unshared side-chat session.
+  let visibility = normalizeVisibility(doc.visibility);
+  if (visibility.kind === "global") {
+    for (const ref of doc.sourceRefs) {
+      if (ref.startsWith("session:")) {
+        const sid = ref.slice("session:".length);
+        if (db.getSession(sid)?.channel === "web_sidechat") {
+          visibility = { kind: "side_chat", id: sid };
+          break;
+        }
+      }
+    }
+  }
+
   return {
     id: doc.id,
     kind,
@@ -122,10 +137,27 @@ function docToMemoryRecord(doc: VaultDocument): MemoryRecord | null {
     scope: doc.scope.memoryScope ?? null,
     status,
     dataClass,
+    visibility,
     sourceRefs: doc.sourceRefs,
     createdAt: doc.createdAt,
     updatedAt: doc.updatedAt,
   };
+}
+
+function sameVisibility(a?: CognitiveVisibility, b?: CognitiveVisibility): boolean {
+  const na = normalizeVisibility(a);
+  const nb = normalizeVisibility(b);
+  return na.kind === nb.kind && (na.id ?? "") === (nb.id ?? "");
+}
+
+function isMemoryVisibleToContext(
+  rec: MemoryRecord,
+  ctx: { sessionId?: string | null; isSideChat?: boolean; includeSideChats?: boolean },
+): boolean {
+  const vis = normalizeVisibility(rec.visibility);
+  if (vis.kind !== "side_chat") return true;
+  if (ctx.includeSideChats) return true;
+  return Boolean(ctx.isSideChat && ctx.sessionId && vis.id === ctx.sessionId);
 }
 
 export interface LegacyFileMemoryMigrationReport {
@@ -175,7 +207,7 @@ export class VaultMemoryModule implements MemoryModule {
   private listVaultMemories(): MemoryRecord[] {
     const out: MemoryRecord[] = [];
     for (const doc of this.cognitiveIndex.vault.scanAll()) {
-      const rec = docToMemoryRecord(doc);
+      const rec = docToMemoryRecord(doc, this.db);
       if (rec) out.push(rec);
     }
     out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -286,9 +318,10 @@ export class VaultMemoryModule implements MemoryModule {
     const revoked = this.matchesRevoked(content, opts?.ignoreCorrectionId);
     if (revoked) return { memory: null, blockedReason: `Blocked resurrection of revoked claim (${revoked.id}).` };
 
+    const visibility = normalizeVisibility(input.visibility ?? { kind: "global" });
     const active = this.listVaultMemories();
     const norm = normalizeText(content);
-    const existing = active.find((m) => m.status === "active" && normalizeText(m.content) === norm);
+    const existing = active.find((m) => m.status === "active" && sameVisibility(m.visibility, visibility) && normalizeText(m.content) === norm);
     if (existing) return { memory: existing };
 
     const kind: MemoryKind = VALID_MEMORY_KINDS.has(input.kind) ? input.kind : "fact";
@@ -302,28 +335,45 @@ export class VaultMemoryModule implements MemoryModule {
       title: `[${kind}] ${content.slice(0, 48)}`,
       body: content,
       scope: { domain: `memory:${kind}`, ...(scope ? { memoryScope: scope } : {}) },
-      visibility: { kind: "global" },
+      visibility,
       sourceRefs: input.sourceRefs ?? [],
       classification: dataClass,
     });
     if (!write.ok) return { memory: null, blockedReason: write.reason };
     this.cognitiveIndex.syncFromVault();
-    const rec = docToMemoryRecord(write.document);
+    const rec = docToMemoryRecord(write.document, this.db);
     return { memory: rec };
   }
 
-  public list(filter?: { kind?: MemoryKind; status?: MemoryRecord["status"] }): MemoryRecord[] {
+  public list(filter?: { kind?: MemoryKind; status?: MemoryRecord["status"]; sessionId?: string; includeSideChats?: boolean }): MemoryRecord[] {
+    const isSideChat = filter?.sessionId ? this.db.getSession(filter.sessionId)?.channel === "web_sidechat" : false;
     const all = [...this.listVaultMemories(), ...this.archivedRecords.values()];
-    return all.filter((m) => (!filter?.kind || m.kind === filter.kind) && (!filter?.status || m.status === filter.status));
+    return all.filter((m) =>
+      (!filter?.kind || m.kind === filter.kind)
+      && (!filter?.status || m.status === filter.status)
+      && isMemoryVisibleToContext(m, { sessionId: filter?.sessionId, isSideChat, includeSideChats: filter?.includeSideChats }),
+    );
   }
 
-  public search(query: string, options: { kinds?: MemoryKind[]; maxDataClass?: StoredDataClass; limit?: number } = {}): MemoryRecord[] {
+  public search(
+    query: string,
+    options: { kinds?: MemoryKind[]; maxDataClass?: StoredDataClass; limit?: number; sessionId?: string; includeSideChats?: boolean } = {},
+  ): MemoryRecord[] {
     const limit = Math.min(Math.max(1, options.limit ?? 8), 50);
     const maxRank = DATA_CLASS_RANK[options.maxDataClass ?? "personal"];
     const tokens = tokenize(query);
     const qLower = query.trim().toLowerCase();
+    const isSideChat = options.sessionId ? this.db.getSession(options.sessionId)?.channel === "web_sidechat" : false;
+    // If caller passes no sessionId and doesn't explicitly set includeSideChats=false, allow search() by tools/admin inspection only when requested;
+    // default programmatic search with a sessionId enforces strict side-chat boundary!
+    const includeSideChats = options.includeSideChats ?? (!options.sessionId);
     return this.listVaultMemories()
-      .filter((m) => m.status === "active" && (!options.kinds?.length || options.kinds.includes(m.kind)) && DATA_CLASS_RANK[m.dataClass] <= maxRank)
+      .filter((m) =>
+        m.status === "active"
+        && (!options.kinds?.length || options.kinds.includes(m.kind))
+        && DATA_CLASS_RANK[m.dataClass] <= maxRank
+        && isMemoryVisibleToContext(m, { sessionId: options.sessionId, isSideChat, includeSideChats }),
+      )
       .map((m) => {
         if (!qLower) return { m, score: 1 };
         const hay = `${m.content} ${m.scope ?? ""}`.toLowerCase();
@@ -342,13 +392,21 @@ export class VaultMemoryModule implements MemoryModule {
     // V05: legacy/vault restricted memories stay isolated unless explicitly opted in.
     const maxDataClass: StoredDataClass = params.scope === "full_trust" && params.allowRestricted === true ? "restricted" : "personal";
     const kinds: MemoryKind[] = params.session.kind === "work" ? ["task_lesson", "fact"] : ["preference", "fact", "hypothesis", "task_lesson"];
-    const matches = this.search(params.userQuery, { kinds, maxDataClass, limit: 6 });
+    const isSideChat = params.session.channel === "web_sidechat";
+    const visCtx = { sessionId: params.session.id, isSideChat, includeSideChats: false };
+    const matches = this.search(params.userQuery, { kinds, maxDataClass, limit: 6, sessionId: params.session.id, includeSideChats: false });
     if (params.session.kind === "bot" && matches.length < 6) {
       const seen = new Set(matches.map((m) => m.id));
       const maxRank = DATA_CLASS_RANK[maxDataClass];
       for (const p of this.listVaultMemories()) {
         if (matches.length >= 6) break;
-        if (p.status === "active" && p.kind === "preference" && DATA_CLASS_RANK[p.dataClass] <= maxRank && !seen.has(p.id)) {
+        if (
+          p.status === "active"
+          && p.kind === "preference"
+          && DATA_CLASS_RANK[p.dataClass] <= maxRank
+          && isMemoryVisibleToContext(p, visCtx)
+          && !seen.has(p.id)
+        ) {
           matches.push(p);
           seen.add(p.id);
         }
@@ -385,6 +443,7 @@ export class VaultMemoryModule implements MemoryModule {
             content: correction.correctedTruth,
             scope: target.scope,
             dataClass: target.dataClass,
+            visibility: target.visibility,
             sourceRefs: [`correction:${correction.id}`],
           },
           { ignoreCorrectionId: correction.id },
@@ -457,12 +516,14 @@ export class VaultMemoryModule implements MemoryModule {
           egressTarget: "local",
           resultDataClass: "personal",
         },
-        execute: async (args) => {
+        execute: async (args, ctx) => {
           const kind = typeof args.kind === "string" ? (args.kind as MemoryKind) : undefined;
           const results = this.search(String(args.query ?? ""), {
             kinds: kind ? [kind] : undefined,
             maxDataClass: "personal",
             limit: typeof args.limit === "number" ? args.limit : 6,
+            sessionId: ctx.sessionId,
+            includeSideChats: false,
           });
           return { output: { count: results.length, memories: results }, dataClass: "personal" };
         },
@@ -488,12 +549,21 @@ export class VaultMemoryModule implements MemoryModule {
           resultDataClass: "personal",
         },
         execute: async (args, ctx) => {
+          // Hard visibility isolation (V02 / A09): side-chat memory_write stays isolated inside that side chat!
+          const session = this.db.getSession(ctx.sessionId);
+          const visibility: CognitiveVisibility = session?.channel === "web_sidechat"
+            ? { kind: "side_chat", id: ctx.sessionId }
+            : { kind: "global" };
+          const sourceRef = ctx.messageId
+            ? `message:${ctx.messageId}`
+            : `memory_call:${ctx.sessionId}:${randomUUID().replace(/-/g, "").slice(0, 10)}`;
           const res = this.add({
             kind: (args.kind as MemoryKind) ?? "fact",
             content: String(args.content ?? ""),
             scope: typeof args.scope === "string" ? args.scope : null,
             dataClass: ctx.contextDataClass ?? "personal",
-            sourceRefs: [`session:${ctx.sessionId}`],
+            visibility,
+            sourceRefs: [sourceRef],
           });
           if (!res.memory) throw new Error(res.blockedReason ?? "Failed to store memory.");
           return { output: { memory: res.memory }, dataClass: res.memory.dataClass };
