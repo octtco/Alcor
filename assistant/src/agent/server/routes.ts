@@ -10,10 +10,15 @@ import type { AssistantRuntime, SendMessageInput } from "../core/turn_loop.ts";
 import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
 import { resolveConstraints } from "../cognition/constraint_resolver.ts";
 import type { FeedbackLedger } from "../cognition/feedback_ledger.ts";
-import type { CognitiveAudience, CognitiveIndexRecord, CognitiveScope, CognitiveVisibility } from "../../types.ts";
+import type {
+  CognitiveAudience, CognitiveIndexRecord, CognitiveScope, CognitiveVisibility, ConnectedDeviceSnapshot,
+  DeviceContext, DevicePlatform, SyncDeltaBundle,
+} from "../../types.ts";
+import { SYNC_DOMAIN_POLICY } from "../../types.ts";
 import type { CompanionOrchestrator } from "../orchestration/companion_orchestrator.ts";
 import type { ForgetAndBackupService } from "../orchestration/forget_and_backup.ts";
 import type { LearningWorker } from "../orchestration/learning_worker.ts";
+import type { MultiDeviceSyncService } from "../orchestration/multi_device_sync.ts";
 import type { RecoveryWatchdog } from "../orchestration/recovery_watchdog.ts";
 import type { NotificationManager } from "../execution/notifications.ts";
 import type { RoutineManager } from "../execution/routines.ts";
@@ -40,6 +45,7 @@ export interface ApiRouterDeps {
   memoryStore: MemoryModule; identity: IdentityStore; modelSettings: ModelSettingsManager; sideChats: SideChatManager;
   cognitiveIndex?: CognitiveIndex; feedbackLedger?: FeedbackLedger;
   learningWorker?: LearningWorker; recoveryWatchdog?: RecoveryWatchdog; forgetAndBackup?: ForgetAndBackupService;
+  multiDeviceSync?: MultiDeviceSyncService; getConnectedDevices?: () => ConnectedDeviceSnapshot[];
   workspace?: ReversibleWorkspace; browserAdapter?: BrowserAdapter;
   notifications?: NotificationManager; routines?: RoutineManager;
   getConnectionSettings: () => ConnectionSettingsSnapshot;
@@ -51,6 +57,24 @@ export interface ApiRouterDeps {
 const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json; charset=utf-8" } });
 const err = (message: string, status = 400) => json({ error: message }, status);
 const parseClass = (v: unknown): StoredDataClass | undefined => (v === "public" || v === "personal" || v === "restricted" ? v : undefined);
+
+const VALID_PLATFORMS = new Set<DevicePlatform>(["macos", "ios", "ipados", "watchos", "linux", "web", "cli", "unknown"]);
+
+/** Parses optional multi-device identity headers (`X-Mori-*`) or WebSocket query params without breaking legacy clients. */
+export function extractDeviceContext(req: Request, url: URL): DeviceContext | undefined {
+  const deviceId = (req.headers.get("X-Mori-Device-Id") ?? url.searchParams.get("deviceId") ?? "").trim().slice(0, 80);
+  const rawPlatform = (req.headers.get("X-Mori-Platform") ?? url.searchParams.get("platform") ?? "").trim().toLowerCase();
+  const label = (req.headers.get("X-Mori-Device-Name") ?? url.searchParams.get("deviceName") ?? "").trim().slice(0, 80);
+  const clientVersion = (req.headers.get("X-Mori-Client-Version") ?? url.searchParams.get("clientVersion") ?? "").trim().slice(0, 40);
+  if (!deviceId && !rawPlatform && !label && !clientVersion) return undefined;
+  const platform: DevicePlatform = VALID_PLATFORMS.has(rawPlatform as DevicePlatform) ? (rawPlatform as DevicePlatform) : "unknown";
+  return {
+    deviceId: deviceId || "legacy_client",
+    platform,
+    ...(label ? { label } : {}),
+    ...(clientVersion ? { clientVersion } : {}),
+  };
+}
 
 async function readJson<T>(req: Request): Promise<T> {
   try { return (await req.json()) as T; }
@@ -223,6 +247,7 @@ async function reviseMessage(req: Request, url: URL, deps: ApiRouterDeps, sessio
 
 async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRouterDeps): Promise<Response | null> {
   const p = url.pathname, m = req.method.toUpperCase();
+  const requestDevice = extractDeviceContext(req, url);
 
   // --- Status, Settings & System ---
   if (m === "GET" && p === "/api/status") {
@@ -235,6 +260,9 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       pauseAllBackground: deps.db.getState("pause_all_background") === "true",
       pendingInboxCount: deps.toolGateway.ledger.listApprovals("pending").length,
       lastBackupAt: deps.db.getState("last_backup_at"), migrations: deps.db.getAppliedMigrations(),
+      device: deps.db.getLocalDeviceIdentity(),
+      latestEventSeq: deps.runtime.getLatestEventSeq(),
+      connectedDevices: deps.getConnectedDevices?.() ?? [],
     });
   }
   if (deps.notifications) {
@@ -398,9 +426,16 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       return chatResponse(deps, session, url.searchParams);
     }
     if (m === "POST") {
-      const b = await readJson<{ content?: unknown; images?: unknown; dataClass?: string; allowRestrictedModelEgress?: boolean; autoClassify?: boolean; steerIfActive?: boolean; chat?: unknown } | null>(req);
+      const b = await readJson<{ content?: unknown; images?: unknown; dataClass?: string; allowRestrictedModelEgress?: boolean; autoClassify?: boolean; steerIfActive?: boolean; chat?: unknown; clientMutationId?: string } | null>(req);
       if (!b || (b.content !== undefined && typeof b.content !== "string")) return err("`content` must be a string.");
       const content = typeof b.content === "string" ? b.content : "";
+      const clientMutationId = (req.headers.get("Idempotency-Key") ?? (typeof b.clientMutationId === "string" ? b.clientMutationId : "")).trim().slice(0, 120) || undefined;
+      if (clientMutationId) {
+        const existing = deps.db.findMessageByClientMutationId(sessionId, clientMutationId);
+        if (existing) {
+          return json({ accepted: true, deduplicated: true, session, userMessage: existing }, 200);
+        }
+      }
       const images = [];
       if (b.images !== undefined) {
         if (!Array.isArray(b.images)) return err("`images` must be an array.");
@@ -416,7 +451,10 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       if (scan instanceof Response) return scan;
       // V1.3 §3.1 / C09 / R05: 0ms deterministic control fast-path BEFORE steerSession / queueTurn.
       if (!images.length && deps.orchestrator) {
-        const fast = await deps.orchestrator.tryHandleControlFastPath(sessionId, content);
+        const fast = await deps.orchestrator.tryHandleControlFastPath(sessionId, content, {
+          ...(requestDevice ? { originDevice: requestDevice } : {}),
+          ...(clientMutationId ? { clientMutationId } : {}),
+        });
         if (fast.handled) {
           return json({
             accepted: true,
@@ -431,7 +469,12 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
           }, url.searchParams.get("sync") === "true" ? 200 : 202);
         }
       }
-      const input = { sessionId, content, images, chat: chatOptions(b.chat, session, deps.gateway), dataClass: parseClass(b.dataClass), allowRestrictedModelEgress: b.allowRestrictedModelEgress === true };
+      const input: SendMessageInput = {
+        sessionId, content, images, chat: chatOptions(b.chat, session, deps.gateway),
+        dataClass: parseClass(b.dataClass), allowRestrictedModelEgress: b.allowRestrictedModelEgress === true,
+        ...(requestDevice ? { originDevice: requestDevice } : {}),
+        ...(clientMutationId ? { clientMutationId } : {}),
+      };
       if (isSteer || (b.steerIfActive === true && deps.runtime.isSessionActive(sessionId))) {
         const { mode, session: steeredSession, userMessage, completion } = deps.runtime.steerSession(input);
         completion?.catch(() => undefined);
@@ -514,6 +557,13 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     const id = decodeURIComponent(apprM[1]!), action = apprM[2]!;
     const pending = deps.toolGateway.ledger.getApproval(id);
     if (!pending) throw new Error("Approval not found.");
+    if (requestDevice) {
+      deps.toolGateway.ledger.updateApprovalDetails(id, { ...pending.details, resolvedByDevice: requestDevice });
+      deps.db.appendAuditEvent({
+        eventType: "approval.device_action", sessionId: pending.sessionId, actor: "user", dataClass: "public",
+        payload: { approvalId: id, action, device: requestDevice },
+      });
+    }
     if (action === "reject") {
       const b = await readJson<{ note?: string }>(req).catch(() => ({ note: undefined }));
       const approval = deps.toolGateway.rejectApproval(id, b.note);
@@ -743,6 +793,34 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   if (deps.forgetAndBackup && p === "/api/backups/manifest" && m === "POST") {
     const b = req.headers.get("content-length") === "0" ? {} : await readJson<{ reason?: string }>(req).catch(() => ({ reason: "manual" }));
     return json({ snapshot: deps.forgetAndBackup.createManifestBackup(b.reason || "manual") }, 201);
+  }
+
+  // --- Reserved Multi-Device Offline-First & Bidirectional Sync Endpoints ---
+  if (p === "/api/sync/status" && m === "GET") {
+    return json({
+      device: deps.db.getLocalDeviceIdentity(),
+      latestSyncClock: deps.db.getLatestSyncClock(),
+      latestEventSeq: deps.runtime.getLatestEventSeq(),
+      connectedDevices: deps.getConnectedDevices?.() ?? [],
+      peerCursors: deps.multiDeviceSync?.listPeerCursors() ?? deps.db.listSyncCursors(),
+      transport: deps.multiDeviceSync?.getTransportName() ?? null,
+      syncDomainPolicy: SYNC_DOMAIN_POLICY,
+    });
+  }
+  if (p === "/api/sync/events" && m === "GET") {
+    const afterEventSeq = Number(url.searchParams.get("afterEventSeq") ?? "0");
+    return json(deps.runtime.getEventsSince(Number.isFinite(afterEventSeq) ? afterEventSeq : 0));
+  }
+  if (deps.multiDeviceSync && p === "/api/sync/delta" && m === "GET") {
+    const sinceClock = url.searchParams.get("sinceClock")?.trim() || null;
+    return json(deps.multiDeviceSync.exportDelta(sinceClock));
+  }
+  if (deps.multiDeviceSync && p === "/api/sync/delta" && m === "POST") {
+    const bundle = await readJson<SyncDeltaBundle>(req);
+    if (!bundle || bundle.schemaVersion !== 1 || !bundle.originDevice?.deviceId) {
+      return err("Valid SyncDeltaBundle (schemaVersion=1, originDevice.deviceId) is required.");
+    }
+    return json({ report: deps.multiDeviceSync.applyRemoteDelta(bundle) });
   }
 
   return null;

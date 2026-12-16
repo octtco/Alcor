@@ -2,6 +2,7 @@ import path from "node:path";
 import { CompanionOrchestrator } from "./agent/orchestration/companion_orchestrator.ts";
 import { ForgetAndBackupService } from "./agent/orchestration/forget_and_backup.ts";
 import { LearningWorker, type PinnedModelCheck } from "./agent/orchestration/learning_worker.ts";
+import { MultiDeviceSyncService } from "./agent/orchestration/multi_device_sync.ts";
 import { RecoveryWatchdog } from "./agent/orchestration/recovery_watchdog.ts";
 import { createRuleTools } from "./agent/cognition/rule_tools.ts";
 import { CognitiveIndex } from "./agent/cognition/cognitive_index.ts";
@@ -13,7 +14,7 @@ import { NotificationManager } from "./agent/execution/notifications.ts";
 import { RoutineManager } from "./agent/execution/routines.ts";
 import { SideChatManager } from "./agent/execution/side_chats.ts";
 import { WorkSessionManager } from "./agent/execution/work_sessions.ts";
-import type { BrowserAdapter, ContextContributor, LifecycleHooks, MemoryModule, TaskExecutor } from "./agent/extensions/types.ts";
+import type { BrowserAdapter, ContextContributor, LifecycleHooks, MemoryModule, SyncTransportAdapter, TaskExecutor } from "./agent/extensions/types.ts";
 import { IdentityStore } from "./agent/identity/identity_store.ts";
 import { FileMemory } from "./agent/memory/file_memory.ts";
 import { MockModelProvider } from "./agent/providers/mock.ts";
@@ -31,7 +32,7 @@ import { CredentialBroker, type ProviderSecretName, type SecretStoreBackend } fr
 import { BackupService, KernelDatabase, runStartupRecovery } from "./kernel/db.ts";
 import { BudgetLedger, KernelGateway } from "./kernel/gateway.ts";
 import { KernelToolGateway, PermissionPolicyStore, SideEffectLedger } from "./kernel/tool_gateway.ts";
-import type { ModelProvider, RecoveryReport, TopicBoostSlot } from "./types.ts";
+import type { LocalDeviceIdentity, ModelProvider, RecoveryReport, TopicBoostSlot } from "./types.ts";
 
 export type ProviderMode = "auto" | "openai" | "mock";
 
@@ -88,7 +89,8 @@ export interface BootstrappedAssistant<Server = RunningAssistantServer> {
   browserAdapter: BrowserAdapter;
   pimBackend: PimBackend; memoryStore: MemoryModule; markdownVault: MarkdownVault; cognitiveIndex: CognitiveIndex; feedbackLedger: FeedbackLedger; identity: IdentityStore; modelSettings: ModelSettingsManager;
   sideChats: SideChatManager; runtime: AssistantRuntime; workSessions: WorkSessionManager; orchestrator: CompanionOrchestrator;
-  learningWorker: LearningWorker; recoveryWatchdog: RecoveryWatchdog; forgetAndBackup: ForgetAndBackupService; server: Server;
+  learningWorker: LearningWorker; recoveryWatchdog: RecoveryWatchdog; forgetAndBackup: ForgetAndBackupService;
+  multiDeviceSync: MultiDeviceSyncService; server: Server;
   notifications: NotificationManager; routines: RoutineManager;
   recoveryReport: RecoveryReport; shutdown: () => void;
 }
@@ -100,6 +102,10 @@ export interface BootstrapOverrides {
   contextContributors?: ContextContributor[]; lifecycleHooks?: LifecycleHooks;
   /** Reserved Phase 3 Soft Topic rerank hook (defaults to No-Topic baseline). */
   topicBoost?: TopicBoostSlot;
+  /** Reserved Multi-Device Offline-First & Bidirectional Sync hooks. */
+  syncAdapter?: SyncTransportAdapter;
+  deviceIdentity?: Partial<Pick<LocalDeviceIdentity, "deviceId" | "label" | "platform">>;
+  suppressPushWhenDeviceFocused?: boolean;
   hysteresisWindow?: { minMessages?: number; maxMessages?: number };
   checkPinnedModel?: PinnedModelCheck;
   fetchImpl?: typeof fetch;
@@ -124,6 +130,11 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const env = overrides.env ?? process.env;
 
   const db = new KernelDatabase({ dataDir: config.dataDir, migrationsDir: config.migrationsDir, maxBackups: config.maxBackups });
+  db.ensureLocalDeviceIdentity({
+    deviceId: overrides.deviceIdentity?.deviceId ?? env.ASSISTANT_DEVICE_ID?.trim(),
+    label: overrides.deviceIdentity?.label ?? env.ASSISTANT_DEVICE_NAME?.trim(),
+    platform: overrides.deviceIdentity?.platform,
+  });
   const backupService = new BackupService(db, config.maxBackups);
   const recoveryReport = runStartupRecovery(db);
   const credBroker = new CredentialBroker(env, { store: overrides.secretStore, dataDir: config.dataDir });
@@ -174,7 +185,10 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const memoryStore: MemoryModule = overrides.memoryModule ?? new FileMemory({ memoryDir: path.join(config.dataDir, "memory") });
   for (const t of memoryStore.createTools()) toolGateway.registerTool(t);
   toolGateway.registerAlias("memory_record", "memory_write", (a) => ({ ...a }));
-  const markdownVault = new MarkdownVault(config.dataDir);
+  const markdownVault = new MarkdownVault(config.dataDir, {
+    localDeviceId: () => db.getLocalDeviceIdentity().deviceId,
+    nextSyncClock: () => db.tickSyncClock(),
+  });
   const cognitiveIndex = new CognitiveIndex(db, markdownVault);
   cognitiveIndex.syncFromVault();
   const feedbackLedger = new FeedbackLedger(db);
@@ -249,6 +263,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const learningWorker = new LearningWorker(db, cognitiveIndex, feedbackLedger, gateway, overrides.checkPinnedModel);
   const recoveryWatchdog = new RecoveryWatchdog(db, toolGateway, cognitiveIndex, workSessions);
   const forgetAndBackup = new ForgetAndBackupService(db, cognitiveIndex);
+  const multiDeviceSync = new MultiDeviceSyncService(db, cognitiveIndex, overrides.syncAdapter);
   for (const t of workSessions.createTools()) toolGateway.registerTool(t);
   toolGateway.registerAlias("work_session_spawn", "work_session", (a) => ({ ...a, action: "spawn" }));
   toolGateway.registerAlias("work_session_control", "work_session", (a) => ({ ...a }));
@@ -292,18 +307,24 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     return getConnectionSettings();
   };
 
-  const notifications = new NotificationManager({ db, credBroker, runtime, fetchImpl: overrides.fetchImpl });
+  let serverRef: RunningAssistantServer | null = null;
+  const notifications = new NotificationManager({
+    db, credBroker, runtime, fetchImpl: overrides.fetchImpl,
+    isAnyDeviceFocused: overrides.suppressPushWhenDeviceFocused ? () => serverRef?.hasFocusedDevice() ?? false : undefined,
+  });
   const routines = new RoutineManager({ dataDir: config.dataDir, db, workSessions, runtime });
   const apiDeps: ApiRouterDeps = {
     notifications, routines, browserAdapter,
     db, backupService, credBroker, gateway, toolGateway, workspace, runtime, workSessions, orchestrator, memoryStore,
-    cognitiveIndex, feedbackLedger, learningWorker, recoveryWatchdog, forgetAndBackup,
+    cognitiveIndex, feedbackLedger, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync,
+    getConnectedDevices: () => serverRef?.getConnectedDevices() ?? [],
     identity, modelSettings, sideChats, getConnectionSettings, updateConnectionSettings, clearConnectionSecret,
     recoveryReport, startedAt,
   };
   const server = overrides.disableHttpServer ? null : createAssistantServer({
     host: config.host, port: config.port, deps: apiDeps, apiToken: env.ASSISTANT_API_TOKEN?.trim() || undefined,
   });
+  serverRef = server;
 
   const routineTimer = overrides.disableBackgroundTimers ? undefined : setInterval(() => {
     void routines.tick().catch(() => console.error("[personal-agent] Routine scheduler tick failed."));
@@ -314,7 +335,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
 
   return {
     config, db, backupService, credBroker, budgetLedger, gateway, toolGateway, workspace, pimBackend,
-    memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, runtime, workSessions, orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup, server, recoveryReport,
+    memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, runtime, workSessions, orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, server, recoveryReport,
     notifications, routines, browserAdapter,
     shutdown: () => {
       if (routineTimer) clearInterval(routineTimer);

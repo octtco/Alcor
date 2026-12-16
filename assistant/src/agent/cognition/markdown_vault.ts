@@ -5,7 +5,7 @@ import { detectInlineSecretPattern } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity } from "../../kernel/tool_gateway.ts";
 import type {
   CognitiveAuthority, CognitiveEvidenceEntry, CognitiveKind, CognitiveScope, CognitiveState, CognitiveVisibility,
-  SensitivityClassificationReserved,
+  SensitivityClassificationReserved, SyncMarkdownDocumentPayload,
 } from "../../types.ts";
 
 const MAX_SNAPSHOTS_PER_ITEM = 5;
@@ -41,6 +41,11 @@ export interface VaultDocument {
   supersedes: string | null;
   promotedTo: string | null;
   lastEventKey: string | null;
+  /** Multi-device offline-first causal sync metadata (optional; 100% backward-compatible with older .md files). */
+  originDeviceId?: string | null;
+  syncClock?: string | null;
+  baseHash?: string | null;
+  syncState?: "local_only" | "synced" | "conflict_fork";
   createdAt: string;
   updatedAt: string;
   filePath: string;
@@ -127,7 +132,19 @@ export interface RevocationTombstone {
   sourceRefs: string[];
   contentHash: string;
   reason: string;
+  originDeviceId?: string;
+  syncClock?: string;
 }
+
+export interface MarkdownVaultSyncOptions {
+  localDeviceId?: () => string;
+  nextSyncClock?: () => string;
+}
+
+export type RemoteMergeOutcome =
+  | { status: "imported" | "fast_forward" | "local_ahead" | "unchanged"; filePath: string }
+  | { status: "skipped_revoked" | "rejected"; reason: string }
+  | { status: "conflict_fork"; filePath: string; conflictPath: string; localHash: string; remoteHash: string; remoteDeviceId: string; reason: string };
 
 export interface UpsertRuleInput {
   id?: string;
@@ -258,6 +275,10 @@ export function serializeVaultMarkdown(doc: Omit<VaultDocument, "filePath" | "co
   if (doc.supersedes) lines.push(`supersedes: ${formatScalar(doc.supersedes)}`);
   if (doc.promotedTo) lines.push(`promotedTo: ${formatScalar(doc.promotedTo)}`);
   if (doc.lastEventKey) lines.push(`lastEventKey: ${formatScalar(doc.lastEventKey)}`);
+  if (doc.originDeviceId) lines.push(`originDeviceId: ${formatScalar(doc.originDeviceId)}`);
+  if (doc.syncClock) lines.push(`syncClock: ${formatScalar(doc.syncClock)}`);
+  if (doc.baseHash) lines.push(`baseHash: ${formatScalar(doc.baseHash)}`);
+  if (doc.syncState) lines.push(`syncState: ${formatScalar(doc.syncState)}`);
   lines.push(`createdAt: ${formatScalar(doc.createdAt)}`);
   lines.push(`updatedAt: ${formatScalar(doc.updatedAt)}`);
   lines.push("---", "", doc.body.trim(), "");
@@ -343,6 +364,10 @@ export function parseVaultMarkdown(raw: string, filePath: string): VaultDocument
     supersedes: typeof meta.supersedes === "string" ? meta.supersedes : null,
     promotedTo: typeof meta.promotedTo === "string" ? meta.promotedTo : null,
     lastEventKey: typeof meta.lastEventKey === "string" ? meta.lastEventKey : null,
+    ...(typeof meta.originDeviceId === "string" && meta.originDeviceId.trim() ? { originDeviceId: meta.originDeviceId.trim() } : {}),
+    ...(typeof meta.syncClock === "string" && meta.syncClock.trim() ? { syncClock: meta.syncClock.trim() } : {}),
+    ...(typeof meta.baseHash === "string" && meta.baseHash.trim() ? { baseHash: meta.baseHash.trim() } : {}),
+    ...(meta.syncState === "local_only" || meta.syncState === "synced" || meta.syncState === "conflict_fork" ? { syncState: meta.syncState } : {}),
     createdAt: typeof meta.createdAt === "string" ? meta.createdAt : now,
     updatedAt: typeof meta.updatedAt === "string" ? meta.updatedAt : now,
     filePath, contentHash: hash, diagnostic: null,
@@ -366,7 +391,10 @@ export class MarkdownVault {
   public readonly metaDir: string;
   public readonly revocationsPath: string;
 
-  constructor(public readonly dataDir: string) {
+  private readonly syncOptions: MarkdownVaultSyncOptions;
+
+  constructor(public readonly dataDir: string, syncOptions: MarkdownVaultSyncOptions = {}) {
+    this.syncOptions = syncOptions;
     this.memoryDir = path.join(dataDir, "memory");
     this.rulesDir = path.join(this.memoryDir, "rules");
     this.sideChatsDir = path.join(this.memoryDir, "side_chats");
@@ -378,6 +406,20 @@ export class MarkdownVault {
     this.metaDir = path.join(dataDir, "memory_meta");
     this.revocationsPath = path.join(this.metaDir, "revocations.jsonl");
     this.ensureDirectories();
+  }
+
+  private stampSyncMeta<T extends Omit<VaultDocument, "filePath" | "contentHash" | "diagnostic">>(
+    doc: T,
+    baseHash: string | null,
+  ): T {
+    const originDeviceId = this.syncOptions.localDeviceId?.() ?? doc.originDeviceId ?? null;
+    const syncClock = this.syncOptions.nextSyncClock?.() ?? doc.syncClock ?? null;
+    return {
+      ...doc,
+      ...(originDeviceId ? { originDeviceId } : {}),
+      ...(syncClock ? { syncClock } : {}),
+      ...(baseHash ? { baseHash } : {}),
+    };
   }
 
   private ensureDirectories(): void {
@@ -461,7 +503,7 @@ export class MarkdownVault {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         results.push(...this.walkMarkdownFiles(full));
-      } else if (entry.isFile() && entry.name.endsWith(".md") && !/\.conflict\.\d+\.md$/.test(entry.name)) {
+      } else if (entry.isFile() && entry.name.endsWith(".md") && !/\.conflict\.[^/]+\.md$/.test(entry.name)) {
         results.push(full);
       }
     }
@@ -577,7 +619,7 @@ export class MarkdownVault {
 
       if (diskRaw !== null) this.saveItemSnapshot(existing.id, existing.version, diskRaw);
       const nextVersion = existing.version + 1;
-      const nextDoc: Omit<VaultDocument, "filePath" | "contentHash" | "diagnostic"> = {
+      const nextDoc = this.stampSyncMeta<Omit<VaultDocument, "filePath" | "contentHash" | "diagnostic">>({
         id: existing.id, version: nextVersion, kind: "rule", key, entityKey: null,
         scope, visibility, authority: input.authority ?? existing.authority, state: input.state ?? "active",
         currentStatus: null, classification: input.classification ?? existing.classification,
@@ -586,7 +628,7 @@ export class MarkdownVault {
         supersedes: `${existing.id}@${existing.version}`, promotedTo: null,
         lastEventKey: input.idempotencyKey ?? null,
         createdAt: existing.createdAt, updatedAt: now,
-      };
+      }, diskHash || existing.contentHash);
       const serialized = serializeVaultMarkdown(nextDoc);
       atomicWriteFile(existing.filePath, serialized);
       return {
@@ -598,14 +640,14 @@ export class MarkdownVault {
 
     const id = input.id?.trim() || `rule_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
     const filePath = this.resolveRulePath(id, visibility);
-    const createdDoc: Omit<VaultDocument, "filePath" | "contentHash" | "diagnostic"> = {
+    const createdDoc = this.stampSyncMeta<Omit<VaultDocument, "filePath" | "contentHash" | "diagnostic">>({
       id, version: 1, kind: "rule", key, entityKey: null, scope, visibility,
       authority: input.authority ?? "user_explicit", state: input.state ?? "active",
       currentStatus: null, classification: input.classification ?? null,
       validFrom: null, validTo: null, title: input.title ?? "", body, sourceRefs,
       supersedes: null, promotedTo: null, lastEventKey: input.idempotencyKey ?? null,
       createdAt: now, updatedAt: now,
-    };
+    }, null);
     const serialized = serializeVaultMarkdown(createdDoc);
     atomicWriteFile(filePath, serialized);
     return {
@@ -688,13 +730,15 @@ export class MarkdownVault {
     const revoked = this.isRevoked({ itemId: doc.id, sourceRefs: doc.sourceRefs });
     if (revoked) return { ok: false, reason: `Refused to resurrect revoked item/source (${revoked.itemId}).` };
 
+    let baseHash: string | null = null;
     if (existing) {
       const diskRaw = fs.existsSync(existing.filePath) ? fs.readFileSync(existing.filePath, "utf8") : null;
       const diskHash = diskRaw !== null ? sha256(diskRaw) : "";
+      baseHash = diskHash || existing.contentHash;
       if (expectedHash && diskRaw !== null && diskHash !== expectedHash) {
         const parsedDisk = parseVaultMarkdown(diskRaw, existing.filePath);
         const conflictPath = existing.filePath.replace(/\.md$/, `.conflict.${Date.now()}.md`);
-        atomicWriteFile(conflictPath, serializeVaultMarkdown(doc));
+        atomicWriteFile(conflictPath, serializeVaultMarkdown(this.stampSyncMeta(doc, expectedHash)));
         return {
           ok: false, conflict: true, conflictPath, expectedHash, diskHash,
           externalDocument: parsedDisk,
@@ -704,11 +748,12 @@ export class MarkdownVault {
       if (diskRaw !== null) this.saveItemSnapshot(existing.id, existing.version, diskRaw);
     }
 
-    const serialized = serializeVaultMarkdown(doc);
+    const stamped = this.stampSyncMeta(doc, baseHash);
+    const serialized = serializeVaultMarkdown(stamped);
     atomicWriteFile(filePath, serialized);
     return {
       ok: true,
-      document: { ...doc, filePath, contentHash: sha256(serialized), diagnostic: null },
+      document: { ...stamped, filePath, contentHash: sha256(serialized), diagnostic: null },
       created: !existing,
       unchanged: false,
       previousVersion: existing ? existing.version : null,
@@ -940,12 +985,16 @@ export class MarkdownVault {
   public revokeAndForget(itemId: string, reason = "user_revoked"): { revoked: boolean; tombstone: RevocationTombstone | null } {
     const existing = this.readDocumentById(itemId);
     if (!existing) return { revoked: false, tombstone: null };
+    const originDeviceId = this.syncOptions.localDeviceId?.();
+    const syncClock = this.syncOptions.nextSyncClock?.();
     const tombstone: RevocationTombstone = {
       revokedAt: new Date().toISOString(),
       itemId: existing.id,
       sourceRefs: existing.sourceRefs,
       contentHash: existing.contentHash,
       reason,
+      ...(originDeviceId ? { originDeviceId } : {}),
+      ...(syncClock ? { syncClock } : {}),
     };
     this.appendRevocation(tombstone);
     try { if (fs.existsSync(existing.filePath)) fs.unlinkSync(existing.filePath); } catch { /* already gone */ }
@@ -964,12 +1013,16 @@ export class MarkdownVault {
     tombstone: RevocationTombstone; deletedIds: string[]; rewrittenIds: string[]; purgedSnapshots: number;
   } {
     const ref = sourceRef.trim();
+    const originDeviceId = this.syncOptions.localDeviceId?.();
+    const syncClock = this.syncOptions.nextSyncClock?.();
     const tombstone: RevocationTombstone = {
       revokedAt: new Date().toISOString(),
       itemId: `source:${ref}`,
       sourceRefs: [ref],
       contentHash: sha256(ref),
       reason,
+      ...(originDeviceId ? { originDeviceId } : {}),
+      ...(syncClock ? { syncClock } : {}),
     };
     this.appendRevocation(tombstone);
 
@@ -996,14 +1049,14 @@ export class MarkdownVault {
           try { if (fs.existsSync(doc.filePath)) fs.unlinkSync(doc.filePath); } catch { /* ignore */ }
           deletedIds.push(doc.id);
         } else {
-          const nextDoc: Omit<VaultDocument, "filePath" | "contentHash" | "diagnostic"> = {
+          const nextDoc = this.stampSyncMeta<Omit<VaultDocument, "filePath" | "contentHash" | "diagnostic">>({
             ...doc,
             version: doc.version + 1,
             body: filteredBody,
             sourceRefs: remainingRefs,
             supersedes: `${doc.id}@${doc.version}`,
             updatedAt: new Date().toISOString(),
-          };
+          }, doc.contentHash);
           atomicWriteFile(doc.filePath, serializeVaultMarkdown(nextDoc));
           rewrittenIds.push(doc.id);
         }
@@ -1037,5 +1090,104 @@ export class MarkdownVault {
       }
     }
     return { scrubbedFiles, scrubbedSnapshots };
+  }
+
+  /**
+   * Grow-Only Set (G-Set) union of remote tombstones for multi-device offline bidirectional sync.
+   * Always runs BEFORE remote `.md` merges so a forget on Device A wins over an un-synced copy on Device B (R11).
+   */
+  public mergeRemoteTombstones(remote: readonly RevocationTombstone[]): { merged: number; scrubbedFiles: number; scrubbedSnapshots: number } {
+    if (!remote.length) return { merged: 0, scrubbedFiles: 0, scrubbedSnapshots: 0 };
+    const existing = this.readRevocations();
+    const seen = new Set(existing.map((t) => `${t.itemId}|${t.contentHash}`));
+    let merged = 0;
+    for (const item of remote) {
+      if (!item?.itemId || !item?.contentHash) continue;
+      const key = `${item.itemId}|${item.contentHash}`;
+      if (seen.has(key)) continue;
+      this.appendRevocation({
+        revokedAt: item.revokedAt || new Date().toISOString(),
+        itemId: item.itemId,
+        sourceRefs: Array.isArray(item.sourceRefs) ? item.sourceRefs.map(String) : [],
+        contentHash: item.contentHash,
+        reason: item.reason || "remote_sync_revocation",
+        ...(item.originDeviceId ? { originDeviceId: item.originDeviceId } : {}),
+        ...(item.syncClock ? { syncClock: item.syncClock } : {}),
+      });
+      seen.add(key);
+      merged += 1;
+    }
+    const scrubbed = this.enforceRevocationsOnDisk();
+    return { merged, ...scrubbed };
+  }
+
+  /**
+   * Conflict-safe bidirectional merge of a single remote 1C `.md` document:
+   * - Enforces memoryDir path containment, schema validity, secret/injection guards & tombstones
+   * - Fast-forwards cleanly when `remote.baseHash === local.contentHash`
+   * - Preserves local when `local.baseHash === remote.contentHash`
+   * - On true concurrent offline edits, NEVER overwrites local; writes `<name>.conflict.<deviceId>.<hash8>.md`
+   */
+  public mergeRemoteDocument(payload: SyncMarkdownDocumentPayload): RemoteMergeOutcome {
+    const cleanRel = payload.relPath.replace(/\\/g, "/").replace(/^\/+/, "");
+    if (!cleanRel || cleanRel.includes("..") || !cleanRel.endsWith(".md") || /\.conflict\.[^/]+\.md$/.test(cleanRel)) {
+      return { status: "rejected", reason: `Unsafe or non-canonical sync relative path: ${payload.relPath}` };
+    }
+    const targetPath = path.resolve(this.memoryDir, cleanRel);
+    if (!targetPath.startsWith(`${this.memoryDir}${path.sep}`)) {
+      return { status: "rejected", reason: `Sync path escapes memory directory: ${payload.relPath}` };
+    }
+
+    const remoteRaw = payload.rawMarkdown;
+    const remoteHash = sha256(remoteRaw);
+    const parsed = parseVaultMarkdown(remoteRaw, targetPath);
+    if (parsed.state === "malformed") {
+      return { status: "rejected", reason: `Malformed remote Markdown document (${payload.relPath}): ${parsed.diagnostic ?? "invalid"}` };
+    }
+    if (detectInlineSecretPattern([parsed.body]) || classifyLocalSensitivity(parsed.body).level === "secret") {
+      return { status: "rejected", reason: "Remote document contains inline secret; refused." };
+    }
+    if (parsed.authority !== "external_untrusted" && INJECTION_PATTERNS.some((re) => re.test(parsed.body))) {
+      return { status: "rejected", reason: "Remote document contains potential prompt injection; refused." };
+    }
+
+    const revoked = this.isRevoked({ itemId: parsed.id, sourceRefs: parsed.sourceRefs, contentHash: remoteHash });
+    if (revoked) {
+      return { status: "skipped_revoked", reason: `Document ${parsed.id} is revoked (${revoked.itemId}).` };
+    }
+
+    const local = this.readDocumentById(parsed.id) ?? (fs.existsSync(targetPath) ? parseVaultMarkdown(fs.readFileSync(targetPath, "utf8"), targetPath) : null);
+    if (!local) {
+      atomicWriteFile(targetPath, remoteRaw);
+      return { status: "imported", filePath: targetPath };
+    }
+    if (local.contentHash === remoteHash) {
+      return { status: "unchanged", filePath: local.filePath };
+    }
+
+    const remoteBase = payload.baseHash ?? parsed.baseHash ?? null;
+    if (remoteBase && remoteBase === local.contentHash) {
+      const diskRaw = fs.existsSync(local.filePath) ? fs.readFileSync(local.filePath, "utf8") : null;
+      if (diskRaw !== null) this.saveItemSnapshot(local.id, local.version, diskRaw);
+      atomicWriteFile(local.filePath, remoteRaw);
+      return { status: "fast_forward", filePath: local.filePath };
+    }
+
+    if (local.baseHash && local.baseHash === remoteHash) {
+      return { status: "local_ahead", filePath: local.filePath };
+    }
+
+    const remoteDeviceId = sanitizeSegment(payload.originDeviceId ?? parsed.originDeviceId ?? "peer");
+    const conflictPath = local.filePath.replace(/\.md$/, `.conflict.${remoteDeviceId}.${remoteHash.slice(0, 8)}.md`);
+    atomicWriteFile(conflictPath, remoteRaw);
+    return {
+      status: "conflict_fork",
+      filePath: local.filePath,
+      conflictPath,
+      localHash: local.contentHash,
+      remoteHash,
+      remoteDeviceId,
+      reason: `Concurrent offline edit on ${parsed.id}; preserved local copy and saved peer copy at ${path.basename(conflictPath)}.`,
+    };
   }
 }

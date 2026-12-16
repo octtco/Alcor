@@ -104,7 +104,8 @@ test("streams asynchronous tool execution in order to subscribers and WebSocket 
   for (const event of activity) {
     expect(event).toMatchObject({ sessionId: session.id, messageId: result.assistantMessage.id });
   }
-  expect(received).toEqual(JSON.parse(JSON.stringify(activity)));
+  expect(received.map(({ eventSeq: _s, emittedAt: _t, originDeviceId: _d, ...rest }) => rest)).toEqual(JSON.parse(JSON.stringify(activity)));
+  expect(received.every((event) => typeof event.eventSeq === "number" && event.eventSeq > 0)).toBe(true);
   expect(events.findIndex((event) => event.type === "message.completed")).toBeGreaterThan(events.indexOf(activity[1]!));
 });
 

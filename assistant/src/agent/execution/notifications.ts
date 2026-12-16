@@ -1,7 +1,7 @@
 import { isIPv4 } from "node:net";
 import type { CredentialBroker, CredentialLookupResult } from "../../kernel/cred_broker.ts";
 import type { KernelDatabase } from "../../kernel/db.ts";
-import type { RuntimeEvent } from "../../types.ts";
+import type { NotificationTarget, RuntimeEvent } from "../../types.ts";
 import type { AssistantRuntime } from "../core/turn_loop.ts";
 
 export interface BarkNotificationSettings {
@@ -112,6 +112,10 @@ export class NotificationManager {
   constructor(private readonly deps: {
     db: KernelDatabase; credBroker: CredentialBroker; runtime: Pick<AssistantRuntime, "subscribe">;
     fetchImpl?: typeof fetch; now?: () => Date;
+    /** Reserved multi-device focus-aware push suppression hook (Phase 1.5 / multi-device presence). */
+    isAnyDeviceFocused?: () => boolean;
+    /** Reserved multi-device notification targets registry (Bark / APNs / desktop). */
+    targets?: NotificationTarget[];
   }) {
     this.now = deps.now ?? (() => new Date());
     this.unsubscribe = deps.runtime.subscribe((event) => {
@@ -167,11 +171,16 @@ export class NotificationManager {
     this.deps.db.appendAuditEvent({ eventType: `notification.bark_${outcome}`, actor: "system", payload: { kind, reason } });
   }
 
+  public listReservedTargets(): NotificationTarget[] {
+    return [...(this.deps.targets ?? [])];
+  }
+
   private async automatic(kind: Kind, key: string) {
     const settings = this.settings(), now = this.now(), time = now.getTime();
     const suppress = (reason: string) => this.audit("suppressed", kind, reason);
     if (!settings.enabled) return suppress("disabled");
     if (!settings[TOGGLES[kind]]) return suppress("event_disabled");
+    if (this.deps.isAnyDeviceFocused?.()) return suppress("active_device_focused");
     if (this.isInQuietHours(now, settings)) return suppress("quiet_hours");
     if (!this.deps.credBroker.getSecretStatus("BARK_DEVICE_KEY").present) return suppress("missing_key");
     for (const [id, at] of this.recent) if (time - at >= 60_000) this.recent.delete(id);

@@ -25,6 +25,8 @@ export interface BackupManifest {
   version: 1;
   createdAt: string;
   reason: string;
+  originDeviceId?: string;
+  syncClock?: string | null;
   files: ManifestFileEntry[];
 }
 
@@ -215,7 +217,15 @@ export class ForgetAndBackupService {
       const full = path.join(snapshotDir, relPath);
       return { relPath, sha256: sha256File(full), sizeBytes: fs.statSync(full).size };
     });
-    const manifest: BackupManifest = { version: 1, createdAt, reason: cleanReason, files: entries };
+    const originDevice = this.db.getLocalDeviceIdentity();
+    const manifest: BackupManifest = {
+      version: 1,
+      createdAt,
+      reason: cleanReason,
+      originDeviceId: originDevice.deviceId,
+      syncClock: this.db.getLatestSyncClock(),
+      files: entries,
+    };
     const manifestPath = path.join(snapshotDir, "manifest.json");
     fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), { encoding: "utf8", mode: 0o600 });
 

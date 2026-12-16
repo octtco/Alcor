@@ -1,8 +1,27 @@
+import { randomUUID } from "node:crypto";
 import type { Server, ServerWebSocket } from "bun";
-import { type ApiRouterDeps, handleApiRequest } from "./routes.ts";
+import type { ConnectedDeviceSnapshot, DeviceContext } from "../../types.ts";
+import { type ApiRouterDeps, extractDeviceContext, handleApiRequest } from "./routes.ts";
 
 export interface AssistantServerOptions { host: string; port: number; deps: ApiRouterDeps; apiToken?: string; }
-export interface RunningAssistantServer { server: Server<undefined>; url: string; stop: () => void; }
+
+export interface WsClientData {
+  connectionId: string;
+  device: DeviceContext;
+  connectedAt: string;
+  lastSeenAt: string;
+  focused: boolean;
+  activeSessionId?: string;
+  afterEventSeq?: number;
+}
+
+export interface RunningAssistantServer {
+  server: Server<WsClientData>;
+  url: string;
+  getConnectedDevices: () => ConnectedDeviceSnapshot[];
+  hasFocusedDevice: () => boolean;
+  stop: () => void;
+}
 
 export function isAllowedLocalOrigin(req: Request): boolean {
   const origin = req.headers.get("Origin");
@@ -19,15 +38,15 @@ function isAuthorized(req: Request, url: URL, expectedToken?: string): boolean {
 }
 
 export function createAssistantServer(options: AssistantServerOptions): RunningAssistantServer {
-  const sockets = new Set<ServerWebSocket<undefined>>();
-  const unsubscribe = options.deps.runtime.subscribe((event) => {
+  const sockets = new Set<ServerWebSocket<WsClientData>>();
+  const unsubscribe = options.deps.runtime.subscribeEnveloped((event) => {
     const payload = JSON.stringify(event);
     for (const ws of sockets) {
       try { ws.send(payload); } catch { sockets.delete(ws); }
     }
   });
 
-  const server = Bun.serve<undefined>({
+  const server = Bun.serve<WsClientData>({
     hostname: options.host,
     port: options.port,
     async fetch(req, bunServer) {
@@ -35,7 +54,19 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
       if (url.pathname === "/ws") {
         if (!isAllowedLocalOrigin(req)) return Response.json({ error: "Forbidden cross-origin request" }, { status: 403 });
         if (!isAuthorized(req, url, options.apiToken)) return Response.json({ error: "Unauthorized" }, { status: 401 });
-        return bunServer.upgrade(req) ? undefined : new Response("WebSocket upgrade failed", { status: 400 });
+        const now = new Date().toISOString();
+        const device = extractDeviceContext(req, url) ?? { deviceId: "legacy_client", platform: "unknown" };
+        const rawAfter = url.searchParams.get("afterEventSeq");
+        const parsedAfter = rawAfter !== null && rawAfter.trim() !== "" ? Number(rawAfter) : undefined;
+        const data: WsClientData = {
+          connectionId: `ws_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
+          device,
+          connectedAt: now,
+          lastSeenAt: now,
+          focused: false,
+          ...(parsedAfter !== undefined && Number.isFinite(parsedAfter) ? { afterEventSeq: Math.max(0, Math.trunc(parsedAfter)) } : {}),
+        };
+        return bunServer.upgrade(req, { data }) ? undefined : new Response("WebSocket upgrade failed", { status: 400 });
       }
       if (url.pathname.startsWith("/api/")) {
         if (req.method === "GET" && url.pathname === "/api/health") return Response.json({ ok: true });
@@ -52,16 +83,69 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
     websocket: {
       open(ws) {
         sockets.add(ws);
-        ws.send(JSON.stringify({ type: "system.status", status: { online: true, provider: options.deps.gateway.getProviderInfo() } }));
+        const localDevice = options.deps.db.getLocalDeviceIdentity();
+        const latestEventSeq = options.deps.runtime.getLatestEventSeq();
+        ws.send(JSON.stringify({
+          type: "system.status",
+          eventSeq: latestEventSeq,
+          emittedAt: new Date().toISOString(),
+          originDeviceId: localDevice.deviceId,
+          status: {
+            online: true,
+            deviceId: localDevice.deviceId,
+            latestEventSeq,
+            provider: options.deps.gateway.getProviderInfo(),
+          },
+        }));
+        if (ws.data.afterEventSeq !== undefined) {
+          const replay = options.deps.runtime.getEventsSince(ws.data.afterEventSeq);
+          if (replay.gapDetected) {
+            ws.send(JSON.stringify({
+              type: "sync.resync_required",
+              reason: "cursor_evicted",
+              oldestEventSeq: replay.oldestEventSeq,
+              latestEventSeq: replay.latestEventSeq,
+              emittedAt: new Date().toISOString(),
+              originDeviceId: localDevice.deviceId,
+            }));
+          } else {
+            for (const ev of replay.events) {
+              try { ws.send(JSON.stringify(ev)); } catch { break; }
+            }
+          }
+        }
       },
-      message(_ws, _msg) { /* Commands use HTTP POST; WS carries server-push events. */ },
+      message(ws, msg) {
+        // Commands use HTTP POST; WS accepts optional lightweight presence heartbeat frames.
+        const raw = typeof msg === "string" ? msg : Buffer.from(msg).toString("utf8");
+        try {
+          const parsed = JSON.parse(raw) as { type?: string; focused?: boolean; activeSessionId?: string };
+          if (parsed?.type === "client.presence") {
+            ws.data.lastSeenAt = new Date().toISOString();
+            if (typeof parsed.focused === "boolean") ws.data.focused = parsed.focused;
+            if (typeof parsed.activeSessionId === "string") ws.data.activeSessionId = parsed.activeSessionId;
+          }
+        } catch { /* ignore non-JSON or unrecognized frames */ }
+      },
       close(ws) { sockets.delete(ws); },
     },
   });
 
+  const getConnectedDevices = (): ConnectedDeviceSnapshot[] =>
+    Array.from(sockets).map((ws) => ({
+      connectionId: ws.data.connectionId,
+      device: ws.data.device,
+      connectedAt: ws.data.connectedAt,
+      lastSeenAt: ws.data.lastSeenAt,
+      focused: ws.data.focused,
+      ...(ws.data.activeSessionId ? { activeSessionId: ws.data.activeSessionId } : {}),
+    }));
+
   return {
     server,
     url: `http://${server.hostname}:${server.port}`,
+    getConnectedDevices,
+    hasFocusedDevice: () => Array.from(sockets).some((ws) => ws.data.focused),
     stop: () => {
       unsubscribe();
       for (const ws of sockets) { try { ws.close(); } catch { /* closing */ } }

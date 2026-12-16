@@ -69,6 +69,171 @@ export interface TopicBoostSlot {
   scoreBoost(item: CognitiveIndexRecord, context: { sessionId: string; projectId?: string | null; query: string }): number;
 }
 
+// --- Reserved Multi-Device Offline-First & Bidirectional Sync Contracts ---
+
+export type DevicePlatform = "macos" | "ios" | "ipados" | "watchos" | "linux" | "web" | "cli" | "unknown";
+
+/** Per-request / per-connection client device identity parsed from optional headers or WS query. */
+export interface DeviceContext {
+  deviceId: string;
+  platform: DevicePlatform;
+  label?: string;
+  clientVersion?: string;
+}
+
+/** Persistent replica identity of this local Mori backend instance (stored in state.json; never synced). */
+export interface LocalDeviceIdentity {
+  deviceId: string;
+  label: string;
+  platform: DevicePlatform;
+  createdAt: string;
+}
+
+/** Connected WebSocket client snapshot for multi-device presence & focus-aware notification routing. */
+export interface ConnectedDeviceSnapshot {
+  connectionId: string;
+  device: DeviceContext;
+  connectedAt: string;
+  lastSeenAt: string;
+  focused: boolean;
+  activeSessionId?: string;
+}
+
+/** Multi-device notification target contract (reserved for APNs / multi-Bark / local desktop routing). */
+export interface NotificationTarget {
+  targetId: string;
+  deviceId: string;
+  platform: DevicePlatform;
+  channel: "bark" | "apns" | "local_desktop" | "webhook";
+  enabled: boolean;
+}
+
+/**
+ * Classifies every Mori storage domain for offline-first multi-device bidirectional sync.
+ * Derived SQLite indexes, raw WAL files, live execution locks, and secrets are strictly device-local.
+ */
+export type SyncEntityClass =
+  | "syncable_asset"
+  | "syncable_tombstone_gset"
+  | "syncable_append_log"
+  | "device_local_only";
+
+export const SYNC_DOMAIN_POLICY: Readonly<Record<string, SyncEntityClass>> = {
+  "memory/**/*.md": "syncable_asset",
+  "identity/*.md": "syncable_asset",
+  "memory_meta/revocations.jsonl": "syncable_tombstone_gset",
+  "sessions": "syncable_append_log",
+  "messages": "syncable_append_log",
+  "side_chats": "syncable_append_log",
+  "delivery_feedback": "syncable_append_log",
+  "assistant.sqlite": "device_local_only",
+  "cognitive_index": "device_local_only",
+  "lexical_terms": "device_local_only",
+  "cognitive_fts": "device_local_only",
+  "approvals_executions": "device_local_only",
+  "work_attempts": "device_local_only",
+  "budget_ledger": "device_local_only",
+  "learning_outbox": "device_local_only",
+  "tool_spills": "device_local_only",
+  "keychain_secrets": "device_local_only",
+  "local_device_identity": "device_local_only",
+} as const;
+
+export interface SyncCursor {
+  peerDeviceId: string;
+  lastSyncedClock: string | null;
+  lastEventSeq?: number;
+  updatedAt: string;
+}
+
+export interface SyncMarkdownDocumentPayload {
+  id: string;
+  relPath: string;
+  rawMarkdown: string;
+  contentHash: string;
+  baseHash: string | null;
+  originDeviceId: string | null;
+  syncClock: string | null;
+  updatedAt: string;
+}
+
+export interface SyncRevocationPayload {
+  revokedAt: string;
+  itemId: string;
+  sourceRefs: string[];
+  contentHash: string;
+  reason: string;
+  originDeviceId?: string;
+  syncClock?: string;
+}
+
+export interface SyncSessionPayload {
+  id: string;
+  kind: SessionKind;
+  title: string;
+  status: SessionStatus;
+  channel: string;
+  dataClass: StoredDataClass;
+  projectId?: string | null;
+  taskKind?: string | null;
+  parentSessionId?: string | null;
+  isPrimary: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SyncMessagePayload {
+  id: string;
+  sessionId: string;
+  role: MessageRole;
+  content: string;
+  status: MessageStatus;
+  dataClass: StoredDataClass;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Portable, transport-agnostic bidirectional sync bundle exchanged between offline-capable Mori devices. */
+export interface SyncDeltaBundle {
+  schemaVersion: 1;
+  originDevice: LocalDeviceIdentity;
+  sinceClock: string | null;
+  highWaterClock: string;
+  exportedAt: string;
+  revocations: SyncRevocationPayload[];
+  documents: SyncMarkdownDocumentPayload[];
+  sessions: SyncSessionPayload[];
+  messages: SyncMessagePayload[];
+}
+
+export interface SyncConflictRecord {
+  itemId: string;
+  relPath: string;
+  conflictPath: string;
+  localHash: string;
+  remoteHash: string;
+  remoteDeviceId: string;
+  reason: string;
+}
+
+export interface SyncMergeReport {
+  sourceDeviceId: string;
+  mergedHighWaterClock: string;
+  tombstonesMerged: number;
+  revokedDocsScrubbed: number;
+  docsImported: number;
+  docsFastForwarded: number;
+  docsLocalAhead: number;
+  docsUnchanged: number;
+  docsSkippedRevoked: number;
+  docConflicts: SyncConflictRecord[];
+  sessionsImported: number;
+  messagesImported: number;
+  messagesSkippedDuplicate: number;
+  rebuiltIndexCount: number;
+}
+
 export interface CognitiveVisibility {
   kind: "global" | "project" | "side_chat";
   id?: string;
@@ -251,6 +416,10 @@ export interface MessageRecord {
     revisedFromMessageId?: string;
     stepLimitReached?: boolean;
     factCard?: StructuredFactCard;
+    /** Multi-device provenance, causal HLC ordering, and weak-network retry idempotency key. */
+    originDevice?: DeviceContext;
+    syncClock?: string;
+    clientMutationId?: string;
   };
   createdAt: string;
   updatedAt: string;
@@ -422,7 +591,13 @@ export interface StructuredFactCard {
   artifacts?: Array<{ id: string; title: string; kind: string }>;
 }
 
-export type RuntimeEvent =
+export interface RuntimeEventEnvelope {
+  eventSeq?: number;
+  emittedAt?: string;
+  originDeviceId?: string;
+}
+
+export type RuntimeEvent = (
   | { type: "messages.superseded"; sessionId: string; messageIds: string[] }
   | { type: "message.created"; sessionId: string; message: MessageRecord }
   | { type: "message.delta"; sessionId: string; messageId: string; delta: string }
@@ -438,4 +613,6 @@ export type RuntimeEvent =
   | { type: "side_chat.updated"; sideChat: SideChatRecord }
   | { type: "inbox.updated"; botId?: string; approvalId: string }
   | { type: "work.updated"; sessionId: string; status: SessionStatus; factCard?: StructuredFactCard }
-  | { type: "system.status"; status: Record<string, unknown> };
+  | { type: "sync.resync_required"; reason: string; oldestEventSeq: number; latestEventSeq: number }
+  | { type: "system.status"; status: Record<string, unknown> }
+) & RuntimeEventEnvelope;

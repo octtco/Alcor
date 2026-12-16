@@ -1,13 +1,15 @@
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { DEFAULT_BOT_ID } from "../types.ts";
 import type {
   AuditActor, AuditEventRecord, BackupInfo, BackupVerificationResult, BudgetCapMode, CognitiveAudience,
-  CognitiveVisibility, DeliveryFeedbackRecord, LearningOutboxRecord, MessageRecord, MessageRole, MessageStatus,
-  ModelRoleSlot, PermissionMode, PresentedTaskEntry, RecoveryReport, SessionKind, SessionRecord, SessionStatus,
-  StoredDataClass, TurnOutcomeSignal, TurnTraceRecord, WorkAttemptRecord,
+  CognitiveVisibility, DeliveryFeedbackRecord, DevicePlatform, LearningOutboxRecord, LocalDeviceIdentity,
+  MessageRecord, MessageRole, MessageStatus, ModelRoleSlot, PermissionMode, PresentedTaskEntry, RecoveryReport,
+  SessionKind, SessionRecord, SessionStatus, StoredDataClass, SyncCursor, SyncMessagePayload, SyncSessionPayload,
+  TurnOutcomeSignal, TurnTraceRecord, WorkAttemptRecord,
 } from "../types.ts";
 
 export interface KernelDatabaseOptions { dataDir: string; migrationsDir: string; maxBackups?: number; }
@@ -49,6 +51,34 @@ const nowIso = () => new Date().toISOString();
 const newId = (prefix: string) => `${prefix}_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
 const str = (v: unknown, fb = "") => (v == null ? fb : String(v));
 const opt = (v: unknown) => (v == null ? null : String(v));
+
+const HLC_PATTERN = /^(\d{13})-([0-9a-f]{4})-(.+)$/;
+
+export function formatHlc(ms: number, counter: number, deviceId: string): string {
+  const safeMs = Math.max(0, Math.trunc(ms));
+  const safeCounter = Math.max(0, Math.min(0xffff, Math.trunc(counter)));
+  return `${String(safeMs).padStart(13, "0")}-${safeCounter.toString(16).padStart(4, "0")}-${deviceId}`;
+}
+
+export function parseHlc(raw: string | null | undefined): { ms: number; counter: number; deviceId: string } | null {
+  if (!raw || typeof raw !== "string") return null;
+  const m = HLC_PATTERN.exec(raw.trim());
+  if (!m) return null;
+  return { ms: Number(m[1]), counter: parseInt(m[2]!, 16), deviceId: m[3]! };
+}
+
+export function compareHlc(a: string | null | undefined, b: string | null | undefined): number {
+  const left = a ?? "";
+  const right = b ?? "";
+  if (left === right) return 0;
+  return left < right ? -1 : 1;
+}
+
+function defaultLocalPlatform(): DevicePlatform {
+  if (process.platform === "darwin") return "macos";
+  if (process.platform === "linux") return "linux";
+  return "unknown";
+}
 
 function parseJsonObject(raw: string | null | undefined): Record<string, unknown> {
   if (!raw) return {};
@@ -143,6 +173,9 @@ export class KernelDatabase {
   private db: Database;
   private state: PersistedStateFile;
   private auditSeq = 0;
+  private hlcMs = 0;
+  private hlcCounter = 0;
+  private hlcDirty = false;
 
   constructor(options: KernelDatabaseOptions) {
     this.dataDir = path.resolve(options.dataDir);
@@ -155,6 +188,11 @@ export class KernelDatabase {
     fs.mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
     fs.mkdirSync(this.backupsDir, { recursive: true, mode: 0o700 });
     this.state = this.loadStateFile();
+    const savedHlc = parseHlc(this.state.kv.sync_hlc_last);
+    if (savedHlc) {
+      this.hlcMs = savedHlc.ms;
+      this.hlcCounter = savedHlc.counter;
+    }
     this.auditSeq = this.readLastAuditSeq();
     this.legacyMigrationReport = this.migrateLegacyDatabaseIfNeeded();
     this.db = this.openConnection();
@@ -375,8 +413,132 @@ export class KernelDatabase {
   // --- Atomic State & Permission Rules (`state.json`) + Append-Only Audit (`audit.jsonl`) ---
 
   public getState(key: string): string | null { return Object.prototype.hasOwnProperty.call(this.state.kv, key) ? this.state.kv[key]! : null; }
-  public setState(key: string, value: string): void { this.state.kv[key] = value; this.saveStateFile(); }
-  public deleteState(key: string): void { delete this.state.kv[key]; this.saveStateFile(); }
+  public setState(key: string, value: string): void { this.state.kv[key] = value; this.hlcDirty = false; this.saveStateFile(); }
+  public deleteState(key: string): void { delete this.state.kv[key]; this.hlcDirty = false; this.saveStateFile(); }
+
+  // --- Multi-Device Local Replica Identity, Hybrid Logical Clock (HLC) & Peer Cursors (state.json; zero extra tables) ---
+
+  public ensureLocalDeviceIdentity(overrides?: Partial<Pick<LocalDeviceIdentity, "deviceId" | "label" | "platform">>): LocalDeviceIdentity {
+    let changed = false;
+    let deviceId = this.state.kv.local_device_id?.trim() || "";
+    if (overrides?.deviceId?.trim() && overrides.deviceId.trim() !== deviceId) {
+      deviceId = overrides.deviceId.trim();
+      this.state.kv.local_device_id = deviceId;
+      changed = true;
+    } else if (!deviceId) {
+      deviceId = newId("dev");
+      this.state.kv.local_device_id = deviceId;
+      changed = true;
+    }
+
+    let label = this.state.kv.local_device_label?.trim() || "";
+    if (overrides?.label?.trim() && overrides.label.trim() !== label) {
+      label = overrides.label.trim();
+      this.state.kv.local_device_label = label;
+      changed = true;
+    } else if (!label) {
+      label = os.hostname() || "Mori Local Node";
+      this.state.kv.local_device_label = label;
+      changed = true;
+    }
+
+    let platform = (this.state.kv.local_device_platform?.trim() as DevicePlatform | undefined) || "";
+    if (overrides?.platform && overrides.platform !== platform) {
+      platform = overrides.platform;
+      this.state.kv.local_device_platform = platform;
+      changed = true;
+    } else if (!platform) {
+      platform = defaultLocalPlatform();
+      this.state.kv.local_device_platform = platform;
+      changed = true;
+    }
+
+    let createdAt = this.state.kv.local_device_created_at?.trim() || "";
+    if (!createdAt) {
+      createdAt = nowIso();
+      this.state.kv.local_device_created_at = createdAt;
+      changed = true;
+    }
+
+    if (changed) this.saveStateFile();
+    return { deviceId, label, platform: platform as DevicePlatform, createdAt };
+  }
+
+  public getLocalDeviceIdentity(): LocalDeviceIdentity {
+    return this.ensureLocalDeviceIdentity();
+  }
+
+  public getLatestSyncClock(): string | null {
+    return this.state.kv.sync_hlc_last ?? null;
+  }
+
+  /** Generates a strictly monotonic Hybrid Logical Clock stamp for this local device. */
+  public tickSyncClock(nowMs = Date.now(), persist = false): string {
+    const id = this.getLocalDeviceIdentity().deviceId;
+    if (nowMs > this.hlcMs) {
+      this.hlcMs = nowMs;
+      this.hlcCounter = 0;
+    } else {
+      this.hlcCounter = Math.min(0xffff, this.hlcCounter + 1);
+    }
+    const hlc = formatHlc(this.hlcMs, this.hlcCounter, id);
+    this.state.kv.sync_hlc_last = hlc;
+    if (persist) {
+      this.hlcDirty = false;
+      this.saveStateFile();
+    } else {
+      this.hlcDirty = true;
+    }
+    return hlc;
+  }
+
+  /** Advances local HLC past a remote peer's HLC stamp during offline bidirectional sync merge. */
+  public observeRemoteSyncClock(remoteHlc: string | null | undefined, nowMs = Date.now()): string {
+    const id = this.getLocalDeviceIdentity().deviceId;
+    const remote = parseHlc(remoteHlc);
+    if (!remote) return this.tickSyncClock(nowMs, true);
+    const maxMs = Math.max(nowMs, this.hlcMs, remote.ms);
+    if (maxMs === this.hlcMs && maxMs === remote.ms) {
+      this.hlcCounter = Math.min(0xffff, Math.max(this.hlcCounter, remote.counter) + 1);
+    } else if (maxMs === this.hlcMs) {
+      this.hlcCounter = Math.min(0xffff, this.hlcCounter + 1);
+    } else if (maxMs === remote.ms) {
+      this.hlcCounter = Math.min(0xffff, remote.counter + 1);
+    } else {
+      this.hlcCounter = 0;
+    }
+    this.hlcMs = maxMs;
+    const hlc = formatHlc(this.hlcMs, this.hlcCounter, id);
+    this.state.kv.sync_hlc_last = hlc;
+    this.hlcDirty = false;
+    this.saveStateFile();
+    return hlc;
+  }
+
+  public flushSyncClock(): void {
+    if (!this.hlcDirty) return;
+    this.hlcDirty = false;
+    this.saveStateFile();
+  }
+
+  public getSyncCursor(peerDeviceId: string): SyncCursor | null {
+    const raw = this.getState(`sync_cursor:${peerDeviceId}`);
+    if (!raw) return null;
+    try { return JSON.parse(raw) as SyncCursor; } catch { return null; }
+  }
+
+  public setSyncCursor(cursor: SyncCursor): void {
+    this.setState(`sync_cursor:${cursor.peerDeviceId}`, JSON.stringify(cursor));
+  }
+
+  public listSyncCursors(): SyncCursor[] {
+    const out: SyncCursor[] = [];
+    for (const [k, v] of Object.entries(this.state.kv)) {
+      if (!k.startsWith("sync_cursor:")) continue;
+      try { out.push(JSON.parse(v) as SyncCursor); } catch { /* ignore malformed cursor */ }
+    }
+    return out.sort((a, b) => a.peerDeviceId.localeCompare(b.peerDeviceId));
+  }
   public clearRestorePause(): void {
     this.setState("restore_paused", "false"); this.deleteState("restore_paused_reason");
     this.appendAuditEvent({ eventType: "db.restore_pause_cleared", actor: "user", dataClass: "public", payload: {} });
@@ -506,6 +668,69 @@ export class KernelDatabase {
   public getMessage(id: string): MessageRecord | null {
     const r = this.db.query<RowObj, [string]>("SELECT * FROM messages WHERE id = ?").get(id);
     return r ? this.mapMessage(r) : null;
+  }
+  public findMessageByClientMutationId(sessionId: string, clientMutationId: string): MessageRecord | null {
+    const trimmed = clientMutationId.trim();
+    if (!trimmed) return null;
+    const r = this.db.query<RowObj, [string, string]>(
+      "SELECT * FROM messages WHERE session_id = ? AND json_valid(metadata_json) AND json_extract(metadata_json, '$.clientMutationId') = ? ORDER BY created_at DESC, rowid DESC LIMIT 1"
+    ).get(sessionId, trimmed);
+    return r ? this.mapMessage(r) : null;
+  }
+  public listSessionsForSync(): SyncSessionPayload[] {
+    return this.db.query<RowObj, []>("SELECT * FROM sessions ORDER BY created_at ASC").all().map((r) => {
+      const s = this.mapSession(r);
+      return {
+        id: s.id, kind: s.kind, title: s.title, status: s.status, channel: s.channel, dataClass: s.dataClass,
+        projectId: s.projectId ?? null, taskKind: s.taskKind ?? null, parentSessionId: s.parentSessionId ?? null,
+        isPrimary: s.isPrimary, createdAt: s.createdAt, updatedAt: s.updatedAt,
+      };
+    });
+  }
+  public listMessagesForSync(sinceClock?: string | null): SyncMessagePayload[] {
+    const rows = this.db.query<RowObj, []>("SELECT * FROM messages ORDER BY created_at ASC, rowid ASC").all().map((r) => this.mapMessage(r));
+    const filtered = sinceClock
+      ? rows.filter((m) => {
+          const clock = typeof m.metadata.syncClock === "string" ? m.metadata.syncClock : "";
+          return clock ? compareHlc(clock, sinceClock) > 0 : m.updatedAt > sinceClock;
+        })
+      : rows;
+    return filtered.map((m) => ({
+      id: m.id, sessionId: m.sessionId, role: m.role, content: m.content, status: m.status,
+      dataClass: m.dataClass, metadata: m.metadata, createdAt: m.createdAt, updatedAt: m.updatedAt,
+    }));
+  }
+  public importRemoteSessionIfMissing(remote: SyncSessionPayload): { imported: boolean; session: SessionRecord } {
+    const existing = this.getSession(remote.id);
+    if (existing) return { imported: false, session: existing };
+    this.db.query(
+      "INSERT INTO sessions (id, kind, title, status, channel, data_class, is_primary, parent_session_id, project_id, task_kind, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)"
+    ).run(
+      remote.id, remote.kind, remote.title, remote.status, remote.channel, remote.dataClass,
+      remote.parentSessionId ?? null, remote.projectId ?? null, remote.taskKind ?? null,
+      remote.createdAt, remote.updatedAt,
+    );
+    return { imported: true, session: this.getSession(remote.id)! };
+  }
+  public importRemoteMessageIdempotent(
+    remote: SyncMessagePayload,
+    targetSessionId = remote.sessionId,
+  ): { imported: boolean; duplicateReason?: "id" | "clientMutationId"; message: MessageRecord } {
+    const byId = this.getMessage(remote.id);
+    if (byId) return { imported: false, duplicateReason: "id", message: byId };
+    const mutationId = typeof remote.metadata.clientMutationId === "string" ? remote.metadata.clientMutationId.trim() : "";
+    if (mutationId) {
+      const byMut = this.findMessageByClientMutationId(targetSessionId, mutationId);
+      if (byMut) return { imported: false, duplicateReason: "clientMutationId", message: byMut };
+    }
+    const meta = targetSessionId !== remote.sessionId
+      ? { ...remote.metadata, remoteSessionId: remote.sessionId }
+      : remote.metadata;
+    this.db.query("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(remote.id, targetSessionId, remote.role, remote.content, remote.status, remote.dataClass, JSON.stringify(meta), remote.createdAt, remote.updatedAt);
+    this.db.query("UPDATE sessions SET updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END WHERE id = ?")
+      .run(remote.updatedAt, remote.updatedAt, targetSessionId);
+    return { imported: true, message: this.getMessage(remote.id)! };
   }
   public updateMessage(id: string, patch: { content?: string; status?: MessageStatus; dataClass?: StoredDataClass; metadata?: Record<string, unknown> }): MessageRecord {
     const cur = this.getMessage(id);
@@ -835,7 +1060,10 @@ export class KernelDatabase {
     this.db = this.openConnection();
     this.applyMigrations();
   }
-  public close(): void { this.db.close(); }
+  public close(): void {
+    this.flushSyncClock();
+    this.db.close();
+  }
 
   private mapSession(r: RowObj): SessionRecord {
     let presented: PresentedTaskEntry[] | null = null;

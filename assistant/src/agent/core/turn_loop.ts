@@ -4,9 +4,9 @@ import type { KernelDatabase } from "../../kernel/db.ts";
 import { BudgetExceededError, EgressBlockedError, resolveEffectiveDataClass, type KernelGateway } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity, type KernelToolGateway } from "../../kernel/tool_gateway.ts";
 import type {
-  ActiveTurnSnapshot, ApprovalRequestRecord, BudgetSummary, ChannelDataScope, MessageImageAttachment, MessageRecord,
-  ModelConversationItem, ModelStreamRequest, ModelToolCall, ModelUsage, PersistedToolTraceEntry, RuntimeEvent,
-  SessionRecord, StoredDataClass, StructuredFactCard, TelemetryTaskKind, ToolExecutionRecord,
+  ActiveTurnSnapshot, ApprovalRequestRecord, BudgetSummary, ChannelDataScope, DeviceContext, MessageImageAttachment,
+  MessageRecord, ModelConversationItem, ModelStreamRequest, ModelToolCall, ModelUsage, PersistedToolTraceEntry,
+  RuntimeEvent, SessionRecord, StoredDataClass, StructuredFactCard, TelemetryTaskKind, ToolExecutionRecord,
 } from "../../types.ts";
 import type { ContextContributor, LifecycleHooks } from "../extensions/types.ts";
 import { COMPANION_GROUNDING_PROTOCOL, type IdentityStore } from "../identity/identity_store.ts";
@@ -122,6 +122,7 @@ export interface SendMessageInput {
   chat?: ChatOptions;
   sessionId: string; content: string; images?: MessageImageAttachment[]; revisedFromMessageId?: string; untrustedToolResult?: boolean;
   dataClass?: StoredDataClass; allowRestrictedModelEgress?: boolean;
+  originDevice?: DeviceContext; clientMutationId?: string;
 }
 export interface TurnHandle { session: SessionRecord; userMessage: MessageRecord; completion: Promise<TurnResult>; }
 export interface TurnResult {
@@ -133,6 +134,7 @@ interface PendingSteer { message: MessageRecord; images: MessageImageAttachment[
 type EventListener = (event: RuntimeEvent) => void;
 
 const STREAM_FLUSH_INTERVAL_MS = 150;
+const MAX_EVENT_BUFFER = 512;
 function isReasoningRejection(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
   const { status, body, message } = err as { status?: number; body?: string; message?: string };
@@ -148,7 +150,10 @@ export class AssistantRuntime {
   private readonly pendingSteers = new Map<string, PendingSteer[]>();
   private readonly activeSnapshots = new Map<string, ActiveTurnSnapshot>();
   private readonly listeners = new Set<EventListener>();
+  private readonly envelopedListeners = new Set<EventListener>();
   private acceptingTurns = true;
+  private eventSeq = 0;
+  private readonly eventBuffer: RuntimeEvent[] = [];
 
   constructor(private readonly opts: RuntimeOptions) {
     this.db = opts.db;
@@ -162,7 +167,23 @@ export class AssistantRuntime {
     return () => { this.listeners.delete(listener); };
   }
 
+  /** Transport-level subscription receiving events stamped with monotonic `eventSeq`, `emittedAt`, and `originDeviceId`. */
+  public subscribeEnveloped(listener: EventListener): () => void {
+    this.envelopedListeners.add(listener);
+    return () => { this.envelopedListeners.delete(listener); };
+  }
+
   public emit(event: RuntimeEvent): void {
+    const stamped: RuntimeEvent = {
+      ...event,
+      eventSeq: ++this.eventSeq,
+      emittedAt: event.emittedAt ?? new Date().toISOString(),
+      originDeviceId: event.originDeviceId ?? this.db.getLocalDeviceIdentity().deviceId,
+    };
+    this.eventBuffer.push(stamped);
+    if (this.eventBuffer.length > MAX_EVENT_BUFFER) {
+      this.eventBuffer.splice(0, this.eventBuffer.length - MAX_EVENT_BUFFER);
+    }
     if (event.type === "tool.started" || event.type === "tool.completed") {
       const snap = this.activeSnapshots.get(event.sessionId);
       if (snap?.messageId === event.messageId) {
@@ -177,6 +198,25 @@ export class AssistantRuntime {
     for (const listener of this.listeners) {
       try { listener(event); } catch { /* Subscriber errors never crash runtime. */ }
     }
+    for (const listener of this.envelopedListeners) {
+      try { listener(stamped); } catch { /* Transport subscriber errors never crash runtime. */ }
+    }
+  }
+
+  public getLatestEventSeq(): number { return this.eventSeq; }
+
+  public getEventsSince(afterEventSeq: number): {
+    events: RuntimeEvent[]; gapDetected: boolean; oldestEventSeq: number; latestEventSeq: number;
+  } {
+    const cursor = Number.isFinite(afterEventSeq) ? Math.max(0, Math.trunc(afterEventSeq)) : 0;
+    const latestEventSeq = this.eventSeq;
+    const oldestEventSeq = this.eventBuffer[0]?.eventSeq ?? latestEventSeq;
+    if (cursor >= latestEventSeq) {
+      return { events: [], gapDetected: false, oldestEventSeq, latestEventSeq };
+    }
+    const gapDetected = this.eventBuffer.length > 0 && cursor > 0 && cursor < oldestEventSeq - 1;
+    const events = gapDetected ? [] : this.eventBuffer.filter((e) => (e.eventSeq ?? 0) > cursor);
+    return { events, gapDetected, oldestEventSeq, latestEventSeq };
   }
 
   public getConcurrencyStats(): ConcurrencyStats { return this.concurrency.getStats(); }
@@ -233,17 +273,26 @@ export class AssistantRuntime {
   public steerSession(input: SendMessageInput): SteerHandle {
     if (!this.isSessionActive(input.sessionId)) return { mode: "started", ...this.sendMessage(input) };
     const { session, images, content, dataClass } = this.prepareMessage(input);
+    const localNode = this.db.getLocalDeviceIdentity();
+    const originDevice: DeviceContext = input.originDevice ?? { deviceId: localNode.deviceId, platform: localNode.platform, label: localNode.label };
     const userMessage = this.db.insertMessage({
       sessionId: session.id, role: "user", content, status: "committed", dataClass,
-      metadata: { steered: true, ...(input.chat && { chat: input.chat }), ...(images.length ? { images } : {}) },
+      metadata: {
+        steered: true,
+        originDevice,
+        syncClock: this.db.tickSyncClock(),
+        ...(input.clientMutationId ? { clientMutationId: input.clientMutationId } : {}),
+        ...(input.chat && { chat: input.chat }),
+        ...(images.length ? { images } : {}),
+      },
     });
     const queue = this.pendingSteers.get(session.id) ?? [];
     queue.push({ message: userMessage, images, allowRestrictedModelEgress: input.allowRestrictedModelEgress });
     this.pendingSteers.set(session.id, queue);
     const snap = this.activeSnapshots.get(session.id);
     if (snap) snap.pendingSteerCount = queue.length;
-    this.emit({ type: "message.created", sessionId: session.id, message: userMessage });
-    this.emit({ type: "turn.steered", sessionId: session.id, message: userMessage });
+    this.emit({ type: "message.created", sessionId: session.id, message: userMessage, originDeviceId: originDevice.deviceId });
+    this.emit({ type: "turn.steered", sessionId: session.id, message: userMessage, originDeviceId: originDevice.deviceId });
     return { mode: "steered", session, userMessage };
   }
 
@@ -254,16 +303,21 @@ export class AssistantRuntime {
       this.db.updateSessionTitle(session.id, nextTitle);
       session.title = nextTitle;
     }
+    const localNode = this.db.getLocalDeviceIdentity();
+    const originDevice: DeviceContext = input.originDevice ?? { deviceId: localNode.deviceId, platform: localNode.platform, label: localNode.label };
     const userMessage = this.db.insertMessage({
       sessionId: session.id, role: "user", content, status: "committed", dataClass,
       metadata: {
+        originDevice,
+        syncClock: this.db.tickSyncClock(),
+        ...(input.clientMutationId ? { clientMutationId: input.clientMutationId } : {}),
         ...(images.length ? { images } : {}),
         ...(input.chat && { chat: input.chat }),
         ...(input.untrustedToolResult && { untrustedToolResult: true }),
         ...(input.revisedFromMessageId ? { revisedFromMessageId: input.revisedFromMessageId } : {}),
       },
     });
-    this.emit({ type: "message.created", sessionId: session.id, message: userMessage });
+    this.emit({ type: "message.created", sessionId: session.id, message: userMessage, originDeviceId: originDevice.deviceId });
     return { session, userMessage, completion: this.queueTurn(session, userMessage, input.allowRestrictedModelEgress) };
   }
 
@@ -387,9 +441,14 @@ export class AssistantRuntime {
     ]) as StoredDataClass;
     if (!contextDataClasses.includes(responseDataClass)) contextDataClasses.push(responseDataClass);
 
+    const localNode = this.db.getLocalDeviceIdentity();
     let assistantMessage = this.db.insertMessage({
       sessionId: session.id, role: "assistant", content: "", status: "streaming", dataClass: responseDataClass,
-      metadata: { provider: providerInfo.name, model: providerInfo.model, isMock: providerInfo.isMock, taskKind },
+      metadata: {
+        provider: providerInfo.name, model: providerInfo.model, isMock: providerInfo.isMock, taskKind,
+        originDevice: { deviceId: localNode.deviceId, platform: localNode.platform, label: localNode.label },
+        syncClock: this.db.tickSyncClock(),
+      },
     });
     if (userMessage.metadata.untrustedToolResult || (session.kind === "work" && userMessage.content.includes('"_untrusted_data":true'))) {
       opts.toolGateway?.markUntrustedTurn(session.id, assistantMessage.id);

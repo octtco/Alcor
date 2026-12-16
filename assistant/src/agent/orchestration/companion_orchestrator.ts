@@ -1,6 +1,6 @@
 import type { KernelDatabase } from "../../kernel/db.ts";
 import type { KernelToolGateway } from "../../kernel/tool_gateway.ts";
-import type { MessageRecord, PresentedTaskEntry, SessionRecord } from "../../types.ts";
+import type { DeviceContext, MessageRecord, PresentedTaskEntry, SessionRecord } from "../../types.ts";
 import type { AssistantRuntime } from "../core/turn_loop.ts";
 import type { WorkSessionManager } from "../execution/work_sessions.ts";
 
@@ -44,22 +44,46 @@ export class CompanionOrchestrator {
     private readonly workSessions: WorkSessionManager,
   ) {}
 
-  private persistFastPathExchange(session: SessionRecord, userContent: string, assistantContent: string, meta: Record<string, unknown>) {
+  private persistFastPathExchange(
+    session: SessionRecord,
+    userContent: string,
+    assistantContent: string,
+    meta: Record<string, unknown>,
+    requestMeta?: { originDevice?: DeviceContext; clientMutationId?: string },
+  ) {
+    const localNode = this.db.getLocalDeviceIdentity();
+    const originDevice: DeviceContext = requestMeta?.originDevice ?? {
+      deviceId: localNode.deviceId, platform: localNode.platform, label: localNode.label,
+    };
     const userMessage = this.db.insertMessage({
       sessionId: session.id, role: "user", content: userContent, status: "committed", dataClass: "personal",
-      metadata: { controlFastPath: true },
+      metadata: {
+        controlFastPath: true,
+        originDevice,
+        syncClock: this.db.tickSyncClock(),
+        ...(requestMeta?.clientMutationId ? { clientMutationId: requestMeta.clientMutationId } : {}),
+      },
     });
-    this.runtime.emit({ type: "message.created", sessionId: session.id, message: userMessage });
+    this.runtime.emit({ type: "message.created", sessionId: session.id, message: userMessage, originDeviceId: originDevice.deviceId });
     const assistantMessage = this.db.insertMessage({
       sessionId: session.id, role: "assistant", content: assistantContent, status: "committed", dataClass: "personal",
-      metadata: { controlFastPath: true, ...meta },
+      metadata: {
+        controlFastPath: true,
+        originDevice: { deviceId: localNode.deviceId, platform: localNode.platform, label: localNode.label },
+        syncClock: this.db.tickSyncClock(),
+        ...meta,
+      },
     });
     this.runtime.emit({ type: "message.created", sessionId: session.id, message: assistantMessage });
     this.runtime.emit({ type: "message.completed", sessionId: session.id, message: assistantMessage });
     return { userMessage, assistantMessage };
   }
 
-  public async tryHandleControlFastPath(sessionId: string, rawContent: string): Promise<FastPathControlResult> {
+  public async tryHandleControlFastPath(
+    sessionId: string,
+    rawContent: string,
+    requestMeta?: { originDevice?: DeviceContext; clientMutationId?: string },
+  ): Promise<FastPathControlResult> {
     const trimmed = rawContent.trim();
     if (!trimmed || trimmed.length > 36 || META_OR_QUOTED_RE.test(trimmed)) return { handled: false };
 
@@ -88,7 +112,7 @@ export class CompanionOrchestrator {
       const receipt = `已取消原列表第 ${ordinal} 项任务「${target.title}」（${ctrl.effectTiming}），其他并行任务不受影响。`;
       const { userMessage, assistantMessage } = this.persistFastPathExchange(session, trimmed, receipt, {
         fastPathAction: "cancelled_task", targetTaskId: target.taskId, revokedApprovalIds,
-      });
+      }, requestMeta);
       return {
         handled: true, fastPath: true, action: "cancelled_task",
         session: this.db.getSession(sessionId) ?? session, userMessage, assistantMessage,
@@ -122,7 +146,7 @@ export class CompanionOrchestrator {
         const list = waitingApprovals.map((a, i) => ({ index: i + 1, taskId: a.sessionId, title: a.title, presentedAt: new Date().toISOString() }));
         this.db.setLastPresentedTaskList(sessionId, list);
         const receipt = `当前有 ${waitingApprovals.length} 项待确认操作（${list.map((x) => `${x.index}. ${x.title}`).join("；")}），请说明要取消第几个。`;
-        const { userMessage, assistantMessage } = this.persistFastPathExchange(session, trimmed, receipt, { fastPathAction: "disambiguation_needed" });
+        const { userMessage, assistantMessage } = this.persistFastPathExchange(session, trimmed, receipt, { fastPathAction: "disambiguation_needed" }, requestMeta);
         return { handled: true, fastPath: true, action: "disambiguation_needed", session: this.db.getSession(sessionId) ?? session, userMessage, assistantMessage };
       }
 
@@ -157,7 +181,7 @@ export class CompanionOrchestrator {
         : `已撤销许可（共 ${revokedApprovalIds.length} 项），当前核实状态：${verifiedStates.map((v) => `${v.executionId}=${v.executionState ?? v.status}`).join("、")}。`;
       const { userMessage, assistantMessage } = this.persistFastPathExchange(session, trimmed, receipt, {
         fastPathAction: "revoked_approval", revokedApprovalIds, verifiedStates, targetTaskId: cancelledTaskId,
-      });
+      }, requestMeta);
       return {
         handled: true, fastPath: true, action: "revoked_approval",
         session: this.db.getSession(sessionId) ?? session, userMessage, assistantMessage,
@@ -172,7 +196,7 @@ export class CompanionOrchestrator {
       const receipt = `已取消正在进行的任务「${target.title}」（${ctrl.effectTiming}）。`;
       const { userMessage, assistantMessage } = this.persistFastPathExchange(session, trimmed, receipt, {
         fastPathAction: "cancelled_task", targetTaskId: target.id,
-      });
+      }, requestMeta);
       return {
         handled: true, fastPath: true, action: "cancelled_task",
         session: this.db.getSession(sessionId) ?? session, userMessage, assistantMessage, targetTaskId: target.id,
@@ -183,7 +207,7 @@ export class CompanionOrchestrator {
       const list = childWorkSessions.map((w, i) => ({ index: i + 1, taskId: w.id, title: w.title, presentedAt }));
       this.db.setLastPresentedTaskList(sessionId, list);
       const receipt = `当前有 ${list.length} 项进行中的后台任务（${list.map((x) => `${x.index}. ${x.title}`).join("；")}），请说明要取消第几个。`;
-      const { userMessage, assistantMessage } = this.persistFastPathExchange(session, trimmed, receipt, { fastPathAction: "disambiguation_needed" });
+      const { userMessage, assistantMessage } = this.persistFastPathExchange(session, trimmed, receipt, { fastPathAction: "disambiguation_needed" }, requestMeta);
       return { handled: true, fastPath: true, action: "disambiguation_needed", session: this.db.getSession(sessionId) ?? session, userMessage, assistantMessage };
     }
 
@@ -191,7 +215,7 @@ export class CompanionOrchestrator {
     if (fgActive) {
       this.runtime.abortSession(sessionId);
       const receipt = "已立即停止当前生成。";
-      const { userMessage, assistantMessage } = this.persistFastPathExchange(session, trimmed, receipt, { fastPathAction: "aborted_stream" });
+      const { userMessage, assistantMessage } = this.persistFastPathExchange(session, trimmed, receipt, { fastPathAction: "aborted_stream" }, requestMeta);
       return {
         handled: true, fastPath: true, action: "aborted_stream",
         session: this.db.getSession(sessionId) ?? session, userMessage, assistantMessage,

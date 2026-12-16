@@ -1,5 +1,8 @@
 import type { ToolHandler } from "../../kernel/tool_gateway.ts";
-import type { BudgetCapMode, ChannelDataScope, ExecutorCapabilities, MessageRecord, SessionRecord, StoredDataClass, ToolExecutionRecord } from "../../types.ts";
+import type {
+  BudgetCapMode, ChannelDataScope, DevicePlatform, ExecutorCapabilities, MessageRecord, SessionRecord,
+  StoredDataClass, SyncCursor, SyncDeltaBundle, SyncMergeReport, ToolExecutionRecord,
+} from "../../types.ts";
 
 // 1. MemoryModule — swappable cognitive memory layer
 export type MemoryKind = "fact" | "preference" | "hypothesis" | "task_lesson";
@@ -53,6 +56,8 @@ export interface LifecycleHooks {
 // 4. TaskExecutor — pluggable backend for Work Sessions / external Coding Agents
 export interface TaskExecutionRequest {
   workSession: SessionRecord; prompt: string; dataClass: StoredDataClass; allowRestrictedModelEgress?: boolean;
+  /** Reserved multi-device execution routing target (omit for local execution). */
+  targetDeviceId?: string;
 }
 export interface TaskExecutionResult {
   outputText: string; toolExecutions: ToolExecutionRecord[]; aborted: boolean; exhaustedSteps?: boolean; error?: string;
@@ -108,4 +113,34 @@ export interface BrowserAdapter {
   act(request: BrowserActRequest): Promise<BrowserActResult>;
   handOff(request: BrowserHandOffRequest): Promise<BrowserHandOffResult>;
   dispose?(): Promise<void> | void;
+}
+
+// 6. SyncTransportAdapter — reserved pluggable multi-device bidirectional sync transport (iCloud / Git / Tailscale P2P / Relay)
+export interface SyncTransportAdapter {
+  readonly name: string;
+  pushDelta(bundle: SyncDeltaBundle): Promise<{ accepted: boolean; remoteHighWaterClock?: string; error?: string }>;
+  pullDelta(cursor: SyncCursor): Promise<SyncDeltaBundle | null>;
+  listPeers?(): Promise<Array<{ deviceId: string; label: string; platform: DevicePlatform; lastSeenAt?: string }>>;
+  onMergeCompleted?(report: SyncMergeReport): Promise<void> | void;
+}
+
+// 7. RemoteExecutionNode — reserved multi-device capability & remote delegation descriptor
+export interface DeviceCapabilityDescriptor {
+  deviceId: string;
+  label: string;
+  platform: DevicePlatform;
+  online: boolean;
+  lastSeenAt: string;
+  capabilities: {
+    localFiles?: boolean;
+    localBrowser?: boolean;
+    applePim?: boolean;
+    localModels?: boolean;
+    codingAgents?: string[];
+  };
+}
+
+export interface RemoteExecutionNode {
+  readonly descriptor: DeviceCapabilityDescriptor;
+  readonly executor?: TaskExecutor;
 }
