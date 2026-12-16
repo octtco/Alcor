@@ -68,6 +68,7 @@ function composeWorkPrompt(spec: WorkTaskSpec, executions: ReturnType<SideEffect
 /** Default built-in TaskExecutor backed by AssistantRuntime (swappable with external Coding Agents). */
 export class RuntimeTaskExecutor implements TaskExecutor {
   public readonly name = "runtime_worker";
+  public readonly budgetCapMode = "hard_cap" as const;
   constructor(private readonly runtime: AssistantRuntime) {}
 
   public async execute(request: TaskExecutionRequest): Promise<TaskExecutionResult> {
@@ -84,9 +85,12 @@ export class RuntimeTaskExecutor implements TaskExecutor {
 /** Isolated background Work Sessions mounted on `TaskExecutor`, with disk-backed versioned artifacts. */
 export class WorkSessionManager {
   private readonly artifactsPath: string;
+  private readonly artifactsDir: string;
   private artifacts: ArtifactRecord[] = [];
   private readonly running = new Map<string, { token: number; promise: Promise<void> }>();
   private readonly runTokens = new Map<string, number>();
+  private readonly activeAttempts = new Map<string, string>();
+  private ownerGeneration = 1;
   private executor: TaskExecutor;
 
   constructor(
@@ -95,7 +99,8 @@ export class WorkSessionManager {
     private readonly cognitiveIndex?: CognitiveIndex, private readonly feedbackLedger?: FeedbackLedger,
   ) {
     this.executor = executor ?? new RuntimeTaskExecutor(runtime);
-    this.artifactsPath = path.join(db.dataDir, "work_artifacts", "index.json");
+    this.artifactsDir = path.join(db.dataDir, "work_artifacts");
+    this.artifactsPath = path.join(this.artifactsDir, "index.json");
     if (fs.existsSync(this.artifactsPath)) {
       try { const p = JSON.parse(fs.readFileSync(this.artifactsPath, "utf8")); if (Array.isArray(p)) this.artifacts = p; }
       catch {
@@ -106,6 +111,9 @@ export class WorkSessionManager {
   }
 
   public setTaskExecutor(executor: TaskExecutor): void { this.executor = executor; }
+  public getOwnerGeneration(): number { return this.ownerGeneration; }
+  public bumpOwnerGeneration(): number { this.ownerGeneration += 1; return this.ownerGeneration; }
+  public getActiveAttemptId(workSessionId: string): string | null { return this.activeAttempts.get(workSessionId) ?? null; }
   public async quiesce(timeoutMs = 5000): Promise<boolean> {
     for (const id of this.running.keys()) { this.runTokens.set(id, (this.runTokens.get(id) ?? 0) + 1); this.executor.cancel?.(id); }
     if (!this.running.size) return true;
@@ -134,18 +142,91 @@ export class WorkSessionManager {
     fs.renameSync(tmp, this.artifactsPath);
   }
 
+  private writeImmutableArtifactFile(artifactId: string, version: number, content: string, archived = false): string {
+    const dir = archived ? path.join(this.artifactsDir, "archived") : this.artifactsDir;
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const filePath = path.join(dir, `${artifactId}.v${version}.md`);
+    const tmp = `${filePath}.${randomUUID().slice(0, 8)}.tmp`;
+    const fd = fs.openSync(tmp, "wx", 0o600);
+    try { fs.writeFileSync(fd, content, "utf8"); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    fs.renameSync(tmp, filePath);
+    return filePath;
+  }
+
   public saveArtifact(params: { sessionId: string; title: string; kind?: ArtifactRecord["kind"]; content: string; dataClass?: StoredDataClass }): ArtifactRecord {
     const now = new Date().toISOString();
     const dataClass: StoredDataClass = params.dataClass ?? this.db.getSession(params.sessionId)?.dataClass ?? "personal";
     const safeTitle = dataClass === "restricted" ? `受限产物 #${params.sessionId.slice(-4)}` : params.title.trim().slice(0, 120);
     const version = this.artifacts.filter((a) => a.sessionId === params.sessionId && a.title === safeTitle).reduce((m, a) => Math.max(m, a.version), 0) + 1;
+    const id = `art_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
+    this.writeImmutableArtifactFile(id, version, params.content, false);
     const record: ArtifactRecord = {
-      id: `art_${randomUUID().replace(/-/g, "").slice(0, 14)}`, sessionId: params.sessionId, title: safeTitle,
+      id, sessionId: params.sessionId, title: safeTitle,
       kind: params.kind ?? "markdown", content: params.content, version, dataClass, createdAt: now, updatedAt: now,
     };
     this.artifacts.unshift(record);
     this.saveArtifacts();
     return record;
+  }
+
+  /**
+   * V1.3 §04 / R10 / C04: Transactional triple-fence commit (`taskRevision + activeAttemptId + ownerGeneration`).
+   * Late or superseded attempts NEVER overwrite current deliverable; their output is archived separately.
+   */
+  public commitAttemptDeliverable(params: {
+    taskId: string; attemptId: string; expectedTaskRevision: number; expectedOwnerGeneration: number;
+    title: string; content: string; dataClass?: StoredDataClass; finalStatus?: "completed" | "paused";
+  }): { committed: boolean; artifact?: ArtifactRecord; archivedArtifactPath?: string; reason?: string } {
+    const now = new Date().toISOString();
+    const artId = `art_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
+    const safeTitle = (params.dataClass ?? "personal") === "restricted" ? `受限产物 #${params.taskId.slice(-4)}` : params.title.trim().slice(0, 120);
+    const nextVersion = this.artifacts.filter((a) => a.sessionId === params.taskId && a.title === safeTitle).reduce((m, a) => Math.max(m, a.version), 0) + 1;
+
+    // Perform file write outside SQLite write transaction (T3/§6.2 non-blocking DB invariant).
+    const stagedPath = this.writeImmutableArtifactFile(artId, nextVersion, params.content, false);
+
+    const fenceResult = this.db.raw.transaction(() => {
+      const fresh = this.db.getSession(params.taskId);
+      if (!fresh || fresh.kind !== "work") return { ok: false as const, reason: "task_not_found" };
+      if ((fresh.taskRevision ?? 1) !== params.expectedTaskRevision) return { ok: false as const, reason: "stale_task_revision" };
+      if (this.activeAttempts.get(params.taskId) !== params.attemptId) return { ok: false as const, reason: "stale_attempt_id" };
+      if (this.ownerGeneration !== params.expectedOwnerGeneration) return { ok: false as const, reason: "stale_owner_generation" };
+      if (fresh.status !== "active") return { ok: false as const, reason: `session_not_active:${fresh.status}` };
+      this.db.updateWorkAttempt(params.attemptId, {
+        status: params.finalStatus ?? "completed",
+        artifactId: artId,
+        artifactVersion: nextVersion,
+        artifactPath: stagedPath,
+        finishedAt: now,
+      });
+      return { ok: true as const, dataClass: params.dataClass ?? fresh.dataClass };
+    }).immediate();
+
+    if (!fenceResult.ok) {
+      // Archive stale/late artifact cleanly without touching active deliverables (R10 / C04).
+      const archivedPath = this.writeImmutableArtifactFile(artId, nextVersion, params.content, true);
+      try { if (fs.existsSync(stagedPath)) fs.unlinkSync(stagedPath); } catch { /* ignore cleanup */ }
+      if (this.db.getWorkAttempt(params.attemptId)) {
+        this.db.updateWorkAttempt(params.attemptId, {
+          status: "superseded",
+          archivedArtifactPath: archivedPath,
+          finishedAt: now,
+        });
+      }
+      this.db.appendAuditEvent({
+        eventType: "work.stale_attempt_archived", sessionId: params.taskId, actor: "kernel", dataClass: "public",
+        payload: { attemptId: params.attemptId, expectedTaskRevision: params.expectedTaskRevision, reason: fenceResult.reason, archivedArtifactPath: archivedPath },
+      });
+      return { committed: false, archivedArtifactPath: archivedPath, reason: fenceResult.reason };
+    }
+
+    const record: ArtifactRecord = {
+      id: artId, sessionId: params.taskId, title: safeTitle, kind: "markdown",
+      content: params.content, version: nextVersion, dataClass: fenceResult.dataClass, createdAt: now, updatedAt: now,
+    };
+    this.artifacts.unshift(record);
+    this.saveArtifacts();
+    return { committed: true, artifact: record };
   }
 
   public listArtifacts(sessionId?: string): ArtifactRecord[] {
@@ -156,11 +237,15 @@ export class WorkSessionManager {
     parentSessionId?: string | null; title: string; goal: string; dataClass?: StoredDataClass;
     projectId?: string | null; taskKind?: string | null; domain?: string | null;
     temporaryOverrides?: Array<Omit<TemporaryConstraintOverride, "taskRevision"> & { taskRevision?: number }>;
-    sharedSideChatRuleIds?: string[];
+    sharedSideChatRuleIds?: string[]; hardBudget?: boolean;
     profile?: "general" | "coding"; fromCompanionTool?: boolean; allowRestrictedModelEgress?: boolean;
   }): { workSession: SessionRecord; completion: Promise<void> } {
     if (this.db.getState("restore_paused") === "true") throw new Error("数据库恢复暂停期间禁止新建后台事务，请先核实并解除暂停。");
     if (this.db.getState("pause_all_background") === "true") throw new Error("全局后台暂停开关已开启，暂不启动新的后台事务。");
+    const capMode = this.executor.budgetCapMode ?? "hard_cap";
+    if (params.hardBudget === true && capMode !== "hard_cap") {
+      throw new Error(`当前执行器「${this.executor.name}」的预算能力为 ${capMode}，无法提供硬预算强制封顶（hard_cap），已拒绝派发该硬预算任务。`);
+    }
 
     const dataClass: StoredDataClass = params.dataClass ?? "personal";
     const safeTitle = dataClass === "restricted" ? `受限事务 #${randomUUID().slice(0, 4)}` : params.title.trim().slice(0, 80);
@@ -373,6 +458,7 @@ export class WorkSessionManager {
     if (!current || current.status !== "active") return;
     const initSpec = parseTaskSpec(current.taskSpecJson);
     const taskRevision = current.taskRevision ?? 1;
+    const ownerGeneration = this.ownerGeneration;
     const updates = initSpec.pendingUpdates.splice(0).map((u) => u.text);
     const prior = this.sideEffects.listExecutions(workSessionId, 12);
     const resolution = this.cognitiveIndex
@@ -387,8 +473,23 @@ export class WorkSessionManager {
           sharedSideChatRuleIds: initSpec.sharedSideChatRuleIds,
         }, "worker")
       : null;
+    const attempt = this.db.createWorkAttempt({
+      taskId: workSessionId,
+      taskRevision,
+      ownerGeneration,
+      executorName: this.executor.name,
+      budgetCapMode: this.executor.budgetCapMode ?? "hard_cap",
+      briefJson: JSON.stringify({
+        goal: initSpec.goal,
+        projectId: initSpec.projectId ?? null,
+        taskKind: initSpec.taskKind ?? null,
+        appliedRuleIds: resolution?.applied.map((r) => `${r.itemId}@${r.version}`) ?? [],
+        overrideCount: resolution?.activeOverrides.length ?? 0,
+      }),
+    });
+    this.activeAttempts.set(workSessionId, attempt.id);
     if (resolution && this.feedbackLedger) {
-      this.feedbackLedger.recordResolutionDelivery({ taskId: workSessionId, taskRevision, resolution });
+      this.feedbackLedger.recordResolutionDelivery({ taskId: workSessionId, taskRevision, attemptId: attempt.id, resolution });
     }
     const briefBlock = resolution ? formatConstraintsForPrompt(resolution) : "";
     const basePrompt = initial && !updates.length ? `任务目标：${initSpec.goal}` : composeWorkPrompt(initSpec, prior, updates);
@@ -404,7 +505,24 @@ export class WorkSessionManager {
       allowRestrictedModelEgress: initSpec.allowRestrictedModelEgress === true,
     });
     const latest = this.db.getSession(workSessionId);
-    if (this.runTokens.get(workSessionId) !== token || latest?.status !== "active") return;
+    const staleFence = this.runTokens.get(workSessionId) !== token
+      || !latest
+      || latest.status !== "active"
+      || (latest.taskRevision ?? 1) !== taskRevision
+      || this.activeAttempts.get(workSessionId) !== attempt.id
+      || this.ownerGeneration !== ownerGeneration;
+    if (staleFence) {
+      if (result.outputText.trim()) {
+        this.commitAttemptDeliverable({
+          taskId: workSessionId, attemptId: attempt.id, expectedTaskRevision: taskRevision,
+          expectedOwnerGeneration: ownerGeneration, title: `${latest?.title ?? current.title} · 产出报告`,
+          content: result.outputText, dataClass: latest?.dataClass ?? dataClass,
+        });
+      } else {
+        this.db.updateWorkAttempt(attempt.id, { status: "superseded", finishedAt: new Date().toISOString() });
+      }
+      return;
+    }
 
     const spec = parseTaskSpec(latest.taskSpecJson);
     const effectiveDataClass = resolveEffectiveDataClass([latest.dataClass, ...result.toolExecutions.map((e) => e.dataClass)]) as StoredDataClass;
@@ -419,9 +537,22 @@ export class WorkSessionManager {
     let reason = pauseReason();
     if (!reason && spec.pendingUpdates.length) return this.runWorkPass(workSessionId, token);
 
-    const savedArtifact = !result.aborted && !result.error && result.outputText.trim()
-      ? this.saveArtifact({ sessionId: workSessionId, title: `${latest.title} · 产出报告`, kind: "markdown", content: result.outputText, dataClass: effectiveDataClass })
-      : null;
+    let savedArtifact: ArtifactRecord | null = null;
+    if (!result.aborted && !result.error && result.outputText.trim()) {
+      const commit = this.commitAttemptDeliverable({
+        taskId: workSessionId, attemptId: attempt.id, expectedTaskRevision: taskRevision,
+        expectedOwnerGeneration: ownerGeneration, title: `${latest.title} · 产出报告`,
+        content: result.outputText, dataClass: effectiveDataClass, finalStatus: reason ? "paused" : "completed",
+      });
+      if (!commit.committed) return;
+      savedArtifact = commit.artifact ?? null;
+    } else {
+      this.db.updateWorkAttempt(attempt.id, {
+        status: reason ? "paused" : "completed",
+        errorText: result.error ?? null,
+        finishedAt: new Date().toISOString(),
+      });
+    }
     if (savedArtifact && this.feedbackLedger) {
       this.feedbackLedger.recordArtifactOutcome({
         taskId: workSessionId,

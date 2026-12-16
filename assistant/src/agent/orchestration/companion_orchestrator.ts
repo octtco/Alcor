@@ -1,0 +1,203 @@
+import type { KernelDatabase } from "../../kernel/db.ts";
+import type { KernelToolGateway } from "../../kernel/tool_gateway.ts";
+import type { MessageRecord, PresentedTaskEntry, SessionRecord } from "../../types.ts";
+import type { AssistantRuntime } from "../core/turn_loop.ts";
+import type { WorkSessionManager } from "../execution/work_sessions.ts";
+
+export type FastPathControlResult =
+  | { handled: false }
+  | {
+      handled: true;
+      fastPath: true;
+      action: "revoked_approval" | "cancelled_task" | "aborted_stream" | "disambiguation_needed";
+      session: SessionRecord;
+      userMessage: MessageRecord;
+      assistantMessage: MessageRecord;
+      revokedApprovalIds?: string[];
+      targetTaskId?: string;
+      verifiedStates?: Array<{ executionId: string; status: string; executionState?: string }>;
+    };
+
+const META_OR_QUOTED_RE = /(?:帮我写|怎么写|写一句|写一段|翻译|意思是|举例|解释|改成|润色|「|」|“|”|")/;
+const DIRECT_STOP_RE = /^(?:别发了|不要发了|别执行了|先别发|停止|停一下|停下|取消|不用发了|算了不用了|撤回|别动了)[！!。.\s]*$/;
+const ORDINAL_CANCEL_RE = /^(?:刚才|上面|前面)?第\s*([一二三四五六七八九十\d]+)\s*个?(?:任务|事务)?\s*(?:不用了|取消|停掉|停了|别做了|删掉|算了)[！!。.\s]*$/;
+
+const CN_NUM: Record<string, number> = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
+function parseOrdinal(token: string): number | null {
+  if (/^\d+$/.test(token)) {
+    const n = Number(token);
+    return Number.isInteger(n) && n >= 1 ? n : null;
+  }
+  return CN_NUM[token] ?? null;
+}
+
+/**
+ * L3 Unified Companion Orchestrator — 0ms deterministic control fast-path (V1.3 §3.1 / C09 / R05).
+ * Runs BEFORE `steerSession` / `queueTurn` so urgent stop/cancel utterances never sit behind a
+ * 30s streaming turn or append-only worker queue, while never false-triggering on ordinary prose.
+ */
+export class CompanionOrchestrator {
+  constructor(
+    private readonly db: KernelDatabase,
+    private readonly toolGateway: KernelToolGateway,
+    private readonly runtime: AssistantRuntime,
+    private readonly workSessions: WorkSessionManager,
+  ) {}
+
+  private persistFastPathExchange(session: SessionRecord, userContent: string, assistantContent: string, meta: Record<string, unknown>) {
+    const userMessage = this.db.insertMessage({
+      sessionId: session.id, role: "user", content: userContent, status: "committed", dataClass: "personal",
+      metadata: { controlFastPath: true },
+    });
+    this.runtime.emit({ type: "message.created", sessionId: session.id, message: userMessage });
+    const assistantMessage = this.db.insertMessage({
+      sessionId: session.id, role: "assistant", content: assistantContent, status: "committed", dataClass: "personal",
+      metadata: { controlFastPath: true, ...meta },
+    });
+    this.runtime.emit({ type: "message.created", sessionId: session.id, message: assistantMessage });
+    this.runtime.emit({ type: "message.completed", sessionId: session.id, message: assistantMessage });
+    return { userMessage, assistantMessage };
+  }
+
+  public async tryHandleControlFastPath(sessionId: string, rawContent: string): Promise<FastPathControlResult> {
+    const trimmed = rawContent.trim();
+    if (!trimmed || trimmed.length > 36 || META_OR_QUOTED_RE.test(trimmed)) return { handled: false };
+
+    const session = this.db.getSession(sessionId);
+    if (!session || session.kind !== "bot") return { handled: false };
+
+    // 1. Ordinal task cancel (R05: "刚才第二个不用了") strictly via persisted `last_presented_task_list_json`.
+    const ordMatch = ORDINAL_CANCEL_RE.exec(trimmed);
+    if (ordMatch) {
+      const ordinal = parseOrdinal(ordMatch[1]!);
+      const snapshot: PresentedTaskEntry[] = session.lastPresentedTaskList ?? [];
+      const target = ordinal ? snapshot.find((entry) => entry.index === ordinal) : undefined;
+      if (!target) return { handled: false };
+
+      const targetSession = this.db.getSession(target.taskId);
+      if (!targetSession || targetSession.kind !== "work") return { handled: false };
+
+      const revokedApprovalIds: string[] = [];
+      for (const a of this.toolGateway.ledger.listApprovals("pending")) {
+        if (a.sessionId !== target.taskId || a.kind === "unknown_side_effect") continue;
+        this.toolGateway.ledger.revokeApproval(a.id, "用户通过序号控制快路径取消任务");
+        revokedApprovalIds.push(a.id);
+        this.runtime.emit({ type: "inbox.updated", approvalId: a.id });
+      }
+      const ctrl = this.workSessions.controlWorkSession(target.taskId, "cancel", "用户通过序号控制快路径取消");
+      const receipt = `已取消原列表第 ${ordinal} 项任务「${target.title}」（${ctrl.effectTiming}），其他并行任务不受影响。`;
+      const { userMessage, assistantMessage } = this.persistFastPathExchange(session, trimmed, receipt, {
+        fastPathAction: "cancelled_task", targetTaskId: target.taskId, revokedApprovalIds,
+      });
+      return {
+        handled: true, fastPath: true, action: "cancelled_task",
+        session: this.db.getSession(sessionId) ?? session, userMessage, assistantMessage,
+        targetTaskId: target.taskId, revokedApprovalIds,
+      };
+    }
+
+    // 2. Direct urgent stop/cancel (C09: "别发了" / "停止" / "取消") — ONLY if controllable target exists!
+    if (!DIRECT_STOP_RE.test(trimmed)) return { handled: false };
+
+    const childWorkSessions = this.db.listSessions("work")
+      .filter((w) => (w.parentSessionId === sessionId || (w.taskSpecJson && w.taskSpecJson.includes(sessionId))) && w.status === "active");
+    const relatedSessionIds = new Set<string>([sessionId, ...childWorkSessions.map((w) => w.id)]);
+    // Also include paused child work sessions that still hold waiting approvals.
+    for (const w of this.db.listSessions("work")) {
+      if (w.parentSessionId === sessionId || (w.taskSpecJson && w.taskSpecJson.includes(sessionId))) relatedSessionIds.add(w.id);
+    }
+
+    const waitingApprovals = this.toolGateway.ledger.listApprovals("pending")
+      .filter((a) => a.kind !== "unknown_side_effect" && relatedSessionIds.has(a.sessionId));
+    const fgActive = this.runtime.isSessionActive(sessionId);
+
+    if (waitingApprovals.length === 0 && childWorkSessions.length === 0 && !fgActive) {
+      return { handled: false };
+    }
+
+    // 2a. Pending waiting approvals: revoke permission, verify execution status, cancel target (C09).
+    if (waitingApprovals.length > 0) {
+      const distinctSessions = new Set(waitingApprovals.map((a) => a.sessionId));
+      if (waitingApprovals.length > 1 && distinctSessions.size > 1) {
+        const list = waitingApprovals.map((a, i) => ({ index: i + 1, taskId: a.sessionId, title: a.title, presentedAt: new Date().toISOString() }));
+        this.db.setLastPresentedTaskList(sessionId, list);
+        const receipt = `当前有 ${waitingApprovals.length} 项待确认操作（${list.map((x) => `${x.index}. ${x.title}`).join("；")}），请说明要取消第几个。`;
+        const { userMessage, assistantMessage } = this.persistFastPathExchange(session, trimmed, receipt, { fastPathAction: "disambiguation_needed" });
+        return { handled: true, fastPath: true, action: "disambiguation_needed", session: this.db.getSession(sessionId) ?? session, userMessage, assistantMessage };
+      }
+
+      const revokedApprovalIds: string[] = [];
+      const verifiedStates: Array<{ executionId: string; status: string; executionState?: string }> = [];
+      let cancelledTaskId: string | undefined;
+
+      for (const a of waitingApprovals) {
+        const { execution } = this.toolGateway.ledger.revokeApproval(a.id, "用户立即停止（0ms 控制快路径）");
+        revokedApprovalIds.push(a.id);
+        this.runtime.emit({ type: "inbox.updated", approvalId: a.id });
+        if (execution) {
+          if (execution.status === "unknown" || execution.executionState === "unknown") {
+            const v = await this.toolGateway.verifyUnknownExecution(execution.id);
+            verifiedStates.push({ executionId: v.execution.id, status: v.execution.status, executionState: v.execution.executionState });
+          } else {
+            verifiedStates.push({ executionId: execution.id, status: execution.status, executionState: execution.executionState });
+          }
+        }
+        const owner = this.db.getSession(a.sessionId);
+        if (owner?.kind === "work" && owner.status !== "cancelled") {
+          this.workSessions.controlWorkSession(owner.id, "cancel", "关联待批操作已撤销");
+          cancelledTaskId = owner.id;
+        } else if (a.sessionId === sessionId && fgActive) {
+          this.runtime.abortSession(sessionId);
+        }
+      }
+
+      const allCancelledBeforeSend = verifiedStates.every((v) => v.executionState === "cancelled" || v.status === "rejected");
+      const receipt = allCancelledBeforeSend
+        ? `已撤销发送/执行许可（共 ${revokedApprovalIds.length} 项），经核实该动作尚未实际发送，已安全取消。`
+        : `已撤销许可（共 ${revokedApprovalIds.length} 项），当前核实状态：${verifiedStates.map((v) => `${v.executionId}=${v.executionState ?? v.status}`).join("、")}。`;
+      const { userMessage, assistantMessage } = this.persistFastPathExchange(session, trimmed, receipt, {
+        fastPathAction: "revoked_approval", revokedApprovalIds, verifiedStates, targetTaskId: cancelledTaskId,
+      });
+      return {
+        handled: true, fastPath: true, action: "revoked_approval",
+        session: this.db.getSession(sessionId) ?? session, userMessage, assistantMessage,
+        revokedApprovalIds, verifiedStates, targetTaskId: cancelledTaskId,
+      };
+    }
+
+    // 2b. Single active child work session -> cancel cleanly; multiple -> disambiguate (never guess!).
+    if (childWorkSessions.length === 1 && !fgActive) {
+      const target = childWorkSessions[0]!;
+      const ctrl = this.workSessions.controlWorkSession(target.id, "cancel", "用户通过控制快路径取消");
+      const receipt = `已取消正在进行的任务「${target.title}」（${ctrl.effectTiming}）。`;
+      const { userMessage, assistantMessage } = this.persistFastPathExchange(session, trimmed, receipt, {
+        fastPathAction: "cancelled_task", targetTaskId: target.id,
+      });
+      return {
+        handled: true, fastPath: true, action: "cancelled_task",
+        session: this.db.getSession(sessionId) ?? session, userMessage, assistantMessage, targetTaskId: target.id,
+      };
+    }
+    if (childWorkSessions.length > 1 && !fgActive) {
+      const presentedAt = new Date().toISOString();
+      const list = childWorkSessions.map((w, i) => ({ index: i + 1, taskId: w.id, title: w.title, presentedAt }));
+      this.db.setLastPresentedTaskList(sessionId, list);
+      const receipt = `当前有 ${list.length} 项进行中的后台任务（${list.map((x) => `${x.index}. ${x.title}`).join("；")}），请说明要取消第几个。`;
+      const { userMessage, assistantMessage } = this.persistFastPathExchange(session, trimmed, receipt, { fastPathAction: "disambiguation_needed" });
+      return { handled: true, fastPath: true, action: "disambiguation_needed", session: this.db.getSession(sessionId) ?? session, userMessage, assistantMessage };
+    }
+
+    // 2c. Active foreground streaming turn -> abort foreground immediately.
+    if (fgActive) {
+      this.runtime.abortSession(sessionId);
+      const receipt = "已立即停止当前生成。";
+      const { userMessage, assistantMessage } = this.persistFastPathExchange(session, trimmed, receipt, { fastPathAction: "aborted_stream" });
+      return {
+        handled: true, fastPath: true, action: "aborted_stream",
+        session: this.db.getSession(sessionId) ?? session, userMessage, assistantMessage,
+      };
+    }
+
+    return { handled: false };
+  }
+}

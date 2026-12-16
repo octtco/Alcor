@@ -1,4 +1,5 @@
 import path from "node:path";
+import { CompanionOrchestrator } from "./agent/orchestration/companion_orchestrator.ts";
 import { createRuleTools } from "./agent/cognition/rule_tools.ts";
 import { CognitiveIndex } from "./agent/cognition/cognitive_index.ts";
 import { formatConstraintsForPrompt, resolveConstraints } from "./agent/cognition/constraint_resolver.ts";
@@ -20,6 +21,7 @@ import { createAssistantServer, type RunningAssistantServer } from "./agent/serv
 import { createBrowserTools, EgoLiteBrowserAdapter } from "./agent/tools/browser_tools.ts";
 import { createPimTools, InMemoryPimBackend, MacOSPimBackend, type PimBackend } from "./agent/tools/macos_pim.ts";
 import { createRuntimeInspectTools } from "./agent/tools/runtime_inspect.ts";
+import { createSpillReadTool } from "./agent/tools/spill_read.ts";
 import { createWebTools } from "./agent/tools/web_tools.ts";
 import { createWorkspaceTools, ReversibleWorkspace } from "./agent/tools/workspace.ts";
 import { CredentialBroker, type ProviderSecretName, type SecretStoreBackend } from "./kernel/cred_broker.ts";
@@ -82,7 +84,7 @@ export interface BootstrappedAssistant<Server = RunningAssistantServer> {
   budgetLedger: BudgetLedger; gateway: KernelGateway; toolGateway: KernelToolGateway; workspace: ReversibleWorkspace;
   browserAdapter: BrowserAdapter;
   pimBackend: PimBackend; memoryStore: MemoryModule; markdownVault: MarkdownVault; cognitiveIndex: CognitiveIndex; feedbackLedger: FeedbackLedger; identity: IdentityStore; modelSettings: ModelSettingsManager;
-  sideChats: SideChatManager; runtime: AssistantRuntime; workSessions: WorkSessionManager; server: Server;
+  sideChats: SideChatManager; runtime: AssistantRuntime; workSessions: WorkSessionManager; orchestrator: CompanionOrchestrator; server: Server;
   notifications: NotificationManager; routines: RoutineManager;
   recoveryReport: RecoveryReport; shutdown: () => void;
 }
@@ -127,6 +129,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
 
   const workspace = new ReversibleWorkspace({ workspaceDir: path.join(config.dataDir, "workspace"), snapshotsDir: path.join(config.dataDir, "workspace_snapshots") });
   for (const t of createWorkspaceTools(workspace)) toolGateway.registerTool(t);
+  toolGateway.registerTool(createSpillReadTool(db));
   toolGateway.registerAlias("workspace_list", "workspace_read", (a) => ({ ...a, action: "list" }));
   toolGateway.registerAlias("workspace_delete", "workspace_write", (a) => ({ ...a, action: "delete" }));
   toolGateway.registerAlias("workspace_undo", "workspace_write", (a) => ({ ...a, action: "undo" }));
@@ -206,6 +209,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   });
 
   const workSessions = new WorkSessionManager(db, sideEffectLedger, runtime, gateway, identity, overrides.taskExecutor, cognitiveIndex, feedbackLedger);
+  const orchestrator = new CompanionOrchestrator(db, toolGateway, runtime, workSessions);
   for (const t of workSessions.createTools()) toolGateway.registerTool(t);
   toolGateway.registerAlias("work_session_spawn", "work_session", (a) => ({ ...a, action: "spawn" }));
   toolGateway.registerAlias("work_session_control", "work_session", (a) => ({ ...a }));
@@ -253,7 +257,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const routines = new RoutineManager({ dataDir: config.dataDir, db, workSessions, runtime });
   const apiDeps: ApiRouterDeps = {
     notifications, routines, browserAdapter,
-    db, backupService, credBroker, gateway, toolGateway, workspace, runtime, workSessions, memoryStore,
+    db, backupService, credBroker, gateway, toolGateway, workspace, runtime, workSessions, orchestrator, memoryStore,
     cognitiveIndex, feedbackLedger,
     identity, modelSettings, sideChats, getConnectionSettings, updateConnectionSettings, clearConnectionSecret,
     recoveryReport, startedAt,
@@ -271,7 +275,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
 
   return {
     config, db, backupService, credBroker, budgetLedger, gateway, toolGateway, workspace, pimBackend,
-    memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, runtime, workSessions, server, recoveryReport,
+    memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, runtime, workSessions, orchestrator, server, recoveryReport,
     notifications, routines, browserAdapter,
     shutdown: () => {
       if (routineTimer) clearInterval(routineTimer);

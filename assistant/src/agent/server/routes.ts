@@ -11,6 +11,7 @@ import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
 import { resolveConstraints } from "../cognition/constraint_resolver.ts";
 import type { FeedbackLedger } from "../cognition/feedback_ledger.ts";
 import type { CognitiveAudience, CognitiveIndexRecord, CognitiveScope, CognitiveVisibility } from "../../types.ts";
+import type { CompanionOrchestrator } from "../orchestration/companion_orchestrator.ts";
 import type { NotificationManager } from "../execution/notifications.ts";
 import type { RoutineManager } from "../execution/routines.ts";
 import type { SideChatManager } from "../execution/side_chats.ts";
@@ -32,6 +33,7 @@ export interface ConnectionSettingsUpdate { openaiApiKey?: string; openaiModel?:
 export interface ApiRouterDeps {
   db: KernelDatabase; backupService: BackupService; credBroker: CredentialBroker; gateway: KernelGateway;
   toolGateway: KernelToolGateway; runtime: AssistantRuntime; workSessions: WorkSessionManager;
+  orchestrator?: CompanionOrchestrator;
   memoryStore: MemoryModule; identity: IdentityStore; modelSettings: ModelSettingsManager; sideChats: SideChatManager;
   cognitiveIndex?: CognitiveIndex; feedbackLedger?: FeedbackLedger;
   workspace?: ReversibleWorkspace; browserAdapter?: BrowserAdapter;
@@ -392,6 +394,23 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       if (!content.trim() && !images.length) return err("Message content cannot be empty.");
       const scan = checkMessageSensitivity(deps.db, sessionId, content, images, b);
       if (scan instanceof Response) return scan;
+      // V1.3 §3.1 / C09 / R05: 0ms deterministic control fast-path BEFORE steerSession / queueTurn.
+      if (!images.length && deps.orchestrator) {
+        const fast = await deps.orchestrator.tryHandleControlFastPath(sessionId, content);
+        if (fast.handled) {
+          return json({
+            accepted: true,
+            fastPath: true,
+            action: fast.action,
+            session: fast.session,
+            userMessage: fast.userMessage,
+            assistantMessage: fast.assistantMessage,
+            revokedApprovalIds: fast.revokedApprovalIds,
+            targetTaskId: fast.targetTaskId,
+            verifiedStates: fast.verifiedStates,
+          }, url.searchParams.get("sync") === "true" ? 200 : 202);
+        }
+      }
       const input = { sessionId, content, images, chat: chatOptions(b.chat, session, deps.gateway), dataClass: parseClass(b.dataClass), allowRestrictedModelEgress: b.allowRestrictedModelEgress === true };
       if (isSteer || (b.steerIfActive === true && deps.runtime.isSessionActive(sessionId))) {
         const { mode, session: steeredSession, userMessage, completion } = deps.runtime.steerSession(input);

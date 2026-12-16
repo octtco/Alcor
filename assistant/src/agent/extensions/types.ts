@@ -1,5 +1,5 @@
 import type { ToolHandler } from "../../kernel/tool_gateway.ts";
-import type { ChannelDataScope, MessageRecord, SessionRecord, StoredDataClass, ToolExecutionRecord } from "../../types.ts";
+import type { BudgetCapMode, ChannelDataScope, MessageRecord, SessionRecord, StoredDataClass, ToolExecutionRecord } from "../../types.ts";
 
 // 1. MemoryModule — swappable cognitive memory layer
 export type MemoryKind = "fact" | "preference" | "hypothesis" | "task_lesson";
@@ -59,6 +59,7 @@ export interface TaskExecutionResult {
 }
 export interface TaskExecutor {
   readonly name: string;
+  readonly budgetCapMode?: BudgetCapMode;
   execute(request: TaskExecutionRequest): Promise<TaskExecutionResult>;
   cancel?(sessionId: string): boolean;
 }

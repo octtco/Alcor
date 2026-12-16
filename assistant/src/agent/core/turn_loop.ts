@@ -504,8 +504,10 @@ export class AssistantRuntime {
           assistantMessage = this.db.updateMessage(assistantMessage.id, { dataClass: responseDataClass });
         }
         handedOff = executedTools.slice(beforeTools).some(e => e.toolName === "browser_read" && e.status === "completed" && e.args.action === "hand_off");
-        if (turnApprovals.some(a => a.details.reminderDraft) || handedOff || executedTools.slice(beforeTools).some(e => (e.toolName === "browser_read" || e.toolName === "browser_act")
-          && (e.status === "awaiting_approval" || e.status === "unknown"))) {
+        const stepHaltedForApprovalOrUnknown = executedTools.slice(beforeTools).some(
+          (e) => e.status === "awaiting_approval" || e.status === "unknown",
+        );
+        if (turnApprovals.some(a => a.details.reminderDraft) || handedOff || stepHaltedForApprovalOrUnknown) {
           exhaustedSteps = false;
           break;
         }

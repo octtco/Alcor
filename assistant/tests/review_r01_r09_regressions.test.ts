@@ -206,7 +206,9 @@ test("R04: timeout stays unknown until resolve-unknown, then explicit resume doe
   expect(app.db.getSession(id)?.status).toBe("paused");
   app.workSessions.controlWorkSession(id, "resume");
   await finished(app, id);
-  expect(last(app.requests.filter(worker)[2]!)).toContain("票已收到");
+  const workerReqs = app.requests.filter(worker);
+  expect(workerReqs).toHaveLength(2);
+  expect(last(workerReqs.at(-1)!)).toContain("票已收到");
   expect(attempts).toBe(1);
 });
 
