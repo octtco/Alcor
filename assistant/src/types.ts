@@ -26,6 +26,49 @@ export type CognitiveKind = "rule" | "episode" | "note" | "side_chat" | "candida
 export type CognitiveAuthority = "user_explicit" | "inferred" | "external_untrusted";
 export type CognitiveState = "active" | "candidate" | "disabled" | "superseded" | "paused_external_edit" | "paused_external_delete" | "malformed";
 
+/** Reserved field type for future sensitivity classification (V1 always null / omitted; zero V1 logic). */
+export type SensitivityClassificationReserved = string | null;
+
+export interface CognitiveEvidenceEntry {
+  sourceRef: string;
+  taskId?: string;
+  occurredAt: string;
+  origin: "user" | "web" | "tool" | "system";
+  role: "support" | "counterexample";
+}
+
+/** Reserved Phase 2 external executor capability contract (pi-agent-core / codex app-server / ACP). */
+export interface ExecutorCapabilities {
+  supportsSteer?: boolean;
+  supportsFollowUp?: boolean;
+  supportsWorktreeIsolation?: boolean;
+  supportsReadOnlyMcp?: boolean;
+}
+
+/** Reserved Phase 1.5 stable object identity & right-rail preference contracts (zero tables in Phase 1). */
+export interface ObjectRefPlaceholder {
+  objectId: string;
+  kind: "file" | "artifact" | "rule" | "wiki" | "task" | "side_chat";
+  stablePath?: string;
+}
+
+export interface RailUserPrefPlaceholder {
+  objectId: string;
+  pinned: boolean;
+  hidden: boolean;
+}
+
+/**
+ * Reserved Phase 3 Soft Topic reranking & diversity contract (V1.3 §3.3).
+ * Phase 1 runs No-Topic baseline; Phase 3 plugs in soft TopicCluster with betaMax <= 0.20 + global diversity slots.
+ */
+export interface TopicBoostSlot {
+  readonly name: string;
+  readonly betaMax: number;
+  readonly globalDiversitySlots: number;
+  scoreBoost(item: CognitiveIndexRecord, context: { sessionId: string; projectId?: string | null; query: string }): number;
+}
+
 export interface CognitiveVisibility {
   kind: "global" | "project" | "side_chat";
   id?: string;
@@ -118,7 +161,7 @@ export interface CognitiveIndexRecord {
   authority: CognitiveAuthority;
   state: CognitiveState;
   currentStatus: string | null;
-  classification: string | null;
+  classification: SensitivityClassificationReserved;
   validFrom: string | null;
   validTo: string | null;
   title: string;

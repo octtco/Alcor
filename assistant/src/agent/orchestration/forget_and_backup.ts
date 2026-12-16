@@ -1,0 +1,349 @@
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { type KernelDatabase, runVacuumBackup, verifyBackupFile } from "../../kernel/db.ts";
+import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
+
+export interface ForgetReport {
+  tombstoneWritten: boolean;
+  deletedCognitiveIds: string[];
+  rewrittenCognitiveIds: string[];
+  purgedSnapshots: number;
+  deletedOutboxEvents: number;
+  clearedCompactions: number;
+  scrubbedTaskBriefs: number;
+  deletedSpills: number;
+}
+
+export interface ManifestFileEntry {
+  relPath: string;
+  sha256: string;
+  sizeBytes: number;
+}
+
+export interface BackupManifest {
+  version: 1;
+  createdAt: string;
+  reason: string;
+  files: ManifestFileEntry[];
+}
+
+export interface ManifestBackupResult {
+  snapshotDir: string;
+  manifestPath: string;
+  fileCount: number;
+  createdAt: string;
+}
+
+export interface ManifestRestoreResult {
+  ok: boolean;
+  restoredFrom: string;
+  restorePaused: true;
+  missingFiles: string[];
+  corruptedFiles: string[];
+  scrubbedRevokedFiles: number;
+  scrubbedRevokedSnapshots: number;
+  rebuiltIndexCount: number;
+  error?: string;
+}
+
+function sha256File(filePath: string): string {
+  return createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+}
+
+function copyTreeFiltered(srcDir: string, dstDir: string, skipPredicate?: (rel: string) => boolean, root = srcDir): void {
+  if (!fs.existsSync(srcDir)) return;
+  fs.mkdirSync(dstDir, { recursive: true, mode: 0o700 });
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    if (entry.isSymbolicLink()) continue;
+    const srcFull = path.join(srcDir, entry.name);
+    const rel = path.relative(root, srcFull);
+    if (skipPredicate?.(rel)) continue;
+    const dstFull = path.join(dstDir, entry.name);
+    if (entry.isDirectory()) {
+      copyTreeFiltered(srcFull, dstFull, skipPredicate, root);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(srcFull, dstFull);
+    }
+  }
+}
+
+function walkFiles(dir: string, root = dir): string[] {
+  if (!fs.existsSync(dir)) return [];
+  const out: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isSymbolicLink()) continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...walkFiles(full, root));
+    else if (entry.isFile()) out.push(path.relative(root, full));
+  }
+  return out.sort();
+}
+
+/**
+ * T5 Full Forget & T6 Manifest Consistent Backup/Restore Service (V1.3 §6.2 / A10 / R11 / V05).
+ */
+export class ForgetAndBackupService {
+  constructor(
+    private readonly db: KernelDatabase,
+    private readonly cognitiveIndex: CognitiveIndex,
+  ) {}
+
+  /**
+   * T5 Full Forget (reverse order: fsync tombstone FIRST, then scrub MD, snapshots, derived index,
+   * learning_outbox, session compactions, work_attempts Task Briefs, and linked tool_spills/).
+   */
+  public forget(params: { itemId?: string; sourceRef?: string; matchText?: string; reason?: string }): ForgetReport {
+    const reason = params.reason ?? "user_forgotten";
+    const deletedCognitiveIds: string[] = [];
+    const rewrittenCognitiveIds: string[] = [];
+    let purgedSnapshots = 0;
+    let deletedOutboxEvents = 0;
+
+    const matchTokens = new Set<string>();
+    if (params.itemId) matchTokens.add(params.itemId);
+    if (params.sourceRef) matchTokens.add(params.sourceRef);
+    if (params.matchText?.trim()) matchTokens.add(params.matchText.trim());
+
+    if (params.itemId) {
+      const existing = this.cognitiveIndex.vault.readDocumentById(params.itemId);
+      if (existing) {
+        for (const r of existing.sourceRefs) matchTokens.add(r);
+      }
+      const res = this.cognitiveIndex.revokeAndForget(params.itemId, reason);
+      if (res.revoked) deletedCognitiveIds.push(params.itemId);
+    }
+
+    if (params.sourceRef) {
+      const res = this.cognitiveIndex.purgeSourceAndSync(params.sourceRef, reason);
+      deletedCognitiveIds.push(...res.deletedIds);
+      rewrittenCognitiveIds.push(...res.rewrittenIds);
+      purgedSnapshots += res.purgedSnapshots;
+      deletedOutboxEvents += this.db.deleteLearningEventsBySourceRef(params.sourceRef);
+    }
+
+    for (const token of matchTokens) {
+      if (token.startsWith("message:") || token.startsWith("session:")) {
+        deletedOutboxEvents += this.db.deleteLearningEventsBySourceRef(token);
+      }
+    }
+
+    // Scrub matching session compactions & work_attempts Task Briefs
+    let clearedCompactions = 0;
+    let scrubbedTaskBriefs = 0;
+    const tokensArr = Array.from(matchTokens).filter((t) => t.length >= 3);
+    if (tokensArr.length > 0) {
+      this.db.raw.transaction(() => {
+        for (const row of this.db.raw.query<{ id: string; compaction_json: string | null }, []>("SELECT id, compaction_json FROM sessions WHERE compaction_json IS NOT NULL").all()) {
+          if (row.compaction_json && tokensArr.some((t) => row.compaction_json!.includes(t))) {
+            this.db.raw.query("UPDATE sessions SET compaction_json = NULL WHERE id = ?").run(row.id);
+            clearedCompactions += 1;
+          }
+        }
+        for (const row of this.db.raw.query<{ id: string; brief_json: string }, []>("SELECT id, brief_json FROM work_attempts").all()) {
+          if (row.brief_json && tokensArr.some((t) => row.brief_json.includes(t))) {
+            this.db.raw.query("UPDATE work_attempts SET brief_json = '{}' WHERE id = ?").run(row.id);
+            scrubbedTaskBriefs += 1;
+          }
+        }
+      })();
+    }
+
+    // Scrub linked tool_spills/ files (Red-Team P0-8)
+    let deletedSpills = 0;
+    const spillDir = path.join(this.db.dataDir, "tool_spills");
+    if (tokensArr.length > 0 && fs.existsSync(spillDir)) {
+      for (const file of fs.readdirSync(spillDir).filter((f) => f.endsWith(".txt"))) {
+        const full = path.join(spillDir, file);
+        const metaFull = full.replace(/\.txt$/, ".meta.json");
+        try {
+          const text = fs.readFileSync(full, "utf8");
+          const metaText = fs.existsSync(metaFull) ? fs.readFileSync(metaFull, "utf8") : "";
+          if (tokensArr.some((t) => text.includes(t) || metaText.includes(t))) {
+            fs.unlinkSync(full);
+            if (fs.existsSync(metaFull)) fs.unlinkSync(metaFull);
+            deletedSpills += 1;
+          }
+        } catch { /* ignore concurrent cleanup */ }
+      }
+    }
+
+    this.db.appendAuditEvent({
+      eventType: "cognition.forgotten_t5", actor: "user", dataClass: "public",
+      payload: {
+        deletedCount: deletedCognitiveIds.length, rewrittenCount: rewrittenCognitiveIds.length,
+        purgedSnapshots, deletedOutboxEvents, clearedCompactions, scrubbedTaskBriefs, deletedSpills,
+      },
+    });
+
+    return {
+      tombstoneWritten: Boolean(params.itemId || params.sourceRef),
+      deletedCognitiveIds, rewrittenCognitiveIds, purgedSnapshots,
+      deletedOutboxEvents, clearedCompactions, scrubbedTaskBriefs, deletedSpills,
+    };
+  }
+
+  /**
+   * T6 Consistent Manifest Snapshot Backup:
+   * Bundles `assistant.sqlite` (VACUUM INTO) + `state.json` + `audit.jsonl` + `identity/` + `memory/` + `work_artifacts/`
+   * with SHA-256 `manifest.json`. Strictly EXCLUDES `memory_meta/revocations.jsonl`!
+   */
+  public createManifestBackup(reason = "manual"): ManifestBackupResult {
+    const cleanReason = reason.replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "manual";
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const snapshotDir = path.join(this.db.backupsDir, `manifest-${stamp}-${cleanReason}`);
+    fs.mkdirSync(snapshotDir, { recursive: true, mode: 0o700 });
+
+    // 1. Consistent SQLite snapshot via VACUUM INTO
+    const vac = runVacuumBackup(this.db.raw, snapshotDir, "sqlite", 5);
+    const sqliteDest = path.join(snapshotDir, "assistant.sqlite");
+    fs.renameSync(vac.path, sqliteDest);
+
+    // 2. state.json (permissions & settings, P1-3) + audit.jsonl
+    if (fs.existsSync(this.db.statePath)) fs.copyFileSync(this.db.statePath, path.join(snapshotDir, "state.json"));
+    if (fs.existsSync(this.db.auditPath)) fs.copyFileSync(this.db.auditPath, path.join(snapshotDir, "audit.jsonl"));
+
+    // 3. identity/, memory/, work_artifacts/ (never memory_meta/revocations.jsonl!)
+    copyTreeFiltered(path.join(this.db.dataDir, "identity"), path.join(snapshotDir, "identity"));
+    copyTreeFiltered(path.join(this.db.dataDir, "memory"), path.join(snapshotDir, "memory"));
+    copyTreeFiltered(path.join(this.db.dataDir, "work_artifacts"), path.join(snapshotDir, "work_artifacts"), (rel) => rel.startsWith("archived"));
+
+    // 4. Write SHA-256 manifest.json
+    const createdAt = new Date().toISOString();
+    const relFiles = walkFiles(snapshotDir).filter((f) => f !== "manifest.json");
+    const entries: ManifestFileEntry[] = relFiles.map((relPath) => {
+      const full = path.join(snapshotDir, relPath);
+      return { relPath, sha256: sha256File(full), sizeBytes: fs.statSync(full).size };
+    });
+    const manifest: BackupManifest = { version: 1, createdAt, reason: cleanReason, files: entries };
+    const manifestPath = path.join(snapshotDir, "manifest.json");
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), { encoding: "utf8", mode: 0o600 });
+
+    this.db.appendAuditEvent({
+      eventType: "db.manifest_backup_created", actor: "kernel", dataClass: "public",
+      payload: { snapshotDir: path.basename(snapshotDir), fileCount: entries.length, reason: cleanReason },
+    });
+    return { snapshotDir, manifestPath, fileCount: entries.length, createdAt };
+  }
+
+  /**
+   * T6 Consistent Manifest Restore (R11 / V05):
+   * 1) Always pauses background execution (`restore_paused = "true"`).
+   * 2) Verifies ALL files in `manifest.json` exist & match SHA-256 — if ANY file (e.g. artifact) is missing/corrupt,
+   *    reports exact missing/corrupted files and stays paused without auto-resuming!
+   * 3) Restores SQLite + state.json + audit.jsonl + identity/ + memory/ + work_artifacts/.
+   * 4) Loads external `memory_meta/revocations.jsonl` FIRST, scrubs resurrected revoked files/snapshots & rebuilds derived index!
+   */
+  public restoreFromManifestBackup(snapshotDir: string): ManifestRestoreResult {
+    const resolved = path.resolve(snapshotDir);
+    const manifestPath = path.join(resolved, "manifest.json");
+    // Always engage restore pause immediately before touching live data.
+    this.db.setState("restore_paused", "true");
+
+    if (!fs.existsSync(manifestPath)) {
+      const error = "Manifest file manifest.json is missing from backup snapshot; staying paused.";
+      this.db.setState("restore_paused_reason", error);
+      return {
+        ok: false, restoredFrom: resolved, restorePaused: true,
+        missingFiles: ["manifest.json"], corruptedFiles: [],
+        scrubbedRevokedFiles: 0, scrubbedRevokedSnapshots: 0, rebuiltIndexCount: 0, error,
+      };
+    }
+
+    let manifest: BackupManifest;
+    try {
+      manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as BackupManifest;
+    } catch {
+      const error = "Manifest file manifest.json is corrupted; staying paused.";
+      this.db.setState("restore_paused_reason", error);
+      return {
+        ok: false, restoredFrom: resolved, restorePaused: true,
+        missingFiles: [], corruptedFiles: ["manifest.json"],
+        scrubbedRevokedFiles: 0, scrubbedRevokedSnapshots: 0, rebuiltIndexCount: 0, error,
+      };
+    }
+
+    const missingFiles: string[] = [];
+    const corruptedFiles: string[] = [];
+    for (const entry of manifest.files) {
+      const full = path.join(resolved, entry.relPath);
+      if (!fs.existsSync(full)) { missingFiles.push(entry.relPath); continue; }
+      if (sha256File(full) !== entry.sha256) corruptedFiles.push(entry.relPath);
+    }
+
+    const sqliteBackup = path.join(resolved, "assistant.sqlite");
+    if (!missingFiles.includes("assistant.sqlite") && !verifyBackupFile(sqliteBackup).ok) {
+      corruptedFiles.push("assistant.sqlite");
+    }
+
+    if (missingFiles.length > 0 || corruptedFiles.length > 0) {
+      const error = `Backup manifest verification failed (missing: ${missingFiles.join(", ") || "none"}; corrupted: ${corruptedFiles.join(", ") || "none"}). System remains paused.`;
+      this.db.setState("restore_paused_reason", error);
+      this.db.appendAuditEvent({
+        eventType: "db.manifest_restore_failed", actor: "kernel", dataClass: "public",
+        payload: { snapshotDir: path.basename(resolved), missingFiles, corruptedFiles },
+      });
+      return {
+        ok: false, restoredFrom: resolved, restorePaused: true,
+        missingFiles, corruptedFiles,
+        scrubbedRevokedFiles: 0, scrubbedRevokedSnapshots: 0, rebuiltIndexCount: 0, error,
+      };
+    }
+
+    // Restore SQLite + state.json + audit.jsonl + identity/ + memory/ + work_artifacts/
+    this.db.replaceDatabaseFile(sqliteBackup);
+    if (fs.existsSync(path.join(resolved, "state.json"))) {
+      fs.copyFileSync(path.join(resolved, "state.json"), this.db.statePath);
+    }
+    if (fs.existsSync(path.join(resolved, "audit.jsonl"))) {
+      fs.copyFileSync(path.join(resolved, "audit.jsonl"), this.db.auditPath);
+    }
+
+    for (const dirName of ["identity", "memory", "work_artifacts"] as const) {
+      const src = path.join(resolved, dirName);
+      const dst = path.join(this.db.dataDir, dirName);
+      if (fs.existsSync(dst)) fs.rmSync(dst, { recursive: true, force: true });
+      if (fs.existsSync(src)) copyTreeFiltered(src, dst);
+      else fs.mkdirSync(dst, { recursive: true, mode: 0o700 });
+    }
+
+    // Pause active work & mark dispatching executions unknown, keep restore_paused=true
+    const now = new Date().toISOString();
+    this.db.raw.transaction(() => {
+      this.db.raw.query("UPDATE sessions SET status = 'paused', updated_at = ? WHERE kind = 'work' AND status = 'active'").run(now);
+      this.db.raw.query("UPDATE messages SET status = 'interrupted', updated_at = ? WHERE status = 'streaming'").run(now);
+      this.db.raw.query("UPDATE budget_ledger SET status = 'stale_recovered', settled_at = ? WHERE status = 'reserved'").run(now);
+      this.db.raw.query("UPDATE approvals_executions SET status = 'unknown', execution_state = 'unknown', error_text = 'Restored from manifest backup while in-flight', updated_at = ? WHERE record_kind = 'execution' AND (status = 'pending' OR execution_state = 'dispatching')").run(now);
+    })();
+    this.db.setState("restore_paused", "true");
+    this.db.setState("restore_paused_reason", `已从清单快照 ${path.basename(resolved)} 恢复并清洗撤销墓碑，请核实后解除暂停。`);
+
+    // CRITICAL (R11 / A10): Apply external revocations.jsonl BEFORE rebuilding index so forgotten items NEVER resurrect!
+    const scrubbed = this.cognitiveIndex.vault.enforceRevocationsOnDisk();
+    for (const tomb of this.cognitiveIndex.vault.readRevocations()) {
+      for (const ref of tomb.sourceRefs) this.db.deleteLearningEventsBySourceRef(ref);
+    }
+    const rebuilt = this.cognitiveIndex.rebuildFromScratch();
+
+    this.db.appendAuditEvent({
+      eventType: "db.manifest_restored", actor: "kernel", dataClass: "public",
+      payload: {
+        snapshotDir: path.basename(resolved),
+        scrubbedRevokedFiles: scrubbed.scrubbedFiles,
+        scrubbedRevokedSnapshots: scrubbed.scrubbedSnapshots,
+        rebuiltIndexCount: rebuilt.synced,
+      },
+    });
+
+    return {
+      ok: true,
+      restoredFrom: resolved,
+      restorePaused: true,
+      missingFiles: [],
+      corruptedFiles: [],
+      scrubbedRevokedFiles: scrubbed.scrubbedFiles,
+      scrubbedRevokedSnapshots: scrubbed.scrubbedSnapshots,
+      rebuiltIndexCount: rebuilt.synced,
+    };
+  }
+}

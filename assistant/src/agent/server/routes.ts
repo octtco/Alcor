@@ -12,6 +12,9 @@ import { resolveConstraints } from "../cognition/constraint_resolver.ts";
 import type { FeedbackLedger } from "../cognition/feedback_ledger.ts";
 import type { CognitiveAudience, CognitiveIndexRecord, CognitiveScope, CognitiveVisibility } from "../../types.ts";
 import type { CompanionOrchestrator } from "../orchestration/companion_orchestrator.ts";
+import type { ForgetAndBackupService } from "../orchestration/forget_and_backup.ts";
+import type { LearningWorker } from "../orchestration/learning_worker.ts";
+import type { RecoveryWatchdog } from "../orchestration/recovery_watchdog.ts";
 import type { NotificationManager } from "../execution/notifications.ts";
 import type { RoutineManager } from "../execution/routines.ts";
 import type { SideChatManager } from "../execution/side_chats.ts";
@@ -36,6 +39,7 @@ export interface ApiRouterDeps {
   orchestrator?: CompanionOrchestrator;
   memoryStore: MemoryModule; identity: IdentityStore; modelSettings: ModelSettingsManager; sideChats: SideChatManager;
   cognitiveIndex?: CognitiveIndex; feedbackLedger?: FeedbackLedger;
+  learningWorker?: LearningWorker; recoveryWatchdog?: RecoveryWatchdog; forgetAndBackup?: ForgetAndBackupService;
   workspace?: ReversibleWorkspace; browserAdapter?: BrowserAdapter;
   notifications?: NotificationManager; routines?: RoutineManager;
   getConnectionSettings: () => ConnectionSettingsSnapshot;
@@ -363,10 +367,26 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
         deps.db.searchMessages(side.sessionId, query, { limit: 30, includeSideChats: false }));
       return json({ query, results: results.sort((a, b) => b.message.createdAt.localeCompare(a.message.createdAt)).slice(0, 50) });
     }
-    const results = deps.db.searchMessages(sessionId, query, {
-      limit: Number(url.searchParams.get("limit") ?? 30), includeSideChats: url.searchParams.get("includeSideChats") !== "false",
-    });
-    return json({ query, results });
+    const limit = Number(url.searchParams.get("limit") ?? 30);
+    const includeSideChats = url.searchParams.get("includeSideChats") !== "false";
+    if (deps.cognitiveIndex && query.trim()) {
+      const indexed = deps.cognitiveIndex.searchMessagesIndexed({ sessionId, query, includeSideChats, limit });
+      if (indexed.totalMatches > 0) {
+        const results = indexed.messages.map((message) => {
+          const sess = deps.db.getSession(message.sessionId);
+          return {
+            message,
+            sessionId: message.sessionId,
+            sessionTitle: sess?.title ?? "",
+            isSideChat: sess?.channel === "web_sidechat",
+            snippet: message.content.replace(/\s+/gu, " ").trim().slice(0, 120),
+          };
+        });
+        return json({ query, totalMatches: indexed.totalMatches, results });
+      }
+    }
+    const results = deps.db.searchMessages(sessionId, query, { limit, includeSideChats });
+    return json({ query, totalMatches: results.length, results });
   }
 
   const sessMsg = /^\/api\/sessions\/([^/]+)\/(messages|steer)$/.exec(p);
@@ -705,6 +725,24 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       userFeedback: b.userFeedback ?? "corrected", feedbackNote: String(b.feedbackNote ?? ""), feedbackAt: b.feedbackAt,
     });
     return json({ feedback: rows }, 201);
+  }
+  if (deps.learningWorker && p === "/api/learning/settings" && m === "GET") {
+    return json({ autoLearningEnabled: deps.learningWorker.isAutoLearningEnabled(), outboxPending: deps.db.listLearningOutbox("pending").length });
+  }
+  if (deps.learningWorker && p === "/api/learning/settings" && m === "PUT") {
+    const b = await readJson<{ autoLearningEnabled?: boolean }>(req);
+    if (typeof b.autoLearningEnabled !== "boolean") return err("`autoLearningEnabled` boolean is required.");
+    deps.learningWorker.setAutoLearningEnabled(b.autoLearningEnabled);
+    return json({ autoLearningEnabled: deps.learningWorker.isAutoLearningEnabled() });
+  }
+  if (deps.forgetAndBackup && p === "/api/forget" && m === "POST") {
+    const b = await readJson<{ itemId?: string; sourceRef?: string; matchText?: string; reason?: string }>(req);
+    if (!b.itemId && !b.sourceRef) return err("`itemId` or `sourceRef` is required.");
+    return json({ report: deps.forgetAndBackup.forget(b) });
+  }
+  if (deps.forgetAndBackup && p === "/api/backups/manifest" && m === "POST") {
+    const b = req.headers.get("content-length") === "0" ? {} : await readJson<{ reason?: string }>(req).catch(() => ({ reason: "manual" }));
+    return json({ snapshot: deps.forgetAndBackup.createManifestBackup(b.reason || "manual") }, 201);
   }
 
   return null;

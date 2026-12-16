@@ -16,7 +16,7 @@ import {
 } from "./context_builder.ts";
 import {
   checkpointItem, compactConversation, estimateTokens, isContextOverflowError, modelMessagesFromItems,
-  resolveContextWindow, withTurnContext, type CompactionEvent,
+  repairConversationItemEdges, resolveContextWindow, withTurnContext, type CompactionEvent,
 } from "./rolling_context.ts";
 import { buildToolFactCard, executeToolBatch, formatHonestError, ToolRwLock } from "./tool_executor.ts";
 
@@ -110,6 +110,7 @@ export interface RuntimeOptions {
   onBeforeBotTurn?: (session: SessionRecord, userContent: string) => string | null;
   workspaceDir?: string; getBudgetSummary?: () => BudgetSummary;
   maxConcurrentSessions?: number; maxOutputTokens?: number; maxContextMessages?: number;
+  hysteresisWindow?: { minMessages?: number; maxMessages?: number };
   maxToolSteps?: number; maxWorkerToolSteps?: number; contextWindowTokens?: number;
   compactionReserveTokens?: number; compactionKeepRecentTokens?: number; trustedConversationEgress?: boolean;
   contextContributors?: ContextContributor[]; lifecycleHooks?: LifecycleHooks;
@@ -311,20 +312,65 @@ export class AssistantRuntime {
       .filter((t) => toolAllowedInSession(t.name, session.kind) && (scope !== "public_only" || !PRIVATE_SCOPE_TOOLS.has(t.name)));
     const replayableTools = new Set(enabledTools.filter((t) => t.effectiveMode !== "deny").map((t) => t.name));
 
-    const allMessages = this.db.listMessages(session.id);
+    const providerInfo = this.gateway.getSessionProviderInfo(session.id, roleSlot);
+    const contextWindow = opts.contextWindowTokens ?? resolveContextWindow(providerInfo.model);
+
+    // 3A Anchored Hysteresis Window (20 -> 60 pure append, coarse batch advance + pre-compaction flush, O(window) DB read):
     const canCompact = this.gateway.retainsModelHistory(session.id, roleSlot);
     const storedCp = canCompact ? this.db.getSessionCompaction(session.id) : null;
+    const hysteresisMin = Math.max(4, opts.hysteresisWindow?.minMessages ?? 20);
+    const hysteresisMax = Math.max(hysteresisMin + 4, opts.hysteresisWindow?.maxMessages ?? 60);
+    const initialAnchorId = session.windowAnchorMessageId ?? storedCp?.cutoffMessageId ?? null;
+    const windowFetchLimit = Math.max(maxContextMessages, hysteresisMax + 40);
+    const anchored = this.db.listMessagesFromAnchor(session.id, initialAnchorId, windowFetchLimit);
+    let allMessages = anchored.messages;
+    if (!allMessages.some((m) => m.id === userMessage.id)) {
+      allMessages = this.db.listMessages(session.id);
+    }
+
     const curIdx = allMessages.findIndex(({ id }) => id === userMessage.id);
     const cpIdx = storedCp ? allMessages.findIndex(({ id }) => id === storedCp.cutoffMessageId) : -1;
-    let checkpoint = storedCp && cpIdx >= 0 && cpIdx < curIdx
+    let checkpoint = storedCp && (cpIdx >= 0 ? cpIdx < curIdx : anchored.anchorFound && initialAnchorId === storedCp.cutoffMessageId)
       && (scope !== "public_only" || storedCp.dataClass === "public")
       && (initialRestrictedOptIn === true || storedCp.dataClass !== "restricted")
       ? storedCp : null;
-    const includedStart = checkpoint ? cpIdx : -1;
+    let includedStart = cpIdx >= 0 ? cpIdx : -1;
+
+    // Advance hysteresis anchor in ONE coarse batch ONLY once messages after anchor exceed hysteresisMax (20 -> 60 pure append, U02).
+    if (session.kind === "bot" && canCompact && curIdx > 0) {
+      const priorWindow = allMessages.slice(includedStart + 1, curIdx)
+        .filter((m) => (m.role === "user" || m.role === "assistant") && (m.status === "committed" || m.status === "interrupted"));
+      if (priorWindow.length > hysteresisMax) {
+        const retireCount = Math.max(1, priorWindow.length - hysteresisMin);
+        const retired = priorWindow.slice(0, retireCount);
+        const newAnchor = retired.at(-1)!;
+        const flushRefs = retired.filter((m) => m.dataClass !== "restricted").map((m) => `message:${m.id}`);
+        if (flushRefs.length > 0) {
+          const isSideChat = session.channel === "web_sidechat";
+          this.db.enqueueLearningEvent({
+            eventType: "pre_compaction_flush",
+            idempotencyKey: `pre_compact:${session.id}:${newAnchor.id}`,
+            sessionId: session.id,
+            visibility: isSideChat
+              ? { kind: "side_chat", id: session.id }
+              : session.projectId ? { kind: "project", id: session.projectId } : { kind: "global" },
+            sourceRefs: flushRefs,
+            payload: { compactedCount: retired.length, newAnchorMessageId: newAnchor.id },
+            pinnedProvider: providerInfo.name,
+            pinnedModel: providerInfo.model,
+            pinnedSlot: roleSlot,
+          });
+        }
+        this.db.updateSessionWindowAnchor(session.id, newAnchor.id);
+        const newAnchorIdx = allMessages.findIndex((m) => m.id === newAnchor.id);
+        if (newAnchorIdx >= 0) includedStart = newAnchorIdx;
+      }
+    }
 
     const history = selectContextHistory(allMessages, userMessage.id, scope, includedStart, maxContextMessages, initialRestrictedOptIn === true);
     const itemMessageIds = new Map<ModelConversationItem, string>();
-    const items = buildConversationItems({ db: this.db, toolGateway: opts.toolGateway, session, history, scope, availableTools: replayableTools, itemMessageIds });
+    const rawItems = buildConversationItems({ db: this.db, toolGateway: opts.toolGateway, session, history, scope, availableTools: replayableTools, itemMessageIds });
+    const items = repairConversationItemEdges(rawItems);
     const imageAttachments = new Map(history.filter((m) => m.role === "user" && m.metadata.images?.length).map((m) => [m.id, m.metadata.images!]));
     const currentItem = items.find((i) => itemMessageIds.get(i) === userMessage.id);
     if (currentItem?.type === "message") {
@@ -340,8 +386,6 @@ export class AssistantRuntime {
       ...(scope === "public_only" ? [] : [session.dataClass]), userMessage.dataClass, ...contextDataClasses,
     ]) as StoredDataClass;
     if (!contextDataClasses.includes(responseDataClass)) contextDataClasses.push(responseDataClass);
-    const providerInfo = this.gateway.getSessionProviderInfo(session.id, roleSlot);
-    const contextWindow = opts.contextWindowTokens ?? resolveContextWindow(providerInfo.model);
 
     let assistantMessage = this.db.insertMessage({
       sessionId: session.id, role: "assistant", content: "", status: "streaming", dataClass: responseDataClass,

@@ -522,6 +522,33 @@ export class KernelDatabase {
     return options?.includeSuperseded ? messages : messages.filter((m) => m.metadata.superseded !== true);
   }
 
+  /**
+   * 3A Anchored Hysteresis Window O(window) query: reads strictly AFTER `(created_at, rowid)` of `anchorMessageId`
+   * without scanning the full 100k-row session table into memory.
+   */
+  public listMessagesFromAnchor(sessionId: string, anchorMessageId: string | null, limit = 200): {
+    messages: MessageRecord[]; anchorFound: boolean;
+  } {
+    const lim = boundedInt(limit, 200, 1, 500);
+    if (anchorMessageId) {
+      const anchor = this.db.query<{ created_at: string; rowid: number }, [string, string]>(
+        "SELECT created_at, rowid FROM messages WHERE session_id = ? AND id = ?"
+      ).get(sessionId, anchorMessageId);
+      if (anchor) {
+        const rows = this.db.query<RowObj, [string, string, number, number]>(
+          `SELECT * FROM messages
+           WHERE session_id = ? AND ${visibleMessage} AND (created_at, rowid) > (?, ?)
+           ORDER BY created_at ASC, rowid ASC LIMIT ?`
+        ).all(sessionId, anchor.created_at, anchor.rowid, lim);
+        return { messages: rows.map((r) => this.mapMessage(r)), anchorFound: true };
+      }
+    }
+    const rows = this.db.query<RowObj, [string, number]>(
+      `SELECT * FROM messages WHERE session_id = ? AND ${visibleMessage} ORDER BY created_at DESC, rowid DESC LIMIT ?`
+    ).all(sessionId, lim);
+    return { messages: rows.reverse().map((r) => this.mapMessage(r)), anchorFound: false };
+  }
+
   public listMessagesPage(sessionId: string, options: {
     limit?: number; beforeId?: string; fromId?: string; contextBefore?: number; includeSuperseded?: boolean;
   } = {}) {
@@ -735,6 +762,61 @@ export class KernelDatabase {
       ? this.db.query<RowObj, [string, number]>("SELECT * FROM learning_outbox WHERE status = ? ORDER BY created_at ASC, rowid ASC LIMIT ?").all(status, lim)
       : this.db.query<RowObj, [number]>("SELECT * FROM learning_outbox ORDER BY created_at ASC, rowid ASC LIMIT ?").all(lim);
     return rows.map((r) => this.mapLearningOutbox(r));
+  }
+  public getLearningEvent(eventId: string): LearningOutboxRecord | null {
+    const r = this.db.query<RowObj, [string]>("SELECT * FROM learning_outbox WHERE event_id = ?").get(eventId);
+    return r ? this.mapLearningOutbox(r) : null;
+  }
+  /** Leases due pending/failed or lease-expired outbox rows independently (R09: no global cursor skip!). */
+  public leaseDueLearningEvents(limit = 10, leaseMs = 60_000, nowDate = new Date()): LearningOutboxRecord[] {
+    const now = nowDate.toISOString(), leaseUntil = new Date(nowDate.getTime() + leaseMs).toISOString();
+    const lim = boundedInt(limit, 10, 1, 100);
+    return this.db.transaction(() => {
+      const due = this.db.query<RowObj, [string, string, number]>(
+        `SELECT * FROM learning_outbox
+         WHERE (status IN ('pending', 'failed') AND next_run_at <= ?)
+            OR (status = 'leased' AND lease_until IS NOT NULL AND lease_until <= ?)
+         ORDER BY created_at ASC, rowid ASC LIMIT ?`
+      ).all(now, now, lim);
+      const upd = this.db.query("UPDATE learning_outbox SET status = 'leased', lease_until = ?, updated_at = ? WHERE event_id = ?");
+      for (const r of due) upd.run(leaseUntil, now, str(r.event_id));
+      return due.map((r) => this.mapLearningOutbox({ ...r, status: "leased", lease_until: leaseUntil, updated_at: now }));
+    }).immediate();
+  }
+  public updateLearningEvent(eventId: string, patch: {
+    status: LearningOutboxRecord["status"]; retryCount?: number; nextRunAt?: string; leaseUntil?: string | null; lastError?: string | null;
+  }): LearningOutboxRecord {
+    const cur = this.getLearningEvent(eventId);
+    if (!cur) throw new Error(`Learning event not found: ${eventId}`);
+    const now = nowIso();
+    this.db.query(
+      "UPDATE learning_outbox SET status = ?, retry_count = ?, next_run_at = ?, lease_until = ?, last_error = ?, updated_at = ? WHERE event_id = ?"
+    ).run(
+      patch.status,
+      patch.retryCount ?? cur.retryCount,
+      patch.nextRunAt ?? cur.nextRunAt,
+      patch.leaseUntil !== undefined ? patch.leaseUntil : null,
+      patch.lastError !== undefined ? patch.lastError : cur.lastError,
+      now, eventId,
+    );
+    return this.getLearningEvent(eventId)!;
+  }
+  public recoverExpiredLearningLeases(nowDate = new Date()): number {
+    const now = nowDate.toISOString();
+    return this.db.query(
+      "UPDATE learning_outbox SET status = 'pending', lease_until = NULL, updated_at = ? WHERE status = 'leased' AND lease_until IS NOT NULL AND lease_until <= ?"
+    ).run(now, now).changes;
+  }
+  public deleteLearningEventsBySourceRef(sourceRef: string): number {
+    let deleted = 0;
+    for (const row of this.db.query<{ event_id: string; source_refs_json: string }, []>("SELECT event_id, source_refs_json FROM learning_outbox").all()) {
+      const refs = parseJsonArray(row.source_refs_json);
+      if (refs.includes(sourceRef)) {
+        this.db.query("DELETE FROM learning_outbox WHERE event_id = ?").run(row.event_id);
+        deleted += 1;
+      }
+    }
+    return deleted;
   }
 
   public replaceDatabaseFile(verifiedBackupPath: string): void {

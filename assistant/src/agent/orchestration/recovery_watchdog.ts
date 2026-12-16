@@ -1,0 +1,109 @@
+import type { KernelDatabase } from "../../kernel/db.ts";
+import type { KernelToolGateway } from "../../kernel/tool_gateway.ts";
+import type { SessionRecord } from "../../types.ts";
+import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
+import type { ArtifactRecord, WorkSessionManager } from "../execution/work_sessions.ts";
+
+export interface WatchdogSweepReport {
+  vaultSynced: number;
+  expiredLeasesRecovered: number;
+  expiredApprovalsCleaned: number;
+  unknownExecutionsChecked: number;
+}
+
+export interface ContinueResolution {
+  found: boolean;
+  ambiguous: boolean;
+  workSession?: SessionRecord;
+  latestArtifact?: ArtifactRecord | null;
+  candidates?: SessionRecord[];
+  reason?: string;
+}
+
+/**
+ * L3 Recovery Watchdog & Unambiguous Session Continue Resolver (V1.3 §7.1 / C02 / C03 / D05).
+ */
+export class RecoveryWatchdog {
+  constructor(
+    private readonly db: KernelDatabase,
+    private readonly toolGateway: KernelToolGateway,
+    private readonly cognitiveIndex: CognitiveIndex,
+    private readonly workSessions: WorkSessionManager,
+  ) {}
+
+  public async runSweep(nowDate = new Date()): Promise<WatchdogSweepReport> {
+    const sync = this.cognitiveIndex.syncFromVault();
+    const expiredLeasesRecovered = this.db.recoverExpiredLearningLeases(nowDate);
+
+    // Expire stale waiting approvals past expires_at (C02)
+    let expiredApprovalsCleaned = 0;
+    const nowMs = nowDate.getTime();
+    for (const approval of this.toolGateway.ledger.listApprovals("pending")) {
+      if (!approval.expiresAt) continue;
+      const expMs = Date.parse(approval.expiresAt);
+      if (Number.isFinite(expMs) && nowMs > expMs) {
+        this.toolGateway.ledger.resolveApproval(approval.id, "expired", "Approval expired during watchdog sweep", "expired");
+        if (approval.toolExecutionId) {
+          const ex = this.toolGateway.ledger.getExecution(approval.toolExecutionId);
+          if (ex && ex.executionState === "not_started") {
+            this.toolGateway.ledger.transitionExecution(ex.id, "rejected", {
+              errorText: "Approval expired", approvalState: "expired", executionState: "cancelled",
+            });
+          }
+        }
+        expiredApprovalsCleaned += 1;
+      }
+    }
+
+    // Re-verify unknown side effects without blind retries (C03)
+    const unknowns = this.toolGateway.ledger.listUnknownExecutions();
+    for (const ex of unknowns) {
+      await this.toolGateway.verifyUnknownExecution(ex.id).catch(() => undefined);
+    }
+
+    return {
+      vaultSynced: sync.synced,
+      expiredLeasesRecovered,
+      expiredApprovalsCleaned,
+      unknownExecutionsChecked: unknowns.length,
+    };
+  }
+
+  /**
+   * D05: Deterministic resolver when user says "继续" on session resume.
+   * Selects the single most recent unambiguous unfinished work task & its latest artifact version
+   * strictly within the current session + current project (NEVER jumps to another project via lexical match!).
+   */
+  public resolveContinueTarget(sessionId: string, opts: { projectId?: string | null } = {}): ContinueResolution {
+    const parent = this.db.getSession(sessionId);
+    if (!parent) return { found: false, ambiguous: false, reason: "session_not_found" };
+    const boundProject = (opts.projectId ?? parent.projectId)?.trim().toLowerCase() || null;
+
+    const unfinished = this.db.listSessions("work").filter((w) => {
+      if (w.status !== "active" && w.status !== "paused") return false;
+      const belongsToParent = w.parentSessionId === sessionId
+        || (w.taskSpecJson ? w.taskSpecJson.includes(`"parentSessionId":"${sessionId}"`) : false);
+      if (!belongsToParent) return false;
+      if (boundProject && w.projectId && w.projectId.toLowerCase() !== boundProject) return false;
+      return true;
+    });
+
+    if (unfinished.length === 0) return { found: false, ambiguous: false, reason: "no_unfinished_task" };
+    if (unfinished.length === 1) {
+      const target = unfinished[0]!;
+      const latestArtifact = this.workSessions.listArtifacts(target.id)[0] ?? null;
+      return { found: true, ambiguous: false, workSession: target, latestArtifact };
+    }
+
+    // Multiple unfinished tasks: if the newest is clearly the latest active step and matches current project, pick it;
+    // if tied across different projects with no bound project, mark ambiguous instead of guessing!
+    const distinctProjects = new Set(unfinished.map((w) => w.projectId ?? ""));
+    if (!boundProject && distinctProjects.size > 1) {
+      return { found: false, ambiguous: true, candidates: unfinished, reason: "multiple_projects_ambiguous" };
+    }
+
+    const picked = unfinished[0]!; // listSessions orders by updated_at DESC
+    const latestArtifact = this.workSessions.listArtifacts(picked.id)[0] ?? null;
+    return { found: true, ambiguous: false, workSession: picked, latestArtifact, candidates: unfinished };
+  }
+}

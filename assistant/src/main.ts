@@ -1,5 +1,8 @@
 import path from "node:path";
 import { CompanionOrchestrator } from "./agent/orchestration/companion_orchestrator.ts";
+import { ForgetAndBackupService } from "./agent/orchestration/forget_and_backup.ts";
+import { LearningWorker, type PinnedModelCheck } from "./agent/orchestration/learning_worker.ts";
+import { RecoveryWatchdog } from "./agent/orchestration/recovery_watchdog.ts";
 import { createRuleTools } from "./agent/cognition/rule_tools.ts";
 import { CognitiveIndex } from "./agent/cognition/cognitive_index.ts";
 import { formatConstraintsForPrompt, resolveConstraints } from "./agent/cognition/constraint_resolver.ts";
@@ -28,7 +31,7 @@ import { CredentialBroker, type ProviderSecretName, type SecretStoreBackend } fr
 import { BackupService, KernelDatabase, runStartupRecovery } from "./kernel/db.ts";
 import { BudgetLedger, KernelGateway } from "./kernel/gateway.ts";
 import { KernelToolGateway, PermissionPolicyStore, SideEffectLedger } from "./kernel/tool_gateway.ts";
-import type { ModelProvider, RecoveryReport } from "./types.ts";
+import type { ModelProvider, RecoveryReport, TopicBoostSlot } from "./types.ts";
 
 export type ProviderMode = "auto" | "openai" | "mock";
 
@@ -84,7 +87,8 @@ export interface BootstrappedAssistant<Server = RunningAssistantServer> {
   budgetLedger: BudgetLedger; gateway: KernelGateway; toolGateway: KernelToolGateway; workspace: ReversibleWorkspace;
   browserAdapter: BrowserAdapter;
   pimBackend: PimBackend; memoryStore: MemoryModule; markdownVault: MarkdownVault; cognitiveIndex: CognitiveIndex; feedbackLedger: FeedbackLedger; identity: IdentityStore; modelSettings: ModelSettingsManager;
-  sideChats: SideChatManager; runtime: AssistantRuntime; workSessions: WorkSessionManager; orchestrator: CompanionOrchestrator; server: Server;
+  sideChats: SideChatManager; runtime: AssistantRuntime; workSessions: WorkSessionManager; orchestrator: CompanionOrchestrator;
+  learningWorker: LearningWorker; recoveryWatchdog: RecoveryWatchdog; forgetAndBackup: ForgetAndBackupService; server: Server;
   notifications: NotificationManager; routines: RoutineManager;
   recoveryReport: RecoveryReport; shutdown: () => void;
 }
@@ -94,6 +98,10 @@ export interface BootstrapOverrides {
   provider?: ModelProvider; env?: Record<string, string | undefined>; pimBackend?: PimBackend;
   secretStore?: SecretStoreBackend; memoryModule?: MemoryModule; taskExecutor?: TaskExecutor;
   contextContributors?: ContextContributor[]; lifecycleHooks?: LifecycleHooks;
+  /** Reserved Phase 3 Soft Topic rerank hook (defaults to No-Topic baseline). */
+  topicBoost?: TopicBoostSlot;
+  hysteresisWindow?: { minMessages?: number; maxMessages?: number };
+  checkPinnedModel?: PinnedModelCheck;
   fetchImpl?: typeof fetch;
   disableBackgroundTimers?: boolean; disableHttpServer?: boolean;
 }
@@ -195,6 +203,22 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     },
   };
 
+  const wikiRecallContributor: ContextContributor = {
+    name: "cognitive_wiki_recall",
+    contribute: ({ session, userQuery, scope }) => {
+      if (scope === "public_only" || session.kind === "work") return null;
+      const isSideChat = session.channel === "web_sidechat";
+      const recalled = cognitiveIndex.recallCognitiveContext({
+        query: userQuery,
+        sessionId: session.id,
+        sideChatId: isSideChat ? session.id : null,
+        projectId: session.projectId ?? null,
+        topicBoost: overrides.topicBoost,
+      });
+      return recalled.formattedText ? { text: recalled.formattedText, dataClass: "personal" } : null;
+    },
+  };
+
   const runtime = new AssistantRuntime({
     db, gateway, workspaceDir: workspace.workspaceDir, identityStore: identity, toolGateway,
     buildLiveWorkMap: (session, scope, allowRestricted) => workSessions.buildLiveWorkMap(session.id, scope, allowRestricted),
@@ -204,12 +228,27 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     },
     getBudgetSummary: () => budgetLedger.getSummary(),
     maxConcurrentSessions: config.maxConcurrentSessions, maxOutputTokens: config.maxOutputTokens, trustedConversationEgress: true,
-    contextContributors: [constraintContributor, memoryContributor, ...(overrides.contextContributors ?? [])],
+    hysteresisWindow: overrides.hysteresisWindow,
+    contextContributors: [constraintContributor, wikiRecallContributor, memoryContributor, ...(overrides.contextContributors ?? [])],
     lifecycleHooks: overrides.lifecycleHooks,
+  });
+
+  // Maintain dual-source message lexical_terms index live as messages commit or supersede (D01).
+  runtime.subscribe((event) => {
+    if (event.type === "message.created" && event.message.status === "committed" && event.message.content.trim()) {
+      cognitiveIndex.indexMessage(event.message);
+    } else if (event.type === "message.completed" && event.message.content.trim()) {
+      cognitiveIndex.indexMessage(event.message);
+    } else if (event.type === "messages.superseded") {
+      for (const id of event.messageIds) cognitiveIndex.removeMessageIndex(id);
+    }
   });
 
   const workSessions = new WorkSessionManager(db, sideEffectLedger, runtime, gateway, identity, overrides.taskExecutor, cognitiveIndex, feedbackLedger);
   const orchestrator = new CompanionOrchestrator(db, toolGateway, runtime, workSessions);
+  const learningWorker = new LearningWorker(db, cognitiveIndex, feedbackLedger, gateway, overrides.checkPinnedModel);
+  const recoveryWatchdog = new RecoveryWatchdog(db, toolGateway, cognitiveIndex, workSessions);
+  const forgetAndBackup = new ForgetAndBackupService(db, cognitiveIndex);
   for (const t of workSessions.createTools()) toolGateway.registerTool(t);
   toolGateway.registerAlias("work_session_spawn", "work_session", (a) => ({ ...a, action: "spawn" }));
   toolGateway.registerAlias("work_session_control", "work_session", (a) => ({ ...a }));
@@ -258,7 +297,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const apiDeps: ApiRouterDeps = {
     notifications, routines, browserAdapter,
     db, backupService, credBroker, gateway, toolGateway, workspace, runtime, workSessions, orchestrator, memoryStore,
-    cognitiveIndex, feedbackLedger,
+    cognitiveIndex, feedbackLedger, learningWorker, recoveryWatchdog, forgetAndBackup,
     identity, modelSettings, sideChats, getConnectionSettings, updateConnectionSettings, clearConnectionSecret,
     recoveryReport, startedAt,
   };
@@ -275,7 +314,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
 
   return {
     config, db, backupService, credBroker, budgetLedger, gateway, toolGateway, workspace, pimBackend,
-    memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, runtime, workSessions, orchestrator, server, recoveryReport,
+    memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, runtime, workSessions, orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup, server, recoveryReport,
     notifications, routines, browserAdapter,
     shutdown: () => {
       if (routineTimer) clearInterval(routineTimer);

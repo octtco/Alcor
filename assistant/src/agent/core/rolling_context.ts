@@ -73,6 +73,49 @@ export function modelMessagesFromItems(items: readonly ModelConversationItem[]):
   );
 }
 
+/**
+ * 3A Window-Edge Wire-Protocol Repair (V1.3 §3.2):
+ * - Drops orphaned `function_call_output` whose matching `function_call` was cut off before the anchor.
+ * - Drops dangling `function_call` that has no matching `function_call_output`.
+ * - Strips corrupted/empty Anthropic/OpenAI thinking signatures from replayed `function_call` items.
+ */
+export function repairConversationItemEdges(items: readonly ModelConversationItem[]): ModelConversationItem[] {
+  const callIds = new Set<string>();
+  const outputIds = new Set<string>();
+  for (const item of items) {
+    if (item.type === "function_call") callIds.add(item.callId);
+    else if (item.type === "function_call_output") outputIds.add(item.callId);
+  }
+  const repaired: ModelConversationItem[] = [];
+  for (const item of items) {
+    if (item.type === "function_call") {
+      if (!outputIds.has(item.callId)) continue;
+      if (item.providerContext?.anthropicThinking) {
+        const cleanThinking = item.providerContext.anthropicThinking.filter((b) =>
+          b.type === "thinking" ? Boolean(b.thinking?.trim() && b.signature?.trim()) : Boolean(b.data?.trim()),
+        );
+        repaired.push({
+          ...item,
+          providerContext: {
+            ...item.providerContext,
+            anthropicThinking: cleanThinking.length ? cleanThinking : undefined,
+          },
+        });
+        continue;
+      }
+      repaired.push(item);
+      continue;
+    }
+    if (item.type === "function_call_output") {
+      if (!callIds.has(item.callId)) continue;
+      repaired.push(item);
+      continue;
+    }
+    repaired.push(item);
+  }
+  return repaired;
+}
+
 // --- Token Estimation & Safe Rolling Compaction ---
 
 export function estimateTokens(value: unknown): number {

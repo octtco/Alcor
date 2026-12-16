@@ -4,7 +4,8 @@ import path from "node:path";
 import { detectInlineSecretPattern } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity } from "../../kernel/tool_gateway.ts";
 import type {
-  CognitiveAuthority, CognitiveKind, CognitiveScope, CognitiveState, CognitiveVisibility,
+  CognitiveAuthority, CognitiveEvidenceEntry, CognitiveKind, CognitiveScope, CognitiveState, CognitiveVisibility,
+  SensitivityClassificationReserved,
 } from "../../types.ts";
 
 const MAX_SNAPSHOTS_PER_ITEM = 5;
@@ -28,12 +29,15 @@ export interface VaultDocument {
   authority: CognitiveAuthority;
   state: CognitiveState;
   currentStatus: string | null;
-  classification: string | null;
+  classification: SensitivityClassificationReserved;
   validFrom: string | null;
   validTo: string | null;
   title: string;
   body: string;
   sourceRefs: string[];
+  evidence?: CognitiveEvidenceEntry[];
+  triggerScope?: CognitiveScope | null;
+  forbidWhen?: string | null;
   supersedes: string | null;
   promotedTo: string | null;
   lastEventKey: string | null;
@@ -42,6 +46,79 @@ export interface VaultDocument {
   filePath: string;
   contentHash: string;
   diagnostic: string | null;
+}
+
+export interface UpsertWikiPageInput {
+  id?: string;
+  slug: string;
+  category?: "entities" | "preferences" | "decisions" | "general";
+  entityKey?: string | null;
+  scope: CognitiveScope;
+  visibility: CognitiveVisibility;
+  authority?: CognitiveAuthority;
+  currentStatus?: string | null;
+  validFrom?: string | null;
+  validTo?: string | null;
+  title: string;
+  currentSection: string;
+  historyEntries?: string[];
+  links?: string[];
+  sourceRefs?: string[];
+  idempotencyKey?: string;
+  expectedHash?: string;
+  classification?: SensitivityClassificationReserved;
+}
+
+export interface TransitionEntityStateInput {
+  entityKey: string;
+  slug: string;
+  title: string;
+  scope: CognitiveScope;
+  visibility: CognitiveVisibility;
+  nextStatus: string;
+  nextCurrentSummary: string;
+  historyNoteForPrevious?: string;
+  occurredAt?: string;
+  sourceRef: string;
+  idempotencyKey?: string;
+  category?: "entities" | "preferences" | "decisions" | "general";
+}
+
+export interface UpsertCandidateInput {
+  id?: string;
+  scope: CognitiveScope;
+  visibility: CognitiveVisibility;
+  authority?: CognitiveAuthority;
+  title?: string;
+  body: string;
+  evidence: CognitiveEvidenceEntry;
+  idempotencyKey?: string;
+  classification?: SensitivityClassificationReserved;
+}
+
+export interface UpsertNoteInput {
+  id?: string;
+  slug: string;
+  title: string;
+  body: string;
+  scope?: CognitiveScope;
+  visibility?: CognitiveVisibility;
+  sourceRefs?: string[];
+  expectedHash?: string;
+  classification?: SensitivityClassificationReserved;
+}
+
+export interface UpsertSkillInput {
+  id?: string;
+  slug: string;
+  title: string;
+  body: string;
+  triggerScope: CognitiveScope;
+  forbidWhen?: string | null;
+  visibility?: CognitiveVisibility;
+  sourceRefs?: string[];
+  promotedFrom?: string | null;
+  classification?: SensitivityClassificationReserved;
 }
 
 export interface RevocationTombstone {
@@ -175,6 +252,9 @@ export function serializeVaultMarkdown(doc: Omit<VaultDocument, "filePath" | "co
   if (doc.validTo) lines.push(`validTo: ${formatScalar(doc.validTo)}`);
   if (doc.title) lines.push(`title: ${formatScalar(doc.title)}`);
   lines.push(`sourceRefs: ${JSON.stringify(doc.sourceRefs)}`);
+  if (doc.evidence && doc.evidence.length > 0) lines.push(`evidence: ${JSON.stringify(doc.evidence)}`);
+  if (doc.triggerScope) lines.push(`triggerScope: ${JSON.stringify(normalizeScope(doc.triggerScope))}`);
+  if (doc.forbidWhen) lines.push(`forbidWhen: ${formatScalar(doc.forbidWhen)}`);
   if (doc.supersedes) lines.push(`supersedes: ${formatScalar(doc.supersedes)}`);
   if (doc.promotedTo) lines.push(`promotedTo: ${formatScalar(doc.promotedTo)}`);
   if (doc.lastEventKey) lines.push(`lastEventKey: ${formatScalar(doc.lastEventKey)}`);
@@ -238,6 +318,10 @@ export function parseVaultMarkdown(raw: string, filePath: string): VaultDocument
   const visibility = normalizeVisibility({ kind: visObj.kind, id: typeof visObj.id === "string" ? visObj.id : undefined });
   const scopeRaw = meta.scope && typeof meta.scope === "object" && !Array.isArray(meta.scope) ? (meta.scope as CognitiveScope) : {};
   const sourceRefs = Array.isArray(meta.sourceRefs) ? meta.sourceRefs.map(String) : [];
+  const evidence = Array.isArray(meta.evidence) ? (meta.evidence as CognitiveEvidenceEntry[]) : undefined;
+  const triggerScope = meta.triggerScope && typeof meta.triggerScope === "object" && !Array.isArray(meta.triggerScope)
+    ? normalizeScope(meta.triggerScope as CognitiveScope) : null;
+  const forbidWhen = typeof meta.forbidWhen === "string" ? meta.forbidWhen : null;
   const body = match[2]!.trim();
   if (!body) return makeMalformed("Document body cannot be empty.");
 
@@ -253,6 +337,9 @@ export function parseVaultMarkdown(raw: string, filePath: string): VaultDocument
     validTo: typeof meta.validTo === "string" ? meta.validTo : null,
     title: typeof meta.title === "string" ? meta.title : "",
     body, sourceRefs,
+    ...(evidence ? { evidence } : {}),
+    ...(triggerScope ? { triggerScope } : {}),
+    ...(forbidWhen ? { forbidWhen } : {}),
     supersedes: typeof meta.supersedes === "string" ? meta.supersedes : null,
     promotedTo: typeof meta.promotedTo === "string" ? meta.promotedTo : null,
     lastEventKey: typeof meta.lastEventKey === "string" ? meta.lastEventKey : null,
@@ -528,6 +615,327 @@ export class MarkdownVault {
     };
   }
 
+  public resolveWikiPath(slug: string, visibility: CognitiveVisibility, category = "entities"): string {
+    const safeSlug = sanitizeSegment(slug);
+    if (visibility.kind === "side_chat" && visibility.id) {
+      return path.join(this.sideChatsDir, sanitizeSegment(visibility.id), `wiki_${safeSlug}.md`);
+    }
+    if (visibility.kind === "project" && visibility.id) {
+      return path.join(this.wikiDir, "projects", sanitizeSegment(visibility.id), `${safeSlug}.md`);
+    }
+    return path.join(this.wikiDir, "global", sanitizeSegment(category), `${safeSlug}.md`);
+  }
+
+  public resolveCandidatePath(id: string, visibility: CognitiveVisibility): string {
+    const safeId = sanitizeSegment(id);
+    if (visibility.kind === "side_chat" && visibility.id) {
+      return path.join(this.sideChatsDir, sanitizeSegment(visibility.id), `${safeId}.md`);
+    }
+    return path.join(this.candidatesDir, `${safeId}.md`);
+  }
+
+  public resolveNotePath(slug: string, visibility: CognitiveVisibility): string {
+    const safeSlug = sanitizeSegment(slug);
+    if (visibility.kind === "side_chat" && visibility.id) {
+      return path.join(this.sideChatsDir, sanitizeSegment(visibility.id), `note_${safeSlug}.md`);
+    }
+    return path.join(this.notesDir, `${safeSlug}.md`);
+  }
+
+  public resolveSkillPath(slug: string): string {
+    return path.join(this.skillsDir, `${sanitizeSegment(slug)}.md`);
+  }
+
+  private renderWikiBody(title: string, currentSection: string, historyEntries: readonly string[], links: readonly string[] = []): string {
+    const parts = [`# ${title.trim()}`, "", "## 当前", currentSection.trim()];
+    if (historyEntries.length > 0) {
+      parts.push("", "## 历史", ...historyEntries.map((h) => (h.startsWith("- ") ? h : `- ${h}`)));
+    }
+    if (links.length > 0) {
+      parts.push("", "## 关联", ...links.map((l) => (l.startsWith("- ") ? l : `- [[${l.replace(/^\[\[|\]\]$/g, "")}]]`)));
+    }
+    return parts.join("\n");
+  }
+
+  private parseWikiSections(body: string): { currentLines: string[]; historyLines: string[]; linkLines: string[] } {
+    const currentLines: string[] = [], historyLines: string[] = [], linkLines: string[] = [];
+    let section: "none" | "current" | "history" | "links" = "none";
+    for (const line of body.split(/\r?\n/)) {
+      const t = line.trim();
+      if (t === "## 当前") { section = "current"; continue; }
+      if (t === "## 历史") { section = "history"; continue; }
+      if (t === "## 关联") { section = "links"; continue; }
+      if (!t) continue;
+      if (section === "current") currentLines.push(t);
+      else if (section === "history") historyLines.push(t);
+      else if (section === "links") linkLines.push(t);
+    }
+    return { currentLines, historyLines, linkLines };
+  }
+
+  private writeGenericDocument(
+    filePath: string,
+    existing: VaultDocument | undefined,
+    doc: Omit<VaultDocument, "filePath" | "contentHash" | "diagnostic">,
+    expectedHash?: string,
+  ): VaultWriteResult {
+    if (detectInlineSecretPattern([doc.body]) || classifyLocalSensitivity(doc.body).level === "secret") {
+      return { ok: false, reason: "Inline secret detected; refused to persist document." };
+    }
+    if (doc.authority !== "external_untrusted" && INJECTION_PATTERNS.some((re) => re.test(doc.body))) {
+      return { ok: false, reason: "Potential prompt injection detected; refused to persist document." };
+    }
+    const revoked = this.isRevoked({ itemId: doc.id, sourceRefs: doc.sourceRefs });
+    if (revoked) return { ok: false, reason: `Refused to resurrect revoked item/source (${revoked.itemId}).` };
+
+    if (existing) {
+      const diskRaw = fs.existsSync(existing.filePath) ? fs.readFileSync(existing.filePath, "utf8") : null;
+      const diskHash = diskRaw !== null ? sha256(diskRaw) : "";
+      if (expectedHash && diskRaw !== null && diskHash !== expectedHash) {
+        const parsedDisk = parseVaultMarkdown(diskRaw, existing.filePath);
+        const conflictPath = existing.filePath.replace(/\.md$/, `.conflict.${Date.now()}.md`);
+        atomicWriteFile(conflictPath, serializeVaultMarkdown(doc));
+        return {
+          ok: false, conflict: true, conflictPath, expectedHash, diskHash,
+          externalDocument: parsedDisk,
+          reason: `External edit detected on ${path.basename(existing.filePath)}; preserved external file and wrote candidate to ${path.basename(conflictPath)}.`,
+        };
+      }
+      if (diskRaw !== null) this.saveItemSnapshot(existing.id, existing.version, diskRaw);
+    }
+
+    const serialized = serializeVaultMarkdown(doc);
+    atomicWriteFile(filePath, serialized);
+    return {
+      ok: true,
+      document: { ...doc, filePath, contentHash: sha256(serialized), diagnostic: null },
+      created: !existing,
+      unchanged: false,
+      previousVersion: existing ? existing.version : null,
+    };
+  }
+
+  /** Upserts a compiled LLM Wiki page under `memory/wiki/{global,projects/<id>}/` (1C SoT). */
+  public upsertWikiPage(input: UpsertWikiPageInput): VaultWriteResult {
+    const visibility = normalizeVisibility(input.visibility);
+    const scope = normalizeScope(input.scope);
+    const sourceRefs = Array.from(new Set((input.sourceRefs ?? []).map((s) => s.trim()).filter(Boolean)));
+    const allDocs = this.scanAll();
+    const visSig = canonicalVisibilitySignature(visibility);
+    const existing = input.id
+      ? allDocs.find((d) => d.id === input.id)
+      : input.entityKey
+        ? allDocs.find((d) => d.kind === "episode" && d.entityKey === input.entityKey && canonicalVisibilitySignature(d.visibility) === visSig)
+        : allDocs.find((d) => d.filePath === this.resolveWikiPath(input.slug, visibility, input.category ?? "entities"));
+
+    if (existing && input.idempotencyKey && existing.lastEventKey === input.idempotencyKey) {
+      return { ok: true, document: existing, created: false, unchanged: true, previousVersion: null };
+    }
+
+    const now = new Date().toISOString();
+    const id = existing?.id ?? input.id?.trim() ?? `wiki_${sanitizeSegment(input.slug)}_${randomUUID().replace(/-/g, "").slice(0, 6)}`;
+    const filePath = existing?.filePath ?? this.resolveWikiPath(input.slug, visibility, input.category ?? "entities");
+    const body = this.renderWikiBody(input.title, input.currentSection, input.historyEntries ?? [], input.links ?? []);
+    const nextDoc: Omit<VaultDocument, "filePath" | "contentHash" | "diagnostic"> = {
+      id,
+      version: existing ? existing.version + 1 : 1,
+      kind: "episode",
+      key: null,
+      entityKey: input.entityKey ?? existing?.entityKey ?? null,
+      scope,
+      visibility,
+      authority: input.authority ?? existing?.authority ?? "inferred",
+      state: "active",
+      currentStatus: input.currentStatus !== undefined ? input.currentStatus : (existing?.currentStatus ?? "known"),
+      classification: input.classification !== undefined ? input.classification : (existing?.classification ?? null),
+      validFrom: input.validFrom ?? existing?.validFrom ?? now.slice(0, 10),
+      validTo: input.validTo ?? null,
+      title: input.title.trim(),
+      body,
+      sourceRefs: Array.from(new Set([...(existing?.sourceRefs ?? []), ...sourceRefs])),
+      supersedes: existing ? `${existing.id}@${existing.version}` : null,
+      promotedTo: null,
+      lastEventKey: input.idempotencyKey ?? null,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+    return this.writeGenericDocument(filePath, existing, nextDoc, input.expectedHash);
+  }
+
+  /**
+   * Bitemporal entity/decision state evolution (R02 / R03 / D02):
+   * Moves previous `## 当前` content into `## 历史` (never erasing history!) and updates `## 当前` + `currentStatus`.
+   */
+  public transitionEntityState(input: TransitionEntityStateInput): VaultWriteResult {
+    const visibility = normalizeVisibility(input.visibility);
+    const visSig = canonicalVisibilitySignature(visibility);
+    const existing = this.scanAll().find(
+      (d) => d.kind === "episode" && d.entityKey === input.entityKey && canonicalVisibilitySignature(d.visibility) === visSig,
+    );
+    if (existing && input.idempotencyKey && existing.lastEventKey === input.idempotencyKey) {
+      return { ok: true, document: existing, created: false, unchanged: true, previousVersion: null };
+    }
+
+    const occurredAt = (input.occurredAt ?? new Date().toISOString()).slice(0, 10);
+    const prevSections = existing ? this.parseWikiSections(existing.body) : { currentLines: [], historyLines: [], linkLines: [] };
+    const nextHistory = [...prevSections.historyLines];
+    if (existing && prevSections.currentLines.length > 0) {
+      const span = existing.validFrom ? `${existing.validFrom} – ${occurredAt}` : `截至 ${occurredAt}`;
+      const archivedSummary = input.historyNoteForPrevious
+        ?? prevSections.currentLines.map((l) => l.replace(/^- /, "")).join("；");
+      nextHistory.unshift(`- ${span}：${archivedSummary}`);
+    }
+
+    const currentBullet = input.nextCurrentSummary.trim().startsWith("- ")
+      ? input.nextCurrentSummary.trim()
+      : `- ${input.nextCurrentSummary.trim()}（来源 \`${input.sourceRef}\`）`;
+
+    return this.upsertWikiPage({
+      id: existing?.id,
+      slug: input.slug,
+      category: input.category ?? "entities",
+      entityKey: input.entityKey,
+      scope: input.scope,
+      visibility,
+      authority: existing?.authority ?? "inferred",
+      currentStatus: input.nextStatus,
+      validFrom: occurredAt,
+      validTo: null,
+      title: input.title,
+      currentSection: currentBullet,
+      historyEntries: nextHistory,
+      links: prevSections.linkLines.map((l) => l.replace(/^- /, "")),
+      sourceRefs: [input.sourceRef],
+      idempotencyKey: input.idempotencyKey,
+    });
+  }
+
+  /**
+   * Stores a single-observation / inferred candidate in `memory/candidates/` (or `memory/side_chats/<id>/`).
+   * - Enforces `state: "candidate"` so single observations (like feather preference on a keyboard) never auto-promote to rules (R02).
+   * - Deduplicates evidence by `taskId` so 20 retries in 1 task count as 1 independent sample (D03).
+   * - Never allows `origin: "web"` to escalate to `user_explicit` (B05).
+   */
+  public upsertCandidate(input: UpsertCandidateInput): VaultWriteResult {
+    const visibility = normalizeVisibility(input.visibility);
+    const scope = normalizeScope(input.scope);
+    const authority: CognitiveAuthority = input.evidence.origin === "web"
+      ? "external_untrusted"
+      : (input.authority === "user_explicit" ? "inferred" : (input.authority ?? "inferred"));
+    const body = input.body.trim();
+    if (!body) return { ok: false, reason: "Candidate body cannot be empty." };
+
+    const allDocs = this.scanAll();
+    const existing = input.id
+      ? allDocs.find((d) => d.id === input.id)
+      : allDocs.find(
+          (d) => d.kind === "candidate"
+            && canonicalVisibilitySignature(d.visibility) === canonicalVisibilitySignature(visibility)
+            && canonicalScopeSignature(d.scope) === canonicalScopeSignature(scope)
+            && d.body === body,
+        );
+    if (existing && input.idempotencyKey && existing.lastEventKey === input.idempotencyKey) {
+      return { ok: true, document: existing, created: false, unchanged: true, previousVersion: null };
+    }
+
+    const prevEvidence = existing?.evidence ?? [];
+    // D03: deduplicate repeated retries within the same taskId (count 1 independent sample per taskId).
+    const sameTaskExists = input.evidence.taskId
+      ? prevEvidence.some((e) => e.taskId === input.evidence.taskId && e.role === input.evidence.role)
+      : prevEvidence.some((e) => e.sourceRef === input.evidence.sourceRef && e.role === input.evidence.role);
+    const nextEvidence = sameTaskExists ? prevEvidence : [...prevEvidence, input.evidence];
+
+    const now = new Date().toISOString();
+    const id = existing?.id ?? input.id?.trim() ?? `cand_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const filePath = existing?.filePath ?? this.resolveCandidatePath(id, visibility);
+    const nextDoc: Omit<VaultDocument, "filePath" | "contentHash" | "diagnostic"> = {
+      id,
+      version: existing ? existing.version + 1 : 1,
+      kind: "candidate",
+      key: null,
+      entityKey: null,
+      scope,
+      visibility,
+      authority,
+      state: "candidate",
+      currentStatus: null,
+      classification: input.classification ?? null,
+      validFrom: null,
+      validTo: null,
+      title: input.title ?? existing?.title ?? "",
+      body,
+      sourceRefs: Array.from(new Set([...(existing?.sourceRefs ?? []), input.evidence.sourceRef])),
+      evidence: nextEvidence,
+      supersedes: existing ? `${existing.id}@${existing.version}` : null,
+      promotedTo: existing?.promotedTo ?? null,
+      lastEventKey: input.idempotencyKey ?? null,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+    return this.writeGenericDocument(filePath, existing, nextDoc);
+  }
+
+  /** User-authored freeform note (`memory/notes/` or `memory/side_chats/<id>/`). */
+  public upsertNote(input: UpsertNoteInput): VaultWriteResult {
+    const visibility = normalizeVisibility(input.visibility ?? { kind: "global" });
+    const filePath = this.resolveNotePath(input.slug, visibility);
+    const existing = this.scanAll().find((d) => (input.id && d.id === input.id) || d.filePath === filePath);
+    const now = new Date().toISOString();
+    const id = existing?.id ?? input.id?.trim() ?? `note_${sanitizeSegment(input.slug)}_${randomUUID().replace(/-/g, "").slice(0, 6)}`;
+    const nextDoc: Omit<VaultDocument, "filePath" | "contentHash" | "diagnostic"> = {
+      id, version: existing ? existing.version + 1 : 1, kind: "note", key: null, entityKey: null,
+      scope: normalizeScope(input.scope), visibility, authority: "user_explicit", state: "active",
+      currentStatus: null, classification: input.classification ?? null, validFrom: null, validTo: null,
+      title: input.title.trim(), body: input.body.trim(),
+      sourceRefs: Array.from(new Set([...(existing?.sourceRefs ?? []), ...(input.sourceRefs ?? [])])),
+      supersedes: existing ? `${existing.id}@${existing.version}` : null, promotedTo: null, lastEventKey: null,
+      createdAt: existing?.createdAt ?? now, updatedAt: now,
+    };
+    return this.writeGenericDocument(filePath, existing, nextDoc, input.expectedHash);
+  }
+
+  /** Reserved Phase 3 skill asset (`memory/skills/<slug>.md`). */
+  public upsertSkill(input: UpsertSkillInput): VaultWriteResult {
+    const visibility = normalizeVisibility(input.visibility ?? { kind: "global" });
+    const filePath = this.resolveSkillPath(input.slug);
+    const existing = this.scanAll().find((d) => (input.id && d.id === input.id) || d.filePath === filePath);
+    const now = new Date().toISOString();
+    const id = existing?.id ?? input.id?.trim() ?? `skill_${sanitizeSegment(input.slug)}`;
+    const nextDoc: Omit<VaultDocument, "filePath" | "contentHash" | "diagnostic"> = {
+      id, version: existing ? existing.version + 1 : 1, kind: "skill", key: null, entityKey: null,
+      scope: normalizeScope(input.triggerScope), visibility, authority: "inferred", state: "active",
+      currentStatus: null, classification: input.classification ?? null, validFrom: null, validTo: null,
+      title: input.title.trim(), body: input.body.trim(),
+      sourceRefs: Array.from(new Set([...(existing?.sourceRefs ?? []), ...(input.sourceRefs ?? [])])),
+      triggerScope: normalizeScope(input.triggerScope), forbidWhen: input.forbidWhen ?? null,
+      supersedes: existing ? `${existing.id}@${existing.version}` : null, promotedTo: input.promotedFrom ?? null,
+      lastEventKey: null, createdAt: existing?.createdAt ?? now, updatedAt: now,
+    };
+    return this.writeGenericDocument(filePath, existing, nextDoc);
+  }
+
+  /**
+   * V02 explicit sharing of ONE side-chat rule to target visibility (global or project):
+   * Copies ONLY the explicit rule body (never raw side-chat transcript, summary, or unshared candidates!).
+   */
+  public shareSideChatRule(sideChatId: string, sideRuleId: string, targetVisibility: CognitiveVisibility): VaultWriteResult {
+    const source = this.readDocumentById(sideRuleId);
+    if (!source || source.kind !== "rule" || source.visibility.kind !== "side_chat" || source.visibility.id !== sideChatId) {
+      return { ok: false, reason: "Side-chat rule not found in specified side chat." };
+    }
+    const targetVis = normalizeVisibility(targetVisibility);
+    if (targetVis.kind === "side_chat") return { ok: false, reason: "Target visibility must be global or project." };
+    return this.upsertRule({
+      key: source.key ?? source.id,
+      scope: source.scope,
+      visibility: targetVis,
+      authority: "user_explicit",
+      title: source.title,
+      body: source.body,
+      sourceRefs: [`shared_rule:${source.id}@${source.version}`],
+    });
+  }
+
   /** T5 Forget: write fsync'd tombstone FIRST, then delete target `.md` and all item snapshots. */
   public revokeAndForget(itemId: string, reason = "user_revoked"): { revoked: boolean; tombstone: RevocationTombstone | null } {
     const existing = this.readDocumentById(itemId);
@@ -544,5 +952,90 @@ export class MarkdownVault {
     const snapDir = path.join(this.historyDir, sanitizeSegment(existing.id));
     if (fs.existsSync(snapDir)) fs.rmSync(snapDir, { recursive: true, force: true });
     return { revoked: true, tombstone };
+  }
+
+  /**
+   * T5 Surgical Forget by sourceRef (covers single-item files AND aggregate Wiki pages + snapshots, Red-Team P0-8):
+   * 1) fsyncs tombstone into `revocations.jsonl` FIRST
+   * 2) deletes single-source docs OR rewrites aggregate Wiki pages removing lines/refs tied to `sourceRef`
+   * 3) removes any `memory_history/<itemId>/v*.md` snapshots containing that `sourceRef`!
+   */
+  public purgeSourceAndRewritePages(sourceRef: string, reason = "user_source_revoked"): {
+    tombstone: RevocationTombstone; deletedIds: string[]; rewrittenIds: string[]; purgedSnapshots: number;
+  } {
+    const ref = sourceRef.trim();
+    const tombstone: RevocationTombstone = {
+      revokedAt: new Date().toISOString(),
+      itemId: `source:${ref}`,
+      sourceRefs: [ref],
+      contentHash: sha256(ref),
+      reason,
+    };
+    this.appendRevocation(tombstone);
+
+    const deletedIds: string[] = [], rewrittenIds: string[] = [];
+    let purgedSnapshots = 0;
+
+    for (const doc of this.scanAll()) {
+      const refsMatch = doc.sourceRefs.includes(ref) || doc.body.includes(ref);
+      if (!refsMatch) continue;
+      const remainingRefs = doc.sourceRefs.filter((r) => r !== ref);
+      const snapDir = path.join(this.historyDir, sanitizeSegment(doc.id));
+
+      if (remainingRefs.length === 0 || doc.kind !== "episode") {
+        try { if (fs.existsSync(doc.filePath)) fs.unlinkSync(doc.filePath); } catch { /* ignore */ }
+        if (fs.existsSync(snapDir)) {
+          purgedSnapshots += fs.readdirSync(snapDir).length;
+          fs.rmSync(snapDir, { recursive: true, force: true });
+        }
+        deletedIds.push(doc.id);
+      } else {
+        // Aggregate Wiki page: remove lines referencing the revoked source & purge matching historical snapshots
+        const filteredBody = doc.body.split(/\r?\n/).filter((line) => !line.includes(ref)).join("\n").trim();
+        if (!filteredBody) {
+          try { if (fs.existsSync(doc.filePath)) fs.unlinkSync(doc.filePath); } catch { /* ignore */ }
+          deletedIds.push(doc.id);
+        } else {
+          const nextDoc: Omit<VaultDocument, "filePath" | "contentHash" | "diagnostic"> = {
+            ...doc,
+            version: doc.version + 1,
+            body: filteredBody,
+            sourceRefs: remainingRefs,
+            supersedes: `${doc.id}@${doc.version}`,
+            updatedAt: new Date().toISOString(),
+          };
+          atomicWriteFile(doc.filePath, serializeVaultMarkdown(nextDoc));
+          rewrittenIds.push(doc.id);
+        }
+        if (fs.existsSync(snapDir)) {
+          for (const f of fs.readdirSync(snapDir)) {
+            const p = path.join(snapDir, f);
+            try {
+              if (fs.readFileSync(p, "utf8").includes(ref)) { fs.unlinkSync(p); purgedSnapshots += 1; }
+            } catch { /* ignore */ }
+          }
+        }
+      }
+    }
+
+    return { tombstone, deletedIds, rewrittenIds, purgedSnapshots };
+  }
+
+  /** Applies external revocations.jsonl after restoring an older backup so forgotten items NEVER resurrect (R11). */
+  public enforceRevocationsOnDisk(): { scrubbedFiles: number; scrubbedSnapshots: number } {
+    const tombstones = this.readRevocations();
+    if (!tombstones.length) return { scrubbedFiles: 0, scrubbedSnapshots: 0 };
+    let scrubbedFiles = 0, scrubbedSnapshots = 0;
+    for (const doc of this.scanAll()) {
+      const hit = this.isRevoked({ itemId: doc.id, sourceRefs: doc.sourceRefs, contentHash: doc.contentHash });
+      if (!hit) continue;
+      try { if (fs.existsSync(doc.filePath)) { fs.unlinkSync(doc.filePath); scrubbedFiles += 1; } } catch { /* ignore */ }
+      const snapDir = path.join(this.historyDir, sanitizeSegment(doc.id));
+      if (fs.existsSync(snapDir)) {
+        scrubbedSnapshots += fs.readdirSync(snapDir).length;
+        fs.rmSync(snapDir, { recursive: true, force: true });
+      }
+    }
+    return { scrubbedFiles, scrubbedSnapshots };
   }
 }

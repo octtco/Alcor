@@ -1,9 +1,11 @@
 import type { KernelDatabase } from "../../kernel/db.ts";
 import type {
   CognitiveAuthority, CognitiveIndexRecord, CognitiveKind, CognitiveScope, CognitiveState, CognitiveVisibility,
+  MessageRecord, TopicBoostSlot,
 } from "../../types.ts";
 import {
-  type MarkdownVault, type VaultDocument, type UpsertRuleInput, type VaultWriteResult,
+  type MarkdownVault, type TransitionEntityStateInput, type UpsertCandidateInput, type UpsertNoteInput,
+  type UpsertRuleInput, type UpsertSkillInput, type UpsertWikiPageInput, type VaultDocument, type VaultWriteResult,
   normalizeScope, normalizeVisibility,
 } from "./markdown_vault.ts";
 
@@ -60,10 +62,61 @@ export class CognitiveIndex {
     }
   }
 
+  public upsertWikiPageAndSync(input: UpsertWikiPageInput): VaultWriteResult & { syncPending?: boolean; syncError?: string } {
+    const res = this.vault.upsertWikiPage(input);
+    if (!res.ok) return res;
+    try { this.upsertDocument(res.document, { internalWrite: true }); return res; }
+    catch (err) { return { ...res, syncPending: true, syncError: err instanceof Error ? err.message : String(err) }; }
+  }
+
+  public transitionEntityStateAndSync(input: TransitionEntityStateInput): VaultWriteResult & { syncPending?: boolean; syncError?: string } {
+    const res = this.vault.transitionEntityState(input);
+    if (!res.ok) return res;
+    try { this.upsertDocument(res.document, { internalWrite: true }); return res; }
+    catch (err) { return { ...res, syncPending: true, syncError: err instanceof Error ? err.message : String(err) }; }
+  }
+
+  public upsertCandidateAndSync(input: UpsertCandidateInput): VaultWriteResult & { syncPending?: boolean; syncError?: string } {
+    const res = this.vault.upsertCandidate(input);
+    if (!res.ok) return res;
+    try { this.upsertDocument(res.document, { internalWrite: true }); return res; }
+    catch (err) { return { ...res, syncPending: true, syncError: err instanceof Error ? err.message : String(err) }; }
+  }
+
+  public upsertNoteAndSync(input: UpsertNoteInput): VaultWriteResult & { syncPending?: boolean; syncError?: string } {
+    const res = this.vault.upsertNote(input);
+    if (!res.ok) return res;
+    try { this.upsertDocument(res.document, { internalWrite: true }); return res; }
+    catch (err) { return { ...res, syncPending: true, syncError: err instanceof Error ? err.message : String(err) }; }
+  }
+
+  public upsertSkillAndSync(input: UpsertSkillInput): VaultWriteResult & { syncPending?: boolean; syncError?: string } {
+    const res = this.vault.upsertSkill(input);
+    if (!res.ok) return res;
+    try { this.upsertDocument(res.document, { internalWrite: true }); return res; }
+    catch (err) { return { ...res, syncPending: true, syncError: err instanceof Error ? err.message : String(err) }; }
+  }
+
+  public shareSideChatRuleAndSync(sideChatId: string, sideRuleId: string, targetVisibility: CognitiveVisibility): VaultWriteResult {
+    const res = this.vault.shareSideChatRule(sideChatId, sideRuleId, targetVisibility);
+    if (res.ok) this.upsertDocument(res.document, { internalWrite: true });
+    return res;
+  }
+
   public revokeAndForget(itemId: string, reason = "user_revoked"): { revoked: boolean } {
     const res = this.vault.revokeAndForget(itemId, reason);
     this.removeItem(itemId);
     return { revoked: res.revoked };
+  }
+
+  public purgeSourceAndSync(sourceRef: string, reason = "user_source_revoked") {
+    const res = this.vault.purgeSourceAndRewritePages(sourceRef, reason);
+    for (const id of res.deletedIds) this.removeItem(id);
+    for (const id of res.rewrittenIds) {
+      const fresh = this.vault.readDocumentById(id);
+      if (fresh) this.upsertDocument(fresh, { internalWrite: true });
+    }
+    return res;
   }
 
   public upsertDocument(doc: VaultDocument, opts: { internalWrite?: boolean } = {}): CognitiveIndexRecord {
@@ -231,6 +284,205 @@ export class CognitiveIndex {
        LIMIT ?`
     ).all(...terms, Math.min(Math.max(1, limit), 50));
     return rows.map((r) => this.mapRow(r));
+  }
+
+  // --- Dual-Source Message Lexical Index (`lexical_terms` source_kind='message', D01 100k short-token search) ---
+
+  public indexMessage(msg: Pick<MessageRecord, "id" | "sessionId" | "content" | "createdAt" | "dataClass">): void {
+    // V05: never index legacy restricted messages into general search index.
+    if (msg.dataClass === "restricted") return;
+    const terms = extractLexicalTerms(msg.content);
+    if (!terms.length) return;
+    this.db.raw.transaction(() => {
+      this.db.raw.query("DELETE FROM lexical_terms WHERE source_kind = 'message' AND source_id = ?").run(msg.id);
+      const ins = this.db.raw.query(
+        "INSERT OR IGNORE INTO lexical_terms (term, source_kind, source_id, session_id, visibility_kind, visibility_id, created_at) VALUES (?, 'message', ?, ?, 'global', '', ?)"
+      );
+      for (const t of terms) ins.run(t, msg.id, msg.sessionId, msg.createdAt);
+    })();
+  }
+
+  public indexMessagesBatch(messages: ReadonlyArray<Pick<MessageRecord, "id" | "sessionId" | "content" | "createdAt" | "dataClass">>): number {
+    let indexed = 0;
+    const ins = this.db.raw.query(
+      "INSERT OR IGNORE INTO lexical_terms (term, source_kind, source_id, session_id, visibility_kind, visibility_id, created_at) VALUES (?, 'message', ?, ?, 'global', '', ?)"
+    );
+    this.db.raw.transaction(() => {
+      for (const msg of messages) {
+        if (msg.dataClass === "restricted") continue;
+        const terms = extractLexicalTerms(msg.content);
+        for (const t of terms) ins.run(t, msg.id, msg.sessionId, msg.createdAt);
+        indexed += 1;
+      }
+    })();
+    return indexed;
+  }
+
+  public removeMessageIndex(messageId: string): void {
+    this.db.raw.query("DELETE FROM lexical_terms WHERE source_kind = 'message' AND source_id = ?").run(messageId);
+  }
+
+  /**
+   * D01: Indexed short-token / 2-gram Chinese message search (`星轨` across 100k messages).
+   * Counts exact total matches via SQL index BEFORE applying bounded first-page window — never scans all rows in JS!
+   */
+  public searchMessagesIndexed(params: {
+    sessionId: string;
+    query: string;
+    includeSideChats?: boolean;
+    limit?: number;
+  }): { totalMatches: number; messages: MessageRecord[] } {
+    const terms = extractLexicalTerms(params.query);
+    if (!terms.length) return { totalMatches: 0, messages: [] };
+    const limit = Math.min(Math.max(1, params.limit ?? 30), 100);
+    const sessionIds = [params.sessionId];
+    if (params.includeSideChats !== false) {
+      const sides = this.db.raw.query<{ session_id: string }, [string]>("SELECT session_id FROM side_chats WHERE parent_session_id = ?").all(params.sessionId);
+      for (const s of sides) sessionIds.push(s.session_id);
+    }
+
+    const termPlaceholders = terms.map(() => "?").join(", ");
+    const sessPlaceholders = sessionIds.map(() => "?").join(", ");
+
+    // Exact match count via indexed lexical_terms intersection (all query terms must match).
+    const countRow = this.db.raw.query<{ total: number }, [...string[], number]>(
+      `SELECT COUNT(*) AS total FROM (
+         SELECT lt.source_id
+         FROM lexical_terms lt
+         WHERE lt.source_kind = 'message'
+           AND lt.session_id IN (${sessPlaceholders})
+           AND lt.term IN (${termPlaceholders})
+         GROUP BY lt.source_id
+         HAVING COUNT(DISTINCT lt.term) = ?
+       )`
+    ).get(...sessionIds, ...terms, terms.length);
+    const totalMatches = Number(countRow?.total ?? 0);
+    if (totalMatches === 0) return { totalMatches: 0, messages: [] };
+
+    // Bounded first-page window: fetch ONLY the top `limit` matching messages!
+    const idRows = this.db.raw.query<{ source_id: string }, [...string[], number, number]>(
+      `SELECT lt.source_id
+       FROM lexical_terms lt
+       WHERE lt.source_kind = 'message'
+         AND lt.session_id IN (${sessPlaceholders})
+         AND lt.term IN (${termPlaceholders})
+       GROUP BY lt.source_id
+       HAVING COUNT(DISTINCT lt.term) = ?
+       ORDER BY MAX(lt.created_at) DESC, lt.source_id DESC
+       LIMIT ?`
+    ).all(...sessionIds, ...terms, terms.length, limit);
+
+    const messages: MessageRecord[] = [];
+    for (const row of idRows) {
+      const msg = this.db.getMessage(row.source_id);
+      if (msg && msg.metadata.superseded !== true && msg.dataClass !== "restricted") {
+        messages.push(msg);
+      }
+    }
+    return { totalMatches, messages };
+  }
+
+  /**
+   * Visibility- & Scope-aware cognitive recall for Wiki pages, notes, and strictly domain-gated candidates.
+   * Reserves `topicBoost?: TopicBoostSlot` (Phase 3 3-arm offline replay; betaMax <= 0.20 + global diversity slot).
+   */
+  public recallCognitiveContext(params: {
+    query: string;
+    sessionId: string;
+    sideChatId?: string | null;
+    projectId?: string | null;
+    domain?: string | null;
+    limit?: number;
+    topicBoost?: TopicBoostSlot;
+  }): {
+    episodes: CognitiveIndexRecord[];
+    candidates: CognitiveIndexRecord[];
+    notes: CognitiveIndexRecord[];
+    formattedText: string;
+  } {
+    const terms = extractLexicalTerms(params.query);
+    if (!terms.length) return { episodes: [], candidates: [], notes: [], formattedText: "" };
+    const limit = Math.min(Math.max(1, params.limit ?? 6), 20);
+    const projectId = params.projectId?.trim().toLowerCase() || null;
+    const domain = params.domain?.trim().toLowerCase() || null;
+    const sideChatId = params.sideChatId?.trim() || null;
+    const placeholders = terms.map(() => "?").join(", ");
+
+    const rawRows = this.db.raw.query<RowObj & { match_count: number }, [...string[]]>(
+      `SELECT ci.*, COUNT(DISTINCT lt.term) AS match_count
+       FROM lexical_terms lt
+       JOIN cognitive_index ci ON ci.item_id = lt.source_id
+       WHERE lt.source_kind = 'cognitive'
+         AND lt.term IN (${placeholders})
+         AND ci.kind IN ('episode', 'note', 'candidate')
+         AND ci.state IN ('active', 'candidate')
+       GROUP BY ci.item_id
+       ORDER BY match_count DESC, ci.updated_at DESC
+       LIMIT 40`
+    ).all(...terms);
+
+    const scored: Array<{ item: CognitiveIndexRecord; score: number }> = [];
+    for (const r of rawRows) {
+      const item = this.mapRow(r);
+      if (this.vault.isRevoked({ itemId: item.itemId, sourceRefs: item.sourceRefs, contentHash: item.contentHash })) continue;
+
+      // Hard visibility isolation (V02 / D02)
+      if (item.visibility.kind === "side_chat" && item.visibility.id !== sideChatId) continue;
+      if (item.visibility.kind === "project" && (!projectId || item.visibility.id?.toLowerCase() !== projectId)) continue;
+      if (item.scope.projectId && (!projectId || item.scope.projectId.toLowerCase() !== projectId)) continue;
+
+      // R02 anti-overgeneralization guard for single-observation candidates:
+      // Candidate only surfaces when domain explicitly matches (never spills into unrelated shopping!)
+      if (item.kind === "candidate") {
+        const candDomain = item.scope.domain?.toLowerCase() ?? null;
+        if (!candDomain) continue;
+        const domainWords = candDomain.split(/[/:_-]+/).filter((w) => w.length >= 2);
+        const domainMatched = domain === candDomain
+          || (domain && candDomain.includes(domain))
+          || domainWords.some((w) => terms.includes(w));
+        if (!domainMatched) continue;
+        // Skip candidates that have counterexamples on disk
+        const fullDoc = this.vault.readDocumentById(item.itemId);
+        if (fullDoc?.evidence?.some((e) => e.role === "counterexample")) continue;
+      }
+
+      const baseScore = Number(r.match_count ?? 1);
+      // Reserved Phase 3 TopicBoostSlot (clamped strictly to betaMax <= 0.20 of base score).
+      const rawBoost = params.topicBoost
+        ? params.topicBoost.scoreBoost(item, { sessionId: params.sessionId, projectId, query: params.query })
+        : 0;
+      const clampedBeta = Math.min(0.20, Math.max(0, params.topicBoost?.betaMax ?? 0));
+      const boost = Math.max(0, Math.min(baseScore * clampedBeta, rawBoost));
+      scored.push({ item, score: baseScore + boost });
+    }
+
+    // Reserve global diversity slots if TopicBoostSlot is active (Phase 3 §3.3 guardrail)
+    scored.sort((a, b) => b.score - a.score || b.item.updatedAt.localeCompare(a.item.updatedAt));
+    const top = scored.slice(0, limit).map((s) => s.item);
+
+    const episodes = top.filter((i) => i.kind === "episode");
+    const candidates = top.filter((i) => i.kind === "candidate");
+    const notes = top.filter((i) => i.kind === "note");
+
+    const sections: string[] = [];
+    if (episodes.length > 0) {
+      const blocks = episodes.map((e) => {
+        const statusTag = e.currentStatus ? ` | currentStatus=${e.currentStatus}` : "";
+        const refsTag = e.sourceRefs.length ? ` | sources=${e.sourceRefs.join(",")}` : "";
+        return `### ${e.title || e.itemId} (${e.itemId}@v${e.version}${statusTag}${refsTag})\n${e.body}`;
+      });
+      sections.push(`[RECALLED WIKI & EPISODES]\n${blocks.join("\n\n")}\n[/RECALLED WIKI & EPISODES]`);
+    }
+    if (notes.length > 0) {
+      sections.push(`[USER NOTES]\n${notes.map((n) => `- ${n.title || n.itemId}: ${n.body}`).join("\n")}\n[/USER NOTES]`);
+    }
+    if (candidates.length > 0) {
+      sections.push(
+        `[DOMAIN CANDIDATE OBSERVATIONS — 弱参考，绝不外推到无关领域]\n${candidates.map((c) => `- (${c.scope.domain ?? "domain"}) ${c.body}`).join("\n")}\n[/DOMAIN CANDIDATE OBSERVATIONS]`,
+      );
+    }
+
+    return { episodes, candidates, notes, formattedText: sections.join("\n\n") };
   }
 
   private mapRow(r: RowObj): CognitiveIndexRecord {

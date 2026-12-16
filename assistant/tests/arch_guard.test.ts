@@ -310,5 +310,18 @@ describe("Architecture Guard (kernel <- agent & TS <-> Swift contract)", () => {
       const writesDerived = /\b(?:INSERT|UPDATE|DELETE)\s+(?:OR\s+\w+\s+)?(?:INTO|FROM)?\s*(?:cognitive_index|lexical_terms|cognitive_fts)\b/i.test(content);
       expect({ file: path.relative(srcDir, file), writesDerived }).toEqual({ file: path.relative(srcDir, file), writesDerived: false });
     }
+
+    // L3 orchestration/ never imports from L4 server/ or main.ts (strict 5-layer acyclic DAG).
+    const orchDir = path.join(srcDir, "agent", "orchestration");
+    for (const file of walkTs(orchDir)) {
+      const rel = path.relative(srcDir, file);
+      for (const spec of extractImportSpecifiers(fs.readFileSync(file, "utf8"))) {
+        if (!spec.startsWith(".")) continue;
+        const resolved = path.resolve(path.dirname(file), spec);
+        const relTarget = path.relative(srcDir, resolved);
+        const forbidden = relTarget.startsWith(`agent${path.sep}server${path.sep}`) || relTarget === "main.ts";
+        expect({ file: rel, spec, forbidden }).toEqual({ file: rel, spec, forbidden: false });
+      }
+    }
   });
 });
