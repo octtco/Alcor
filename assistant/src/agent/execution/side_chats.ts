@@ -26,7 +26,9 @@ export class SideChatManager {
   ) {
     this.runtime.subscribe((event) => {
       if (event.type === "message.created" && event.message.role === "user") {
-        this.autoTitleFromFirstMessage(event.sessionId, event.message.content, event.message.dataClass);
+        const isSys = event.message.metadata.systemContinuation === true
+          || (event.message.metadata.userAuthored !== true && /^\[系统通知：用户已(?:批准|在对话提权卡片中批准)/.test(event.message.content.trim()));
+        this.autoTitleFromFirstMessage(event.sessionId, event.message.content, event.message.dataClass, isSys);
       }
     });
   }
@@ -66,9 +68,9 @@ export class SideChatManager {
     return side;
   }
 
-  public autoTitleFromFirstMessage(sessionId: string, userContent: string, dataClass: StoredDataClass): SideChatRecord | null {
+  public autoTitleFromFirstMessage(sessionId: string, userContent: string, dataClass: StoredDataClass, isSystemContinuation = false): SideChatRecord | null {
     const trimmed = userContent.trim();
-    if (!trimmed || /^\[系统通知：用户已(?:批准|在对话提权卡片中批准)/.test(trimmed)) return null;
+    if (!trimmed || isSystemContinuation) return null;
     const side = this.getSideChat(sessionId);
     if (!side || side.topic !== DEFAULT_SIDE_CHAT_TOPIC) return null;
     const session = this.db.getSession(sessionId);

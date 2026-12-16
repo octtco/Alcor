@@ -98,7 +98,7 @@ export interface TaskExecutor {
     isExternal: boolean;
   };
   execute(request: TaskExecutionRequest): Promise<TaskExecutionResult>;
-  steer?(sessionId: string, note: string): Promise<boolean>;
+  steer?(sessionId: string, note: string): Promise<boolean | { accepted: boolean; truncated?: boolean; stopReason?: string }>;
   cancel?(sessionId: string): boolean;
   dispose?(): Promise<void> | void;
 }

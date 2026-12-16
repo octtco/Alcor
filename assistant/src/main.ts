@@ -3,7 +3,7 @@ import { CompanionOrchestrator } from "./agent/orchestration/companion_orchestra
 import { AcpExecutor, type AcpExecutorConfig } from "./agent/orchestration/executors/acp_executor.ts";
 import { WorkExecutorRouter } from "./agent/orchestration/executors/executor_router.ts";
 import { ForgetAndBackupService } from "./agent/orchestration/forget_and_backup.ts";
-import { LearningWorker, type PinnedModelCheck } from "./agent/orchestration/learning_worker.ts";
+import { LearningWorker, type LearningProposalExtractor, type PinnedModelCheck } from "./agent/orchestration/learning_worker.ts";
 import { MultiDeviceSyncService } from "./agent/orchestration/multi_device_sync.ts";
 import { ObjectRegistryService } from "./agent/orchestration/object_registry.ts";
 import { RecoveryWatchdog } from "./agent/orchestration/recovery_watchdog.ts";
@@ -115,6 +115,7 @@ export interface BootstrapOverrides {
   suppressPushWhenDeviceFocused?: boolean;
   hysteresisWindow?: { minMessages?: number; maxMessages?: number };
   checkPinnedModel?: PinnedModelCheck;
+  learningProposalExtractor?: LearningProposalExtractor;
   fetchImpl?: typeof fetch;
   disableBackgroundTimers?: boolean; disableHttpServer?: boolean;
 }
@@ -294,6 +295,8 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       cognitiveIndex.indexMessage(event.message);
     } else if (event.type === "messages.superseded") {
       for (const id of event.messageIds) cognitiveIndex.removeMessageIndex(id);
+      // A09: Immediately invalidate derived Wiki/candidate facts backed by edited/superseded user messages
+      cognitiveIndex.invalidateSupersededSources(event.messageIds.map((id) => `message:${id}`));
     }
   });
 
@@ -316,7 +319,9 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     db, sideEffectLedger, runtime, gateway, identity, overrides.taskExecutor ?? executorRouter, cognitiveIndex, feedbackLedger,
   );
   const orchestrator = new CompanionOrchestrator(db, toolGateway, runtime, workSessions);
-  const learningWorker = new LearningWorker(db, cognitiveIndex, feedbackLedger, gateway, overrides.checkPinnedModel);
+  const learningWorker = new LearningWorker(
+    db, cognitiveIndex, feedbackLedger, gateway, overrides.checkPinnedModel, overrides.learningProposalExtractor,
+  );
   learningWorkerRef = learningWorker;
   const recoveryWatchdog = new RecoveryWatchdog(
     db, toolGateway, cognitiveIndex, workSessions, () => acpExecutor.expireOrphanedPermissions(),

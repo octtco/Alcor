@@ -654,15 +654,15 @@ struct MoriSettings: View {
             row(
                 zh ? "自动学习与 Wiki 整理" : "Auto-learning & Wiki compiler",
                 subtitle: store.learningOutboxPending > 0
-                    ? (zh ? "后台待整理事件：\(store.learningOutboxPending) 条（关闭后仅停止自动提炼，已确认规则继续生效）" : "\(store.learningOutboxPending) pending events; confirmed rules remain active")
-                    : (zh ? "关闭后立即停止后台自动归纳新候选，现有规则和 Wiki 不受影响" : "Pause background learning; existing rules and Wiki remain active")
+                    ? (zh ? "后台待整理事件：\(store.learningOutboxPending) 条（关闭期间的新对话不会加入学习队列，已确认规则继续生效）" : "\(store.learningOutboxPending) pending events; messages sent while off are never queued")
+                    : (zh ? "关闭期间的新对话不会加入学习队列，重新开启后仅学习新对话；现有规则和 Wiki 不受影响" : "Messages sent while off are not queued; existing rules and Wiki remain active")
             ) {
                 Toggle("", isOn: Binding(
                     get: { store.autoLearningEnabled },
                     set: { next in Task { await store.setAutoLearning(enabled: next) } }
                 )).labelsHidden()
             }.disabled(!store.connectionState.isConnected || store.isSavingLearningSettings)
-            row(zh ? "允许 Mori 主动发起关怀" : "Proactive outreach", subtitle: zh ? "在合适时机主动跟进未完成事项或日常关心" : "Let Mori proactively follow up when appropriate") {
+            row(zh ? "允许 Mori 主动发起关怀（开发中）" : "Proactive outreach (coming soon)", subtitle: zh ? "预留偏好项：主动触达调度将在后续阶段启用" : "Reserved preference: proactive scheduling will activate in a later phase") {
                 Toggle("", isOn: Binding(
                     get: { store.proactiveOutreachEnabled },
                     set: { next in Task { await store.updateModelPreferences(proactiveOutreachEnabled: next) } }

@@ -313,6 +313,8 @@ public struct MessageDTO: Codable, Identifiable, Equatable, Sendable {
 
     public var isSystemContinuation: Bool {
         guard isUser else { return false }
+        if metadata?["systemContinuation"]?.boolValue == true { return true }
+        if metadata?["userAuthored"]?.boolValue == true { return false }
         let t = content.trimmingCharacters(in: .whitespacesAndNewlines)
         return t.hasPrefix("[系统通知：用户已批准") || t.hasPrefix("[系统通知：用户已在对话提权卡片中批准")
     }

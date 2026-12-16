@@ -1018,6 +1018,12 @@ export class KernelDatabase {
     const r = this.db.query<RowObj, [string]>("SELECT * FROM learning_outbox WHERE event_id = ?").get(eventId);
     return r ? this.mapLearningOutbox(r) : null;
   }
+  public isLearningEventCompleted(idempotencyKey: string): boolean {
+    const r = this.db.query<{ status: string }, [string]>(
+      "SELECT status FROM learning_outbox WHERE idempotency_key = ? LIMIT 1",
+    ).get(idempotencyKey);
+    return r?.status === "completed";
+  }
   /** Leases due pending/failed or lease-expired outbox rows independently (R09: no global cursor skip!). */
   public leaseDueLearningEvents(limit = 10, leaseMs = 60_000, nowDate = new Date()): LearningOutboxRecord[] {
     const now = nowDate.toISOString(), leaseUntil = new Date(nowDate.getTime() + leaseMs).toISOString();

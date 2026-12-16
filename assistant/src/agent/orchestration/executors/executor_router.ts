@@ -255,7 +255,7 @@ export class WorkExecutorRouter implements TaskExecutor {
     }
   }
 
-  public async steer(sessionId: string, note: string): Promise<boolean> {
+  public async steer(sessionId: string, note: string): Promise<boolean | { accepted: boolean; truncated?: boolean; stopReason?: string }> {
     const active = this.activeBySession.get(sessionId);
     if (active?.steer) return active.steer(sessionId, note);
     return this.acpExecutor.steer(sessionId, note);

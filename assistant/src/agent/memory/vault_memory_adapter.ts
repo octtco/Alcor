@@ -24,7 +24,12 @@ const DATA_CLASS_RANK: Record<StoredDataClass, number> = { public: 0, personal: 
 const VALID_MEMORY_KINDS = new Set<MemoryKind>(["fact", "preference", "hypothesis", "task_lesson"]);
 const MIGRATION_STATE_KEY = "file_memory_migrated_v1";
 
-const normalizeText = (v: string) => v.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, "").trim();
+// Preserve meaningful technical symbols (`+`, `#`, `.`, `/`, `-`, `_`) so `C`, `C++`, and `C#` stay distinct (A02).
+const normalizeText = (v: string) => v
+  .toLowerCase()
+  .replace(/\s+/gu, " ")
+  .replace(/^[.,;:!?，。；：！？]+|[.,;:!?，。；：！？]+$/gu, "")
+  .trim();
 
 function tokenize(text: string): string[] {
   const lower = text.toLowerCase();
@@ -152,12 +157,18 @@ function sameVisibility(a?: CognitiveVisibility, b?: CognitiveVisibility): boole
 
 function isMemoryVisibleToContext(
   rec: MemoryRecord,
-  ctx: { sessionId?: string | null; isSideChat?: boolean; includeSideChats?: boolean },
+  ctx: { sessionId?: string | null; projectId?: string | null; isSideChat?: boolean; includeSideChats?: boolean; includeProjectScoped?: boolean },
 ): boolean {
   const vis = normalizeVisibility(rec.visibility);
-  if (vis.kind !== "side_chat") return true;
-  if (ctx.includeSideChats) return true;
-  return Boolean(ctx.isSideChat && ctx.sessionId && vis.id === ctx.sessionId);
+  if (vis.kind === "side_chat") {
+    if (ctx.includeSideChats) return true;
+    return Boolean(ctx.isSideChat && ctx.sessionId && vis.id === ctx.sessionId);
+  }
+  if (vis.kind === "project") {
+    if (ctx.includeProjectScoped) return true;
+    return Boolean(ctx.projectId && vis.id && ctx.projectId.toLowerCase() === vis.id.toLowerCase());
+  }
+  return true;
 }
 
 export interface LegacyFileMemoryMigrationReport {
@@ -217,10 +228,11 @@ export class VaultMemoryModule implements MemoryModule {
   private matchesRevoked(content: string, ignoreCorrectionId?: string): CorrectionRecord | null {
     const norm = normalizeText(content);
     if (!norm) return null;
+    // Exact normalized match ONLY (never bidirectional substring match that falsely blocks independent subjects like "妹妹喜欢咖啡" when "喜欢咖啡" was removed, A01).
     return this.corrections.find((c) => {
       if (ignoreCorrectionId && c.id === ignoreCorrectionId) return false;
       const r = normalizeText(c.rejectedClaim);
-      return r.length >= 3 && (norm.includes(r) || r.includes(norm));
+      return r.length >= 3 && norm === r;
     }) ?? null;
   }
 
@@ -346,33 +358,42 @@ export class VaultMemoryModule implements MemoryModule {
   }
 
   public list(filter?: { kind?: MemoryKind; status?: MemoryRecord["status"]; sessionId?: string; includeSideChats?: boolean }): MemoryRecord[] {
-    const isSideChat = filter?.sessionId ? this.db.getSession(filter.sessionId)?.channel === "web_sidechat" : false;
+    const sess = filter?.sessionId ? this.db.getSession(filter.sessionId) : null;
+    const isSideChat = sess?.channel === "web_sidechat";
+    const includeProjectScoped = !filter?.sessionId;
     const all = [...this.listVaultMemories(), ...this.archivedRecords.values()];
     return all.filter((m) =>
       (!filter?.kind || m.kind === filter.kind)
       && (!filter?.status || m.status === filter.status)
-      && isMemoryVisibleToContext(m, { sessionId: filter?.sessionId, isSideChat, includeSideChats: filter?.includeSideChats }),
+      && isMemoryVisibleToContext(m, {
+        sessionId: filter?.sessionId,
+        projectId: sess?.projectId ?? null,
+        isSideChat,
+        includeSideChats: filter?.includeSideChats,
+        includeProjectScoped,
+      }),
     );
   }
 
   public search(
     query: string,
-    options: { kinds?: MemoryKind[]; maxDataClass?: StoredDataClass; limit?: number; sessionId?: string; includeSideChats?: boolean } = {},
+    options: { kinds?: MemoryKind[]; maxDataClass?: StoredDataClass; limit?: number; sessionId?: string; projectId?: string | null; includeSideChats?: boolean } = {},
   ): MemoryRecord[] {
     const limit = Math.min(Math.max(1, options.limit ?? 8), 50);
     const maxRank = DATA_CLASS_RANK[options.maxDataClass ?? "personal"];
     const tokens = tokenize(query);
     const qLower = query.trim().toLowerCase();
-    const isSideChat = options.sessionId ? this.db.getSession(options.sessionId)?.channel === "web_sidechat" : false;
-    // If caller passes no sessionId and doesn't explicitly set includeSideChats=false, allow search() by tools/admin inspection only when requested;
-    // default programmatic search with a sessionId enforces strict side-chat boundary!
+    const sess = options.sessionId ? this.db.getSession(options.sessionId) : null;
+    const isSideChat = sess?.channel === "web_sidechat";
+    const projectId = options.projectId !== undefined ? options.projectId : (sess?.projectId ?? null);
     const includeSideChats = options.includeSideChats ?? (!options.sessionId);
+    const includeProjectScoped = !options.sessionId && options.projectId === undefined;
     return this.listVaultMemories()
       .filter((m) =>
         m.status === "active"
         && (!options.kinds?.length || options.kinds.includes(m.kind))
         && DATA_CLASS_RANK[m.dataClass] <= maxRank
-        && isMemoryVisibleToContext(m, { sessionId: options.sessionId, isSideChat, includeSideChats }),
+        && isMemoryVisibleToContext(m, { sessionId: options.sessionId, projectId, isSideChat, includeSideChats, includeProjectScoped }),
       )
       .map((m) => {
         if (!qLower) return { m, score: 1 };
@@ -393,8 +414,9 @@ export class VaultMemoryModule implements MemoryModule {
     const maxDataClass: StoredDataClass = params.scope === "full_trust" && params.allowRestricted === true ? "restricted" : "personal";
     const kinds: MemoryKind[] = params.session.kind === "work" ? ["task_lesson", "fact"] : ["preference", "fact", "hypothesis", "task_lesson"];
     const isSideChat = params.session.channel === "web_sidechat";
-    const visCtx = { sessionId: params.session.id, isSideChat, includeSideChats: false };
-    const matches = this.search(params.userQuery, { kinds, maxDataClass, limit: 6, sessionId: params.session.id, includeSideChats: false });
+    const projectId = params.session.projectId ?? null;
+    const visCtx = { sessionId: params.session.id, projectId, isSideChat, includeSideChats: false, includeProjectScoped: false };
+    const matches = this.search(params.userQuery, { kinds, maxDataClass, limit: 6, sessionId: params.session.id, projectId, includeSideChats: false });
     if (params.session.kind === "bot" && matches.length < 6) {
       const seen = new Set(matches.map((m) => m.id));
       const maxRank = DATA_CLASS_RANK[maxDataClass];
@@ -466,8 +488,10 @@ export class VaultMemoryModule implements MemoryModule {
       correctedTruth: null,
       createdAt: now,
     });
+    // A01: Only revoke an exact normalized match inside `global` visibility — NEVER wipe unrelated subjects or side-chat/project notes!
     for (const m of this.listVaultMemories()) {
-      if (m.status === "active" && normalizeText(m.content).includes(norm)) {
+      const vis = normalizeVisibility(m.visibility);
+      if (m.status === "active" && vis.kind === "global" && normalizeText(m.content) === norm) {
         this.cognitiveIndex.revokeAndForget(m.id, "revoked_claim_match");
         this.archivedRecords.set(m.id, { ...m, status: "corrected", updatedAt: now });
       }
@@ -549,11 +573,13 @@ export class VaultMemoryModule implements MemoryModule {
           resultDataClass: "personal",
         },
         execute: async (args, ctx) => {
-          // Hard visibility isolation (V02 / A09): side-chat memory_write stays isolated inside that side chat!
+          // Hard visibility isolation (V02 / A09 / #05): side-chat & project memory_write stay isolated in their scope!
           const session = this.db.getSession(ctx.sessionId);
           const visibility: CognitiveVisibility = session?.channel === "web_sidechat"
             ? { kind: "side_chat", id: ctx.sessionId }
-            : { kind: "global" };
+            : session?.projectId
+              ? { kind: "project", id: session.projectId }
+              : { kind: "global" };
           const sourceRef = ctx.messageId
             ? `message:${ctx.messageId}`
             : `memory_call:${ctx.sessionId}:${randomUUID().replace(/-/g, "").slice(0, 10)}`;

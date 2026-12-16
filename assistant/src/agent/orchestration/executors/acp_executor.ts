@@ -269,10 +269,12 @@ export class AcpExecutor implements TaskExecutor {
 
   /**
    * Real-time in-flight Steering (ACP native): awaits the actual ACP RPC verdict and returns
-   * `true` ONLY if the agent accepted the steer without error; returns `false` if busy/rejected/disconnected
-   * so the caller keeps the update queued for the next pass and NEVER silently drops it.
+   * `true` ONLY when `stopReason === "end_turn"`; returns `false` if busy/rejected/cancelled/refusal,
+   * or `{ accepted: false, truncated: true, stopReason }` when the steer itself was truncated
+   * (e.g. `max_tokens` / `max_turn_requests`) so the caller preserves intent and pauses for verification
+   * instead of dropping the update or blindly repeating partial side effects.
    */
-  public async steer(workSessionId: string, note: string): Promise<boolean> {
+  public async steer(workSessionId: string, note: string): Promise<boolean | { accepted: boolean; truncated?: boolean; stopReason?: string }> {
     const pooled = this.pool.get(workSessionId);
     if (!pooled || !pooled.busy || pooled.cancelled || !pooled.client.isAlive()) return false;
     const text = note.trim();
@@ -282,7 +284,8 @@ export class AcpExecutor implements TaskExecutor {
         timeoutMs: Math.min(30_000, Math.max(5_000, (this.config.timeoutSec ?? 900) * 1000)),
       });
       if (!res || res.stopReason === "cancelled" || res.stopReason === "refusal") return false;
-      return true;
+      if (res.stopReason === "end_turn") return true;
+      return { accepted: false, truncated: true, stopReason: res.stopReason || "unknown" };
     } catch {
       return false;
     }

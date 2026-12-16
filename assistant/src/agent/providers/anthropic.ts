@@ -98,7 +98,7 @@ export class AnthropicMessagesProvider implements ModelProvider {
 
     const toolBlocks = new Map<number, ModelToolCall>(), initialToolInput = new Map<number, string>();
     const thinkingBlocks = new Map<number, ThinkingBlock>(), pendingThinking: ThinkingBlock[] = [], calls: ModelToolCall[] = [];
-    let text = "", responseId: string | undefined, inputTokens = 0, cachedTokens = 0, outputTokens = 0, sawMessageStop = false;
+    let text = "", responseId: string | undefined, finishReason: string | undefined, inputTokens = 0, cachedTokens = 0, outputTokens = 0, sawMessageStop = false;
 
     for await (const frame of parseSseStream(res.body, request.signal, this.options.streamIdleTimeoutMs)) {
       let event: Record<string, unknown>;
@@ -142,6 +142,8 @@ export class AnthropicMessagesProvider implements ModelProvider {
           toolBlocks.delete(idx); initialToolInput.delete(idx);
         }
       } else if (kind === "message_delta") {
+        const d = obj(event.delta);
+        if (typeof d.stop_reason === "string" && d.stop_reason) finishReason = d.stop_reason;
         const u = obj(event.usage); if (u.output_tokens !== undefined) outputTokens = Number(u.output_tokens);
       } else if (kind === "message_stop") { sawMessageStop = true; break; }
     }
@@ -151,6 +153,6 @@ export class AnthropicMessagesProvider implements ModelProvider {
       inputTokens, cachedTokens, outputTokens,
       estimatedCostUsd: Number((((inputTokens - cachedTokens) * this.pricing.inputPerMillion + cachedTokens * this.pricing.cachedInputPerMillion + outputTokens * this.pricing.outputPerMillion) / 1_000_000).toFixed(6)),
     };
-    yield { type: "completed", text, toolCalls: calls.length ? calls : undefined, usage, responseId };
+    yield { type: "completed", text, toolCalls: calls.length ? calls : undefined, usage, responseId, finishReason };
   }
 }

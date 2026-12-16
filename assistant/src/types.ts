@@ -438,6 +438,11 @@ export interface MessageRecord {
     supersededReason?: string;
     revisedFromMessageId?: string;
     stepLimitReached?: boolean;
+    truncated?: boolean;
+    finishReason?: string;
+    systemContinuation?: boolean;
+    userAuthored?: boolean;
+    learningEligible?: boolean;
     factCard?: StructuredFactCard;
     /** Multi-device provenance, causal HLC ordering, and weak-network retry idempotency key. */
     originDevice?: DeviceContext;
@@ -581,7 +586,7 @@ export type ModelStreamChunk =
   | { type: "delta"; text: string }
   | { type: "reasoning_delta"; text: string }
   | { type: "tool_call"; call: ModelToolCall }
-  | { type: "completed"; text: string; toolCalls?: ModelToolCall[]; usage: ModelUsage; responseId?: string };
+  | { type: "completed"; text: string; toolCalls?: ModelToolCall[]; usage: ModelUsage; responseId?: string; finishReason?: string };
 
 export interface ModelProviderRequest {
   sessionId?: string; promptCacheKey?: string; parallelToolCalls?: boolean; currentTurnItemStart?: number;

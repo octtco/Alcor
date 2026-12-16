@@ -120,7 +120,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
     if (!res.ok) throw await readProviderHttpError(this.name, res);
     if (!res.body) throw new StreamInterruptedError("OpenAI Responses returned an empty stream.");
 
-    let fullText = "", responseId: string | undefined, sawCompletion = false;
+    let fullText = "", responseId: string | undefined, finishReason: string | undefined, sawCompletion = false;
     const toolCallsByItemId = new Map<string, ModelToolCall>(), finalizedToolCalls: ModelToolCall[] = [];
     const reasoningParts = new Map<string, boolean>();
     let usage: ModelUsage = { inputTokens: 0, cachedTokens: 0, outputTokens: 0, estimatedCostUsd: 0 };
@@ -155,10 +155,18 @@ export class OpenAIResponsesProvider implements ModelProvider {
           if (typeof parsed.arguments === "string") target.argumentsJson = parsed.arguments;
           finalizedToolCalls.push(target); yield { type: "tool_call", call: target };
         }
-      } else if (eventType === "response.completed") {
+      } else if (eventType === "response.completed" || eventType === "response.incomplete") {
         sawCompletion = true;
         const resp = parsed.response as Record<string, unknown> | undefined;
         if (typeof resp?.id === "string") responseId = resp.id;
+        if (eventType === "response.incomplete" || resp?.status === "incomplete") {
+          const incompleteDetails = resp?.incomplete_details as Record<string, unknown> | undefined;
+          finishReason = typeof incompleteDetails?.reason === "string" && incompleteDetails.reason
+            ? incompleteDetails.reason
+            : "max_output_tokens";
+        } else {
+          finishReason = "stop";
+        }
         if (Array.isArray(resp?.output)) {
           const extractCalls = finalizedToolCalls.length === 0, reasoning: Record<string, unknown>[] = [];
           for (const outItem of resp.output as Array<Record<string, unknown>>) {
@@ -183,6 +191,6 @@ export class OpenAIResponsesProvider implements ModelProvider {
       if (sawCompletion) break;
     }
     if (!sawCompletion) throw new StreamInterruptedError("OpenAI Responses stream ended prematurely before response.completed.");
-    yield { type: "completed", text: fullText, toolCalls: finalizedToolCalls.length ? finalizedToolCalls : undefined, usage, responseId };
+    yield { type: "completed", text: fullText, toolCalls: finalizedToolCalls.length ? finalizedToolCalls : undefined, usage, responseId, finishReason };
   }
 }

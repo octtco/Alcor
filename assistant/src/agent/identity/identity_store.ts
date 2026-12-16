@@ -197,12 +197,25 @@ export class IdentityStore {
   }
 
   private syncUserCorrections(before: string, after: string): void {
-    const afterSet = new Set(after.split("\n").map((s) => s.trim()));
-    for (const removed of before.split("\n").map((s) => s.trim()).filter((s) => s.startsWith("- ") && !afterSet.has(s))) {
-      this.memory?.recordRevokedClaim(removed.slice(2), "USER.md editor deletion");
+    // Normalize list bullet markers (`- `, `* `, `+ `, `• `) & whitespace so reformatting/reordering USER.md NEVER triggers false revocations (A01).
+    const normalizeClaimLine = (line: string): string | null => {
+      const m = /^[-*+•]\s+(.+)$/.exec(line.trim());
+      if (!m?.[1]) return null;
+      return m[1].trim().replace(/[。！？.!?]+$/u, "").replace(/\s+/gu, " ").toLowerCase();
+    };
+    const afterClaims = new Set(
+      after.split("\n").map((l) => normalizeClaimLine(l)).filter((v): v is string => Boolean(v)),
+    );
+    for (const raw of before.split("\n")) {
+      const m = /^[-*+•]\s+(.+)$/.exec(raw.trim());
+      if (!m?.[1]) continue;
+      const norm = normalizeClaimLine(raw);
+      if (norm && !afterClaims.has(norm)) {
+        this.memory?.recordRevokedClaim(m[1].trim(), "USER.md editor deletion");
+      }
     }
     for (const line of after.split("\n").map((s) => s.trim())) {
-      const neg = /^[-*]?\s*(?:不再|并非|不是|已撤销|不要再认为)\s*(.+)/.exec(line);
+      const neg = /^[-*+•]?\s*(?:不再|并非|不是|已撤销|不要再认为)\s*(.+)/.exec(line);
       if (neg) this.memory?.recordRevokedClaim(neg[1]!, "USER.md explicit negation");
     }
   }

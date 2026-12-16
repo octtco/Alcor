@@ -90,7 +90,7 @@ export class CompanionOrchestrator {
     const session = this.db.getSession(sessionId);
     if (!session || session.kind !== "bot") return { handled: false };
 
-    // 1. Ordinal task cancel (R05: "刚才第二个不用了") strictly via persisted `last_presented_task_list_json`.
+    // 1. Ordinal task/approval cancel (R05: "刚才第二个不用了") strictly via persisted `last_presented_task_list_json`.
     const ordMatch = ORDINAL_CANCEL_RE.exec(trimmed);
     if (ordMatch) {
       const ordinal = parseOrdinal(ordMatch[1]!);
@@ -98,8 +98,58 @@ export class CompanionOrchestrator {
       const target = ordinal ? snapshot.find((entry) => entry.index === ordinal) : undefined;
       if (!target) return { handled: false };
 
+      // A05 freshness check: if user has moved on with intervening ordinary messages after the list was presented,
+      // do NOT hijack conversational ordinal references ("第一个不用了" referring to two draft titles!).
+      if (target.presentedAt) {
+        const newerUserMsg = this.db.listMessages(sessionId).some(
+          (m) => m.role === "user" && m.status === "committed" && m.metadata.superseded !== true
+            && m.metadata.controlFastPath !== true && m.createdAt > target.presentedAt,
+        );
+        if (newerUserMsg) return { handled: false };
+      }
+
+      // Support ordinal cancellation of a disambiguated pending approval (A15 follow-up).
+      const targetApproval = this.toolGateway.ledger.getApproval(target.taskId);
+      if (targetApproval && targetApproval.status === "pending" && targetApproval.kind !== "unknown_side_effect") {
+        const approvalOwner = this.db.getSession(targetApproval.sessionId);
+        const ownerMatches = targetApproval.sessionId === sessionId
+          || (approvalOwner?.kind === "work" && (approvalOwner.parentSessionId === sessionId || !approvalOwner.parentSessionId));
+        if (!ownerMatches) return { handled: false };
+        const { execution } = this.toolGateway.ledger.revokeApproval(targetApproval.id, "用户通过序号控制快路径取消待确认操作");
+        this.runtime.emit({ type: "inbox.updated", approvalId: targetApproval.id });
+        const verifiedStates: Array<{ executionId: string; status: string; executionState?: string }> = [];
+        if (execution) {
+          if (execution.status === "unknown" || execution.executionState === "unknown") {
+            const v = await this.toolGateway.verifyUnknownExecution(execution.id);
+            verifiedStates.push({ executionId: v.execution.id, status: v.execution.status, executionState: v.execution.executionState });
+          } else {
+            verifiedStates.push({ executionId: execution.id, status: execution.status, executionState: execution.executionState });
+          }
+        }
+        const receipt = verifiedStates.length > 0
+          ? `已撤销原列表第 ${ordinal} 项待确认操作「${target.title}」，经核实该动作尚未实际发送。`
+          : `已撤销原列表第 ${ordinal} 项待确认操作「${target.title}」（该确认项尚未进入外部执行）。`;
+        const { userMessage, assistantMessage } = this.persistFastPathExchange(session, trimmed, receipt, {
+          fastPathAction: "revoked_approval", revokedApprovalIds: [targetApproval.id], verifiedStates,
+        }, requestMeta);
+        return {
+          handled: true, fastPath: true, action: "revoked_approval",
+          session: this.db.getSession(sessionId) ?? session, userMessage, assistantMessage,
+          revokedApprovalIds: [targetApproval.id], verifiedStates,
+        };
+      }
+
       const targetSession = this.db.getSession(target.taskId);
       if (!targetSession || targetSession.kind !== "work") return { handled: false };
+      // A05 & A06: ONLY active/paused tasks visible to this session can be cancelled by ordinal!
+      if (targetSession.status !== "active" && targetSession.status !== "paused") return { handled: false };
+      let ownerId = targetSession.parentSessionId ?? null;
+      if (!ownerId && targetSession.taskSpecJson) {
+        try { ownerId = (JSON.parse(targetSession.taskSpecJson) as { parentSessionId?: string | null }).parentSessionId ?? null; } catch { /* ignore */ }
+      }
+      const isSideCaller = session.channel === "web_sidechat";
+      const visible = isSideCaller ? ownerId === sessionId : (ownerId === sessionId || ownerId === null);
+      if (!visible) return { handled: false };
 
       const revokedApprovalIds: string[] = [];
       for (const a of this.toolGateway.ledger.listApprovals("pending")) {
@@ -139,11 +189,12 @@ export class CompanionOrchestrator {
       return { handled: false };
     }
 
-    // 2a. Pending waiting approvals: revoke permission, verify execution status, cancel target (C09).
+    // 2a. Pending waiting approvals: revoke permission, verify execution status, cancel target (C09 / A15).
     if (waitingApprovals.length > 0) {
-      const distinctSessions = new Set(waitingApprovals.map((a) => a.sessionId));
-      if (waitingApprovals.length > 1 && distinctSessions.size > 1) {
-        const list = waitingApprovals.map((a, i) => ({ index: i + 1, taskId: a.sessionId, title: a.title, presentedAt: new Date().toISOString() }));
+      // A15: Whenever >1 independent waiting approvals exist (even within the same session!), NEVER bulk-cancel on an ambiguous "取消"!
+      if (waitingApprovals.length > 1) {
+        const presentedAt = new Date().toISOString();
+        const list = waitingApprovals.map((a, i) => ({ index: i + 1, taskId: a.id, title: a.title, presentedAt }));
         this.db.setLastPresentedTaskList(sessionId, list);
         const receipt = `当前有 ${waitingApprovals.length} 项待确认操作（${list.map((x) => `${x.index}. ${x.title}`).join("；")}），请说明要取消第几个。`;
         const { userMessage, assistantMessage } = this.persistFastPathExchange(session, trimmed, receipt, { fastPathAction: "disambiguation_needed" }, requestMeta);
@@ -175,10 +226,13 @@ export class CompanionOrchestrator {
         }
       }
 
-      const allCancelledBeforeSend = verifiedStates.every((v) => v.executionState === "cancelled" || v.status === "rejected");
-      const receipt = allCancelledBeforeSend
-        ? `已撤销发送/执行许可（共 ${revokedApprovalIds.length} 项），经核实该动作尚未实际发送，已安全取消。`
-        : `已撤销许可（共 ${revokedApprovalIds.length} 项），当前核实状态：${verifiedStates.map((v) => `${v.executionId}=${v.executionState ?? v.status}`).join("、")}。`;
+      const hasVerifiedExecutions = verifiedStates.length > 0;
+      const allCancelledBeforeSend = hasVerifiedExecutions && verifiedStates.every((v) => v.executionState === "cancelled" || v.status === "rejected");
+      const receipt = !hasVerifiedExecutions
+        ? `已撤销待确认操作（共 ${revokedApprovalIds.length} 项，该确认项尚未进入外部执行）。`
+        : allCancelledBeforeSend
+          ? `已撤销发送/执行许可（共 ${revokedApprovalIds.length} 项），经核实该动作尚未实际发送，已安全取消。`
+          : `已撤销许可（共 ${revokedApprovalIds.length} 项），当前核实状态：${verifiedStates.map((v) => `${v.executionId}=${v.executionState ?? v.status}`).join("、")}。`;
       const { userMessage, assistantMessage } = this.persistFastPathExchange(session, trimmed, receipt, {
         fastPathAction: "revoked_approval", revokedApprovalIds, verifiedStates, targetTaskId: cancelledTaskId,
       }, requestMeta);

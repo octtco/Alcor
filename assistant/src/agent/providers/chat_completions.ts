@@ -114,7 +114,7 @@ export class OpenAIChatCompletionsProvider implements ModelProvider {
     if (!res.body) throw new StreamInterruptedError("Chat Completions returned an empty stream.");
 
     const calls = new Map<number, ModelToolCall>();
-    let text = "", toolReasoning = "", responseId: string | undefined, sawDone = false, sawFinish = false;
+    let text = "", toolReasoning = "", responseId: string | undefined, finishReason: string | undefined, sawDone = false, sawFinish = false;
     let usage: ModelUsage = { inputTokens: 0, cachedTokens: 0, outputTokens: 0, estimatedCostUsd: 0 };
 
     for await (const frame of parseSseStream(res.body, request.signal, this.options.streamIdleTimeoutMs)) {
@@ -132,7 +132,8 @@ export class OpenAIChatCompletionsProvider implements ModelProvider {
         usage = { inputTokens, cachedTokens, outputTokens, estimatedCostUsd: Number((((inputTokens - cachedTokens) * this.pricing.inputPerMillion + cachedTokens * this.pricing.cachedInputPerMillion + outputTokens * this.pricing.outputPerMillion) / 1_000_000).toFixed(6)) };
       }
       for (const choice of Array.isArray(chunk.choices) ? chunk.choices : []) {
-        if (obj(choice).finish_reason != null) sawFinish = true;
+        const rawFinish = obj(choice).finish_reason;
+        if (rawFinish != null) { sawFinish = true; finishReason = String(rawFinish); }
         const delta = obj(obj(choice).delta);
         const reasoning = typeof delta.reasoning_content === "string" ? delta.reasoning_content : delta.reasoning;
         if (typeof reasoning === "string") {
@@ -160,6 +161,6 @@ export class OpenAIChatCompletionsProvider implements ModelProvider {
     const toolCalls = [...calls.entries()].sort(([a], [b]) => a - b).map(([, c]) => c);
     if (toolReasoning && toolCalls[0]) toolCalls[0].providerContext = { deepseekReasoning: toolReasoning };
     for (const call of toolCalls) yield { type: "tool_call", call };
-    yield { type: "completed", text, toolCalls: toolCalls.length ? toolCalls : undefined, usage, responseId };
+    yield { type: "completed", text, toolCalls: toolCalls.length ? toolCalls : undefined, usage, responseId, finishReason };
   }
 }

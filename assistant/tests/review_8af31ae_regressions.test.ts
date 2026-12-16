@@ -183,7 +183,7 @@ describe("GPT 8af31ae Independent Audit Regressions (All 11 P0/P1/P2 Findings + 
     }
   });
 
-  test("P1-05: real end-to-end auto-learning from natural conversation survives restart & window eviction, enforces R02/R03 & T5 forget", async () => {
+  test("P1-05: real end-to-end LLM-proposal auto-learning from natural conversation survives restart & window eviction, enforces R02/R03 & T5 forget", async () => {
     const root = makeTempDir("mori-reg-05-");
     const captured: ModelProviderRequest[] = [];
     const makeProvider = (): ModelProvider => ({
@@ -191,6 +191,58 @@ describe("GPT 8af31ae Independent Audit Regressions (All 11 P0/P1/P2 Findings + 
       model: "local",
       isMock: true,
       async *stream(req) {
+        if (req.instructions.includes("cognitive learning judge")) {
+          const packet = JSON.parse(req.messages.at(-1)?.content ?? "{}") as {
+            targetMessageIds: string[];
+            nearbyDialogue: Array<{ id: string; content: string; target?: boolean }>;
+            visibleItems: Array<{ itemId: string; version: number; entityKey: string | null; title: string }>;
+          };
+          const decisions: Array<Record<string, unknown>> = [];
+          for (const msg of packet.nearbyDialogue.filter((m) => m.target)) {
+            if (msg.content.includes("Nut75") && msg.content.includes("买了")) {
+              decisions.push({
+                kind: "entity_transition",
+                entityKey: "hardware:nut75-keyboard",
+                slug: "nut75-keyboard",
+                title: "Nut75 键盘",
+                nextStatus: "owned",
+                summary: "用户购买并持有 Nut75 键盘",
+                domain: "键盘",
+                sourceMessageIds: [msg.id],
+              });
+            }
+            if (msg.content.includes("羽毛")) {
+              decisions.push({
+                kind: "preference_candidate",
+                title: "键盘羽毛外观偏好",
+                summary: "用户喜欢 Nut75 键盘上的羽毛图案",
+                domain: "键盘",
+                sourceMessageIds: [msg.id],
+              });
+            }
+            if (msg.content.includes("找不到了")) {
+              const kb = packet.visibleItems.find((i) => i.entityKey === "hardware:nut75-keyboard");
+              decisions.push({
+                kind: "entity_transition",
+                entityKey: kb?.entityKey ?? "hardware:nut75-keyboard",
+                targetItemId: kb?.itemId,
+                expectedVersion: kb?.version,
+                slug: "nut75-keyboard",
+                title: "Nut75 键盘",
+                nextStatus: "unknown",
+                summary: "用户表示 Nut75 键盘暂时找不到，当前状态未知",
+                domain: "键盘",
+                sourceMessageIds: [msg.id],
+              });
+            }
+          }
+          yield {
+            type: "completed",
+            text: JSON.stringify({ decisions }),
+            usage: { inputTokens: 8, outputTokens: 16, cachedTokens: 0, estimatedCostUsd: 0 },
+          };
+          return;
+        }
         captured.push(req);
         yield { type: "completed", text: "好的", usage: { inputTokens: 4, outputTokens: 2, cachedTokens: 0, estimatedCostUsd: 0 } };
       },

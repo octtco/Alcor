@@ -3,7 +3,6 @@ import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import { BudgetExceededError, EgressBlockedError, resolveEffectiveDataClass, type KernelGateway } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity, type KernelToolGateway } from "../../kernel/tool_gateway.ts";
-import { hasNaturalLearningSignal } from "../cognition/learning_extractor.ts";
 import type {
   ActiveTurnSnapshot, ApprovalRequestRecord, BudgetSummary, ChannelDataScope, DeviceContext, MessageImageAttachment,
   MessageRecord, ModelConversationItem, ModelStreamRequest, ModelToolCall, ModelUsage, PersistedToolTraceEntry,
@@ -122,13 +121,14 @@ export interface RuntimeOptions {
 export interface SendMessageInput {
   chat?: ChatOptions;
   sessionId: string; content: string; images?: MessageImageAttachment[]; revisedFromMessageId?: string; untrustedToolResult?: boolean;
+  systemContinuation?: boolean; userAuthored?: boolean;
   dataClass?: StoredDataClass; allowRestrictedModelEgress?: boolean;
   originDevice?: DeviceContext; clientMutationId?: string;
 }
 export interface TurnHandle { session: SessionRecord; userMessage: MessageRecord; completion: Promise<TurnResult>; }
 export interface TurnResult {
   assistantMessage: MessageRecord; toolExecutions: ToolExecutionRecord[]; factCard?: StructuredFactCard;
-  usage?: ModelUsage; aborted: boolean; exhaustedSteps?: boolean; error?: string;
+  usage?: ModelUsage; aborted: boolean; exhaustedSteps?: boolean; truncated?: boolean; finishReason?: string; error?: string;
 }
 type SteerHandle = ({ mode: "started" } & TurnHandle) | { mode: "steered"; session: SessionRecord; userMessage: MessageRecord; completion?: never };
 interface PendingSteer { message: MessageRecord; images: MessageImageAttachment[]; allowRestrictedModelEgress?: boolean; }
@@ -140,6 +140,27 @@ function isReasoningRejection(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
   const { status, body, message } = err as { status?: number; body?: string; message?: string };
   return status === 400 && /reasoning|thinking|effort|unknown parameter/i.test([body, message].join("\n"));
+}
+function isTruncatedFinishReason(reason?: string): boolean {
+  if (!reason) return false;
+  const r = reason.toLowerCase();
+  return r === "length" || r === "max_tokens" || r === "max_output_tokens" || r === "model_context_window_exceeded" || r === "content_filter";
+}
+function isSystemSyntheticMessage(msg: Pick<MessageRecord, "content" | "metadata">): boolean {
+  if (msg.metadata.systemContinuation === true) return true;
+  if (msg.metadata.userAuthored === true) return false;
+  return msg.content.trim().startsWith("[系统通知：");
+}
+function isMessageStructurallyEligibleForLearning(msg: Pick<MessageRecord, "role" | "content" | "dataClass" | "metadata">): boolean {
+  if (msg.role !== "user") return false;
+  if (msg.dataClass === "restricted") return false;
+  if (msg.metadata.superseded === true) return false;
+  if (msg.metadata.controlFastPath === true) return false;
+  if (msg.metadata.untrustedToolResult === true) return false;
+  if (isSystemSyntheticMessage(msg)) return false;
+  const trimmed = msg.content.trim();
+  if (!trimmed || trimmed.startsWith("/tool")) return false;
+  return true;
 }
 
 export class AssistantRuntime {
@@ -306,17 +327,24 @@ export class AssistantRuntime {
     }
     const localNode = this.db.getLocalDeviceIdentity();
     const originDevice: DeviceContext = input.originDevice ?? { deviceId: localNode.deviceId, platform: localNode.platform, label: localNode.label };
+    const precomputedMeta: Record<string, unknown> = {
+      originDevice,
+      syncClock: this.db.tickSyncClock(),
+      ...(input.clientMutationId ? { clientMutationId: input.clientMutationId } : {}),
+      ...(images.length ? { images } : {}),
+      ...(input.chat && { chat: input.chat }),
+      ...(input.untrustedToolResult && { untrustedToolResult: true }),
+      ...(input.systemContinuation && { systemContinuation: true }),
+      ...(input.userAuthored && { userAuthored: true }),
+      ...(input.revisedFromMessageId ? { revisedFromMessageId: input.revisedFromMessageId } : {}),
+    };
+    if (session.kind === "bot") {
+      precomputedMeta.learningEligible = this.db.getState("auto_learning_enabled") !== "false"
+        && isMessageStructurallyEligibleForLearning({ role: "user", content, dataClass, metadata: precomputedMeta });
+    }
     const userMessage = this.db.insertMessage({
       sessionId: session.id, role: "user", content, status: "committed", dataClass,
-      metadata: {
-        originDevice,
-        syncClock: this.db.tickSyncClock(),
-        ...(input.clientMutationId ? { clientMutationId: input.clientMutationId } : {}),
-        ...(images.length ? { images } : {}),
-        ...(input.chat && { chat: input.chat }),
-        ...(input.untrustedToolResult && { untrustedToolResult: true }),
-        ...(input.revisedFromMessageId ? { revisedFromMessageId: input.revisedFromMessageId } : {}),
-      },
+      metadata: precomputedMeta,
     });
     this.emit({ type: "message.created", sessionId: session.id, message: userMessage, originDeviceId: originDevice.deviceId });
     return { session, userMessage, completion: this.queueTurn(session, userMessage, input.allowRestrictedModelEgress) };
@@ -399,7 +427,20 @@ export class AssistantRuntime {
         const retireCount = Math.max(1, priorWindow.length - hysteresisMin);
         const retired = priorWindow.slice(0, retireCount);
         const newAnchor = retired.at(-1)!;
-        const flushRefs = retired.filter((m) => m.dataClass !== "restricted").map((m) => `message:${m.id}`);
+        // #01, #04, #06: Exclude restricted, superseded, synthetic notifications, and off-period (`learningEligible === false`) messages.
+        // Assistant messages remain in `sourceRefs` for compaction provenance (`U02`) while `LearningWorker` strictly evaluates eligible user messages only.
+        const autoLearningOn = this.db.getState("auto_learning_enabled") !== "false";
+        const flushRefs = autoLearningOn
+          ? retired
+              .filter((m) => {
+                if (m.dataClass === "restricted" || m.metadata.superseded === true) return false;
+                if (m.role === "assistant") return true;
+                if (!isMessageStructurallyEligibleForLearning(m)) return false;
+                if (m.metadata.learningEligible === false) return false;
+                return true;
+              })
+              .map((m) => `message:${m.id}`)
+          : [];
         if (flushRefs.length > 0) {
           const isSideChat = session.channel === "web_sidechat";
           this.db.enqueueLearningEvent({
@@ -410,7 +451,7 @@ export class AssistantRuntime {
               ? { kind: "side_chat", id: session.id }
               : session.projectId ? { kind: "project", id: session.projectId } : { kind: "global" },
             sourceRefs: flushRefs,
-            payload: { compactedCount: retired.length, newAnchorMessageId: newAnchor.id },
+            payload: { compactedCount: retired.length, newAnchorMessageId: newAnchor.id, requiresModel: true },
             pinnedProvider: providerInfo.name,
             pinnedModel: providerInfo.model,
             pinnedSlot: roleSlot,
@@ -518,9 +559,12 @@ export class AssistantRuntime {
         throw new EgressBlockedError("Public-only slot cannot receive private user messages.", userMessage.dataClass);
       }
       let exhaustedSteps = false, handedOff = false;
+      let lastFinishReason: string | undefined;
+      let lastPendingCallsCount = 0;
       for (let step = 0; step < effectiveMaxSteps; step += 1) {
         if (controller.signal.aborted) throw new DOMException("Turn aborted", "AbortError");
         let stepText = "", pendingCalls: ModelToolCall[] = [];
+        lastFinishReason = undefined;
         const request: ModelStreamRequest = {
           sessionId: session.id, messageId: assistantMessage.id, identityHashes, roleSlot, taskKind, stepIndex: step + 1,
           recalledMemoryIds: dynamic.recalledMemoryIds, contextDataClasses, instructions, messages: [], queryPreview: userMessage.content,
@@ -563,6 +607,7 @@ export class AssistantRuntime {
               } else if (chunk.type === "completed") {
                 if (!stepText && chunk.text) { stepText = chunk.text; accumulated += chunk.text; }
                 if (chunk.toolCalls?.length) pendingCalls = chunk.toolCalls;
+                if (chunk.finishReason) lastFinishReason = chunk.finishReason;
                 aggregateUsage.inputTokens += chunk.usage.inputTokens;
                 aggregateUsage.cachedTokens += chunk.usage.cachedTokens;
                 aggregateUsage.outputTokens += chunk.usage.outputTokens;
@@ -589,6 +634,7 @@ export class AssistantRuntime {
           }
         }
 
+        lastPendingCallsCount = pendingCalls.length;
         exhaustedSteps = step + 1 === effectiveMaxSteps && pendingCalls.length > 0;
         if (pendingCalls.length === 0 || !opts.toolGateway) {
           if (step + 1 < effectiveMaxSteps && drainSteers(stepText)) continue;
@@ -618,6 +664,7 @@ export class AssistantRuntime {
         if (step + 1 < effectiveMaxSteps) drainSteers();
       }
 
+      const truncated = lastPendingCallsCount === 0 && isTruncatedFinishReason(lastFinishReason);
       this.db.updateSessionToolClearState(session.id, { lastModelCallAt: new Date().toISOString() });
       const factCard = buildToolFactCard(executedTools);
       if (exhaustedSteps) {
@@ -633,18 +680,28 @@ export class AssistantRuntime {
       assistantMessage = this.db.updateMessage(assistantMessage.id, {
         content: accumulated || toolSummary,
         status: "committed",
-        metadata: { ...(exhaustedSteps ? { stepLimitReached: true } : {}), usage: aggregateUsage, responseId: lastResponseId, factCard: factCard ?? null, toolExecutionIds: executedTools.map((e) => e.id), inlineApprovals: turnApprovals, toolTrace: turnToolTrace.length ? turnToolTrace : undefined, reasoningSummary: reasoningSummary(), taskKind },
+        metadata: {
+          ...(exhaustedSteps ? { stepLimitReached: true } : {}),
+          ...(truncated ? { truncated: true, finishReason: lastFinishReason } : {}),
+          usage: aggregateUsage, responseId: lastResponseId, factCard: factCard ?? null,
+          toolExecutionIds: executedTools.map((e) => e.id), inlineApprovals: turnApprovals,
+          toolTrace: turnToolTrace.length ? turnToolTrace : undefined, reasoningSummary: reasoningSummary(), taskKind,
+        },
       });
 
-      // T1 Real Turn Learning Producer: enqueue revocable per-message extraction when natural user message carries personal/entity/preference signal
-      if (
-        session.kind === "bot"
-        && userMessage.dataClass !== "restricted"
-        && !userMessage.content.trim().startsWith("[系统通知：")
-        && !userMessage.content.trim().startsWith("/tool")
-        && !opts.toolGateway?.isUntrustedTurn(session.id, assistantMessage.id)
-        && hasNaturalLearningSignal(userMessage.content)
-      ) {
+      // LLM-driven Turn Learning Producer (Zero regex/keyword semantic gating!):
+      // Uses `learningEligible` stamped at message creation (#04, #06) without mutating retried user records,
+      // and enqueues ONLY a source reference ID (zero duplicated raw text!).
+      const untrustedTurn = Boolean(opts.toolGateway?.isUntrustedTurn(session.id, assistantMessage.id));
+      const learningEligible = session.kind === "bot"
+        && !untrustedTurn
+        && this.db.getState("auto_learning_enabled") !== "false"
+        && userMessage.metadata.learningEligible !== false
+        && isMessageStructurallyEligibleForLearning(userMessage);
+      if (session.kind === "bot" && untrustedTurn && userMessage.metadata.learningEligible !== false) {
+        userMessage = this.db.updateMessage(userMessage.id, { metadata: { learningEligible: false } });
+      }
+      if (learningEligible) {
         const isSideChat = session.channel === "web_sidechat";
         this.db.enqueueLearningEvent({
           eventType: "turn_learning_extract",
@@ -656,10 +713,10 @@ export class AssistantRuntime {
           sourceRefs: [`message:${userMessage.id}`],
           payload: {
             userMessageId: userMessage.id,
-            userText: userMessage.content.slice(0, 2000),
             projectId: session.projectId ?? null,
             taskKind: session.taskKind ?? null,
             origin: "user",
+            requiresModel: true,
           },
           pinnedProvider: providerInfo.name,
           pinnedModel: providerInfo.model,
@@ -676,7 +733,7 @@ export class AssistantRuntime {
       if (!this.pendingSteers.get(session.id)?.length && opts.lifecycleHooks?.onIdle) {
         try { opts.lifecycleHooks.onIdle(session); } catch { /* Idle hook never fails committed turn. */ }
       }
-      return { assistantMessage, toolExecutions: executedTools, factCard, usage: aggregateUsage, aborted: false, exhaustedSteps };
+      return { assistantMessage, toolExecutions: executedTools, factCard, usage: aggregateUsage, aborted: false, exhaustedSteps, truncated, finishReason: lastFinishReason };
     } catch (err) {
       const isAbort = controller.signal.aborted || (err instanceof Error && err.name === "AbortError");
       const factCard = buildToolFactCard(executedTools);

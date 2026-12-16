@@ -41,6 +41,8 @@ export interface VaultDocument {
   supersedes: string | null;
   promotedTo: string | null;
   lastEventKey: string | null;
+  /** Full ISO timestamp of the newest event applied to currentStatus (prevents older replayed messages overwriting newer state, #01). */
+  lastEventAt?: string | null;
   /** Multi-device offline-first causal sync metadata (optional; 100% backward-compatible with older .md files). */
   originDeviceId?: string | null;
   syncClock?: string | null;
@@ -277,6 +279,7 @@ export function serializeVaultMarkdown(doc: Omit<VaultDocument, "filePath" | "co
   if (doc.supersedes) lines.push(`supersedes: ${formatScalar(doc.supersedes)}`);
   if (doc.promotedTo) lines.push(`promotedTo: ${formatScalar(doc.promotedTo)}`);
   if (doc.lastEventKey) lines.push(`lastEventKey: ${formatScalar(doc.lastEventKey)}`);
+  if (doc.lastEventAt) lines.push(`lastEventAt: ${formatScalar(doc.lastEventAt)}`);
   if (doc.originDeviceId) lines.push(`originDeviceId: ${formatScalar(doc.originDeviceId)}`);
   if (doc.syncClock) lines.push(`syncClock: ${formatScalar(doc.syncClock)}`);
   if (doc.baseHash) lines.push(`baseHash: ${formatScalar(doc.baseHash)}`);
@@ -366,6 +369,7 @@ export function parseVaultMarkdown(raw: string, filePath: string): VaultDocument
     supersedes: typeof meta.supersedes === "string" ? meta.supersedes : null,
     promotedTo: typeof meta.promotedTo === "string" ? meta.promotedTo : null,
     lastEventKey: typeof meta.lastEventKey === "string" ? meta.lastEventKey : null,
+    ...(typeof meta.lastEventAt === "string" && meta.lastEventAt.trim() ? { lastEventAt: meta.lastEventAt.trim() } : {}),
     ...(typeof meta.originDeviceId === "string" && meta.originDeviceId.trim() ? { originDeviceId: meta.originDeviceId.trim() } : {}),
     ...(typeof meta.syncClock === "string" && meta.syncClock.trim() ? { syncClock: meta.syncClock.trim() } : {}),
     ...(typeof meta.baseHash === "string" && meta.baseHash.trim() ? { baseHash: meta.baseHash.trim() } : {}),
@@ -819,6 +823,7 @@ export class MarkdownVault {
       supersedes: existing ? `${existing.id}@${existing.version}` : null,
       promotedTo: null,
       lastEventKey: input.idempotencyKey ?? null,
+      lastEventAt: (input as { lastEventAt?: string | null }).lastEventAt ?? existing?.lastEventAt ?? input.validFrom ?? null,
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     };
@@ -838,20 +843,70 @@ export class MarkdownVault {
     if (existing && input.idempotencyKey && existing.lastEventKey === input.idempotencyKey) {
       return { ok: true, document: existing, created: false, unchanged: true, previousVersion: null };
     }
-
-    const occurredAt = (input.occurredAt ?? new Date().toISOString()).slice(0, 10);
-    const prevSections = existing ? this.parseWikiSections(existing.body) : { currentLines: [], historyLines: [], linkLines: [] };
-    const nextHistory = [...prevSections.historyLines];
-    if (existing && prevSections.currentLines.length > 0) {
-      const span = existing.validFrom ? `${existing.validFrom} – ${occurredAt}` : `截至 ${occurredAt}`;
-      const archivedSummary = input.historyNoteForPrevious
-        ?? prevSections.currentLines.map((l) => l.replace(/^- /, "")).join("；");
-      nextHistory.unshift(`- ${span}：${archivedSummary}`);
+    // #01 Idempotency & anti-regression: never re-apply a sourceRef already integrated into this entity page!
+    if (existing && input.sourceRef && existing.sourceRefs.includes(input.sourceRef)) {
+      return { ok: true, document: existing, created: false, unchanged: true, previousVersion: null };
     }
 
-    const currentBullet = input.nextCurrentSummary.trim().startsWith("- ")
-      ? input.nextCurrentSummary.trim()
-      : `- ${input.nextCurrentSummary.trim()}（来源 \`${input.sourceRef}\`）`;
+    const fullOccurredAt = input.occurredAt ?? new Date().toISOString();
+    const occurredDate = fullOccurredAt.slice(0, 10);
+    const prevSections = existing ? this.parseWikiSections(existing.body) : { currentLines: [], historyLines: [], linkLines: [] };
+
+    // Format current bullet with explicit status tag AND sourceRef provenance so surgical forget (#07) cleanly removes or restores it.
+    const cleanSummary = input.nextCurrentSummary.trim().replace(/^-\s*/, "");
+    const withStatus = cleanSummary.includes("[status=") ? cleanSummary : `[status=${input.nextStatus}] ${cleanSummary}`;
+    const currentBullet = withStatus.includes(input.sourceRef)
+      ? `- ${withStatus}`
+      : `- ${withStatus}（来源 \`${input.sourceRef}\`）`;
+
+    // #01 Chronological guard: if an older delayed event arrives after a newer event, append ONLY to history — NEVER overwrite newer currentStatus!
+    // Compare full ISO timestamps when both have time precision; otherwise compare YYYY-MM-DD dates so date-only updates on the same day are never rejected!
+    const existingLastAt = existing?.lastEventAt ?? null;
+    const isOlderEvent = (() => {
+      if (!existing || !existingLastAt) return false;
+      if (fullOccurredAt.includes("T") && existingLastAt.includes("T")) {
+        const a = Date.parse(fullOccurredAt), b = Date.parse(existingLastAt);
+        return Number.isFinite(a) && Number.isFinite(b) && a < b;
+      }
+      return fullOccurredAt.slice(0, 10) < existingLastAt.slice(0, 10);
+    })();
+    if (existing && isOlderEvent) {
+      const nextHistory = [...prevSections.historyLines, `- ${occurredDate}：${currentBullet.replace(/^-\s*/, "")}`];
+      return this.upsertWikiPage({
+        id: existing.id,
+        slug: input.slug,
+        category: input.category ?? "entities",
+        entityKey: input.entityKey,
+        scope: input.scope,
+        visibility,
+        authority: existing.authority,
+        currentStatus: existing.currentStatus,
+        validFrom: existing.validFrom,
+        validTo: existing.validTo,
+        title: existing.title || input.title,
+        currentSection: prevSections.currentLines.join("\n"),
+        historyEntries: nextHistory,
+        links: prevSections.linkLines.map((l) => l.replace(/^- /, "")),
+        sourceRefs: [input.sourceRef],
+        idempotencyKey: input.idempotencyKey,
+        lastEventAt: existing.lastEventAt,
+      } as UpsertWikiPageInput & { lastEventAt?: string | null });
+    }
+
+    // #07 Provenance-clean archiving: archive the PREVIOUS `## 当前` lines verbatim (preserving their own sourceRef & status tag;
+    // NEVER write the NEW message's text into the previous state's history line!).
+    const nextHistory = [...prevSections.historyLines];
+    if (existing && prevSections.currentLines.length > 0) {
+      const span = existing.validFrom ? `${existing.validFrom} – ${occurredDate}` : `截至 ${occurredDate}`;
+      const prevStatusPrefix = existing.currentStatus && !prevSections.currentLines.some((l) => l.includes("[status="))
+        ? `[status=${existing.currentStatus}] `
+        : "";
+      const prevContent = prevSections.currentLines.map((l) => l.replace(/^- /, "")).join("；");
+      const archivedText = input.historyNoteForPrevious && !input.historyNoteForPrevious.includes(input.sourceRef)
+        ? `${prevStatusPrefix}${input.historyNoteForPrevious}${existing.sourceRefs[0] && !input.historyNoteForPrevious.includes(existing.sourceRefs[0]) ? `（来源 \`${existing.sourceRefs[0]}\`）` : ""}`
+        : `${prevStatusPrefix}${prevContent}`;
+      nextHistory.unshift(`- ${span}：${archivedText}`);
+    }
 
     return this.upsertWikiPage({
       id: existing?.id,
@@ -862,7 +917,7 @@ export class MarkdownVault {
       visibility,
       authority: existing?.authority ?? "inferred",
       currentStatus: input.nextStatus,
-      validFrom: occurredAt,
+      validFrom: occurredDate,
       validTo: null,
       title: input.title,
       currentSection: currentBullet,
@@ -870,7 +925,8 @@ export class MarkdownVault {
       links: prevSections.linkLines.map((l) => l.replace(/^- /, "")),
       sourceRefs: [input.sourceRef],
       idempotencyKey: input.idempotencyKey,
-    });
+      lastEventAt: fullOccurredAt,
+    } as UpsertWikiPageInput & { lastEventAt?: string | null });
   }
 
   /**
@@ -1024,10 +1080,84 @@ export class MarkdownVault {
   }
 
   /**
-   * T5 Surgical Forget by sourceRef (covers single-item files AND aggregate Wiki pages + snapshots, Red-Team P0-8):
-   * 1) fsyncs tombstone into `revocations.jsonl` FIRST
-   * 2) deletes single-source docs OR rewrites aggregate Wiki pages removing lines/refs tied to `sourceRef`
-   * 3) removes any `memory_history/<itemId>/v*.md` snapshots containing that `sourceRef`!
+   * Unified surgical source-stripping helper shared identically by:
+   * - `purgeSourceAndRewritePages` (#07)
+   * - `enforceRevocationsOnDisk` during T6 manifest restore (#08)
+   * - `invalidateSupersededSources` on user message edit (A09)
+   */
+  private stripSourcesFromDocument(
+    doc: VaultDocument,
+    revokedRefs: ReadonlySet<string>,
+  ): { action: "untouched" | "deleted" | "rewritten"; purgedSnapshots: number } {
+    const matchingRefs = Array.from(revokedRefs).filter((ref) => doc.sourceRefs.includes(ref) || doc.body.includes(ref));
+    if (matchingRefs.length === 0) return { action: "untouched", purgedSnapshots: 0 };
+
+    const remainingRefs = doc.sourceRefs.filter((r) => !revokedRefs.has(r));
+    const snapDir = path.join(this.historyDir, sanitizeSegment(doc.id));
+    let purgedSnapshots = 0;
+
+    if (remainingRefs.length === 0 || doc.kind !== "episode") {
+      try { if (fs.existsSync(doc.filePath)) fs.unlinkSync(doc.filePath); } catch { /* ignore */ }
+      if (fs.existsSync(snapDir)) {
+        purgedSnapshots += fs.readdirSync(snapDir).length;
+        fs.rmSync(snapDir, { recursive: true, force: true });
+      }
+      return { action: "deleted", purgedSnapshots };
+    }
+
+    // Multi-source aggregate Wiki episode: surgically drop ONLY lines citing revoked refs and recompute currentStatus cleanly!
+    const sections = this.parseWikiSections(doc.body);
+    const keepLine = (line: string) => !matchingRefs.some((ref) => line.includes(ref));
+    let nextCurrent = sections.currentLines.filter(keepLine);
+    let nextHistory = sections.historyLines.filter(keepLine);
+    const nextLinks = sections.linkLines.filter(keepLine).map((l) => l.replace(/^- /, ""));
+    let nextStatus = doc.currentStatus;
+
+    if (nextCurrent.length === 0 && nextHistory.length > 0) {
+      // Promote the most recent surviving history entry back to `## 当前` and restore its status!
+      const promoted = nextHistory.shift()!;
+      const cleanedPromoted = promoted.replace(/^-\s*(?:(?:\d{4}-\d{2}-\d{2}\s*[–-]\s*\d{4}-\d{2}-\d{2})|(?:截至\s*\d{4}-\d{2}-\d{2})|\d{4}-\d{2}-\d{2})[：:]\s*/, "");
+      nextCurrent = [`- ${cleanedPromoted}`];
+      const statusMatch = /\[status=([a-zA-Z0-9_-]+)\]/.exec(cleanedPromoted);
+      nextStatus = statusMatch?.[1] ?? "known";
+    } else if (nextCurrent.length === 0 && nextHistory.length === 0) {
+      try { if (fs.existsSync(doc.filePath)) fs.unlinkSync(doc.filePath); } catch { /* ignore */ }
+      if (fs.existsSync(snapDir)) {
+        purgedSnapshots += fs.readdirSync(snapDir).length;
+        fs.rmSync(snapDir, { recursive: true, force: true });
+      }
+      return { action: "deleted", purgedSnapshots };
+    } else if (nextCurrent.length > 0) {
+      const statusMatch = /\[status=([a-zA-Z0-9_-]+)\]/.exec(nextCurrent[0]!);
+      if (statusMatch?.[1]) nextStatus = statusMatch[1];
+    }
+
+    const rebuiltBody = this.renderWikiBody(doc.title || doc.id, nextCurrent.join("\n"), nextHistory, nextLinks);
+    const nextDoc = this.stampSyncMeta<Omit<VaultDocument, "filePath" | "contentHash" | "diagnostic">>({
+      ...doc,
+      version: doc.version + 1,
+      currentStatus: nextStatus,
+      body: rebuiltBody,
+      sourceRefs: remainingRefs,
+      supersedes: `${doc.id}@${doc.version}`,
+      updatedAt: new Date().toISOString(),
+    }, doc.contentHash);
+    atomicWriteFile(doc.filePath, serializeVaultMarkdown(nextDoc));
+
+    if (fs.existsSync(snapDir)) {
+      for (const f of fs.readdirSync(snapDir)) {
+        const p = path.join(snapDir, f);
+        try {
+          const rawSnap = fs.readFileSync(p, "utf8");
+          if (matchingRefs.some((ref) => rawSnap.includes(ref))) { fs.unlinkSync(p); purgedSnapshots += 1; }
+        } catch { /* ignore */ }
+      }
+    }
+    return { action: "rewritten", purgedSnapshots };
+  }
+
+  /**
+   * T5 Surgical Forget by sourceRef (covers single-item files AND aggregate Wiki pages + snapshots, Red-Team P0-8 / #07):
    */
   public purgeSourceAndRewritePages(sourceRef: string, reason = "user_source_revoked"): {
     tombstone: RevocationTombstone; deletedIds: string[]; rewrittenIds: string[]; purgedSnapshots: number;
@@ -1049,65 +1179,74 @@ export class MarkdownVault {
 
     const deletedIds: string[] = [], rewrittenIds: string[] = [];
     let purgedSnapshots = 0;
+    const refSet = new Set([ref]);
 
     for (const doc of this.scanAll()) {
-      const refsMatch = doc.sourceRefs.includes(ref) || doc.body.includes(ref);
-      if (!refsMatch) continue;
-      const remainingRefs = doc.sourceRefs.filter((r) => r !== ref);
-      const snapDir = path.join(this.historyDir, sanitizeSegment(doc.id));
-
-      if (remainingRefs.length === 0 || doc.kind !== "episode") {
-        try { if (fs.existsSync(doc.filePath)) fs.unlinkSync(doc.filePath); } catch { /* ignore */ }
-        if (fs.existsSync(snapDir)) {
-          purgedSnapshots += fs.readdirSync(snapDir).length;
-          fs.rmSync(snapDir, { recursive: true, force: true });
-        }
-        deletedIds.push(doc.id);
-      } else {
-        // Aggregate Wiki page: remove lines referencing the revoked source & purge matching historical snapshots
-        const filteredBody = doc.body.split(/\r?\n/).filter((line) => !line.includes(ref)).join("\n").trim();
-        if (!filteredBody) {
-          try { if (fs.existsSync(doc.filePath)) fs.unlinkSync(doc.filePath); } catch { /* ignore */ }
-          deletedIds.push(doc.id);
-        } else {
-          const nextDoc = this.stampSyncMeta<Omit<VaultDocument, "filePath" | "contentHash" | "diagnostic">>({
-            ...doc,
-            version: doc.version + 1,
-            body: filteredBody,
-            sourceRefs: remainingRefs,
-            supersedes: `${doc.id}@${doc.version}`,
-            updatedAt: new Date().toISOString(),
-          }, doc.contentHash);
-          atomicWriteFile(doc.filePath, serializeVaultMarkdown(nextDoc));
-          rewrittenIds.push(doc.id);
-        }
-        if (fs.existsSync(snapDir)) {
-          for (const f of fs.readdirSync(snapDir)) {
-            const p = path.join(snapDir, f);
-            try {
-              if (fs.readFileSync(p, "utf8").includes(ref)) { fs.unlinkSync(p); purgedSnapshots += 1; }
-            } catch { /* ignore */ }
-          }
-        }
-      }
+      const res = this.stripSourcesFromDocument(doc, refSet);
+      purgedSnapshots += res.purgedSnapshots;
+      if (res.action === "deleted") deletedIds.push(doc.id);
+      else if (res.action === "rewritten") rewrittenIds.push(doc.id);
     }
 
     return { tombstone, deletedIds, rewrittenIds, purgedSnapshots };
   }
 
-  /** Applies external revocations.jsonl after restoring an older backup so forgotten items NEVER resurrect (R11). */
+  /**
+   * A09: Invalidates derived Wiki/candidate/note statements backed by edited/superseded user messages
+   * without writing a permanent revocation tombstone (allows re-learning from the edited replacement!).
+   */
+  public invalidateSupersededSources(sourceRefs: readonly string[]): { deletedIds: string[]; rewrittenIds: string[]; purgedSnapshots: number } {
+    const refSet = new Set(sourceRefs.map((r) => r.trim()).filter((r) => Boolean(r) && !r.startsWith("session:")));
+    if (refSet.size === 0) return { deletedIds: [], rewrittenIds: [], purgedSnapshots: 0 };
+    const deletedIds: string[] = [], rewrittenIds: string[] = [];
+    let purgedSnapshots = 0;
+    for (const doc of this.scanAll()) {
+      // Never auto-delete explicit user rules solely because a message was regenerated; only derived/inferred docs or exact message-backed episodes/candidates!
+      if (doc.kind === "rule" && doc.authority === "user_explicit") continue;
+      const res = this.stripSourcesFromDocument(doc, refSet);
+      purgedSnapshots += res.purgedSnapshots;
+      if (res.action === "deleted") deletedIds.push(doc.id);
+      else if (res.action === "rewritten") rewrittenIds.push(doc.id);
+    }
+    return { deletedIds, rewrittenIds, purgedSnapshots };
+  }
+
+  /**
+   * Applies external revocations.jsonl after restoring an older backup so forgotten items NEVER resurrect (R11 / #08).
+   * Shares the exact surgical rewrite logic with `purgeSourceAndRewritePages`:
+   * - Item-scoped tombstone (`scopeKind: "item"`) deletes the target document completely.
+   * - Source-scoped tombstone (`scopeKind: "source"`) surgically strips ONLY revoked sources, preserving surviving sources on multi-source Wiki pages!
+   */
   public enforceRevocationsOnDisk(): { scrubbedFiles: number; scrubbedSnapshots: number } {
     const tombstones = this.readRevocations();
     if (!tombstones.length) return { scrubbedFiles: 0, scrubbedSnapshots: 0 };
+
+    const revokedItemIds = new Set<string>();
+    const revokedSourceRefs = new Set<string>();
+    for (const t of tombstones) {
+      const kind: "item" | "source" = t.scopeKind ?? (t.itemId.startsWith("source:") ? "source" : "item");
+      if (kind === "source") {
+        for (const r of t.sourceRefs) if (r && !r.startsWith("session:")) revokedSourceRefs.add(r);
+      } else {
+        revokedItemIds.add(t.itemId);
+      }
+    }
+
     let scrubbedFiles = 0, scrubbedSnapshots = 0;
     for (const doc of this.scanAll()) {
-      const hit = this.isRevoked({ itemId: doc.id, sourceRefs: doc.sourceRefs, contentHash: doc.contentHash });
-      if (!hit) continue;
-      try { if (fs.existsSync(doc.filePath)) { fs.unlinkSync(doc.filePath); scrubbedFiles += 1; } } catch { /* ignore */ }
-      const snapDir = path.join(this.historyDir, sanitizeSegment(doc.id));
-      if (fs.existsSync(snapDir)) {
-        scrubbedSnapshots += fs.readdirSync(snapDir).length;
-        fs.rmSync(snapDir, { recursive: true, force: true });
+      if (revokedItemIds.has(doc.id)) {
+        try { if (fs.existsSync(doc.filePath)) { fs.unlinkSync(doc.filePath); scrubbedFiles += 1; } } catch { /* ignore */ }
+        const snapDir = path.join(this.historyDir, sanitizeSegment(doc.id));
+        if (fs.existsSync(snapDir)) {
+          scrubbedSnapshots += fs.readdirSync(snapDir).length;
+          fs.rmSync(snapDir, { recursive: true, force: true });
+        }
+        continue;
+      }
+      if (revokedSourceRefs.size > 0) {
+        const res = this.stripSourcesFromDocument(doc, revokedSourceRefs);
+        scrubbedSnapshots += res.purgedSnapshots;
+        if (res.action === "deleted" || res.action === "rewritten") scrubbedFiles += 1;
       }
     }
     return { scrubbedFiles, scrubbedSnapshots };

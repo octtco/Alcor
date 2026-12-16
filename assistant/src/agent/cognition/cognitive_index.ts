@@ -15,11 +15,16 @@ export function extractLexicalTerms(text: string): string[] {
   for (const m of lower.matchAll(/[a-z0-9_]{2,32}/g)) terms.add(m[0]!);
   for (const run of lower.matchAll(/[\p{Script=Han}]{2,}/gu)) {
     const s = run[0]!;
-    if (s.length <= 8) terms.add(s);
+    // #09: Always decompose CJK runs into pure overlapping 2-grams so short queries ("星轨拨盘")
+    // match inside longer unspaced sentences ("讨论星轨拨盘阻尼细节") identically before and after backfill!
     for (let i = 0; i <= s.length - 2; i += 1) terms.add(s.slice(i, i + 2));
   }
   return Array.from(terms);
 }
+
+const GENERIC_CANDIDATE_TERMS = new Set<string>([
+  "喜欢", "比较", "用户", "偏好", "候选", "观察", "什么", "这个", "那个", "可以", "不要", "没有", "一个", "一下", "方面", "元素", "设计", "内容",
+]);
 
 type RowObj = Record<string, unknown>;
 const str = (v: unknown, fb = "") => (v == null ? fb : String(v));
@@ -147,8 +152,13 @@ export class CognitiveIndex {
     const scope = normalizeScope(doc.scope);
     const vis = normalizeVisibility(doc.visibility);
     const scopeText = Object.entries(scope).map(([k, v]) => `${k}:${v}`).join(" ");
+    // A10: Do NOT pollute candidate lexical_terms with internal English scope slugs (e.g. `domain:hardware/keyboard`)
+    // so unrelated English technical queries ("keyboard event 监听函数") never falsely match Chinese preference candidates!
+    const lexicalSource = doc.kind === "candidate"
+      ? `${doc.title} ${doc.body}`
+      : `${doc.title} ${doc.key ?? ""} ${doc.entityKey ?? ""} ${scopeText} ${doc.body}`;
     const terms = effectiveState === "active" || effectiveState === "candidate"
-      ? extractLexicalTerms(`${doc.title} ${doc.key ?? ""} ${doc.entityKey ?? ""} ${scopeText} ${doc.body}`)
+      ? extractLexicalTerms(lexicalSource)
       : [];
 
     this.db.raw.transaction(() => {
@@ -399,8 +409,9 @@ export class CognitiveIndex {
     includeSideChats?: boolean;
     limit?: number;
   }): { totalMatches: number; messages: MessageRecord[] } {
+    const rawTokens = params.query.trim().toLowerCase().split(/\s+/u).filter(Boolean);
     const terms = extractLexicalTerms(params.query);
-    if (!terms.length) return { totalMatches: 0, messages: [] };
+    if (!terms.length || !rawTokens.length) return { totalMatches: 0, messages: [] };
     const limit = Math.min(Math.max(1, params.limit ?? 30), 100);
     const sessionIds = [params.sessionId];
     if (params.includeSideChats !== false) {
@@ -410,34 +421,46 @@ export class CognitiveIndex {
 
     const termPlaceholders = terms.map(() => "?").join(", ");
     const sessPlaceholders = sessionIds.map(() => "?").join(", ");
+    // #09: Post-verify contiguous case-insensitive substring match via SQLite INSTR on the indexed candidate set,
+    // ensuring exact parity between totalMatches, pagination, and unindexed fallback while keeping D01 indexed speed!
+    const instrClauses = rawTokens.map(() => "INSTR(LOWER(m.content), ?) > 0").join(" AND ");
+    const candidateCte = `
+      WITH candidates AS (
+        SELECT lt.source_id, MAX(lt.created_at) AS max_created_at
+        FROM lexical_terms lt
+        WHERE lt.source_kind = 'message'
+          AND lt.session_id IN (${sessPlaceholders})
+          AND lt.term IN (${termPlaceholders})
+        GROUP BY lt.source_id
+        HAVING COUNT(DISTINCT lt.term) = ?
+      )
+    `;
+    const baseWhere = `
+      m.status IN ('committed', 'interrupted')
+      AND m.data_class != 'restricted'
+      AND (m.metadata_json IS NULL OR m.metadata_json NOT LIKE '%"superseded":true%')
+      AND ${instrClauses}
+    `;
 
-    // Exact match count via indexed lexical_terms intersection (all query terms must match).
-    const countRow = this.db.raw.query<{ total: number }, [...string[], number]>(
-      `SELECT COUNT(*) AS total FROM (
-         SELECT lt.source_id
-         FROM lexical_terms lt
-         WHERE lt.source_kind = 'message'
-           AND lt.session_id IN (${sessPlaceholders})
-           AND lt.term IN (${termPlaceholders})
-         GROUP BY lt.source_id
-         HAVING COUNT(DISTINCT lt.term) = ?
-       )`
-    ).get(...sessionIds, ...terms, terms.length);
+    const countRow = this.db.raw.query<{ total: number }, (string | number)[]>(
+      `${candidateCte}
+       SELECT COUNT(*) AS total
+       FROM candidates c
+       JOIN messages m ON m.id = c.source_id
+       WHERE ${baseWhere}`
+    ).get(...sessionIds, ...terms, terms.length, ...rawTokens);
     const totalMatches = Number(countRow?.total ?? 0);
     if (totalMatches === 0) return { totalMatches: 0, messages: [] };
 
-    // Bounded first-page window: fetch ONLY the top `limit` matching messages!
-    const idRows = this.db.raw.query<{ source_id: string }, [...string[], number, number]>(
-      `SELECT lt.source_id
-       FROM lexical_terms lt
-       WHERE lt.source_kind = 'message'
-         AND lt.session_id IN (${sessPlaceholders})
-         AND lt.term IN (${termPlaceholders})
-       GROUP BY lt.source_id
-       HAVING COUNT(DISTINCT lt.term) = ?
-       ORDER BY MAX(lt.created_at) DESC, lt.source_id DESC
+    const idRows = this.db.raw.query<{ source_id: string }, (string | number)[]>(
+      `${candidateCte}
+       SELECT c.source_id
+       FROM candidates c
+       JOIN messages m ON m.id = c.source_id
+       WHERE ${baseWhere}
+       ORDER BY m.created_at DESC, m.rowid DESC
        LIMIT ?`
-    ).all(...sessionIds, ...terms, terms.length, limit);
+    ).all(...sessionIds, ...terms, terms.length, ...rawTokens, limit);
 
     const messages: MessageRecord[] = [];
     for (const row of idRows) {
@@ -453,6 +476,14 @@ export class CognitiveIndex {
    * Visibility- & Scope-aware cognitive recall for Wiki pages, notes, and strictly domain-gated candidates.
    * Reserves `topicBoost?: TopicBoostSlot` (Phase 3 3-arm offline replay; betaMax <= 0.20 + global diversity slot).
    */
+  public invalidateSupersededSources(sourceRefs: readonly string[]): { deletedIds: string[]; rewrittenIds: string[]; purgedSnapshots: number } {
+    const res = this.vault.invalidateSupersededSources(sourceRefs);
+    if (res.deletedIds.length || res.rewrittenIds.length) {
+      this.syncFromVault();
+    }
+    return res;
+  }
+
   public recallCognitiveContext(params: {
     query: string;
     sessionId: string;
@@ -476,7 +507,9 @@ export class CognitiveIndex {
     const sideChatId = params.sideChatId?.trim() || null;
     const placeholders = terms.map(() => "?").join(", ");
 
-    const rawRows = this.db.raw.query<RowObj & { match_count: number }, [...string[]]>(
+    // A11: Push visibility & restricted predicates directly into SQL BEFORE LIMIT 40 so invisible side-chat/project pages NEVER crowd out visible main-chat pages!
+    const visSqlParams: (string | number)[] = [...terms, projectId ?? "__none__", sideChatId ?? "__none__", params.allowRestricted === true ? 1 : 0];
+    const rawRows = this.db.raw.query<RowObj & { match_count: number }, (string | number)[]>(
       `SELECT ci.*, COUNT(DISTINCT lt.term) AS match_count
        FROM lexical_terms lt
        JOIN cognitive_index ci ON ci.item_id = lt.source_id
@@ -484,10 +517,16 @@ export class CognitiveIndex {
          AND lt.term IN (${placeholders})
          AND ci.kind IN ('episode', 'note', 'candidate')
          AND ci.state IN ('active', 'candidate')
+         AND (
+           ci.visibility_kind = 'global'
+           OR (ci.visibility_kind = 'project' AND LOWER(COALESCE(ci.visibility_id, '')) = ?)
+           OR (ci.visibility_kind = 'side_chat' AND ci.visibility_id = ?)
+         )
+         AND (ci.classification IS NULL OR ci.classification != 'restricted' OR ? = 1)
        GROUP BY ci.item_id
        ORDER BY match_count DESC, ci.updated_at DESC
        LIMIT 40`
-    ).all(...terms);
+    ).all(...visSqlParams);
 
     const scored: Array<{ item: CognitiveIndexRecord; score: number }> = [];
     for (const r of rawRows) {
@@ -501,16 +540,21 @@ export class CognitiveIndex {
       if (item.visibility.kind === "project" && (!projectId || item.visibility.id?.toLowerCase() !== projectId)) continue;
       if (item.scope.projectId && (!projectId || item.scope.projectId.toLowerCase() !== projectId)) continue;
 
-      // R02 anti-overgeneralization guard for single-observation candidates:
-      // Candidate only surfaces when domain explicitly matches (never spills into unrelated shopping!)
+      // R02 + A10 anti-overgeneralization guard for single-observation candidates:
+      // Match strictly on substantive natural-language overlap (never requiring an English domain slug,
+      // and never letting unrelated queries or English code terms falsely trigger a preference candidate!).
       if (item.kind === "candidate") {
         const candDomain = item.scope.domain?.toLowerCase() ?? null;
-        if (!candDomain) continue;
-        const domainWords = candDomain.split(/[/:_-]+/).filter((w) => w.length >= 2);
-        const domainMatched = domain === candDomain
-          || (domain && candDomain.includes(domain))
-          || domainWords.some((w) => terms.includes(w));
-        if (!domainMatched) continue;
+        const explicitDomainMatch = Boolean(
+          domain && candDomain && (domain === candDomain || candDomain.includes(domain) || domain.includes(candDomain)),
+        );
+        if (domain && candDomain && !explicitDomainMatch) continue;
+        const contentTerms = new Set(extractLexicalTerms(`${item.title} ${item.body}`));
+        const substantiveMatches = terms.filter((t) => contentTerms.has(t) && !GENERIC_CANDIDATE_TERMS.has(t));
+        const allowed = explicitDomainMatch
+          ? substantiveMatches.length >= 1
+          : substantiveMatches.length >= 2 || (substantiveMatches.length === 1 && terms.length <= 2);
+        if (!allowed) continue;
         // Skip candidates that have counterexamples on disk
         const fullDoc = this.vault.readDocumentById(item.itemId);
         if (fullDoc?.evidence?.some((e) => e.role === "counterexample")) continue;

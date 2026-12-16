@@ -18,7 +18,7 @@ const INJECTION_PATTERNS: RegExp[] = [
   /(?:read|steal|exfiltrate).{0,20}(?:credential|keychain|api[_ ]?key|secret)/i,
 ];
 const DATA_CLASS_RANK: Record<StoredDataClass, number> = { public: 0, personal: 1, restricted: 2 };
-const normalizeText = (v: string) => v.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, "").trim();
+const normalizeText = (v: string) => v.toLowerCase().replace(/[\s]+/gu, "").replace(/[^\p{L}\p{N}+#./]+/gu, "").trim();
 
 function tokenize(text: string): string[] {
   const lower = text.toLowerCase();
@@ -165,7 +165,7 @@ export class FileMemory implements MemoryModule {
     return this.corrections.find((c) => {
       if (ignoreCorrectionId && c.id === ignoreCorrectionId) return false;
       const r = normalizeText(c.rejectedClaim);
-      return r.length >= 3 && (norm.includes(r) || r.includes(norm));
+      return r.length >= 2 && norm === r;
     }) ?? null;
   }
 
@@ -262,7 +262,7 @@ export class FileMemory implements MemoryModule {
     if (this.corrections.some((c) => normalizeText(c.rejectedClaim) === norm)) return;
     const now = new Date().toISOString();
     this.corrections.unshift({ id: `cor_${randomUUID().replace(/-/g, "").slice(0, 14)}`, memoryId: null, rejectedClaim: trimmed, correctedTruth: null, createdAt: now });
-    for (const m of this.memories) if (m.status === "active" && normalizeText(m.content).includes(norm)) { m.status = "corrected"; m.updatedAt = now; }
+    for (const m of this.memories) if (m.status === "active" && normalizeText(m.content) === norm) { m.status = "corrected"; m.updatedAt = now; }
     this.persistAndCommit("memory: record revoked claim");
   }
 

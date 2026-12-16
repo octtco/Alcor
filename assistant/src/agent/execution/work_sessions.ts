@@ -22,6 +22,7 @@ const VALID_EXECUTOR_CHOICES = new Set<string>(["internal", "acp", "agy_cli", "a
 
 export interface WorkTaskSpec {
   goal: string; parentSessionId: string | null; pendingUpdates: Array<{ id?: string; text: string; createdAt: string }>;
+  pendingRevision?: number | null;
   confirmedNotes?: string[]; pauseReason?: string;
   projectId?: string | null; taskKind?: string | null; domain?: string | null;
   temporaryOverrides?: TemporaryConstraintOverride[]; sharedSideChatRuleIds?: string[];
@@ -42,6 +43,7 @@ function parseTaskSpec(raw: string | null): WorkTaskSpec {
     return {
       goal: typeof p.goal === "string" ? p.goal : "", parentSessionId: typeof p.parentSessionId === "string" ? p.parentSessionId : null,
       pendingUpdates: Array.isArray(p.pendingUpdates) ? p.pendingUpdates : [], profile: p.profile === "coding" ? "coding" : "general",
+      pendingRevision: typeof p.pendingRevision === "number" && Number.isInteger(p.pendingRevision) ? p.pendingRevision : null,
       pauseReason: typeof p.pauseReason === "string" ? p.pauseReason : undefined,
       projectId: typeof p.projectId === "string" && p.projectId.trim() ? p.projectId.trim().toLowerCase() : null,
       taskKind: typeof p.taskKind === "string" && p.taskKind.trim() ? p.taskKind.trim().toLowerCase() : null,
@@ -60,6 +62,45 @@ function parseTaskSpec(raw: string | null): WorkTaskSpec {
       worktreePath: typeof p.worktreePath === "string" && p.worktreePath.trim() ? p.worktreePath.trim() : null,
     };
   } catch { return { goal: "", parentSessionId: null, pendingUpdates: [] }; }
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+const CLARIFICATION_NEGATION_BEFORE_RE = /(?:不要用|不要|别用|别|不用|不是|禁止|避免|排除|不希望|不想|不需要|取消|拒绝|改为|改用|换成|而非|而不是|除了|不采用|\b(?:no|not|never|don't|do not|avoid|without|except|instead of|rather than|ban|forbid)\b)/i;
+const CLARIFICATION_NEGATION_AFTER_RE = /^(?:\s*(?:不行|不要|不用|不好|算了|排除|除外|禁止|\b(?:is not|isn't|no|never)\b))/i;
+const CLARIFICATION_AMBIGUOUS_CLAUSE_RE = /[?？]|(?:还是|或者|\bor\b)/i;
+const CLARIFICATION_DEFER_REPLY_RE = /^(?:先)?(?:不要|别|暂不|不用)(?:继续|恢复|开始|执行)|^(?:我)?还?没(?:想好|确定|决定|定下来)|^(?:先)?(?:暂停|等等|取消|算了)/;
+
+/**
+ * Checks whether the newest committed user message mentioning `candidate` provides affirmative,
+ * unnegated, unambiguous evidence for it (A04: `"报告不要用英文，统一用中文。"` must NEVER confirm `"英文"`).
+ */
+function hasPositiveContextEvidence(messages: ReadonlyArray<{ role: string; status: string; content: string; metadata?: Record<string, unknown> }>, candidateRaw: string | undefined): boolean {
+  const candidate = candidateRaw?.trim() ?? "";
+  if (!candidate) return false;
+  const candLower = candidate.toLowerCase();
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i]!;
+    if (m.role !== "user" || m.status !== "committed" || m.metadata?.superseded === true) continue;
+    const text = m.content;
+    if (!text.toLowerCase().includes(candLower)) continue;
+    const clauses = text.split(/[。！？；\n,，!?;]+/u).map((c) => c.trim()).filter(Boolean);
+    const matchingClauses = clauses.filter((c) => c.toLowerCase().includes(candLower));
+    if (matchingClauses.length === 0) return false;
+    for (const clause of matchingClauses) {
+      if (CLARIFICATION_AMBIGUOUS_CLAUSE_RE.test(clause)) return false;
+      const idx = clause.toLowerCase().indexOf(candLower);
+      const before = clause.slice(0, idx);
+      const after = clause.slice(idx + candLower.length);
+      if (CLARIFICATION_NEGATION_BEFORE_RE.test(before) || CLARIFICATION_NEGATION_AFTER_RE.test(after)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
 }
 
 function rememberNotes(spec: WorkTaskSpec, notes: string[]): void {
@@ -91,7 +132,17 @@ export class RuntimeTaskExecutor implements TaskExecutor {
       sessionId: request.workSession.id, content: request.prompt, dataClass: request.dataClass,
       allowRestrictedModelEgress: request.allowRestrictedModelEgress,
     }).completion;
-    return { outputText: res.assistantMessage.content, toolExecutions: res.toolExecutions, aborted: res.aborted, exhaustedSteps: res.exhaustedSteps, error: res.error };
+    return {
+      outputText: res.assistantMessage.content,
+      toolExecutions: res.toolExecutions,
+      aborted: res.aborted,
+      exhaustedSteps: res.exhaustedSteps || res.truncated,
+      stopReason: res.finishReason,
+      pauseDetail: res.truncated
+        ? `模型输出因上限截断（${res.finishReason ?? "truncated"}），内容尚未完整交付，已保存部分产物并暂停，可恢复继续。`
+        : undefined,
+      error: res.error,
+    };
   }
 
   public cancel(sessionId: string): boolean { return this.runtime.abortSession(sessionId); }
@@ -106,6 +157,7 @@ export class WorkSessionManager {
   private readonly runTokens = new Map<string, number>();
   private readonly activeAttempts = new Map<string, string>();
   private readonly inFlightSteers = new Map<string, Set<Promise<void>>>();
+  private readonly steerPauseReasons = new Map<string, string>();
   private ownerGeneration = 1;
   private executor: TaskExecutor;
 
@@ -327,7 +379,7 @@ export class WorkSessionManager {
     if (!session || session.kind !== "work") throw new Error("Work session not found.");
     const spec = parseTaskSpec(session.taskSpecJson);
     const known = spec.parentSessionId
-      ? this.db.listMessages(spec.parentSessionId).some((m) => m.role === "user" && m.status === "committed" && m.content.includes(input.answerFromContext?.trim() || "\u0000"))
+      ? hasPositiveContextEvidence(this.db.listMessages(spec.parentSessionId), input.answerFromContext)
       : false;
     const risky = /删除|覆盖|支付|提交|推送|授权|购买|发布|转账|不可逆|delete|overwrite|pay|publish|deploy/i.test(input.question);
     const safe = input.objective && input.reversible && !input.introducesNewIntent && !risky && spec.clarificationCount === 0 && known;
@@ -378,11 +430,42 @@ export class WorkSessionManager {
     if (!parent || parent.kind !== "bot" || !reply || reply.startsWith("[系统通知：")) return null;
     if (this.backgroundPaused()) return null;
     const waiting = this.waitingClarifications(parentSessionId);
-    const byId = waiting.filter((w) => reply.includes(w.workSessionId));
-    const matches = byId.length ? byId : waiting.filter((w) => w.title && reply.includes(w.title));
-    const explicitReply = /^(?:回复任务|回复事务|@(?:任务|事务))\s*[:：]\s*\S/.test(reply);
-    const picked = matches.length === 1 ? matches[0] : waiting.length === 1 && explicitReply ? waiting[0] : null;
-    if (!picked) return null;
+    if (waiting.length === 0) return null;
+
+    // Require explicit prefixed clarification syntax (`<id>：答案` / `<title>：答案` / `回复任务：答案`),
+    // NEVER incidental title mentions like `"上海出行先不要继续，我还没确定人数。"` (A03 / A14 / R02).
+    const matchPrefixed = (prefix: string): string | null => {
+      const m = new RegExp(`^(?:@|「)?${escapeRegExp(prefix)}(?:」)?\\s*[:：]\\s*(.+)$`, "s").exec(reply);
+      return m?.[1]?.trim() || null;
+    };
+
+    let picked: (typeof waiting)[number] | null = null;
+    let answerBody: string | null = null;
+
+    const byId = waiting
+      .map((w) => ({ w, body: matchPrefixed(w.workSessionId) }))
+      .filter((x): x is { w: (typeof waiting)[number]; body: string } => Boolean(x.body));
+    if (byId.length === 1) {
+      picked = byId[0]!.w;
+      answerBody = byId[0]!.body;
+    } else if (byId.length === 0) {
+      const byTitle = waiting
+        .map((w) => ({ w, body: w.title ? matchPrefixed(w.title) : null }))
+        .filter((x): x is { w: (typeof waiting)[number]; body: string } => Boolean(x.body));
+      if (byTitle.length === 1) {
+        picked = byTitle[0]!.w;
+        answerBody = byTitle[0]!.body;
+      } else if (byTitle.length === 0 && waiting.length === 1) {
+        const generic = /^(?:回复任务|回复事务|@(?:任务|事务))\s*[:：]\s*(.+)$/s.exec(reply);
+        if (generic?.[1]?.trim()) {
+          picked = waiting[0]!;
+          answerBody = generic[1].trim();
+        }
+      }
+    }
+
+    if (!picked || !answerBody) return null;
+    if (CLARIFICATION_DEFER_REPLY_RE.test(answerBody)) return null;
     this.controlWorkSession(picked.workSessionId, "resume", reply);
     return { resumedWorkSessionId: picked.workSessionId, title: picked.title, question: picked.question };
   }
@@ -440,6 +523,9 @@ export class WorkSessionManager {
         { ...options.temporaryOverride, taskRevision: nextTaskRevision },
       ];
     }
+    if (action === "update" && (options?.temporaryOverride || options?.bumpTaskRevision === true)) {
+      spec.pendingRevision = nextTaskRevision;
+    }
     const targetInfo = this.executor.resolveExecutionTarget?.({ profile: spec.profile ?? "general", explicitExecutor: spec.executor });
     const canLiveSteerExternal = action === "update" && session.status === "active" && Boolean(activeRun) && Boolean(note?.trim())
       && targetInfo?.isExternal === true && typeof this.executor.steer === "function" && !options?.temporaryOverride && !options?.bumpTaskRevision;
@@ -458,7 +544,17 @@ export class WorkSessionManager {
         const steerText = note.trim();
         const trackedId = updateId;
         const steerPromise = Promise.resolve(this.executor.steer!(workSessionId, steerText))
-          .then((accepted) => {
+          .then((outcome) => {
+            const accepted = typeof outcome === "boolean" ? outcome : outcome.accepted;
+            const truncated = typeof outcome === "object" && outcome !== null && outcome.truncated === true;
+            if (truncated) {
+              const reason = outcome.stopReason ?? "truncated";
+              this.steerPauseReasons.set(
+                workSessionId,
+                `插话补充要求在外部代理执行时截断（stopReason=${reason}），已保留未完成意图并暂停，请核实部分执行结果后再恢复继续。`,
+              );
+              return;
+            }
             if (!accepted) return; // Rejected or busy -> keep queued in pendingUpdates for next pass!
             const latestSession = this.db.getSession(workSessionId);
             if (!latestSession) return;
@@ -478,7 +574,7 @@ export class WorkSessionManager {
           set?.delete(steerPromise);
           if (set && set.size === 0) this.inFlightSteers.delete(workSessionId);
         });
-      } else if (session.status === "active" && !activeRun && note?.trim()) {
+      } else if (session.status === "active" && !activeRun && (Boolean(note?.trim()) || Boolean(options?.temporaryOverride) || options?.bumpTaskRevision === true)) {
         this.startWorkPass(workSessionId).catch(() => undefined);
       }
       const updated = this.db.getSession(workSessionId)!;
@@ -540,6 +636,8 @@ export class WorkSessionManager {
     const taskRevision = current.taskRevision ?? 1;
     const ownerGeneration = this.ownerGeneration;
     const updates = initSpec.pendingUpdates.splice(0).map((u) => u.text);
+    const hadPendingRevision = initSpec.pendingRevision != null && initSpec.pendingRevision <= taskRevision;
+    if (hadPendingRevision) initSpec.pendingRevision = null;
     const prior = this.sideEffects.listExecutions(workSessionId, 12);
     const target = this.executor.resolveExecutionTarget?.({ profile: initSpec.profile ?? "general", explicitExecutor: initSpec.executor }) ?? {
       executorName: this.executor.name,
@@ -581,8 +679,8 @@ export class WorkSessionManager {
     const briefBlock = resolution ? formatConstraintsForPrompt(resolution) : "";
     const basePrompt = initial && !updates.length ? `任务目标：${initSpec.goal}` : composeWorkPrompt(initSpec, prior, updates);
     const prompt = briefBlock ? `${briefBlock}\n\n${basePrompt}` : basePrompt;
-    if (updates.length) {
-      rememberNotes(initSpec, updates);
+    if (updates.length || hadPendingRevision) {
+      if (updates.length) rememberNotes(initSpec, updates);
       this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(initSpec));
     }
     const dataClass = resolveEffectiveDataClass([current.dataClass, ...prior.map((e) => e.dataClass)]) as StoredDataClass;
@@ -644,14 +742,17 @@ export class WorkSessionManager {
       } else {
         this.db.updateWorkAttempt(attempt.id, { status: "superseded", finishedAt: new Date().toISOString() });
       }
-      // If a live update / temporaryOverride bumped taskRevision while active, atomically claim the next pass
-      // instead of stranding the session permanently in `active` with zero runners!
+      // If a live update / temporaryOverride bumped taskRevision while active (even with empty note, #10),
+      // atomically claim the next pass for that requested pendingRevision instead of stranding in `active`!
+      const latestSpec = latest ? parseTaskSpec(latest.taskSpecJson) : null;
+      const hasRequestedNewRevision = Boolean(latestSpec?.pendingRevision != null && latestSpec.pendingRevision > taskRevision);
+      const hasPendingUpdates = Boolean(latestSpec && latestSpec.pendingUpdates.length > 0);
       if (
         latest
         && latest.status === "active"
         && this.runTokens.get(workSessionId) === token
         && !this.backgroundPaused()
-        && parseTaskSpec(latest.taskSpecJson).pendingUpdates.length > 0
+        && (hasRequestedNewRevision || hasPendingUpdates)
       ) {
         return this.runWorkPass(workSessionId, token, false);
       }
@@ -663,8 +764,11 @@ export class WorkSessionManager {
     const effectiveDataClass = resolveEffectiveDataClass([latest.dataClass, ...result.toolExecutions.map((e) => e.dataClass)]) as StoredDataClass;
     if (effectiveDataClass !== latest.dataClass) this.db.updateSessionDataClass(workSessionId, effectiveDataClass);
     let state = this.workState(workSessionId, result.toolExecutions);
+    const steerPause = this.steerPauseReasons.get(workSessionId) ?? "";
+    if (steerPause) this.steerPauseReasons.delete(workSessionId);
     const pauseReason = () => [
       state.blocker,
+      steerPause,
       result.pauseDetail
         ? result.pauseDetail
         : result.exhaustedSteps ? "已达到本轮操作步数上限，任务未完成，进度已保存，可以恢复继续。" : "",
@@ -838,9 +942,19 @@ export class WorkSessionManager {
         execute: async (args, ctx) => {
           const action = String(args.action);
           if (action === "list") {
-            const workers = this.db.listSessions("work").map((w) => ({ id: w.id, title: w.title, status: w.status, updatedAt: w.updatedAt }));
+            const caller = this.db.getSession(ctx.sessionId);
+            const isSideCaller = caller?.channel === "web_sidechat";
+            // A06: Scope work sessions strictly to caller's visibility (main chat NEVER sees unshared side-chat work sessions!).
+            const visibleWorkers = this.db.listSessions("work").filter((w) => {
+              const ownerId = w.parentSessionId ?? parseTaskSpec(w.taskSpecJson).parentSessionId ?? null;
+              if (isSideCaller) return ownerId === ctx.sessionId;
+              return ownerId === ctx.sessionId || ownerId === null;
+            });
+            const workers = visibleWorkers.map((w) => ({ id: w.id, title: w.title, status: w.status, updatedAt: w.updatedAt }));
+            // A05: Snapshot ONLY actionable (active/paused) visible tasks for ordinal control fast-path.
+            const actionable = workers.filter((w) => w.status === "active" || w.status === "paused");
             const presentedAt = new Date().toISOString();
-            this.db.setLastPresentedTaskList(ctx.sessionId, workers.map((w, i) => ({ index: i + 1, taskId: w.id, title: w.title, presentedAt })));
+            this.db.setLastPresentedTaskList(ctx.sessionId, actionable.map((w, i) => ({ index: i + 1, taskId: w.id, title: w.title, presentedAt })));
             return { output: { count: workers.length, workers }, dataClass: "personal" };
           }
           if (action === "spawn") {
