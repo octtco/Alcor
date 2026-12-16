@@ -24,6 +24,11 @@ export interface WorkTaskSpec {
   temporaryOverrides?: TemporaryConstraintOverride[]; sharedSideChatRuleIds?: string[];
   profile?: "general" | "coding"; clarificationCount?: number; allowRestrictedModelEgress?: boolean;
   pendingClarification?: { question: string; requestedAt: string } | null;
+  executor?: "internal" | "agy_cli";
+  cwd?: string | null;
+  requireHardBudgetCap?: boolean;
+  externalConversationId?: string | null;
+  worktreePath?: string | null;
 }
 
 function parseTaskSpec(raw: string | null): WorkTaskSpec {
@@ -43,6 +48,11 @@ function parseTaskSpec(raw: string | null): WorkTaskSpec {
       clarificationCount: p.clarificationCount ?? 0, allowRestrictedModelEgress: p.allowRestrictedModelEgress === true,
       pendingClarification: p.pendingClarification && typeof p.pendingClarification.question === "string"
         ? { question: p.pendingClarification.question, requestedAt: String(p.pendingClarification.requestedAt ?? "") } : null,
+      executor: p.executor === "agy_cli" || p.executor === "internal" ? p.executor : undefined,
+      cwd: typeof p.cwd === "string" && p.cwd.trim() ? p.cwd.trim() : null,
+      requireHardBudgetCap: p.requireHardBudgetCap === true,
+      externalConversationId: typeof p.externalConversationId === "string" && p.externalConversationId.trim() ? p.externalConversationId.trim() : null,
+      worktreePath: typeof p.worktreePath === "string" && p.worktreePath.trim() ? p.worktreePath.trim() : null,
     };
   } catch { return { goal: "", parentSessionId: null, pendingUpdates: [] }; }
 }
@@ -238,13 +248,18 @@ export class WorkSessionManager {
     projectId?: string | null; taskKind?: string | null; domain?: string | null;
     temporaryOverrides?: Array<Omit<TemporaryConstraintOverride, "taskRevision"> & { taskRevision?: number }>;
     sharedSideChatRuleIds?: string[]; hardBudget?: boolean;
-    profile?: "general" | "coding"; fromCompanionTool?: boolean; allowRestrictedModelEgress?: boolean;
+    profile?: "general" | "coding"; executor?: "internal" | "agy_cli"; cwd?: string | null;
+    fromCompanionTool?: boolean; allowRestrictedModelEgress?: boolean;
   }): { workSession: SessionRecord; completion: Promise<void> } {
     if (this.db.getState("restore_paused") === "true") throw new Error("数据库恢复暂停期间禁止新建后台事务，请先核实并解除暂停。");
     if (this.db.getState("pause_all_background") === "true") throw new Error("全局后台暂停开关已开启，暂不启动新的后台事务。");
-    const capMode = this.executor.budgetCapMode ?? "hard_cap";
-    if (params.hardBudget === true && capMode !== "hard_cap") {
-      throw new Error(`当前执行器「${this.executor.name}」的预算能力为 ${capMode}，无法提供硬预算强制封顶（hard_cap），已拒绝派发该硬预算任务。`);
+    const target = this.executor.resolveExecutionTarget?.({ profile: params.profile ?? "general", explicitExecutor: params.executor }) ?? {
+      executorName: this.executor.name,
+      budgetCapMode: this.executor.budgetCapMode ?? "hard_cap",
+      isExternal: this.executor.name !== "runtime_worker",
+    };
+    if (params.hardBudget === true && target.budgetCapMode !== "hard_cap") {
+      throw new Error(`当前执行器「${target.executorName}」的预算能力为 ${target.budgetCapMode}，无法提供硬预算强制封顶（hard_cap），已拒绝派发该硬预算任务。`);
     }
 
     const dataClass: StoredDataClass = params.dataClass ?? "personal";
@@ -259,6 +274,9 @@ export class WorkSessionManager {
       goal: params.goal.trim(), parentSessionId: params.parentSessionId ?? null, pendingUpdates: [],
       projectId, taskKind, domain, temporaryOverrides, sharedSideChatRuleIds: params.sharedSideChatRuleIds ?? [],
       profile: params.profile ?? "general", clarificationCount: 0, allowRestrictedModelEgress: params.allowRestrictedModelEgress === true,
+      ...(params.executor ? { executor: params.executor } : {}),
+      ...(params.cwd?.trim() ? { cwd: params.cwd.trim() } : {}),
+      ...(params.hardBudget === true ? { requireHardBudgetCap: true } : {}),
     };
     const workSession = this.db.createSession({
       kind: "work", title: safeTitle, channel: "work", dataClass, taskSpecJson: JSON.stringify(spec),
@@ -461,6 +479,12 @@ export class WorkSessionManager {
     const ownerGeneration = this.ownerGeneration;
     const updates = initSpec.pendingUpdates.splice(0).map((u) => u.text);
     const prior = this.sideEffects.listExecutions(workSessionId, 12);
+    const target = this.executor.resolveExecutionTarget?.({ profile: initSpec.profile ?? "general", explicitExecutor: initSpec.executor }) ?? {
+      executorName: this.executor.name,
+      budgetCapMode: this.executor.budgetCapMode ?? "hard_cap",
+      isExternal: this.executor.name !== "runtime_worker",
+    };
+    const audience = target.isExternal ? "external_executor" : "worker";
     const resolution = this.cognitiveIndex
       ? resolveConstraints(this.cognitiveIndex, {
           conversationId: initSpec.parentSessionId ?? workSessionId,
@@ -471,18 +495,19 @@ export class WorkSessionManager {
           taskRevision,
           temporaryOverrides: initSpec.temporaryOverrides,
           sharedSideChatRuleIds: initSpec.sharedSideChatRuleIds,
-        }, "worker")
+        }, audience)
       : null;
     const attempt = this.db.createWorkAttempt({
       taskId: workSessionId,
       taskRevision,
       ownerGeneration,
-      executorName: this.executor.name,
-      budgetCapMode: this.executor.budgetCapMode ?? "hard_cap",
+      executorName: target.executorName,
+      budgetCapMode: target.budgetCapMode,
       briefJson: JSON.stringify({
         goal: initSpec.goal,
         projectId: initSpec.projectId ?? null,
         taskKind: initSpec.taskKind ?? null,
+        audience,
         appliedRuleIds: resolution?.applied.map((r) => `${r.itemId}@${r.version}`) ?? [],
         overrideCount: resolution?.activeOverrides.length ?? 0,
       }),
@@ -501,9 +526,24 @@ export class WorkSessionManager {
     const dataClass = resolveEffectiveDataClass([current.dataClass, ...prior.map((e) => e.dataClass)]) as StoredDataClass;
     if (dataClass !== current.dataClass) this.db.updateSessionDataClass(workSessionId, dataClass);
     const result = await this.executor.execute({
-      workSession: this.db.getSession(workSessionId)!, prompt, dataClass,
+      workSession: this.db.getSession(workSessionId)!,
+      prompt,
+      dataClass,
       allowRestrictedModelEgress: initSpec.allowRestrictedModelEgress === true,
+      cwd: initSpec.cwd ?? undefined,
+      externalConversationId: initSpec.externalConversationId ?? null,
+      attemptId: attempt.id,
+      requireHardBudgetCap: initSpec.requireHardBudgetCap === true,
     });
+    if (result.externalConversationId || result.worktreePath) {
+      const curForMeta = this.db.getSession(workSessionId);
+      if (curForMeta) {
+        const nextMetaSpec = parseTaskSpec(curForMeta.taskSpecJson);
+        if (result.externalConversationId) nextMetaSpec.externalConversationId = result.externalConversationId;
+        if (result.worktreePath) nextMetaSpec.worktreePath = result.worktreePath;
+        this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(nextMetaSpec));
+      }
+    }
     const latest = this.db.getSession(workSessionId);
     const staleFence = this.runTokens.get(workSessionId) !== token
       || !latest
@@ -683,6 +723,9 @@ export class WorkSessionManager {
               projectId: { type: "string", maxLength: 80 },
               taskKind: { type: "string", maxLength: 80 },
               domain: { type: "string", maxLength: 80 },
+              profile: { type: "string", enum: ["general", "coding"] },
+              executor: { type: "string", enum: ["internal", "agy_cli"] },
+              cwd: { type: "string", maxLength: 300 },
               temporaryOverride: { type: "string", maxLength: 600 },
               overrideKey: { type: "string", maxLength: 120 },
               suppressKeys: { type: "array", items: { type: "string" } },
@@ -716,6 +759,9 @@ export class WorkSessionManager {
               projectId: typeof args.projectId === "string" ? args.projectId : undefined,
               taskKind: typeof args.taskKind === "string" ? args.taskKind : undefined,
               domain: typeof args.domain === "string" ? args.domain : undefined,
+              profile: args.profile === "coding" ? "coding" : "general",
+              executor: args.executor === "agy_cli" || args.executor === "internal" ? args.executor : undefined,
+              cwd: typeof args.cwd === "string" ? args.cwd : undefined,
               temporaryOverrides,
               dataClass: ctx.contextDataClass ?? "personal", fromCompanionTool: true,
             });

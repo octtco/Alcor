@@ -58,14 +58,36 @@ export interface TaskExecutionRequest {
   workSession: SessionRecord; prompt: string; dataClass: StoredDataClass; allowRestrictedModelEgress?: boolean;
   /** Reserved multi-device execution routing target (omit for local execution). */
   targetDeviceId?: string;
+  /** Optional working directory, resume ID, attempt ID & hard-cap flag for external coding agents (Phase 2). */
+  cwd?: string;
+  externalConversationId?: string | null;
+  attemptId?: string;
+  requireHardBudgetCap?: boolean;
+  onProgress?: (event: { textDelta?: string; toolName?: string; stepState?: string; conversationId?: string }) => void;
+}
+export interface ExternalExecutorUsage {
+  inputTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  cacheReadTokens: number;
+  totalTokens: number;
 }
 export interface TaskExecutionResult {
   outputText: string; toolExecutions: ToolExecutionRecord[]; aborted: boolean; exhaustedSteps?: boolean; error?: string;
+  externalConversationId?: string | null;
+  worktreePath?: string | null;
+  changedFiles?: string[];
+  externalUsage?: ExternalExecutorUsage;
 }
 export interface TaskExecutor {
   readonly name: string;
   readonly budgetCapMode?: BudgetCapMode;
   readonly capabilities?: ExecutorCapabilities;
+  resolveExecutionTarget?(params: { profile?: "general" | "coding"; explicitExecutor?: string }): {
+    executorName: string;
+    budgetCapMode: BudgetCapMode;
+    isExternal: boolean;
+  };
   execute(request: TaskExecutionRequest): Promise<TaskExecutionResult>;
   cancel?(sessionId: string): boolean;
 }

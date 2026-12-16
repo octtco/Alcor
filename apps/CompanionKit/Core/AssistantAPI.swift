@@ -619,6 +619,20 @@ public final class AssistantAPIClient: @unchecked Sendable {
     public func createManifestBackup(baseURL: String, reason: String = "manual") async throws -> ManifestBackupSnapshotDTO {
         (try await request(baseURL: baseURL, path: "/api/backups/manifest", method: "POST", body: ["reason": reason]) as ManifestBackupResponseDTO).snapshot
     }
+
+    // MARK: - Phase 2 External Coding Agent Executors (Antigravity CLI `agy`)
+
+    public func getExecutorSettings(baseURL: String) async throws -> ExecutorSettingsSnapshotDTO {
+        try await request(baseURL: baseURL, path: "/api/settings/executors")
+    }
+
+    public func updateExecutorSettings(baseURL: String, patch: [String: Any]) async throws -> ExecutorSettingsSnapshotDTO {
+        try await request(baseURL: baseURL, path: "/api/settings/executors", method: "PUT", body: patch)
+    }
+
+    public func probeAgyExecutor(baseURL: String) async throws -> AgyExecutorStatusDTO {
+        (try await request(baseURL: baseURL, path: "/api/settings/executors/agy/probe", method: "POST", body: [:]) as AgyProbeResponseDTO).agyStatus
+    }
 }
 
 // MARK: - Live WebSocket Event Stream

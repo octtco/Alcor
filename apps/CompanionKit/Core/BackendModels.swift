@@ -201,6 +201,36 @@ public struct ManifestBackupResponseDTO: Codable, Sendable {
     public let snapshot: ManifestBackupSnapshotDTO
 }
 
+public struct ExternalExecutorSettingsDTO: Codable, Equatable, Sendable {
+    public let codingExecutor: String
+    public let agyBinaryPath: String
+    public let agyMode: String
+    public let agyModel: String
+    public let agyEffort: String
+    public let agySandbox: Bool
+    public let agyWorktreeIsolation: Bool
+    public let agyTimeoutSec: Int
+}
+
+public struct AgyExecutorStatusDTO: Codable, Equatable, Sendable {
+    public let executor: String
+    public let available: Bool
+    public let authenticated: Bool
+    public let version: String?
+    public let binaryPath: String?
+    public let installCommand: String
+    public let detail: String
+}
+
+public struct ExecutorSettingsSnapshotDTO: Codable, Equatable, Sendable {
+    public let settings: ExternalExecutorSettingsDTO
+    public let agyStatus: AgyExecutorStatusDTO
+}
+
+public struct AgyProbeResponseDTO: Codable, Sendable {
+    public let agyStatus: AgyExecutorStatusDTO
+}
+
 // MARK: - Core Wire DTOs (Guarded 1-field-per-line by arch_guard.test.ts)
 
 public struct SessionDTO: Codable, Identifiable, Equatable, Sendable {

@@ -188,6 +188,7 @@ struct MoriSettings: View {
         .onAppear { server = store.serverURL }
         .onChange(of: store.serverURL) { server = store.serverURL; token = ""; editing = nil; editingProvider = nil; pending = [:]; backupMessage = nil; backupVerifications = [:] }
         .onChange(of: page) { _, next in
+            if next == .models { Task { await store.refreshExecutorSettings() } }
             if next == .memory { Task { await store.refreshLearningSettings(); await store.refreshCognitiveVault() } }
             if next == .device { Task { await store.refreshBackups(); await store.refreshSyncStatus() } }
             if next == .privacy { Task { await store.refreshBrowserSettings() } }
@@ -466,6 +467,89 @@ struct MoriSettings: View {
                     set: { next in Task { await store.updateModelPreferences(webUtilityDistillationEnabled: next) } }
                 )).labelsHidden()
             }.disabled(!store.connectionState.isConnected || store.isSavingModelPreferences)
+
+            heading(zh ? "外部编码执行器（Antigravity CLI）" : "External Coding Agent (Antigravity CLI)", top: 22)
+            let execSettings = store.executorSettings
+            let agyStatus = store.agyExecutorStatus
+            let execOptions: [(String, String)] = [
+                ("internal", zh ? "内置 Worker（硬美元预算）" : "Built-in Worker (hard cap)"),
+                ("agy_cli", zh ? "Antigravity CLI (agy · observable 额度)" : "Antigravity CLI (agy · observable quota)"),
+            ]
+            row(
+                zh ? "编码任务执行器" : "Coding task executor",
+                subtitle: agyStatus?.detail ?? (zh ? "将 coding 类型后台任务委派给本地 agy stream-json，带进程组强杀与 Git Worktree 隔离" : "Delegate coding work sessions to local agy CLI with worktree isolation")
+            ) {
+                choice(execSettings?.codingExecutor ?? "internal", execOptions) { val in
+                    Task { await store.updateExecutorSettings(["codingExecutor": val]) }
+                }
+            }.disabled(!store.connectionState.isConnected || store.isSavingExecutorSettings)
+
+            if let agyStatus {
+                HStack(spacing: 10) {
+                    Circle()
+                        .fill(agyStatus.available && agyStatus.authenticated ? store.accent.color : (agyStatus.available ? Color.orange : MoriStyle.quiet))
+                        .frame(width: 6, height: 6)
+                    Text(
+                        agyStatus.available && agyStatus.authenticated
+                            ? (zh ? "已就绪 · \(agyStatus.version ?? "agy")" : "Ready · \(agyStatus.version ?? "agy")")
+                            : agyStatus.available
+                                ? (zh ? "已安装但未登录（请运行 agy login）" : "Installed · run `agy login`")
+                                : (zh ? "未检测到 agy CLI" : "agy CLI not installed")
+                    )
+                    .font(.system(size: 12)).foregroundStyle(MoriStyle.secondary)
+                    Spacer()
+                    if !agyStatus.available {
+                        Button(zh ? "复制安装命令" : "Copy install cmd") {
+                            NativeClipboard.copy(agyStatus.installCommand)
+                            store.showToast(zh ? "已复制 agy 官方安装命令" : "Copied agy install command")
+                        }.buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(store.accent.textColor)
+                    }
+                    Button(zh ? "重新检测" : "Re-check") {
+                        Task { await store.probeAgyExecutor() }
+                    }.buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(MoriStyle.secondary)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .padding(.vertical, 4)
+            }
+
+            if execSettings?.codingExecutor == "agy_cli" {
+                let modeOptions: [(String, String)] = [
+                    ("auto", zh ? "Auto（沙箱内安全自动）" : "Auto (sandboxed)"),
+                    ("accept-edits", zh ? "Accept Edits（自动改文件）" : "Accept Edits"),
+                    ("plan", zh ? "Plan（只读规划）" : "Plan (read-only)"),
+                    ("default", zh ? "Default（最保守）" : "Default"),
+                ]
+                row(zh ? "agy 执行模式" : "agy execution mode") {
+                    choice(execSettings?.agyMode ?? "auto", modeOptions) { val in
+                        Task { await store.updateExecutorSettings(["agyMode": val]) }
+                    }
+                }.disabled(!store.connectionState.isConnected || store.isSavingExecutorSettings)
+
+                let effortOptions: [(String, String)] = [
+                    ("", zh ? "跟随 agy 默认" : "agy default"),
+                    ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra (xhigh)"), ("max", "Max"),
+                ]
+                row(zh ? "agy 思考深度" : "agy effort level") {
+                    choice(execSettings?.agyEffort ?? "", effortOptions) { val in
+                        Task { await store.updateExecutorSettings(["agyEffort": val]) }
+                    }
+                }.disabled(!store.connectionState.isConnected || store.isSavingExecutorSettings)
+
+                row(zh ? "启用终端沙箱（--sandbox）" : "Terminal sandbox (--sandbox)", subtitle: zh ? "使用 OS 级容器隔离 agy 子进程命令" : "Run agy commands inside OS terminal sandbox") {
+                    Toggle("", isOn: Binding(
+                        get: { execSettings?.agySandbox ?? true },
+                        set: { next in Task { await store.updateExecutorSettings(["agySandbox": next]) } }
+                    )).labelsHidden()
+                }.disabled(!store.connectionState.isConnected || store.isSavingExecutorSettings)
+
+                row(zh ? "Git Worktree 隔离" : "Git Worktree isolation", subtitle: zh ? "在独立 worktree 中执行编码任务，不污染当前脏工作区" : "Run coding tasks in a detached Git worktree") {
+                    Toggle("", isOn: Binding(
+                        get: { execSettings?.agyWorktreeIsolation ?? true },
+                        set: { next in Task { await store.updateExecutorSettings(["agyWorktreeIsolation": next]) } }
+                    )).labelsHidden()
+                }.disabled(!store.connectionState.isConnected || store.isSavingExecutorSettings)
+            }
         }
     }
 

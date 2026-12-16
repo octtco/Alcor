@@ -68,6 +68,7 @@ public final class CompanionStore: ObservableObject {
                 barkSettings = nil; routines = []; unseenWorkNoticeIds.removeAll()
                 workspaceRoot = nil; workspaceFiles = []; searchResults = []
                 cognitiveDocs = []; cognitiveConflicts = []; railPrefs = []; registeredObjects = []; syncStatus = nil
+                executorSettings = nil; agyExecutorStatus = nil
                 queuedFollowUpsBySession.removeAll()
                 ws.resetCursor()
                 workspaceSeq &+= 1; searchSeq &+= 1; historySeq &+= 1
@@ -178,6 +179,9 @@ public final class CompanionStore: ObservableObject {
     @Published public var railPrefs: [RailUserPrefDTO] = []
     @Published public var registeredObjects: [ObjectRegistryEntryDTO] = []
     @Published public var syncStatus: SyncStatusDTO?
+    @Published public var executorSettings: ExternalExecutorSettingsDTO?
+    @Published public var agyExecutorStatus: AgyExecutorStatusDTO?
+    @Published public var isSavingExecutorSettings = false
     @Published public var queuedFollowUpsBySession: [String: [QueuedFollowUpItem]] = [:]
     @Published public var primaryModelName: String = "未连接"
     @Published public var modelSlots: [String: ModelSlotInfoDTO] = [:]
@@ -386,6 +390,7 @@ public final class CompanionStore: ObservableObject {
             Task { await refreshLearningSettings() }
             Task { await refreshRailPrefs() }
             Task { await refreshSyncStatus() }
+            Task { await refreshExecutorSettings() }
             Task {
                 let previous = barkSettings
                 if let settings = try? await api.getNotificationSettings(baseURL: base),

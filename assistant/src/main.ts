@@ -1,5 +1,7 @@
 import path from "node:path";
 import { CompanionOrchestrator } from "./agent/orchestration/companion_orchestrator.ts";
+import { AgyExecutor, type AgyExecutorConfig } from "./agent/orchestration/executors/agy_executor.ts";
+import { WorkExecutorRouter } from "./agent/orchestration/executors/executor_router.ts";
 import { ForgetAndBackupService } from "./agent/orchestration/forget_and_backup.ts";
 import { LearningWorker, type PinnedModelCheck } from "./agent/orchestration/learning_worker.ts";
 import { MultiDeviceSyncService } from "./agent/orchestration/multi_device_sync.ts";
@@ -14,7 +16,7 @@ import { AssistantRuntime } from "./agent/core/turn_loop.ts";
 import { NotificationManager } from "./agent/execution/notifications.ts";
 import { RoutineManager } from "./agent/execution/routines.ts";
 import { SideChatManager } from "./agent/execution/side_chats.ts";
-import { WorkSessionManager } from "./agent/execution/work_sessions.ts";
+import { RuntimeTaskExecutor, WorkSessionManager } from "./agent/execution/work_sessions.ts";
 import type { BrowserAdapter, ContextContributor, LifecycleHooks, MemoryModule, SyncTransportAdapter, TaskExecutor } from "./agent/extensions/types.ts";
 import { IdentityStore } from "./agent/identity/identity_store.ts";
 import { FileMemory } from "./agent/memory/file_memory.ts";
@@ -91,7 +93,8 @@ export interface BootstrappedAssistant<Server = RunningAssistantServer> {
   pimBackend: PimBackend; memoryStore: MemoryModule; markdownVault: MarkdownVault; cognitiveIndex: CognitiveIndex; feedbackLedger: FeedbackLedger; identity: IdentityStore; modelSettings: ModelSettingsManager;
   sideChats: SideChatManager; runtime: AssistantRuntime; workSessions: WorkSessionManager; orchestrator: CompanionOrchestrator;
   learningWorker: LearningWorker; recoveryWatchdog: RecoveryWatchdog; forgetAndBackup: ForgetAndBackupService;
-  multiDeviceSync: MultiDeviceSyncService; objectRegistry: ObjectRegistryService; server: Server;
+  multiDeviceSync: MultiDeviceSyncService; objectRegistry: ObjectRegistryService;
+  agyExecutor: AgyExecutor; executorRouter: WorkExecutorRouter; server: Server;
   notifications: NotificationManager; routines: RoutineManager;
   recoveryReport: RecoveryReport; shutdown: () => void;
 }
@@ -105,6 +108,7 @@ export interface BootstrapOverrides {
   topicBoost?: TopicBoostSlot;
   /** Reserved Multi-Device Offline-First & Bidirectional Sync hooks. */
   syncAdapter?: SyncTransportAdapter;
+  agyConfig?: AgyExecutorConfig;
   deviceIdentity?: Partial<Pick<LocalDeviceIdentity, "deviceId" | "label" | "platform">>;
   suppressPushWhenDeviceFocused?: boolean;
   hysteresisWindow?: { minMessages?: number; maxMessages?: number };
@@ -259,7 +263,18 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     }
   });
 
-  const workSessions = new WorkSessionManager(db, sideEffectLedger, runtime, gateway, identity, overrides.taskExecutor, cognitiveIndex, feedbackLedger);
+  const agyExecutor = new AgyExecutor({
+    defaultCwd: workspace.workspaceDir,
+    worktreesBaseDir: path.join(config.dataDir, "worktrees"),
+    env,
+    ...overrides.agyConfig,
+  });
+  const executorRouter = new WorkExecutorRouter(db, new RuntimeTaskExecutor(runtime), agyExecutor, {
+    defaultCodingExecutor: env.ASSISTANT_CODING_EXECUTOR === "agy_cli" ? "agy_cli" : "internal",
+  });
+  const workSessions = new WorkSessionManager(
+    db, sideEffectLedger, runtime, gateway, identity, overrides.taskExecutor ?? executorRouter, cognitiveIndex, feedbackLedger,
+  );
   const orchestrator = new CompanionOrchestrator(db, toolGateway, runtime, workSessions);
   const learningWorker = new LearningWorker(db, cognitiveIndex, feedbackLedger, gateway, overrides.checkPinnedModel);
   const recoveryWatchdog = new RecoveryWatchdog(db, toolGateway, cognitiveIndex, workSessions);
@@ -318,7 +333,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const apiDeps: ApiRouterDeps = {
     notifications, routines, browserAdapter,
     db, backupService, credBroker, gateway, toolGateway, workspace, runtime, workSessions, orchestrator, memoryStore,
-    cognitiveIndex, feedbackLedger, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry,
+    cognitiveIndex, feedbackLedger, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, executorRouter,
     getConnectedDevices: () => serverRef?.getConnectedDevices() ?? [],
     identity, modelSettings, sideChats, getConnectionSettings, updateConnectionSettings, clearConnectionSecret,
     recoveryReport, startedAt,
@@ -337,7 +352,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
 
   return {
     config, db, backupService, credBroker, budgetLedger, gateway, toolGateway, workspace, pimBackend,
-    memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, runtime, workSessions, orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, server, recoveryReport,
+    memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, runtime, workSessions, orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, agyExecutor, executorRouter, server, recoveryReport,
     notifications, routines, browserAdapter,
     shutdown: () => {
       if (routineTimer) clearInterval(routineTimer);

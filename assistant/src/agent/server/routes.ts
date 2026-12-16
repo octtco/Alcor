@@ -17,6 +17,7 @@ import type {
 } from "../../types.ts";
 import { SYNC_DOMAIN_POLICY } from "../../types.ts";
 import type { CompanionOrchestrator } from "../orchestration/companion_orchestrator.ts";
+import type { ExternalExecutorSettings, WorkExecutorRouter } from "../orchestration/executors/executor_router.ts";
 import type { ForgetAndBackupService } from "../orchestration/forget_and_backup.ts";
 import type { LearningWorker } from "../orchestration/learning_worker.ts";
 import type { MultiDeviceSyncService } from "../orchestration/multi_device_sync.ts";
@@ -48,6 +49,7 @@ export interface ApiRouterDeps {
   cognitiveIndex?: CognitiveIndex; feedbackLedger?: FeedbackLedger;
   learningWorker?: LearningWorker; recoveryWatchdog?: RecoveryWatchdog; forgetAndBackup?: ForgetAndBackupService;
   multiDeviceSync?: MultiDeviceSyncService; objectRegistry?: ObjectRegistryService;
+  executorRouter?: WorkExecutorRouter;
   getConnectedDevices?: () => ConnectedDeviceSnapshot[];
   workspace?: ReversibleWorkspace; browserAdapter?: BrowserAdapter;
   notifications?: NotificationManager; routines?: RoutineManager;
@@ -712,9 +714,21 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   // --- Work Sessions, Tools & Memories ---
   if (m === "GET" && p === "/api/work") return json({ sessions: deps.db.listSessions("work"), artifacts: deps.workSessions.listArtifacts() });
   if (m === "POST" && p === "/api/work/spawn") {
-    const b = await readJson<{ parentSessionId?: string; title?: string; goal?: string; dataClass?: string }>(req);
+    const b = await readJson<{
+      parentSessionId?: string; title?: string; goal?: string; dataClass?: string;
+      profile?: string; executor?: string; cwd?: string; hardBudget?: boolean;
+      projectId?: string; taskKind?: string;
+    }>(req);
     if (!b.title?.trim() || !b.goal?.trim()) return err("`title` and `goal` are required.");
-    const { workSession, completion } = deps.workSessions.spawnWorkSession({ parentSessionId: b.parentSessionId ?? null, title: b.title, goal: b.goal, dataClass: parseClass(b.dataClass) ?? "personal" });
+    const { workSession, completion } = deps.workSessions.spawnWorkSession({
+      parentSessionId: b.parentSessionId ?? null, title: b.title, goal: b.goal, dataClass: parseClass(b.dataClass) ?? "personal",
+      profile: b.profile === "coding" ? "coding" : "general",
+      executor: b.executor === "agy_cli" || b.executor === "internal" ? b.executor : undefined,
+      cwd: typeof b.cwd === "string" ? b.cwd : undefined,
+      hardBudget: b.hardBudget === true,
+      projectId: typeof b.projectId === "string" ? b.projectId : undefined,
+      taskKind: typeof b.taskKind === "string" ? b.taskKind : undefined,
+    });
     if (url.searchParams.get("sync") === "true") { await completion; return json({ detail: deps.workSessions.getWorkSessionDetail(workSession.id) }, 201); }
     completion.catch(() => undefined);
     return json({ workSession }, 202);
@@ -949,6 +963,20 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     }>(req);
     const saved = deps.objectRegistry.upsertRailPref(b);
     return json({ ...saved, ...deps.objectRegistry.listRailPrefs() });
+  }
+
+  // --- Phase 2 External Coding Agent Executors (Antigravity CLI `agy`) ---
+  if (deps.executorRouter) {
+    if (p === "/api/settings/executors" && m === "GET") {
+      return json(deps.executorRouter.getSnapshot());
+    }
+    if (p === "/api/settings/executors" && m === "PUT") {
+      const patch = await readJson<Partial<ExternalExecutorSettings>>(req);
+      return json(deps.executorRouter.updateSettings(patch));
+    }
+    if (p === "/api/settings/executors/agy/probe" && m === "POST") {
+      return json({ agyStatus: deps.executorRouter.agyExecutor.checkStatus() });
+    }
   }
 
   // --- Reserved Multi-Device Offline-First & Bidirectional Sync Endpoints ---

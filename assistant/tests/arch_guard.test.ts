@@ -113,12 +113,13 @@ function parseSwiftWsEventTypes(source: string): Set<string> {
 }
 
 describe("Architecture Guard (kernel <- agent & TS <-> Swift contract)", () => {
-  test("kernel consists strictly of the 4 minimal core files and never imports from agent, eval, or main", () => {
+  test("kernel consists strictly of the 5 Phase 2 core files and never imports from agent, eval, or main", () => {
     const kernelFiles = walkTs(kernelDir);
     expect(kernelFiles.map((f) => path.basename(f))).toEqual([
       "cred_broker.ts",
       "db.ts",
       "gateway.ts",
+      "process_control.ts",
       "tool_gateway.ts",
     ]);
 

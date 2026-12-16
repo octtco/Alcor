@@ -1234,4 +1234,34 @@ public extension CompanionStore {
             return nil
         }
     }
+
+    // MARK: - Phase 2 External Coding Agent Executors (Antigravity CLI `agy`)
+
+    func refreshExecutorSettings() async {
+        let base = serverURL
+        if let snap = try? await api.getExecutorSettings(baseURL: base), base == serverURL {
+            executorSettings = snap.settings
+            agyExecutorStatus = snap.agyStatus
+        }
+    }
+
+    func updateExecutorSettings(_ patch: [String: Any]) async {
+        guard !isSavingExecutorSettings else { return }
+        isSavingExecutorSettings = true
+        defer { isSavingExecutorSettings = false }
+        do {
+            let snap = try await api.updateExecutorSettings(baseURL: serverURL, patch: patch)
+            executorSettings = snap.settings
+            agyExecutorStatus = snap.agyStatus
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    func probeAgyExecutor() async {
+        let base = serverURL
+        if let st = try? await api.probeAgyExecutor(baseURL: base), base == serverURL {
+            agyExecutorStatus = st
+        }
+    }
 }
