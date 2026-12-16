@@ -71,36 +71,43 @@ function escapeRegExp(s: string): string {
 const CLARIFICATION_NEGATION_BEFORE_RE = /(?:不要用|不要|别用|别|不用|不是|禁止|避免|排除|不希望|不想|不需要|取消|拒绝|改为|改用|换成|而非|而不是|除了|不采用|\b(?:no|not|never|don't|do not|avoid|without|except|instead of|rather than|ban|forbid)\b)/i;
 const CLARIFICATION_NEGATION_AFTER_RE = /^(?:\s*(?:不行|不要|不用|不好|算了|排除|除外|禁止|\b(?:is not|isn't|no|never)\b))/i;
 const CLARIFICATION_AMBIGUOUS_CLAUSE_RE = /[?？]|(?:还是|或者|\bor\b)/i;
-const CLARIFICATION_DEFER_REPLY_RE = /^(?:先)?(?:不要|别|暂不|不用)(?:继续|恢复|开始|执行)|^(?:我)?还?没(?:想好|确定|决定|定下来)|^(?:先)?(?:暂停|等等|取消|算了)/;
+// F07: Deferral, stop, or unresolved uncertainty ANYWHERE in the reply body hands off to Companion instead of blindly resuming!
+const CLARIFICATION_DEFER_REPLY_RE = /(?:(?:先|暂)?(?:不要|别|暂不|不用)(?:继续|恢复|开始|执行)|先暂停|先等等|先别|取消|算了|还没(?:定|确定|想好|决定|定下来)|没(?:确定|想好|定下来)|不确定|待定|不清楚|不知道|等我想想|[?？])/;
 
 /**
- * Checks whether the newest committed user message mentioning `candidate` provides affirmative,
- * unnegated, unambiguous evidence for it (A04: `"报告不要用英文，统一用中文。"` must NEVER confirm `"英文"`).
+ * Checks whether the LATEST committed user message provides affirmative, unnegated,
+ * unambiguous evidence for `candidate`.
+ * - A04: `"报告不要用英文，统一用中文。"` never confirms `"英文"`.
+ * - F08: Earlier messages superseded by a later user turn (`"报告用英文。"` -> `"刚才的决定作废，改成中文。"`)
+ *   are NEVER silently auto-confirmed; task pauses so user or Companion resolves cleanly!
  */
 function hasPositiveContextEvidence(messages: ReadonlyArray<{ role: string; status: string; content: string; metadata?: Record<string, unknown> }>, candidateRaw: string | undefined): boolean {
   const candidate = candidateRaw?.trim() ?? "";
   if (!candidate) return false;
   const candLower = candidate.toLowerCase();
+  let latestUserMsg: { role: string; status: string; content: string; metadata?: Record<string, unknown> } | null = null;
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const m = messages[i]!;
     if (m.role !== "user" || m.status !== "committed" || m.metadata?.superseded === true) continue;
-    const text = m.content;
-    if (!text.toLowerCase().includes(candLower)) continue;
-    const clauses = text.split(/[。！？；\n,，!?;]+/u).map((c) => c.trim()).filter(Boolean);
-    const matchingClauses = clauses.filter((c) => c.toLowerCase().includes(candLower));
-    if (matchingClauses.length === 0) return false;
-    for (const clause of matchingClauses) {
-      if (CLARIFICATION_AMBIGUOUS_CLAUSE_RE.test(clause)) return false;
-      const idx = clause.toLowerCase().indexOf(candLower);
-      const before = clause.slice(0, idx);
-      const after = clause.slice(idx + candLower.length);
-      if (CLARIFICATION_NEGATION_BEFORE_RE.test(before) || CLARIFICATION_NEGATION_AFTER_RE.test(after)) {
-        return false;
-      }
-    }
-    return true;
+    latestUserMsg = m;
+    break;
   }
-  return false;
+  if (!latestUserMsg) return false;
+  const text = latestUserMsg.content;
+  if (!text.toLowerCase().includes(candLower)) return false;
+  const clauses = text.split(/[。！？；\n,，!?;]+/u).map((c) => c.trim()).filter(Boolean);
+  const matchingClauses = clauses.filter((c) => c.toLowerCase().includes(candLower));
+  if (matchingClauses.length === 0) return false;
+  for (const clause of matchingClauses) {
+    if (CLARIFICATION_AMBIGUOUS_CLAUSE_RE.test(clause)) return false;
+    const idx = clause.toLowerCase().indexOf(candLower);
+    const before = clause.slice(0, idx);
+    const after = clause.slice(idx + candLower.length);
+    if (CLARIFICATION_NEGATION_BEFORE_RE.test(before) || CLARIFICATION_NEGATION_AFTER_RE.test(after)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function rememberNotes(spec: WorkTaskSpec, notes: string[]): void {

@@ -800,6 +800,75 @@ export class KernelDatabase {
     return { messages: rows.reverse().map((r) => this.mapMessage(r)), anchorFound: false };
   }
 
+  /**
+   * Bounded O(window) neighborhood query around target message IDs using `(session_id, created_at, rowid)` ordering.
+   * Avoids full-table scans on 100k-message sessions when building asynchronous learning context packets.
+   */
+  public listMessagesAround(
+    sessionId: string,
+    targetMessageIds: readonly string[],
+    options: { before?: number; after?: number; maxBetween?: number } = {},
+  ): MessageRecord[] {
+    const beforeLimit = boundedInt(options.before, 12, 0, 100);
+    const afterLimit = boundedInt(options.after, 4, 0, 100);
+    const maxBetween = boundedInt(options.maxBetween, 128, 1, 500);
+    const ids = Array.from(new Set(targetMessageIds.filter(Boolean)));
+    if (ids.length === 0) {
+      const recent = this.db.query<RowObj, [string, number]>(
+        `SELECT * FROM messages WHERE session_id = ? AND ${visibleMessage} ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+      ).all(sessionId, Math.max(1, beforeLimit + afterLimit));
+      return recent.reverse().map((r) => this.mapMessage(r));
+    }
+
+    const placeholders = ids.map(() => "?").join(", ");
+    const anchors = this.db.query<{ id: string; created_at: string; rowid: number }, string[]>(
+      `SELECT id, created_at, rowid FROM messages WHERE session_id = ? AND id IN (${placeholders}) ORDER BY created_at ASC, rowid ASC`,
+    ).all(sessionId, ...ids);
+    if (anchors.length === 0) {
+      const recent = this.db.query<RowObj, [string, number]>(
+        `SELECT * FROM messages WHERE session_id = ? AND ${visibleMessage} ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+      ).all(sessionId, Math.max(1, beforeLimit + afterLimit));
+      return recent.reverse().map((r) => this.mapMessage(r));
+    }
+
+    const first = anchors[0]!;
+    const last = anchors.at(-1)!;
+
+    const beforeRows = beforeLimit > 0
+      ? this.db.query<RowObj, [string, string, number, number]>(
+          `SELECT * FROM messages
+           WHERE session_id = ? AND ${visibleMessage} AND (created_at, rowid) < (?, ?)
+           ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+        ).all(sessionId, first.created_at, first.rowid, beforeLimit).reverse()
+      : [];
+
+    const betweenRows = this.db.query<RowObj, [string, string, number, string, number, number]>(
+      `SELECT * FROM messages
+       WHERE session_id = ? AND ${visibleMessage}
+         AND (created_at, rowid) >= (?, ?)
+         AND (created_at, rowid) <= (?, ?)
+       ORDER BY created_at ASC, rowid ASC LIMIT ?`,
+    ).all(sessionId, first.created_at, first.rowid, last.created_at, last.rowid, maxBetween);
+
+    const afterRows = afterLimit > 0
+      ? this.db.query<RowObj, [string, string, number, number]>(
+          `SELECT * FROM messages
+           WHERE session_id = ? AND ${visibleMessage} AND (created_at, rowid) > (?, ?)
+           ORDER BY created_at ASC, rowid ASC LIMIT ?`,
+        ).all(sessionId, last.created_at, last.rowid, afterLimit)
+      : [];
+
+    const seen = new Set<string>();
+    const combined: MessageRecord[] = [];
+    for (const row of [...beforeRows, ...betweenRows, ...afterRows]) {
+      const mapped = this.mapMessage(row);
+      if (seen.has(mapped.id)) continue;
+      seen.add(mapped.id);
+      combined.push(mapped);
+    }
+    return combined;
+  }
+
   public listMessagesPage(sessionId: string, options: {
     limit?: number; beforeId?: string; fromId?: string; contextBefore?: number; includeSuperseded?: boolean;
   } = {}) {

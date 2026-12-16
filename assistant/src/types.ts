@@ -35,6 +35,7 @@ export interface CognitiveEvidenceEntry {
   occurredAt: string;
   origin: "user" | "web" | "tool" | "system";
   role: "support" | "counterexample";
+  note?: string;
 }
 
 /** Reserved Phase 2 external executor capability contract (pi-agent-core / codex app-server / ACP). */

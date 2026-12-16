@@ -297,16 +297,25 @@ export class AssistantRuntime {
     const { session, images, content, dataClass } = this.prepareMessage(input);
     const localNode = this.db.getLocalDeviceIdentity();
     const originDevice: DeviceContext = input.originDevice ?? { deviceId: localNode.deviceId, platform: localNode.platform, label: localNode.label };
+    const steerMeta: Record<string, unknown> = {
+      steered: true,
+      originDevice,
+      syncClock: this.db.tickSyncClock(),
+      ...(input.clientMutationId ? { clientMutationId: input.clientMutationId } : {}),
+      ...(input.chat && { chat: input.chat }),
+      ...(images.length ? { images } : {}),
+      ...(input.systemContinuation && { systemContinuation: true }),
+      ...(input.userAuthored && { userAuthored: true }),
+    };
+    // F09: Stamp `learningEligible` at steer creation time identically to `sendMessage`
+    // so messages steered while auto-learning is OFF never become learning targets later!
+    if (session.kind === "bot") {
+      steerMeta.learningEligible = this.db.getState("auto_learning_enabled") !== "false"
+        && isMessageStructurallyEligibleForLearning({ role: "user", content, dataClass, metadata: steerMeta });
+    }
     const userMessage = this.db.insertMessage({
       sessionId: session.id, role: "user", content, status: "committed", dataClass,
-      metadata: {
-        steered: true,
-        originDevice,
-        syncClock: this.db.tickSyncClock(),
-        ...(input.clientMutationId ? { clientMutationId: input.clientMutationId } : {}),
-        ...(input.chat && { chat: input.chat }),
-        ...(images.length ? { images } : {}),
-      },
+      metadata: steerMeta,
     });
     const queue = this.pendingSteers.get(session.id) ?? [];
     queue.push({ message: userMessage, images, allowRestrictedModelEgress: input.allowRestrictedModelEgress });
@@ -436,7 +445,8 @@ export class AssistantRuntime {
                 if (m.dataClass === "restricted" || m.metadata.superseded === true) return false;
                 if (m.role === "assistant") return true;
                 if (!isMessageStructurallyEligibleForLearning(m)) return false;
-                if (m.metadata.learningEligible === false) return false;
+                // F09: Require explicit `learningEligible === true`; missing or false (disabled-period/legacy) NEVER enters compaction targets!
+                if (m.metadata.learningEligible !== true) return false;
                 return true;
               })
               .map((m) => `message:${m.id}`)

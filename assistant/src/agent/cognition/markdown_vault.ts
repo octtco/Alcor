@@ -87,6 +87,8 @@ export interface TransitionEntityStateInput {
   historyNoteForPrevious?: string;
   occurredAt?: string;
   sourceRef: string;
+  /** Optional full set of sourceRefs supporting this transition (F10: multi-source provenance). */
+  sourceRefs?: string[];
   idempotencyKey?: string;
   category?: "entities" | "preferences" | "decisions" | "general";
 }
@@ -99,6 +101,8 @@ export interface UpsertCandidateInput {
   title?: string;
   body: string;
   evidence: CognitiveEvidenceEntry;
+  /** Optional additional sourceRefs when multiple user messages jointly support this observation (F10). */
+  additionalSourceRefs?: string[];
   idempotencyKey?: string;
   classification?: SensitivityClassificationReserved;
 }
@@ -801,7 +805,16 @@ export class MarkdownVault {
 
     const now = new Date().toISOString();
     const id = existing?.id ?? input.id?.trim() ?? `wiki_${sanitizeSegment(input.slug)}_${randomUUID().replace(/-/g, "").slice(0, 6)}`;
-    const filePath = existing?.filePath ?? this.resolveWikiPath(input.slug, visibility, input.category ?? "entities");
+    let filePath = existing?.filePath ?? this.resolveWikiPath(input.slug, visibility, input.category ?? "entities");
+    // F01: Never allow a newly created entity to overwrite an existing Markdown file owned by a different itemId!
+    if (!existing && fs.existsSync(filePath)) {
+      let occupantId: string | null = null;
+      try { occupantId = parseVaultMarkdown(fs.readFileSync(filePath, "utf8"), filePath).id; } catch { /* treat unreadable file as occupied */ }
+      if (!occupantId || occupantId !== id) {
+        const disambig = sha256(`${input.entityKey ?? id}|${id}`).slice(0, 8);
+        filePath = this.resolveWikiPath(`${input.slug}_${disambig}`, visibility, input.category ?? "entities");
+      }
+    }
     const body = this.renderWikiBody(input.title, input.currentSection, input.historyEntries ?? [], input.links ?? []);
     const nextDoc: Omit<VaultDocument, "filePath" | "contentHash" | "diagnostic"> = {
       id,
@@ -843,8 +856,9 @@ export class MarkdownVault {
     if (existing && input.idempotencyKey && existing.lastEventKey === input.idempotencyKey) {
       return { ok: true, document: existing, created: false, unchanged: true, previousVersion: null };
     }
-    // #01 Idempotency & anti-regression: never re-apply a sourceRef already integrated into this entity page!
-    if (existing && input.sourceRef && existing.sourceRefs.includes(input.sourceRef)) {
+    const allIncomingRefs = Array.from(new Set([input.sourceRef, ...(input.sourceRefs ?? [])].map((s) => s.trim()).filter(Boolean)));
+    // #01 Idempotency & anti-regression: never re-apply if EVERY incoming sourceRef is already integrated into this entity page!
+    if (existing && allIncomingRefs.length > 0 && allIncomingRefs.every((r) => existing.sourceRefs.includes(r))) {
       return { ok: true, document: existing, created: false, unchanged: true, previousVersion: null };
     }
 
@@ -852,12 +866,13 @@ export class MarkdownVault {
     const occurredDate = fullOccurredAt.slice(0, 10);
     const prevSections = existing ? this.parseWikiSections(existing.body) : { currentLines: [], historyLines: [], linkLines: [] };
 
-    // Format current bullet with explicit status tag AND sourceRef provenance so surgical forget (#07) cleanly removes or restores it.
+    // Format current bullet with explicit status tag AND all sourceRef provenance tags so surgical forget (#07 / F10) cleanly handles any cited source.
     const cleanSummary = input.nextCurrentSummary.trim().replace(/^-\s*/, "");
     const withStatus = cleanSummary.includes("[status=") ? cleanSummary : `[status=${input.nextStatus}] ${cleanSummary}`;
-    const currentBullet = withStatus.includes(input.sourceRef)
-      ? `- ${withStatus}`
-      : `- ${withStatus}（来源 \`${input.sourceRef}\`）`;
+    const missingRefs = allIncomingRefs.filter((r) => !withStatus.includes(r));
+    const currentBullet = missingRefs.length > 0
+      ? `- ${withStatus}（来源 ${missingRefs.map((r) => `\`${r}\``).join("、")}）`
+      : `- ${withStatus}`;
 
     // #01 Chronological guard: if an older delayed event arrives after a newer event, append ONLY to history — NEVER overwrite newer currentStatus!
     // Compare full ISO timestamps when both have time precision; otherwise compare YYYY-MM-DD dates so date-only updates on the same day are never rejected!
@@ -887,7 +902,7 @@ export class MarkdownVault {
         currentSection: prevSections.currentLines.join("\n"),
         historyEntries: nextHistory,
         links: prevSections.linkLines.map((l) => l.replace(/^- /, "")),
-        sourceRefs: [input.sourceRef],
+        sourceRefs: allIncomingRefs,
         idempotencyKey: input.idempotencyKey,
         lastEventAt: existing.lastEventAt,
       } as UpsertWikiPageInput & { lastEventAt?: string | null });
@@ -902,7 +917,7 @@ export class MarkdownVault {
         ? `[status=${existing.currentStatus}] `
         : "";
       const prevContent = prevSections.currentLines.map((l) => l.replace(/^- /, "")).join("；");
-      const archivedText = input.historyNoteForPrevious && !input.historyNoteForPrevious.includes(input.sourceRef)
+      const archivedText = input.historyNoteForPrevious && !allIncomingRefs.some((r) => input.historyNoteForPrevious!.includes(r))
         ? `${prevStatusPrefix}${input.historyNoteForPrevious}${existing.sourceRefs[0] && !input.historyNoteForPrevious.includes(existing.sourceRefs[0]) ? `（来源 \`${existing.sourceRefs[0]}\`）` : ""}`
         : `${prevStatusPrefix}${prevContent}`;
       nextHistory.unshift(`- ${span}：${archivedText}`);
@@ -923,7 +938,7 @@ export class MarkdownVault {
       currentSection: currentBullet,
       historyEntries: nextHistory,
       links: prevSections.linkLines.map((l) => l.replace(/^- /, "")),
-      sourceRefs: [input.sourceRef],
+      sourceRefs: allIncomingRefs,
       idempotencyKey: input.idempotencyKey,
       lastEventAt: fullOccurredAt,
     } as UpsertWikiPageInput & { lastEventAt?: string | null });
@@ -946,7 +961,7 @@ export class MarkdownVault {
 
     const allDocs = this.scanAll();
     const existing = input.id
-      ? allDocs.find((d) => d.id === input.id)
+      ? allDocs.find((d) => d.id === input.id && d.kind === "candidate")
       : allDocs.find(
           (d) => d.kind === "candidate"
             && canonicalVisibilitySignature(d.visibility) === canonicalVisibilitySignature(visibility)
@@ -956,13 +971,37 @@ export class MarkdownVault {
     if (existing && input.idempotencyKey && existing.lastEventKey === input.idempotencyKey) {
       return { ok: true, document: existing, created: false, unchanged: true, previousVersion: null };
     }
+    // F02: Cross-scope counterexample from a narrower scope (e.g. side_chat/project) MUST NOT mutate a broader (global) candidate!
+    if (existing && canonicalVisibilitySignature(existing.visibility) !== canonicalVisibilitySignature(visibility)) {
+      return { ok: false, reason: "Cannot mutate candidate across different visibility boundaries." };
+    }
 
     const prevEvidence = existing?.evidence ?? [];
-    // D03: deduplicate repeated retries within the same taskId (count 1 independent sample per taskId).
-    const sameTaskExists = input.evidence.taskId
-      ? prevEvidence.some((e) => e.taskId === input.evidence.taskId && e.role === input.evidence.role)
-      : prevEvidence.some((e) => e.sourceRef === input.evidence.sourceRef && e.role === input.evidence.role);
-    const nextEvidence = sameTaskExists ? prevEvidence : [...prevEvidence, input.evidence];
+    const incomingEvidenceList: CognitiveEvidenceEntry[] = [
+      input.evidence,
+      ...(input.additionalSourceRefs ?? [])
+        .map((r) => r.trim())
+        .filter((r) => Boolean(r) && r !== input.evidence.sourceRef)
+        .map((sourceRef) => ({ ...input.evidence, sourceRef })),
+    ];
+    const nextEvidence = [...prevEvidence];
+    for (const ev of incomingEvidenceList) {
+      // D03: deduplicate repeated retries within the same taskId (count 1 independent sample per taskId).
+      const duplicate = ev.taskId
+        ? nextEvidence.some((e) => e.taskId === ev.taskId && e.role === ev.role)
+        : nextEvidence.some((e) => e.sourceRef === ev.sourceRef && e.role === ev.role);
+      if (!duplicate) nextEvidence.push(ev);
+    }
+
+    // F02: When attaching a counterexample to an existing candidate, preserve the original observation body
+    // and record the correction reason inside evidence.note rather than overwriting the original claim!
+    const preservedBody = existing && input.evidence.role === "counterexample"
+      ? existing.body
+      : body;
+    const allSourceRefs = Array.from(new Set([
+      ...(existing?.sourceRefs ?? []),
+      ...incomingEvidenceList.map((e) => e.sourceRef),
+    ]));
 
     const now = new Date().toISOString();
     const id = existing?.id ?? input.id?.trim() ?? `cand_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
@@ -973,17 +1012,17 @@ export class MarkdownVault {
       kind: "candidate",
       key: null,
       entityKey: null,
-      scope,
-      visibility,
-      authority,
+      scope: existing ? existing.scope : scope,
+      visibility: existing ? existing.visibility : visibility,
+      authority: existing ? existing.authority : authority,
       state: "candidate",
       currentStatus: null,
-      classification: input.classification ?? null,
+      classification: input.classification ?? existing?.classification ?? null,
       validFrom: null,
       validTo: null,
-      title: input.title ?? existing?.title ?? "",
-      body,
-      sourceRefs: Array.from(new Set([...(existing?.sourceRefs ?? []), input.evidence.sourceRef])),
+      title: existing?.title || input.title || "",
+      body: preservedBody,
+      sourceRefs: allSourceRefs,
       evidence: nextEvidence,
       supersedes: existing ? `${existing.id}@${existing.version}` : null,
       promotedTo: existing?.promotedTo ?? null,

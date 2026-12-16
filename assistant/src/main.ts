@@ -250,18 +250,21 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   };
 
   let shuttingDown = false;
-  let learningDrainQueued = false;
+  let learningDrainTimer: ReturnType<typeof setTimeout> | null = null;
   let learningWorkerRef: LearningWorker | null = null;
+  const learningDebounceMs = Math.min(5_000, Math.max(40, Math.floor((overrides.learningIntervalMs ?? 45_000) / 3)));
   const triggerLearningDrain = () => {
-    if (shuttingDown || overrides.disableBackgroundTimers || learningDrainQueued) return;
+    if (shuttingDown || overrides.disableBackgroundTimers) return;
     if (!learningWorkerRef || !learningWorkerRef.isAutoLearningEnabled()) return;
     if (db.getState("restore_paused") === "true" || db.getState("pause_all_background") === "true") return;
-    learningDrainQueued = true;
-    queueMicrotask(() => {
-      learningDrainQueued = false;
+    // Short debounce coalesces rapid multi-turn chats into ONE batched LLM proposal call (V1.3 §7.2 / §6).
+    if (learningDrainTimer) clearTimeout(learningDrainTimer);
+    learningDrainTimer = setTimeout(() => {
+      learningDrainTimer = null;
       if (shuttingDown || !learningWorkerRef) return;
-      void learningWorkerRef.processDueEvents({ limit: 8 }).catch(() => undefined);
-    });
+      void learningWorkerRef.processDueEvents({ limit: 16 }).catch(() => undefined);
+    }, learningDebounceMs);
+    learningDrainTimer.unref?.();
   };
   const composedLifecycleHooks: LifecycleHooks = {
     onTurnCompleted: (event) => {
@@ -426,6 +429,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     notifications, routines, browserAdapter,
     shutdown: () => {
       shuttingDown = true;
+      if (learningDrainTimer) { clearTimeout(learningDrainTimer); learningDrainTimer = null; }
       if (routineTimer) clearInterval(routineTimer);
       if (watchdogTimer) clearInterval(watchdogTimer);
       if (learningTimer) clearInterval(learningTimer);

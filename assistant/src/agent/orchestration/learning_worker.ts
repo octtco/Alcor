@@ -77,16 +77,30 @@ export type LearningProposalExtractor = (packet: LearningContextPacket) => Promi
 
 const LEARNING_PROPOSAL_SYSTEM_PROMPT = [
   "You are Mori's asynchronous background cognitive learning judge.",
-  "Given a JSON context packet containing `targetMessageIds`, `nearbyDialogue` (assistant turns are contextOnly=true), and `visibleItems` (existing Wiki entities / candidates visible in this scope), decide whether any durable long-term facts, entity state transitions, or domain-scoped preference observations about the USER should be proposed.",
+  "Given a JSON context packet containing `targetMessageIds`, `nearbyDialogue` (assistant turns have `contextOnly: true`), and `visibleItems` (existing Wiki entities / candidates visible in this scope), decide whether any durable long-term facts, entity state transitions, or domain-scoped preference observations about the USER should be proposed.",
   "",
-  "STRICT RULES:",
-  "1. Return ONLY valid JSON matching: {\"decisions\": [...], \"noOpReason\"?: string}. No extra prose.",
-  "2. Return {\"decisions\": []} for casual chat, greetings, pure questions, hypotheticals, translations, quotes, or statements about OTHER people (e.g. \"我朋友买了 Nut75 键盘，我还没买\" MUST NOT record user ownership!).",
-  "3. Resolve indirect coreferences using `nearbyDialogue` and `visibleItems` (e.g. if Nut75 keyboard is in `visibleItems` and user says \"我已经换掉那把键盘了\", emit an `entity_transition` targeting its `entityKey` with `nextStatus: \"retired\"` or `\"unknown\"` and `targetItemId` + `expectedVersion`).",
-  "4. Keep distinct items/models strictly separate (e.g. \"机械键盘\" vs \"机械手表\", \"iPhone 15\" vs \"iPhone 16\" MUST have distinct `entityKey` and `title`).",
-  "5. Open-ended categories are welcome (e.g. work responsibilities like \"现在公司的 iOS 端归我维护\", personal projects, gear, plans, preferences). Preferences MUST be scoped via `kind: \"preference_candidate\"` with a concise `domain` label (Chinese or English) rather than overgeneralized globally.",
-  "6. EVERY decision MUST cite one or more `sourceMessageIds` strictly chosen from `targetMessageIds`. NEVER cite assistant messages or IDs outside `targetMessageIds`.",
-  "7. If the user corrects a prior statement (e.g. \"上一句是我替同事写的\"), emit a corrective `entity_transition` (`nextStatus: \"not_owned\"` / `\"retracted\"`) or `counterexample` citing the correction message ID.",
+  "STRICT JSON SCHEMA (return ONLY valid JSON, zero extra prose):",
+  "{",
+  "  \"decisions\": [",
+  "    // 1) Create or update an entity/fact/decision:",
+  "    { \"kind\": \"entity_transition\", \"entityKey\": \"hardware:nut75\", \"title\": \"Nut75 键盘\", \"nextStatus\": \"owned\", \"summary\": \"用户购买并持有 Nut75 键盘\", \"domain\": \"键盘\", \"sourceMessageIds\": [\"msg_1\"] },",
+  "    //    (When updating an existing item from `visibleItems`, include `targetItemId` and `expectedVersion`.)",
+  "    // 2) Record a domain-scoped preference candidate:",
+  "    { \"kind\": \"preference_candidate\", \"title\": \"键盘外观偏好\", \"summary\": \"用户喜欢键盘上的羽毛图案\", \"domain\": \"键盘\", \"sourceMessageIds\": [\"msg_1\"] },",
+  "    // 3) Retract/contradict an existing candidate from `visibleItems`:",
+  "    { \"kind\": \"counterexample\", \"targetItemId\": \"cand_xxx\", \"expectedVersion\": 1, \"summary\": \"羽毛图案是同事的偏好，撤回原说法\", \"sourceMessageIds\": [\"msg_2\"] }",
+  "  ],",
+  "  \"noOpReason\": \"optional brief reason when decisions is []\"",
+  "}",
+  "",
+  "REQUIRED FIELDS & INVARIANTS:",
+  "1. `entity_transition` MUST include non-empty `nextStatus`, non-empty `summary`, `sourceMessageIds`, AND either `targetItemId` (update) OR both `entityKey` and `title` (create).",
+  "2. `preference_candidate` MUST include non-empty `summary` and `sourceMessageIds`.",
+  "3. `counterexample` MUST include non-empty `targetItemId`, non-empty `summary`, and `sourceMessageIds`.",
+  "4. Return {\"decisions\": []} for casual chat, greetings, pure questions, hypotheticals, translations, quotes, or statements about OTHER people (e.g. \"我朋友买了 Nut75 键盘，我还没买\" MUST NOT record user ownership!).",
+  "5. Resolve indirect coreferences using `nearbyDialogue` and `visibleItems` (e.g. if Nut75 keyboard is in `visibleItems` and user says \"我已经换掉那把键盘了\", emit an `entity_transition` with `targetItemId` + `expectedVersion` and `nextStatus: \"retired\"` or `\"unknown\"`).",
+  "6. Keep distinct items/models strictly separate (e.g. `keyboard:orion` vs `mouse:orion`, `机械键盘` vs `机械手表`, `iPhone 15` vs `iPhone 16`).",
+  "7. EVERY decision MUST cite one or more `sourceMessageIds` strictly chosen from `targetMessageIds`. NEVER cite assistant messages or IDs outside `targetMessageIds`.",
 ].join("\n");
 
 /**
@@ -112,6 +126,11 @@ export function intersectVisibilities(list: readonly CognitiveVisibility[]): Cog
   return acc;
 }
 
+function canonicalVisKey(vis: CognitiveVisibility): string {
+  const n = normalizeVisibility(vis);
+  return n.kind === "global" ? "global" : `${n.kind}:${(n.id ?? "").toLowerCase()}`;
+}
+
 function isItemVisibleInScope(itemVis: CognitiveVisibility, targetVis: CognitiveVisibility): boolean {
   const iv = normalizeVisibility(itemVis);
   const tv = normalizeVisibility(targetVis);
@@ -121,20 +140,53 @@ function isItemVisibleInScope(itemVis: CognitiveVisibility, targetVis: Cognitive
   return false;
 }
 
+function isTruncatedFinishReason(reason?: string): boolean {
+  if (!reason) return false;
+  const r = reason.toLowerCase();
+  return r === "length" || r === "max_tokens" || r === "max_output_tokens" || r === "model_context_window_exceeded" || r === "content_filter";
+}
+
+/**
+ * F01: Always incorporates a stable digest of the FULL canonical `entityKey` into the filename slug
+ * so distinct entities sharing a suffix (`keyboard:orion` vs `mouse:orion`), explicit duplicate slugs,
+ * or truncated names NEVER map to the same Markdown path on disk!
+ */
 function buildSafeEntityKeyAndSlug(decision: LearningProposalDecision): { entityKey: string; slug: string; title: string } {
-  const title = (decision.title?.trim() || decision.entityKey?.trim() || "实体").slice(0, 80);
+  const title = (decision.title?.trim() || decision.entityKey?.trim() || "").slice(0, 80);
   const rawKey = (decision.entityKey?.trim() || `entity:${title}`).toLowerCase().replace(/\s+/g, "-").slice(0, 120);
   const entityKey = rawKey.includes(":") ? rawKey : `entity:${rawKey}`;
-  const rawSlugSource = (decision.slug?.trim() || entityKey.replace(/^[^:]+:/, "") || title).toLowerCase();
-  const ascii = rawSlugSource.replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 44);
-  const hasNonAscii = /[^\x20-\x7e]/.test(rawSlugSource) || /[^\x20-\x7e]/.test(entityKey);
-  const digest = createHash("sha256").update(`${entityKey}|${title}`).digest("hex").slice(0, 12);
-  const slug = ascii.length >= 2 && !hasNonAscii
-    ? ascii
-    : ascii.length >= 2
-      ? `${ascii.slice(0, 30)}-${digest.slice(0, 6)}`
-      : `ent_${digest}`;
+  const readableBase = (decision.slug?.trim() || entityKey.replace(/[:/]+/g, "-") || title)
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32);
+  const digest = createHash("sha256").update(entityKey).digest("hex").slice(0, 10);
+  const slug = readableBase.length >= 2 ? `${readableBase}-${digest}` : `ent_${digest}`;
   return { entityKey, slug, title };
+}
+
+function validateDecisionSchema(d: LearningProposalDecision): string | null {
+  if (!Array.isArray(d.sourceMessageIds) || d.sourceMessageIds.length === 0 || d.sourceMessageIds.some((id) => typeof id !== "string" || !id.trim())) {
+    return "missing_source_message_ids";
+  }
+  if (d.kind === "entity_transition") {
+    if (!d.nextStatus?.trim()) return "entity_transition_missing_nextStatus";
+    if (!d.summary?.trim()) return "entity_transition_missing_summary";
+    const hasTarget = Boolean(d.targetItemId?.trim());
+    const hasIdentity = Boolean(d.entityKey?.trim()) && Boolean(d.title?.trim());
+    if (!hasTarget && !hasIdentity) return "entity_transition_missing_identity";
+    return null;
+  }
+  if (d.kind === "preference_candidate") {
+    if (!d.summary?.trim()) return "preference_candidate_missing_summary";
+    return null;
+  }
+  if (d.kind === "counterexample") {
+    if (!d.targetItemId?.trim()) return "counterexample_missing_targetItemId";
+    if (!d.summary?.trim()) return "counterexample_missing_summary";
+    return null;
+  }
+  return `unsupported_decision_kind:${String(d.kind)}`;
 }
 
 function parseLearningProposalJson(rawText: string): { ok: true; output: LearningProposalOutput } | { ok: false; reason: string } {
@@ -178,7 +230,7 @@ function parseLearningProposalJson(rawText: string): { ok: true; output: Learnin
     const category = d.category === "entities" || d.category === "preferences" || d.category === "decisions" || d.category === "general"
       ? d.category
       : undefined;
-    decisions.push({
+    const normalized: LearningProposalDecision = {
       kind,
       entityKey: typeof d.entityKey === "string" ? d.entityKey.trim() : undefined,
       slug: typeof d.slug === "string" ? d.slug.trim() : undefined,
@@ -191,7 +243,11 @@ function parseLearningProposalJson(rawText: string): { ok: true; output: Learnin
       occurredAt: typeof d.occurredAt === "string" && d.occurredAt.trim() ? d.occurredAt.trim() : null,
       targetItemId: typeof d.targetItemId === "string" && d.targetItemId.trim() ? d.targetItemId.trim() : undefined,
       expectedVersion: typeof d.expectedVersion === "number" && Number.isInteger(d.expectedVersion) ? d.expectedVersion : undefined,
-    });
+    };
+    // F05: Reject incomplete placeholder decisions before any persistence or marking evaluated!
+    const schemaErr = validateDecisionSchema(normalized);
+    if (schemaErr) return { ok: false, reason: schemaErr };
+    decisions.push(normalized);
   }
   return {
     ok: true,
@@ -202,11 +258,16 @@ function parseLearningProposalJson(rawText: string): { ok: true; output: Learnin
   };
 }
 
+/**
+ * F09: Strictly requires explicit `learningEligible === true` stamped at message creation;
+ * messages created while auto-learning was OFF (including steered turns) or missing eligibility
+ * metadata are NEVER presumed eligible!
+ */
 function isMessageEligibleForBatch(msg: MessageRecord): boolean {
   if (msg.role !== "user") return false;
   if (msg.dataClass === "restricted") return false;
   if (msg.metadata.superseded === true) return false;
-  if (msg.metadata.learningEligible === false) return false;
+  if (msg.metadata.learningEligible !== true) return false;
   if (msg.metadata.systemContinuation === true) return false;
   if (msg.metadata.controlFastPath === true) return false;
   if (msg.metadata.untrustedToolResult === true) return false;
@@ -222,9 +283,10 @@ function isMessageEligibleForBatch(msg: MessageRecord): boolean {
  * Architectural invariant:
  * - Natural language semantic judgments (learning value, speaker ownership, coreference, entity identity,
  *   domain applicability) belong strictly to the pinned LLM with visibility-isolated dialogue context.
- * - Deterministic code enforces provenance (source membership), visibility intersection (V02),
- *   authority bounds (never user_explicit), version fences (C04), chronological ordering, revocations (A10),
- *   pinned-model isolation (V03), per-event retry/backoff (R09), and idempotency.
+ * - Deterministic code enforces provenance (all cited sources, strict create vs update), visibility
+ *   intersection (V02), authority bounds (never user_explicit), version fences (C04), chronological
+ *   ordering (#01), revocations (A10/F04/F11), pinned-model isolation (V03), truncation rejection (F06),
+ *   strict schema validation (F05), per-event retry/backoff (R09), and bounded O(window) DB reads.
  */
 export class LearningWorker {
   private readonly customHandlers = new Map<string, (event: LearningOutboxRecord) => Promise<void> | void>();
@@ -302,6 +364,29 @@ export class LearningWorker {
     return { ok: true, visibility: intersected };
   }
 
+  private markEventFailed(event: LearningOutboxRecord, err: unknown, nowDate: Date, maxRetries: number, report: LearningSweepReport): void {
+    if (!this.db.getLearningEvent(event.eventId)) {
+      report.skippedRevoked += 1;
+      return;
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    const nextRetry = event.retryCount + 1;
+    const backoffMs = Math.min(300_000, 1_000 * (2 ** Math.min(nextRetry, 8)));
+    const nextRunAt = new Date(nowDate.getTime() + backoffMs).toISOString();
+    this.db.updateLearningEvent(event.eventId, {
+      status: nextRetry >= maxRetries ? "dead_letter" : "failed",
+      retryCount: nextRetry,
+      nextRunAt,
+      leaseUntil: null,
+      lastError: msg.slice(0, 500),
+    });
+    this.db.appendAuditEvent({
+      eventType: "learning.event_failed", sessionId: event.sessionId, actor: "system", dataClass: "public",
+      payload: { eventId: event.eventId, eventType: event.eventType, retryCount: nextRetry, error: msg.slice(0, 240) },
+    });
+    report.failed += 1;
+  }
+
   public async processDueEvents(options: { limit?: number; now?: Date; maxRetries?: number } = {}): Promise<LearningSweepReport> {
     const report: LearningSweepReport = {
       processed: 0, completed: 0, failed: 0, skippedRevoked: 0,
@@ -316,44 +401,133 @@ export class LearningWorker {
     const maxRetries = options.maxRetries ?? 5;
     const due = this.db.leaseDueLearningEvents(options.limit ?? 20, 60_000, nowDate);
 
+    // Coalesce multiple leased `turn_learning_extract` events sharing the same (session, visibility, pinned model)
+    // into ONE batched LLM proposal call so backlog drains don't burn 1 model call per greeting!
+    const hasCustomTurnHandler = this.customHandlers.has("turn_learning_extract");
+    interface ReadyTurnEvent {
+      event: LearningOutboxRecord;
+      visibility: CognitiveVisibility;
+      message: MessageRecord | null;
+      projectId: string | null;
+      taskKind: string | null;
+      origin: CognitiveEvidenceEntry["origin"];
+    }
+    const turnBatches = new Map<string, ReadyTurnEvent[]>();
+    const nonBatchEvents: Array<{ event: LearningOutboxRecord; visibility: CognitiveVisibility }> = [];
+
     for (const event of due) {
       report.processed += 1;
-      try {
-        // Check four pre-commit gates BEFORE doing any model or vault work
-        const gate = this.validateFourGates(event);
-        if (!gate.ok) {
+      const gate = this.validateFourGates(event);
+      if (!gate.ok) {
+        if (this.db.getLearningEvent(event.eventId)) {
           this.db.updateLearningEvent(event.eventId, { status: "completed", lastError: `Skipped (${gate.reason}): ${gate.detail}` });
-          if (gate.reason === "revoked") report.skippedRevoked += 1;
-          else if (gate.reason === "disjoint_visibility") report.skippedVisibilityDisjoint += 1;
-          continue;
         }
+        if (gate.reason === "revoked") report.skippedRevoked += 1;
+        else if (gate.reason === "disjoint_visibility") report.skippedVisibilityDisjoint += 1;
+        continue;
+      }
 
-        // V03: If event requires model distillation, NEVER silently switch to another provider!
-        const requiresModel = event.payload.requiresModel === true;
-        if (requiresModel && !this.isModelAvailable(event)) {
+      const requiresModel = event.payload.requiresModel === true;
+      if (requiresModel && !this.isModelAvailable(event)) {
+        if (this.db.getLearningEvent(event.eventId)) {
           this.db.updateLearningEvent(event.eventId, {
             status: "skipped_model_unavailable",
             lastError: `Pinned model ${event.pinnedProvider}/${event.pinnedModel} unavailable; retained local record without silent provider switch.`,
           });
-          this.db.appendAuditEvent({
-            eventType: "learning.skipped_model_unavailable", sessionId: event.sessionId, actor: "system", dataClass: "public",
-            payload: { eventId: event.eventId, pinnedProvider: event.pinnedProvider, pinnedModel: event.pinnedModel, pinnedSlot: event.pinnedSlot },
-          });
-          report.skippedModelUnavailable += 1;
+        }
+        this.db.appendAuditEvent({
+          eventType: "learning.skipped_model_unavailable", sessionId: event.sessionId, actor: "system", dataClass: "public",
+          payload: { eventId: event.eventId, pinnedProvider: event.pinnedProvider, pinnedModel: event.pinnedModel, pinnedSlot: event.pinnedSlot },
+        });
+        report.skippedModelUnavailable += 1;
+        continue;
+      }
+
+      if (event.eventType === "turn_learning_extract" && !hasCustomTurnHandler) {
+        const p = event.payload;
+        const origin = (p.origin === "web" || p.origin === "tool" || p.origin === "system" ? p.origin : "user") as CognitiveEvidenceEntry["origin"];
+        const msgId = typeof p.userMessageId === "string"
+          ? p.userMessageId
+          : (event.sourceRefs[0]?.startsWith("message:") ? event.sourceRefs[0].slice("message:".length) : "");
+        const msg = msgId ? this.db.getMessage(msgId) : null;
+        const eligibleMsg = origin !== "web" && msg && isMessageEligibleForBatch(msg) && !msg.metadata.learningEvaluatedAt ? msg : null;
+        if (!eligibleMsg) {
+          if (this.db.getLearningEvent(event.eventId)) {
+            this.db.updateLearningEvent(event.eventId, { status: "completed", lastError: null });
+            report.completed += 1;
+          } else {
+            report.skippedRevoked += 1;
+          }
           continue;
         }
+        const batchKey = [
+          event.sessionId,
+          canonicalVisKey(gate.visibility),
+          event.pinnedProvider ?? "",
+          event.pinnedModel ?? "",
+          event.pinnedSlot ?? "companion",
+          origin,
+        ].join("|");
+        const list = turnBatches.get(batchKey) ?? [];
+        list.push({
+          event,
+          visibility: gate.visibility,
+          message: eligibleMsg,
+          projectId: typeof p.projectId === "string" ? p.projectId : null,
+          taskKind: typeof p.taskKind === "string" ? p.taskKind : null,
+          origin,
+        });
+        turnBatches.set(batchKey, list);
+        continue;
+      }
 
-        // Custom handler hook if registered
+      nonBatchEvents.push({ event, visibility: gate.visibility });
+    }
+
+    // 1. Run coalesced `turn_learning_extract` batches
+    for (const batch of turnBatches.values()) {
+      const lead = batch[0]!;
+      const targetMessages = batch.map((b) => b.message!).filter(Boolean);
+      try {
+        await this.evaluateAndCommitMessages({
+          event: lead.event,
+          visibility: lead.visibility,
+          targetMessages,
+          projectId: lead.projectId,
+          taskKind: lead.taskKind,
+          origin: lead.origin,
+        });
+        for (const item of batch) {
+          if (this.db.getLearningEvent(item.event.eventId)) {
+            this.db.updateLearningEvent(item.event.eventId, { status: "completed", lastError: null });
+            report.completed += 1;
+          } else {
+            report.skippedRevoked += 1;
+          }
+        }
+      } catch (err) {
+        for (const item of batch) {
+          this.markEventFailed(item.event, err, nowDate, maxRetries, report);
+        }
+      }
+    }
+
+    // 2. Run remaining events independently (preserving R09 per-event isolation!)
+    for (const { event, visibility } of nonBatchEvents) {
+      try {
         const custom = this.customHandlers.get(event.eventType);
         if (custom) {
           await custom(event);
-          this.db.updateLearningEvent(event.eventId, { status: "completed", lastError: null });
-          report.completed += 1;
+          if (this.db.getLearningEvent(event.eventId)) {
+            this.db.updateLearningEvent(event.eventId, { status: "completed", lastError: null });
+            report.completed += 1;
+          } else {
+            report.skippedRevoked += 1;
+          }
           continue;
         }
 
-        // Built-in event processors
-        await this.handleBuiltinEvent(event, gate.visibility);
+        await this.handleBuiltinEvent(event, visibility);
         // Guard against mid-flight forget() deleting this outbox row while the async model call was running!
         if (this.db.getLearningEvent(event.eventId)) {
           this.db.updateLearningEvent(event.eventId, { status: "completed", lastError: null });
@@ -362,26 +536,7 @@ export class LearningWorker {
           report.skippedRevoked += 1;
         }
       } catch (err) {
-        if (!this.db.getLearningEvent(event.eventId)) {
-          report.skippedRevoked += 1;
-          continue;
-        }
-        const msg = err instanceof Error ? err.message : String(err);
-        const nextRetry = event.retryCount + 1;
-        const backoffMs = Math.min(300_000, 1_000 * (2 ** Math.min(nextRetry, 8)));
-        const nextRunAt = new Date(nowDate.getTime() + backoffMs).toISOString();
-        this.db.updateLearningEvent(event.eventId, {
-          status: nextRetry >= maxRetries ? "dead_letter" : "failed",
-          retryCount: nextRetry,
-          nextRunAt,
-          leaseUntil: null,
-          lastError: msg.slice(0, 500),
-        });
-        this.db.appendAuditEvent({
-          eventType: "learning.event_failed", sessionId: event.sessionId, actor: "system", dataClass: "public",
-          payload: { eventId: event.eventId, eventType: event.eventType, retryCount: nextRetry, error: msg.slice(0, 240) },
-        });
-        report.failed += 1;
+        this.markEventFailed(event, err, nowDate, maxRetries, report);
       }
     }
 
@@ -396,20 +551,45 @@ export class LearningWorker {
     taskKind: string | null,
   ): LearningContextPacket {
     const targetIdSet = new Set(targetMessages.map((m) => m.id));
-    const sessionMessages = this.db.listMessages(event.sessionId)
-      .filter((m) => (m.role === "user" || m.role === "assistant") && m.status === "committed" && m.dataClass !== "restricted" && m.metadata.superseded !== true);
+    // Bounded O(window) query — never loads full 100k-row session history into memory!
+    const rawNeighborhood = this.db.listMessagesAround(
+      event.sessionId,
+      targetMessages.map((m) => m.id),
+      { before: 12, after: 4, maxBetween: Math.max(64, targetMessages.length * 4) },
+    );
 
-    let firstIdx = sessionMessages.length;
+    // F03 & F11: Exclude disabled-period user turns (`learningEligible !== true`), system continuations,
+    // restricted turns, revoked sources, AND assistant replies directly following excluded user turns!
+    const filtered: MessageRecord[] = [];
+    let prevUserExcluded = false;
+    for (const m of rawNeighborhood) {
+      if ((m.role !== "user" && m.role !== "assistant") || m.status !== "committed" || m.dataClass === "restricted" || m.metadata.superseded === true) {
+        continue;
+      }
+      const ref = `message:${m.id}`;
+      const isRevoked = this.cognitiveIndex.vault.isRevoked({ sourceRefs: [ref], matchItemDerivedSources: true });
+      if (m.role === "user") {
+        const excluded = Boolean(isRevoked) || !isMessageEligibleForBatch(m);
+        prevUserExcluded = excluded;
+        if (excluded) continue;
+        filtered.push(m);
+      } else {
+        if (prevUserExcluded || isRevoked) continue;
+        filtered.push(m);
+      }
+    }
+
+    let firstIdx = filtered.length;
     let lastIdx = -1;
-    for (let i = 0; i < sessionMessages.length; i += 1) {
-      if (targetIdSet.has(sessionMessages[i]!.id)) {
+    for (let i = 0; i < filtered.length; i += 1) {
+      if (targetIdSet.has(filtered[i]!.id)) {
         if (i < firstIdx) firstIdx = i;
         if (i > lastIdx) lastIdx = i;
       }
     }
-    const windowStart = Math.max(0, firstIdx === sessionMessages.length ? Math.max(0, sessionMessages.length - 8) : firstIdx - 6);
-    const windowEnd = lastIdx < 0 ? sessionMessages.length : Math.min(sessionMessages.length, lastIdx + 3);
-    const nearbyDialogue: LearningContextMessage[] = sessionMessages.slice(windowStart, windowEnd).map((m) => ({
+    const windowStart = Math.max(0, firstIdx === filtered.length ? Math.max(0, filtered.length - 8) : firstIdx - 6);
+    const windowEnd = lastIdx < 0 ? filtered.length : Math.min(filtered.length, lastIdx + 3);
+    const nearbyDialogue: LearningContextMessage[] = filtered.slice(windowStart, windowEnd).map((m) => ({
       id: m.id,
       role: m.role as "user" | "assistant",
       content: m.content.slice(0, 1200),
@@ -454,7 +634,12 @@ export class LearningWorker {
 
   private async invokeProposalModel(event: LearningOutboxRecord, packet: LearningContextPacket): Promise<LearningProposalOutput> {
     if (this.proposalExtractor) {
-      return await this.proposalExtractor(packet);
+      const out = await this.proposalExtractor(packet);
+      for (const d of out.decisions) {
+        const err = validateDecisionSchema(d);
+        if (err) throw new Error(`Learning proposal schema invalid (${err}).`);
+      }
+      return out;
     }
     if (!this.gateway) {
       throw new Error("Learning model gateway is unavailable.");
@@ -462,6 +647,7 @@ export class LearningWorker {
     const slot: ModelRoleSlot = event.pinnedSlot ?? "companion";
     const providerInfo = this.gateway.getSlotInfo(slot);
     let rawOutput = "";
+    let finishReason: string | undefined;
     for await (const chunk of this.gateway.streamModel({
       sessionId: event.sessionId,
       roleSlot: slot,
@@ -476,13 +662,21 @@ export class LearningWorker {
       metadata: { cacheLane: "learning_extract", learningEventId: event.eventId },
     })) {
       if (chunk.type === "delta") rawOutput += chunk.text;
-      if (chunk.type === "completed") rawOutput = chunk.text || rawOutput;
+      if (chunk.type === "completed") {
+        rawOutput = chunk.text || rawOutput;
+        finishReason = chunk.finishReason;
+      }
+    }
+
+    // F06: Never commit or mark evaluated when the model output was truncated (e.g. finishReason="length" / "max_tokens")!
+    if (isTruncatedFinishReason(finishReason)) {
+      throw new Error(`Learning model output truncated (${finishReason}); refusing to commit partial proposals.`);
     }
 
     const parsed = parseLearningProposalJson(rawOutput);
     if (!parsed.ok) {
       // Mock providers returning plain placeholder prose (e.g. "好的") represent a no-op during unrelated unit tests;
-      // real non-mock models returning malformed output MUST fail cleanly for bounded retry without writing bogus facts!
+      // real non-mock models returning malformed or incomplete decisions MUST fail cleanly for bounded retry!
       if (providerInfo.isMock) {
         return { decisions: [], noOpReason: `mock_non_json:${parsed.reason}` };
       }
@@ -511,12 +705,21 @@ export class LearningWorker {
 
     for (let idx = 0; idx < proposal.decisions.length; idx += 1) {
       const decision = proposal.decisions[idx]!;
-
-      // Gate A: Source membership — every cited message ID MUST belong strictly to this batch's target user messages!
-      if (!decision.sourceMessageIds.length || decision.sourceMessageIds.some((id) => !eligibleMap.has(id))) {
+      const schemaErr = validateDecisionSchema(decision);
+      if (schemaErr) {
         this.db.appendAuditEvent({
           eventType: "learning.proposal_rejected", sessionId: event.sessionId, actor: "system", dataClass: "public",
-          payload: { eventId: event.eventId, reason: "source_not_in_batch", cited: decision.sourceMessageIds },
+          payload: { eventId: event.eventId, reason: schemaErr },
+        });
+        continue;
+      }
+
+      // Gate A: Source membership — every cited message ID MUST belong strictly to this batch's target user messages!
+      const uniqueCitedIds = Array.from(new Set(decision.sourceMessageIds));
+      if (!uniqueCitedIds.length || uniqueCitedIds.some((id) => !eligibleMap.has(id))) {
+        this.db.appendAuditEvent({
+          eventType: "learning.proposal_rejected", sessionId: event.sessionId, actor: "system", dataClass: "public",
+          payload: { eventId: event.eventId, reason: "source_not_in_batch", cited: uniqueCitedIds },
         });
         continue;
       }
@@ -524,7 +727,7 @@ export class LearningWorker {
       // Gate B: Fresh liveness & revocation re-check right before writing (guards against mid-flight forget/edit!)
       const liveMessages: MessageRecord[] = [];
       let staleOrRevoked = false;
-      for (const id of decision.sourceMessageIds) {
+      for (const id of uniqueCitedIds) {
         const fresh = this.db.getMessage(id);
         const ref = `message:${id}`;
         if (
@@ -540,30 +743,55 @@ export class LearningWorker {
       if (staleOrRevoked || liveMessages.length === 0) {
         this.db.appendAuditEvent({
           eventType: "learning.proposal_rejected", sessionId: event.sessionId, actor: "system", dataClass: "public",
-          payload: { eventId: event.eventId, reason: "source_revoked_or_superseded_midflight", cited: decision.sourceMessageIds },
+          payload: { eventId: event.eventId, reason: "source_revoked_or_superseded_midflight", cited: uniqueCitedIds },
         });
         continue;
       }
 
-      // Gate C: Optimistic concurrency & visibility verification when targeting an existing item
-      let existingTargetDoc = decision.targetItemId ? this.cognitiveIndex.vault.readDocumentById(decision.targetItemId) : null;
-      if (decision.targetItemId && existingTargetDoc) {
-        if (!isItemVisibleInScope(existingTargetDoc.visibility, visibility)) {
+      // Gate C (F04 & F02): Strictly separate UPDATE (`targetItemId` specified) from CREATE (`targetItemId` omitted).
+      // A late update referencing a deleted, revoked, invisible, wrong-kind, or version-drifted target MUST NEVER fall back to create!
+      let existingTargetDoc = null;
+      if (decision.targetItemId) {
+        if (this.cognitiveIndex.vault.isRevoked({ itemId: decision.targetItemId })) {
           this.db.appendAuditEvent({
             eventType: "learning.proposal_rejected", sessionId: event.sessionId, actor: "system", dataClass: "public",
-            payload: { eventId: event.eventId, reason: "target_outside_visibility", targetItemId: decision.targetItemId },
+            payload: { eventId: event.eventId, reason: "target_revoked", targetItemId: decision.targetItemId },
           });
           continue;
         }
-        if (decision.expectedVersion != null && existingTargetDoc.version !== decision.expectedVersion) {
-          throw new Error(`Optimistic version conflict on ${decision.targetItemId}: expected v${decision.expectedVersion}, found v${existingTargetDoc.version}`);
+        const loaded = this.cognitiveIndex.vault.readDocumentById(decision.targetItemId);
+        if (!loaded) {
+          this.db.appendAuditEvent({
+            eventType: "learning.proposal_rejected", sessionId: event.sessionId, actor: "system", dataClass: "public",
+            payload: { eventId: event.eventId, reason: "target_missing", targetItemId: decision.targetItemId },
+          });
+          continue;
         }
-      } else {
-        existingTargetDoc = null;
+        const expectedKind = decision.kind === "entity_transition" ? "episode" : "candidate";
+        if (loaded.kind !== expectedKind) {
+          this.db.appendAuditEvent({
+            eventType: "learning.proposal_rejected", sessionId: event.sessionId, actor: "system", dataClass: "public",
+            payload: { eventId: event.eventId, reason: "target_kind_mismatch", targetItemId: decision.targetItemId, actualKind: loaded.kind },
+          });
+          continue;
+        }
+        // Prevent cross-scope mutation (e.g. side_chat or project modifying global target, or invisible target)
+        if (canonicalVisKey(loaded.visibility) !== canonicalVisKey(visibility)) {
+          this.db.appendAuditEvent({
+            eventType: "learning.proposal_rejected", sessionId: event.sessionId, actor: "system", dataClass: "public",
+            payload: { eventId: event.eventId, reason: "target_visibility_mismatch", targetItemId: decision.targetItemId },
+          });
+          continue;
+        }
+        if (decision.expectedVersion != null && loaded.version !== decision.expectedVersion) {
+          throw new Error(`Optimistic version conflict on ${decision.targetItemId}: expected v${decision.expectedVersion}, found v${loaded.version}`);
+        }
+        existingTargetDoc = loaded;
       }
 
-      // Chronological anchor uses the source message's authoritative createdAt so out-of-order replays NEVER regress newer state!
-      liveMessages.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      // F10: Preserve ALL cited sourceRefs while using the newest message timestamp strictly for chronological ordering!
+      liveMessages.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+      const allSourceRefs = liveMessages.map((m) => `message:${m.id}`);
       const latestSource = liveMessages.at(-1)!;
       const primarySourceRef = `message:${latestSource.id}`;
       const messageOccurredAt = latestSource.createdAt;
@@ -573,13 +801,14 @@ export class LearningWorker {
 
       if (decision.kind === "entity_transition") {
         if (origin === "web") continue;
-        const summary = (decision.summary?.trim() || `${decision.title ?? "实体"}：${decision.nextStatus ?? "known"}`).slice(0, 400);
+        const summary = decision.summary!.trim().slice(0, 400);
         const derived = buildSafeEntityKeyAndSlug(decision);
         const entityKey = existingTargetDoc?.entityKey ?? derived.entityKey;
         const slug = existingTargetDoc
           ? existingTargetDoc.filePath.replace(/\.md$/, "").split(/[\\/]/).pop() || derived.slug
           : derived.slug;
         const title = existingTargetDoc?.title || derived.title;
+        if (!title || !entityKey) continue;
         const scope = normalizeScope({
           ...(decision.domain ? { domain: decision.domain } : {}),
           ...(projectId ? { projectId } : {}),
@@ -590,10 +819,11 @@ export class LearningWorker {
           title,
           scope,
           visibility,
-          nextStatus: (decision.nextStatus?.trim() || "known").slice(0, 64),
+          nextStatus: decision.nextStatus!.trim().slice(0, 64),
           nextCurrentSummary: `${summary}${factNote}`,
           occurredAt: messageOccurredAt,
           sourceRef: primarySourceRef,
+          sourceRefs: allSourceRefs,
           idempotencyKey: `turn_learn:${latestSource.id}:entity:${slug}:${idx}`,
           category: decision.category ?? "entities",
         });
@@ -602,16 +832,19 @@ export class LearningWorker {
       }
 
       // preference_candidate or counterexample — ALWAYS authority="inferred", strictly scoped to event visibility!
-      const body = (decision.summary?.trim() || "").slice(0, 600);
-      if (!body) continue;
+      const summary = decision.summary!.trim().slice(0, 600);
+      const isCounterexample = decision.kind === "counterexample";
+      if (isCounterexample && !existingTargetDoc) continue;
       const evidence: CognitiveEvidenceEntry = {
-        sourceRef: primarySourceRef,
+        sourceRef: allSourceRefs[0]!,
         taskId: event.taskId ?? undefined,
         occurredAt: messageOccurredAt,
         origin,
-        role: decision.kind === "counterexample" ? "counterexample" : "support",
+        role: isCounterexample ? "counterexample" : "support",
+        ...(isCounterexample ? { note: `${summary}${factNote}` } : {}),
       };
       const res = this.cognitiveIndex.upsertCandidateAndSync({
+        id: existingTargetDoc?.id,
         scope: normalizeScope({
           ...(decision.domain ? { domain: decision.domain } : {}),
           ...(projectId ? { projectId } : {}),
@@ -619,9 +852,10 @@ export class LearningWorker {
         }),
         visibility,
         authority: origin === "web" ? "external_untrusted" : "inferred",
-        title: decision.title?.trim() || undefined,
-        body: `${body}${factNote}`,
+        title: existingTargetDoc?.title || decision.title?.trim() || undefined,
+        body: isCounterexample ? existingTargetDoc!.body : `${summary}${factNote}`,
         evidence,
+        additionalSourceRefs: allSourceRefs.slice(1),
         idempotencyKey: `turn_learn:${latestSource.id}:${decision.kind}:${idx}`,
       });
       if (res.ok && !res.unchanged) written += 1;
@@ -657,6 +891,7 @@ export class LearningWorker {
         historyNoteForPrevious: typeof p.historyNoteForPrevious === "string" ? p.historyNoteForPrevious : undefined,
         occurredAt: typeof p.occurredAt === "string" ? p.occurredAt : event.createdAt,
         sourceRef: event.sourceRefs[0] ?? `event:${event.eventId}`,
+        sourceRefs: event.sourceRefs.length > 1 ? event.sourceRefs : undefined,
         idempotencyKey: event.idempotencyKey,
         category: (p.category as "entities" | "preferences" | "decisions" | "general" | undefined) ?? "entities",
       });
@@ -681,6 +916,7 @@ export class LearningWorker {
         title: typeof p.title === "string" ? p.title : undefined,
         body,
         evidence,
+        additionalSourceRefs: event.sourceRefs.slice(1),
         idempotencyKey: event.idempotencyKey,
       });
       if (!res.ok) throw new Error(res.reason);
@@ -722,7 +958,7 @@ export class LearningWorker {
     }
 
     if (event.eventType === "pre_compaction_flush") {
-      // Gap-fill ONLY eligible, non-revoked, NOT-YET-EVALUATED user messages leaving the hysteresis window (#01, #06)!
+      // Gap-fill ONLY eligible, non-revoked, NOT-YET-EVALUATED user messages leaving the hysteresis window (#01, #06, F09)!
       const session = this.db.getSession(event.sessionId);
       const pendingTargets: MessageRecord[] = [];
       for (const ref of event.sourceRefs) {
