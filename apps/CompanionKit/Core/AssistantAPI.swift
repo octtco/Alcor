@@ -620,7 +620,7 @@ public final class AssistantAPIClient: @unchecked Sendable {
         (try await request(baseURL: baseURL, path: "/api/backups/manifest", method: "POST", body: ["reason": reason]) as ManifestBackupResponseDTO).snapshot
     }
 
-    // MARK: - Phase 2 External Coding Agent Executors (Antigravity CLI `agy`)
+    // MARK: - Phase 2 Unified ACP External Coding Agent Executors
 
     public func getExecutorSettings(baseURL: String) async throws -> ExecutorSettingsSnapshotDTO {
         try await request(baseURL: baseURL, path: "/api/settings/executors")
@@ -630,8 +630,10 @@ public final class AssistantAPIClient: @unchecked Sendable {
         try await request(baseURL: baseURL, path: "/api/settings/executors", method: "PUT", body: patch)
     }
 
-    public func probeAgyExecutor(baseURL: String) async throws -> AgyExecutorStatusDTO {
-        (try await request(baseURL: baseURL, path: "/api/settings/executors/agy/probe", method: "POST", body: [:]) as AgyProbeResponseDTO).agyStatus
+    public func probeAcpExecutor(baseURL: String, agentId: String? = nil) async throws -> AcpAgentStatusDTO {
+        var body: [String: Any] = [:]
+        if let agentId, !agentId.isEmpty { body["agentId"] = agentId }
+        return (try await request(baseURL: baseURL, path: "/api/settings/executors/acp/probe", method: "POST", body: body) as AcpProbeResponseDTO).acpStatus
     }
 }
 

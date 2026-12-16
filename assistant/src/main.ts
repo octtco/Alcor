@@ -1,6 +1,6 @@
 import path from "node:path";
 import { CompanionOrchestrator } from "./agent/orchestration/companion_orchestrator.ts";
-import { AgyExecutor, type AgyExecutorConfig } from "./agent/orchestration/executors/agy_executor.ts";
+import { AcpExecutor, type AcpExecutorConfig } from "./agent/orchestration/executors/acp_executor.ts";
 import { WorkExecutorRouter } from "./agent/orchestration/executors/executor_router.ts";
 import { ForgetAndBackupService } from "./agent/orchestration/forget_and_backup.ts";
 import { LearningWorker, type PinnedModelCheck } from "./agent/orchestration/learning_worker.ts";
@@ -19,7 +19,7 @@ import { SideChatManager } from "./agent/execution/side_chats.ts";
 import { RuntimeTaskExecutor, WorkSessionManager } from "./agent/execution/work_sessions.ts";
 import type { BrowserAdapter, ContextContributor, LifecycleHooks, MemoryModule, SyncTransportAdapter, TaskExecutor } from "./agent/extensions/types.ts";
 import { IdentityStore } from "./agent/identity/identity_store.ts";
-import { FileMemory } from "./agent/memory/file_memory.ts";
+import { VaultMemoryModule, type LegacyFileMemoryMigrationReport } from "./agent/memory/vault_memory_adapter.ts";
 import { MockModelProvider } from "./agent/providers/mock.ts";
 import { ModelSettingsManager } from "./agent/providers/model_settings.ts";
 import { OpenAIResponsesProvider } from "./agent/providers/openai.ts";
@@ -94,7 +94,7 @@ export interface BootstrappedAssistant<Server = RunningAssistantServer> {
   sideChats: SideChatManager; runtime: AssistantRuntime; workSessions: WorkSessionManager; orchestrator: CompanionOrchestrator;
   learningWorker: LearningWorker; recoveryWatchdog: RecoveryWatchdog; forgetAndBackup: ForgetAndBackupService;
   multiDeviceSync: MultiDeviceSyncService; objectRegistry: ObjectRegistryService;
-  agyExecutor: AgyExecutor; executorRouter: WorkExecutorRouter; server: Server;
+  acpExecutor: AcpExecutor; executorRouter: WorkExecutorRouter; legacyMemoryMigration: LegacyFileMemoryMigrationReport | null; server: Server;
   notifications: NotificationManager; routines: RoutineManager;
   recoveryReport: RecoveryReport; shutdown: () => void;
 }
@@ -108,7 +108,9 @@ export interface BootstrapOverrides {
   topicBoost?: TopicBoostSlot;
   /** Reserved Multi-Device Offline-First & Bidirectional Sync hooks. */
   syncAdapter?: SyncTransportAdapter;
-  agyConfig?: AgyExecutorConfig;
+  acpConfig?: AcpExecutorConfig;
+  learningIntervalMs?: number;
+  watchdogIntervalMs?: number;
   deviceIdentity?: Partial<Pick<LocalDeviceIdentity, "deviceId" | "label" | "platform">>;
   suppressPushWhenDeviceFocused?: boolean;
   hysteresisWindow?: { minMessages?: number; maxMessages?: number };
@@ -187,9 +189,6 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     },
   })) toolGateway.registerTool(t);
 
-  const memoryStore: MemoryModule = overrides.memoryModule ?? new FileMemory({ memoryDir: path.join(config.dataDir, "memory") });
-  for (const t of memoryStore.createTools()) toolGateway.registerTool(t);
-  toolGateway.registerAlias("memory_record", "memory_write", (a) => ({ ...a }));
   const markdownVault = new MarkdownVault(config.dataDir, {
     localDeviceId: () => db.getLocalDeviceIdentity().deviceId,
     nextSyncClock: () => db.tickSyncClock(),
@@ -198,6 +197,15 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   cognitiveIndex.syncFromVault();
   const feedbackLedger = new FeedbackLedger(db);
   for (const t of createRuleTools(db, cognitiveIndex)) toolGateway.registerTool(t);
+
+  let legacyMemoryMigration: LegacyFileMemoryMigrationReport | null = null;
+  const memoryStore: MemoryModule = overrides.memoryModule ?? (() => {
+    const vaultMemory = new VaultMemoryModule(db, cognitiveIndex);
+    legacyMemoryMigration = vaultMemory.migrateLegacyFileMemoryIfPresent();
+    return vaultMemory;
+  })();
+  for (const t of memoryStore.createTools()) toolGateway.registerTool(t);
+  toolGateway.registerAlias("memory_record", "memory_write", (a) => ({ ...a }));
   const identity = new IdentityStore(db, sideEffectLedger, memoryStore);
   for (const t of identity.createTools()) toolGateway.registerTool(t);
 
@@ -224,7 +232,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
 
   const wikiRecallContributor: ContextContributor = {
     name: "cognitive_wiki_recall",
-    contribute: ({ session, userQuery, scope }) => {
+    contribute: ({ session, userQuery, scope, allowRestricted }) => {
       if (scope === "public_only" || session.kind === "work") return null;
       const isSideChat = session.channel === "web_sidechat";
       const recalled = cognitiveIndex.recallCognitiveContext({
@@ -232,9 +240,34 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
         sessionId: session.id,
         sideChatId: isSideChat ? session.id : null,
         projectId: session.projectId ?? null,
+        allowRestricted: scope === "full_trust" && allowRestricted === true,
         topicBoost: overrides.topicBoost,
       });
       return recalled.formattedText ? { text: recalled.formattedText, dataClass: "personal" } : null;
+    },
+  };
+
+  let shuttingDown = false;
+  let learningDrainQueued = false;
+  let learningWorkerRef: LearningWorker | null = null;
+  const triggerLearningDrain = () => {
+    if (shuttingDown || overrides.disableBackgroundTimers || learningDrainQueued) return;
+    if (!learningWorkerRef || !learningWorkerRef.isAutoLearningEnabled()) return;
+    if (db.getState("restore_paused") === "true" || db.getState("pause_all_background") === "true") return;
+    learningDrainQueued = true;
+    queueMicrotask(() => {
+      learningDrainQueued = false;
+      if (shuttingDown || !learningWorkerRef) return;
+      void learningWorkerRef.processDueEvents({ limit: 8 }).catch(() => undefined);
+    });
+  };
+  const composedLifecycleHooks: LifecycleHooks = {
+    onTurnCompleted: (event) => {
+      overrides.lifecycleHooks?.onTurnCompleted?.(event);
+      triggerLearningDrain();
+    },
+    onIdle: (session) => {
+      overrides.lifecycleHooks?.onIdle?.(session);
     },
   };
 
@@ -249,7 +282,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     maxConcurrentSessions: config.maxConcurrentSessions, maxOutputTokens: config.maxOutputTokens, trustedConversationEgress: true,
     hysteresisWindow: overrides.hysteresisWindow,
     contextContributors: [constraintContributor, wikiRecallContributor, memoryContributor, ...(overrides.contextContributors ?? [])],
-    lifecycleHooks: overrides.lifecycleHooks,
+    lifecycleHooks: composedLifecycleHooks,
   });
 
   // Maintain dual-source message lexical_terms index live as messages commit or supersede (D01).
@@ -263,21 +296,30 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     }
   });
 
-  const agyExecutor = new AgyExecutor({
-    defaultCwd: workspace.workspaceDir,
-    worktreesBaseDir: path.join(config.dataDir, "worktrees"),
-    env,
-    ...overrides.agyConfig,
-  });
-  const executorRouter = new WorkExecutorRouter(db, new RuntimeTaskExecutor(runtime), agyExecutor, {
-    defaultCodingExecutor: env.ASSISTANT_CODING_EXECUTOR === "agy_cli" ? "agy_cli" : "internal",
+  const acpExecutor = new AcpExecutor(
+    {
+      defaultCwd: workspace.workspaceDir,
+      worktreesBaseDir: path.join(config.dataDir, "worktrees"),
+      env,
+      ...overrides.acpConfig,
+    },
+    {
+      ledger: sideEffectLedger,
+      onInboxUpdated: (approvalId) => runtime.emit({ type: "inbox.updated", approvalId }),
+    },
+  );
+  const executorRouter = new WorkExecutorRouter(db, new RuntimeTaskExecutor(runtime), acpExecutor, {
+    defaultCodingExecutor: env.ASSISTANT_CODING_EXECUTOR === "acp" || env.ASSISTANT_CODING_EXECUTOR === "agy_cli" ? "acp" : "internal",
   });
   const workSessions = new WorkSessionManager(
     db, sideEffectLedger, runtime, gateway, identity, overrides.taskExecutor ?? executorRouter, cognitiveIndex, feedbackLedger,
   );
   const orchestrator = new CompanionOrchestrator(db, toolGateway, runtime, workSessions);
   const learningWorker = new LearningWorker(db, cognitiveIndex, feedbackLedger, gateway, overrides.checkPinnedModel);
-  const recoveryWatchdog = new RecoveryWatchdog(db, toolGateway, cognitiveIndex, workSessions);
+  learningWorkerRef = learningWorker;
+  const recoveryWatchdog = new RecoveryWatchdog(
+    db, toolGateway, cognitiveIndex, workSessions, () => acpExecutor.expireOrphanedPermissions(),
+  );
   const forgetAndBackup = new ForgetAndBackupService(db, cognitiveIndex);
   const multiDeviceSync = new MultiDeviceSyncService(db, cognitiveIndex, overrides.syncAdapter);
   const objectRegistry = new ObjectRegistryService(db);
@@ -344,18 +386,44 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   serverRef = server;
 
   const routineTimer = overrides.disableBackgroundTimers ? undefined : setInterval(() => {
+    if (shuttingDown) return;
     void routines.tick().catch(() => console.error("[personal-agent] Routine scheduler tick failed."));
   }, 30_000);
   routineTimer?.unref?.();
 
-  for (const ex of sideEffectLedger.listUnknownExecutions()) void toolGateway.verifyUnknownExecution(ex.id).catch(() => undefined);
+  const watchdogTimer = overrides.disableBackgroundTimers ? undefined : setInterval(() => {
+    if (shuttingDown) return;
+    void recoveryWatchdog.runSweep().catch(() => console.error("[personal-agent] RecoveryWatchdog sweep failed."));
+  }, Math.max(100, overrides.watchdogIntervalMs ?? 60_000));
+  watchdogTimer?.unref?.();
+
+  const learningTimer = overrides.disableBackgroundTimers ? undefined : setInterval(() => {
+    if (shuttingDown) return;
+    if (db.getState("restore_paused") === "true" || db.getState("pause_all_background") === "true") return;
+    if (!learningWorker.isAutoLearningEnabled()) return;
+    void learningWorker.processDueEvents({ limit: 16 }).catch(() => console.error("[personal-agent] LearningWorker tick failed."));
+  }, Math.max(100, overrides.learningIntervalMs ?? 45_000));
+  learningTimer?.unref?.();
+
+  if (!overrides.disableBackgroundTimers) {
+    queueMicrotask(() => {
+      if (shuttingDown) return;
+      void recoveryWatchdog.runSweep().catch(() => undefined);
+    });
+  } else {
+    for (const ex of sideEffectLedger.listUnknownExecutions()) void toolGateway.verifyUnknownExecution(ex.id).catch(() => undefined);
+  }
 
   return {
     config, db, backupService, credBroker, budgetLedger, gateway, toolGateway, workspace, pimBackend,
-    memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, runtime, workSessions, orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, agyExecutor, executorRouter, server, recoveryReport,
+    memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, runtime, workSessions, orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, acpExecutor, executorRouter, legacyMemoryMigration, server, recoveryReport,
     notifications, routines, browserAdapter,
     shutdown: () => {
+      shuttingDown = true;
       if (routineTimer) clearInterval(routineTimer);
+      if (watchdogTimer) clearInterval(watchdogTimer);
+      if (learningTimer) clearInterval(learningTimer);
+      void executorRouter.dispose();
       notifications.dispose();
       void browserAdapter.dispose?.();
       runtime.abortAll(); server?.stop(); db.close();

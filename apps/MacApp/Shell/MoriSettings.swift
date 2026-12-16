@@ -468,44 +468,65 @@ struct MoriSettings: View {
                 )).labelsHidden()
             }.disabled(!store.connectionState.isConnected || store.isSavingModelPreferences)
 
-            heading(zh ? "外部编码执行器（Antigravity CLI）" : "External Coding Agent (Antigravity CLI)", top: 22)
+            heading(zh ? "外部编码编排层（ACP v1 统一协议）" : "External Coding Orchestrator (ACP v1)", top: 22)
             let execSettings = store.executorSettings
-            let agyStatus = store.agyExecutorStatus
+            let acpStatus = store.acpExecutorStatus
             let execOptions: [(String, String)] = [
                 ("internal", zh ? "内置 Worker（硬美元预算）" : "Built-in Worker (hard cap)"),
-                ("agy_cli", zh ? "Antigravity CLI (agy · observable 额度)" : "Antigravity CLI (agy · observable quota)"),
+                ("acp", zh ? "统一 ACP 外部编码代理（observable 额度）" : "Unified ACP External Agent (observable quota)"),
             ]
             row(
-                zh ? "编码任务执行器" : "Coding task executor",
-                subtitle: agyStatus?.detail ?? (zh ? "将 coding 类型后台任务委派给本地 agy stream-json，带进程组强杀与 Git Worktree 隔离" : "Delegate coding work sessions to local agy CLI with worktree isolation")
+                zh ? "编码任务路由" : "Coding task routing",
+                subtitle: acpStatus?.detail ?? (zh ? "通过标准 ACP v1（JSON-RPC stdio）编排本地编码代理，带 Inbox 审批桥接、Steer、进程组强杀与 Git Worktree 隔离" : "Orchestrate local coding agents via ACP v1 with Inbox approvals, live Steer & Git worktree isolation")
             ) {
                 choice(execSettings?.codingExecutor ?? "internal", execOptions) { val in
                     Task { await store.updateExecutorSettings(["codingExecutor": val]) }
                 }
             }.disabled(!store.connectionState.isConnected || store.isSavingExecutorSettings)
 
-            if let agyStatus {
+            if execSettings?.codingExecutor == "acp" {
+                let presetOptions: [(String, String)] = store.acpPresets.isEmpty
+                    ? [
+                        ("agy", "Antigravity CLI (agy acp)"),
+                        ("claude_code", "Claude Code (ACP)"),
+                        ("codex", "Codex CLI (ACP)"),
+                        ("opencode", "OpenCode (ACP)"),
+                        ("custom", zh ? "自定义 ACP CLI" : "Custom ACP CLI"),
+                    ]
+                    : store.acpPresets.map { ($0.id, $0.displayName) }
+
+                row(
+                    zh ? "默认 ACP 代理" : "Default ACP agent",
+                    subtitle: acpStatus?.commandPreview ?? "agy acp --process-per-session"
+                ) {
+                    choice(execSettings?.acpAgentId ?? "agy", presetOptions) { val in
+                        Task { await store.updateExecutorSettings(["acpAgentId": val]) }
+                    }
+                }.disabled(!store.connectionState.isConnected || store.isSavingExecutorSettings)
+            }
+
+            if let acpStatus {
                 HStack(spacing: 10) {
                     Circle()
-                        .fill(agyStatus.available && agyStatus.authenticated ? store.accent.color : (agyStatus.available ? Color.orange : MoriStyle.quiet))
+                        .fill(acpStatus.available && acpStatus.authenticated ? store.accent.color : (acpStatus.available ? Color.orange : MoriStyle.quiet))
                         .frame(width: 6, height: 6)
                     Text(
-                        agyStatus.available && agyStatus.authenticated
-                            ? (zh ? "已就绪 · \(agyStatus.version ?? "agy")" : "Ready · \(agyStatus.version ?? "agy")")
-                            : agyStatus.available
-                                ? (zh ? "已安装但未登录（请运行 agy login）" : "Installed · run `agy login`")
-                                : (zh ? "未检测到 agy CLI" : "agy CLI not installed")
+                        acpStatus.available && acpStatus.authenticated
+                            ? (zh ? "ACP v1 已就绪 · \(acpStatus.version ?? acpStatus.displayName)" : "ACP v1 Ready · \(acpStatus.version ?? acpStatus.displayName)")
+                            : acpStatus.available
+                                ? (zh ? "已安装但未登录（请先完成 CLI 登录）" : "Installed · CLI login required")
+                                : (zh ? "未检测到 \(acpStatus.displayName)" : "\(acpStatus.displayName) not installed")
                     )
                     .font(.system(size: 12)).foregroundStyle(MoriStyle.secondary)
                     Spacer()
-                    if !agyStatus.available {
+                    if !acpStatus.available && acpStatus.agentId != "custom" {
                         Button(zh ? "复制安装命令" : "Copy install cmd") {
-                            NativeClipboard.copy(agyStatus.installCommand)
-                            store.showToast(zh ? "已复制 agy 官方安装命令" : "Copied agy install command")
+                            NativeClipboard.copy(acpStatus.installCommand)
+                            store.showToast(zh ? "已复制安装命令" : "Copied install command")
                         }.buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(store.accent.textColor)
                     }
                     Button(zh ? "重新检测" : "Re-check") {
-                        Task { await store.probeAgyExecutor() }
+                        Task { await store.probeAcpExecutor(agentId: execSettings?.acpAgentId) }
                     }.buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(MoriStyle.secondary)
                 }
                 .padding(.horizontal, 12).padding(.vertical, 8)
@@ -513,40 +534,40 @@ struct MoriSettings: View {
                 .padding(.vertical, 4)
             }
 
-            if execSettings?.codingExecutor == "agy_cli" {
+            if execSettings?.codingExecutor == "acp" {
                 let modeOptions: [(String, String)] = [
-                    ("auto", zh ? "Auto（沙箱内安全自动）" : "Auto (sandboxed)"),
-                    ("accept-edits", zh ? "Accept Edits（自动改文件）" : "Accept Edits"),
+                    ("accept-edits", zh ? "Accept Edits（隔离目录改文件放行，命令走审批卡）" : "Accept Edits (commands ask Inbox)"),
+                    ("default", zh ? "Default（读写与命令全部走 Mori 审批卡）" : "Default (all actions ask Inbox)"),
+                    ("auto", zh ? "Auto（沙箱内自动，高危动作走审批卡）" : "Auto (sandboxed)"),
                     ("plan", zh ? "Plan（只读规划）" : "Plan (read-only)"),
-                    ("default", zh ? "Default（最保守）" : "Default"),
                 ]
-                row(zh ? "agy 执行模式" : "agy execution mode") {
-                    choice(execSettings?.agyMode ?? "auto", modeOptions) { val in
-                        Task { await store.updateExecutorSettings(["agyMode": val]) }
+                row(zh ? "ACP 权限模式" : "ACP permission mode") {
+                    choice(execSettings?.acpMode ?? "accept-edits", modeOptions) { val in
+                        Task { await store.updateExecutorSettings(["acpMode": val]) }
                     }
                 }.disabled(!store.connectionState.isConnected || store.isSavingExecutorSettings)
 
                 let effortOptions: [(String, String)] = [
-                    ("", zh ? "跟随 agy 默认" : "agy default"),
+                    ("", zh ? "跟随代理默认" : "Agent default"),
                     ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra (xhigh)"), ("max", "Max"),
                 ]
-                row(zh ? "agy 思考深度" : "agy effort level") {
-                    choice(execSettings?.agyEffort ?? "", effortOptions) { val in
-                        Task { await store.updateExecutorSettings(["agyEffort": val]) }
+                row(zh ? "思考深度（thought_level）" : "Thinking level") {
+                    choice(execSettings?.acpEffort ?? "", effortOptions) { val in
+                        Task { await store.updateExecutorSettings(["acpEffort": val]) }
                     }
                 }.disabled(!store.connectionState.isConnected || store.isSavingExecutorSettings)
 
-                row(zh ? "启用终端沙箱（--sandbox）" : "Terminal sandbox (--sandbox)", subtitle: zh ? "使用 OS 级容器隔离 agy 子进程命令" : "Run agy commands inside OS terminal sandbox") {
+                row(zh ? "启用终端沙箱（--sandbox）" : "Terminal sandbox (--sandbox)", subtitle: zh ? "使用 OS 级容器隔离外部代理子进程命令" : "Run agent commands inside OS terminal sandbox") {
                     Toggle("", isOn: Binding(
-                        get: { execSettings?.agySandbox ?? true },
-                        set: { next in Task { await store.updateExecutorSettings(["agySandbox": next]) } }
+                        get: { execSettings?.acpSandbox ?? true },
+                        set: { next in Task { await store.updateExecutorSettings(["acpSandbox": next]) } }
                     )).labelsHidden()
                 }.disabled(!store.connectionState.isConnected || store.isSavingExecutorSettings)
 
                 row(zh ? "Git Worktree 隔离" : "Git Worktree isolation", subtitle: zh ? "在独立 worktree 中执行编码任务，不污染当前脏工作区" : "Run coding tasks in a detached Git worktree") {
                     Toggle("", isOn: Binding(
-                        get: { execSettings?.agyWorktreeIsolation ?? true },
-                        set: { next in Task { await store.updateExecutorSettings(["agyWorktreeIsolation": next]) } }
+                        get: { execSettings?.acpWorktreeIsolation ?? true },
+                        set: { next in Task { await store.updateExecutorSettings(["acpWorktreeIsolation": next]) } }
                     )).labelsHidden()
                 }.disabled(!store.connectionState.isConnected || store.isSavingExecutorSettings)
             }

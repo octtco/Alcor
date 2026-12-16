@@ -17,6 +17,9 @@ export interface ArtifactRecord {
   content: string; version: number; dataClass: StoredDataClass; createdAt: string; updatedAt: string;
 }
 
+export type WorkExecutorChoice = "internal" | "acp" | "agy_cli" | "agy" | "claude_code" | "codex" | "opencode" | "custom";
+const VALID_EXECUTOR_CHOICES = new Set<string>(["internal", "acp", "agy_cli", "agy", "claude_code", "codex", "opencode", "custom"]);
+
 export interface WorkTaskSpec {
   goal: string; parentSessionId: string | null; pendingUpdates: Array<{ text: string; createdAt: string }>;
   confirmedNotes?: string[]; pauseReason?: string;
@@ -24,7 +27,8 @@ export interface WorkTaskSpec {
   temporaryOverrides?: TemporaryConstraintOverride[]; sharedSideChatRuleIds?: string[];
   profile?: "general" | "coding"; clarificationCount?: number; allowRestrictedModelEgress?: boolean;
   pendingClarification?: { question: string; requestedAt: string } | null;
-  executor?: "internal" | "agy_cli";
+  executor?: WorkExecutorChoice;
+  acpAgentId?: string | null;
   cwd?: string | null;
   requireHardBudgetCap?: boolean;
   externalConversationId?: string | null;
@@ -48,7 +52,8 @@ function parseTaskSpec(raw: string | null): WorkTaskSpec {
       clarificationCount: p.clarificationCount ?? 0, allowRestrictedModelEgress: p.allowRestrictedModelEgress === true,
       pendingClarification: p.pendingClarification && typeof p.pendingClarification.question === "string"
         ? { question: p.pendingClarification.question, requestedAt: String(p.pendingClarification.requestedAt ?? "") } : null,
-      executor: p.executor === "agy_cli" || p.executor === "internal" ? p.executor : undefined,
+      executor: typeof p.executor === "string" && VALID_EXECUTOR_CHOICES.has(p.executor) ? (p.executor as WorkExecutorChoice) : undefined,
+      acpAgentId: typeof p.acpAgentId === "string" && p.acpAgentId.trim() ? p.acpAgentId.trim() : null,
       cwd: typeof p.cwd === "string" && p.cwd.trim() ? p.cwd.trim() : null,
       requireHardBudgetCap: p.requireHardBudgetCap === true,
       externalConversationId: typeof p.externalConversationId === "string" && p.externalConversationId.trim() ? p.externalConversationId.trim() : null,
@@ -248,7 +253,7 @@ export class WorkSessionManager {
     projectId?: string | null; taskKind?: string | null; domain?: string | null;
     temporaryOverrides?: Array<Omit<TemporaryConstraintOverride, "taskRevision"> & { taskRevision?: number }>;
     sharedSideChatRuleIds?: string[]; hardBudget?: boolean;
-    profile?: "general" | "coding"; executor?: "internal" | "agy_cli"; cwd?: string | null;
+    profile?: "general" | "coding"; executor?: WorkExecutorChoice; acpAgentId?: string | null; cwd?: string | null;
     fromCompanionTool?: boolean; allowRestrictedModelEgress?: boolean;
   }): { workSession: SessionRecord; completion: Promise<void> } {
     if (this.db.getState("restore_paused") === "true") throw new Error("数据库恢复暂停期间禁止新建后台事务，请先核实并解除暂停。");
@@ -275,6 +280,7 @@ export class WorkSessionManager {
       projectId, taskKind, domain, temporaryOverrides, sharedSideChatRuleIds: params.sharedSideChatRuleIds ?? [],
       profile: params.profile ?? "general", clarificationCount: 0, allowRestrictedModelEgress: params.allowRestrictedModelEgress === true,
       ...(params.executor ? { executor: params.executor } : {}),
+      ...(params.acpAgentId?.trim() ? { acpAgentId: params.acpAgentId.trim() } : {}),
       ...(params.cwd?.trim() ? { cwd: params.cwd.trim() } : {}),
       ...(params.hardBudget === true ? { requireHardBudgetCap: true } : {}),
     };
@@ -417,17 +423,43 @@ export class WorkSessionManager {
         { ...options.temporaryOverride, taskRevision: nextTaskRevision },
       ];
     }
+    const targetInfo = this.executor.resolveExecutionTarget?.({ profile: spec.profile ?? "general", explicitExecutor: spec.executor });
+    const canLiveSteerExternal = action === "update" && session.status === "active" && Boolean(activeRun) && Boolean(note?.trim())
+      && targetInfo?.isExternal === true && typeof this.executor.steer === "function";
+
     if ((action === "update" || action === "resume") && note?.trim()) {
       const text = spec.pendingClarification ? `用户已回复澄清问题「${spec.pendingClarification.question}」：${note.trim()}` : note.trim();
       spec.pendingClarification = null;
-      spec.pendingUpdates.push({ text, createdAt: new Date().toISOString() });
+      if (canLiveSteerExternal) {
+        rememberNotes(spec, [text]);
+      } else {
+        spec.pendingUpdates.push({ text, createdAt: new Date().toISOString() });
+      }
     }
     this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(spec));
     if (action === "update") {
-      if (session.status === "active" && !activeRun && note?.trim()) this.startWorkPass(workSessionId).catch(() => undefined);
+      if (canLiveSteerExternal && note?.trim()) {
+        const steerText = note.trim();
+        void this.executor.steer?.(workSessionId, steerText).then((steered) => {
+          if (steered) return;
+          const latestSession = this.db.getSession(workSessionId);
+          if (!latestSession || latestSession.status === "cancelled") return;
+          const latestSpec = parseTaskSpec(latestSession.taskSpecJson);
+          latestSpec.pendingUpdates.push({ text: steerText, createdAt: new Date().toISOString() });
+          this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(latestSpec));
+        }).catch(() => undefined);
+      } else if (session.status === "active" && !activeRun && note?.trim()) {
+        this.startWorkPass(workSessionId).catch(() => undefined);
+      }
       const updated = this.db.getSession(workSessionId)!;
       this.runtime.emit({ type: "work.updated", sessionId: workSessionId, status: updated.status });
-      return { session: updated, disclosedSideEffects, effectTiming: "已即时记录补充要求，将在下一个安全执行边界生效。" };
+      return {
+        session: updated,
+        disclosedSideEffects,
+        effectTiming: canLiveSteerExternal
+          ? "已通过 ACP 协议实时纠偏（Steer）运行中的外部编码代理。"
+          : "已即时记录补充要求，将在下一个安全执行边界生效。",
+      };
     }
 
     if (action === "pause" || action === "cancel") {
@@ -531,7 +563,9 @@ export class WorkSessionManager {
       dataClass,
       allowRestrictedModelEgress: initSpec.allowRestrictedModelEgress === true,
       cwd: initSpec.cwd ?? undefined,
+      agentId: initSpec.acpAgentId ?? undefined,
       externalConversationId: initSpec.externalConversationId ?? null,
+      worktreePath: initSpec.worktreePath ?? null,
       attemptId: attempt.id,
       requireHardBudgetCap: initSpec.requireHardBudgetCap === true,
     });
@@ -724,7 +758,8 @@ export class WorkSessionManager {
               taskKind: { type: "string", maxLength: 80 },
               domain: { type: "string", maxLength: 80 },
               profile: { type: "string", enum: ["general", "coding"] },
-              executor: { type: "string", enum: ["internal", "agy_cli"] },
+              executor: { type: "string", enum: ["internal", "acp", "agy", "claude_code", "codex", "opencode", "custom"] },
+              acpAgentId: { type: "string", enum: ["agy", "claude_code", "codex", "opencode", "custom"] },
               cwd: { type: "string", maxLength: 300 },
               temporaryOverride: { type: "string", maxLength: 600 },
               overrideKey: { type: "string", maxLength: 120 },
@@ -760,7 +795,8 @@ export class WorkSessionManager {
               taskKind: typeof args.taskKind === "string" ? args.taskKind : undefined,
               domain: typeof args.domain === "string" ? args.domain : undefined,
               profile: args.profile === "coding" ? "coding" : "general",
-              executor: args.executor === "agy_cli" || args.executor === "internal" ? args.executor : undefined,
+              executor: typeof args.executor === "string" && VALID_EXECUTOR_CHOICES.has(args.executor) ? (args.executor as WorkExecutorChoice) : undefined,
+              acpAgentId: typeof args.acpAgentId === "string" ? args.acpAgentId : undefined,
               cwd: typeof args.cwd === "string" ? args.cwd : undefined,
               temporaryOverrides,
               dataClass: ctx.contextDataClass ?? "personal", fromCompanionTool: true,

@@ -203,32 +203,57 @@ public struct ManifestBackupResponseDTO: Codable, Sendable {
 
 public struct ExternalExecutorSettingsDTO: Codable, Equatable, Sendable {
     public let codingExecutor: String
-    public let agyBinaryPath: String
-    public let agyMode: String
-    public let agyModel: String
-    public let agyEffort: String
-    public let agySandbox: Bool
-    public let agyWorktreeIsolation: Bool
-    public let agyTimeoutSec: Int
+    public let acpAgentId: String
+    public let acpBinaryPath: String
+    public let acpCustomArgs: String
+    public let acpMode: String
+    public let acpModel: String
+    public let acpEffort: String
+    public let acpSandbox: Bool
+    public let acpWorktreeIsolation: Bool
+    public let acpTimeoutSec: Int
+    public let acpIdleTtlSec: Int
 }
 
-public struct AgyExecutorStatusDTO: Codable, Equatable, Sendable {
-    public let executor: String
+public struct AcpAgentPresetDTO: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let displayName: String
+    public let protocolName: String?
+    public let installCommand: String
+    public let description: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, displayName, installCommand, description
+        case protocolName = "protocol"
+    }
+}
+
+public struct AcpAgentStatusDTO: Codable, Equatable, Sendable {
+    public let agentId: String
+    public let displayName: String
+    public let protocolName: String?
     public let available: Bool
     public let authenticated: Bool
     public let version: String?
     public let binaryPath: String?
+    public let commandPreview: String?
     public let installCommand: String
     public let detail: String
+
+    enum CodingKeys: String, CodingKey {
+        case agentId, displayName, available, authenticated, version, binaryPath, commandPreview, installCommand, detail
+        case protocolName = "protocol"
+    }
 }
 
 public struct ExecutorSettingsSnapshotDTO: Codable, Equatable, Sendable {
     public let settings: ExternalExecutorSettingsDTO
-    public let agyStatus: AgyExecutorStatusDTO
+    public let acpStatus: AcpAgentStatusDTO
+    public let acpPresets: [AcpAgentPresetDTO]?
 }
 
-public struct AgyProbeResponseDTO: Codable, Sendable {
-    public let agyStatus: AgyExecutorStatusDTO
+public struct AcpProbeResponseDTO: Codable, Sendable {
+    public let acpStatus: AcpAgentStatusDTO
 }
 
 // MARK: - Core Wire DTOs (Guarded 1-field-per-line by arch_guard.test.ts)

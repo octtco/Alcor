@@ -1235,13 +1235,14 @@ public extension CompanionStore {
         }
     }
 
-    // MARK: - Phase 2 External Coding Agent Executors (Antigravity CLI `agy`)
+    // MARK: - Phase 2 Unified ACP External Coding Agent Executors
 
     func refreshExecutorSettings() async {
         let base = serverURL
         if let snap = try? await api.getExecutorSettings(baseURL: base), base == serverURL {
             executorSettings = snap.settings
-            agyExecutorStatus = snap.agyStatus
+            acpExecutorStatus = snap.acpStatus
+            if let presets = snap.acpPresets { acpPresets = presets }
         }
     }
 
@@ -1252,16 +1253,17 @@ public extension CompanionStore {
         do {
             let snap = try await api.updateExecutorSettings(baseURL: serverURL, patch: patch)
             executorSettings = snap.settings
-            agyExecutorStatus = snap.agyStatus
+            acpExecutorStatus = snap.acpStatus
+            if let presets = snap.acpPresets { acpPresets = presets }
         } catch {
             showToast(error.localizedDescription)
         }
     }
 
-    func probeAgyExecutor() async {
+    func probeAcpExecutor(agentId: String? = nil) async {
         let base = serverURL
-        if let st = try? await api.probeAgyExecutor(baseURL: base), base == serverURL {
-            agyExecutorStatus = st
+        if let st = try? await api.probeAcpExecutor(baseURL: base, agentId: agentId), base == serverURL {
+            acpExecutorStatus = st
         }
     }
 }

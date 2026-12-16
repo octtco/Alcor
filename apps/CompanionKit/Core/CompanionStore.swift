@@ -68,7 +68,7 @@ public final class CompanionStore: ObservableObject {
                 barkSettings = nil; routines = []; unseenWorkNoticeIds.removeAll()
                 workspaceRoot = nil; workspaceFiles = []; searchResults = []
                 cognitiveDocs = []; cognitiveConflicts = []; railPrefs = []; registeredObjects = []; syncStatus = nil
-                executorSettings = nil; agyExecutorStatus = nil
+                executorSettings = nil; acpExecutorStatus = nil; acpPresets = []
                 queuedFollowUpsBySession.removeAll()
                 ws.resetCursor()
                 workspaceSeq &+= 1; searchSeq &+= 1; historySeq &+= 1
@@ -180,7 +180,8 @@ public final class CompanionStore: ObservableObject {
     @Published public var registeredObjects: [ObjectRegistryEntryDTO] = []
     @Published public var syncStatus: SyncStatusDTO?
     @Published public var executorSettings: ExternalExecutorSettingsDTO?
-    @Published public var agyExecutorStatus: AgyExecutorStatusDTO?
+    @Published public var acpExecutorStatus: AcpAgentStatusDTO?
+    @Published public var acpPresets: [AcpAgentPresetDTO] = []
     @Published public var isSavingExecutorSettings = false
     @Published public var queuedFollowUpsBySession: [String: [QueuedFollowUpItem]] = [:]
     @Published public var primaryModelName: String = "未连接"

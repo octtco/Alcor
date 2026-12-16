@@ -58,12 +58,14 @@ export interface TaskExecutionRequest {
   workSession: SessionRecord; prompt: string; dataClass: StoredDataClass; allowRestrictedModelEgress?: boolean;
   /** Reserved multi-device execution routing target (omit for local execution). */
   targetDeviceId?: string;
-  /** Optional working directory, resume ID, attempt ID & hard-cap flag for external coding agents (Phase 2). */
+  /** Optional working directory, resume ID, attempt ID, agent override & hard-cap flag for external coding agents (Phase 2). */
   cwd?: string;
+  agentId?: string;
   externalConversationId?: string | null;
+  worktreePath?: string | null;
   attemptId?: string;
   requireHardBudgetCap?: boolean;
-  onProgress?: (event: { textDelta?: string; toolName?: string; stepState?: string; conversationId?: string }) => void;
+  onProgress?: (event: { textDelta?: string; thoughtDelta?: string; toolName?: string; stepState?: string; conversationId?: string }) => void;
 }
 export interface ExternalExecutorUsage {
   inputTokens: number;
@@ -77,6 +79,7 @@ export interface TaskExecutionResult {
   externalConversationId?: string | null;
   worktreePath?: string | null;
   changedFiles?: string[];
+  diffSummary?: string;
   externalUsage?: ExternalExecutorUsage;
 }
 export interface TaskExecutor {
@@ -89,7 +92,9 @@ export interface TaskExecutor {
     isExternal: boolean;
   };
   execute(request: TaskExecutionRequest): Promise<TaskExecutionResult>;
+  steer?(sessionId: string, note: string): Promise<boolean>;
   cancel?(sessionId: string): boolean;
+  dispose?(): Promise<void> | void;
 }
 
 // 5. BrowserAdapter — pluggable browser control backend (Ego Lite first; future built-in browser swaps only this adapter)

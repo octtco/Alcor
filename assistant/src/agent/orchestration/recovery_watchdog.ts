@@ -8,6 +8,7 @@ export interface WatchdogSweepReport {
   vaultSynced: number;
   expiredLeasesRecovered: number;
   expiredApprovalsCleaned: number;
+  orphanedAcpPermissionsCleaned: number;
   unknownExecutionsChecked: number;
 }
 
@@ -29,11 +30,13 @@ export class RecoveryWatchdog {
     private readonly toolGateway: KernelToolGateway,
     private readonly cognitiveIndex: CognitiveIndex,
     private readonly workSessions: WorkSessionManager,
+    private readonly expireOrphanedAcpPermissions?: () => number,
   ) {}
 
   public async runSweep(nowDate = new Date()): Promise<WatchdogSweepReport> {
     const sync = this.cognitiveIndex.syncFromVault();
     const expiredLeasesRecovered = this.db.recoverExpiredLearningLeases(nowDate);
+    const orphanedAcpPermissionsCleaned = this.expireOrphanedAcpPermissions ? this.expireOrphanedAcpPermissions() : 0;
 
     // Expire stale waiting approvals past expires_at (C02)
     let expiredApprovalsCleaned = 0;
@@ -65,6 +68,7 @@ export class RecoveryWatchdog {
       vaultSynced: sync.synced,
       expiredLeasesRecovered,
       expiredApprovalsCleaned,
+      orphanedAcpPermissionsCleaned,
       unknownExecutionsChecked: unknowns.length,
     };
   }

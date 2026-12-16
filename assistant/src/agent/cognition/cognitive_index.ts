@@ -393,6 +393,7 @@ export class CognitiveIndex {
     projectId?: string | null;
     domain?: string | null;
     limit?: number;
+    allowRestricted?: boolean;
     topicBoost?: TopicBoostSlot;
   }): {
     episodes: CognitiveIndexRecord[];
@@ -426,7 +427,9 @@ export class CognitiveIndex {
       const item = this.mapRow(r);
       if (this.vault.isRevoked({ itemId: item.itemId, sourceRefs: item.sourceRefs, contentHash: item.contentHash })) continue;
 
-      // Hard visibility isolation (V02 / D02)
+      // Hard visibility & V05 restricted isolation (V02 / V05 / D02)
+      if (item.classification === "restricted" && params.allowRestricted !== true) continue;
+      if (item.kind === "note" && item.scope.domain?.startsWith("memory:")) continue;
       if (item.visibility.kind === "side_chat" && item.visibility.id !== sideChatId) continue;
       if (item.visibility.kind === "project" && (!projectId || item.visibility.id?.toLowerCase() !== projectId)) continue;
       if (item.scope.projectId && (!projectId || item.scope.projectId.toLowerCase() !== projectId)) continue;

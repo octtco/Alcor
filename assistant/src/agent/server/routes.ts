@@ -17,7 +17,8 @@ import type {
 } from "../../types.ts";
 import { SYNC_DOMAIN_POLICY } from "../../types.ts";
 import type { CompanionOrchestrator } from "../orchestration/companion_orchestrator.ts";
-import type { ExternalExecutorSettings, WorkExecutorRouter } from "../orchestration/executors/executor_router.ts";
+import { VALID_ACP_AGENT_IDS, type AcpAgentPresetId } from "../orchestration/executors/acp_registry.ts";
+import type { WorkExecutorRouter } from "../orchestration/executors/executor_router.ts";
 import type { ForgetAndBackupService } from "../orchestration/forget_and_backup.ts";
 import type { LearningWorker } from "../orchestration/learning_worker.ts";
 import type { MultiDeviceSyncService } from "../orchestration/multi_device_sync.ts";
@@ -647,6 +648,9 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     if (action === "reject") {
       const b = await readJson<{ note?: string }>(req).catch(() => ({ note: undefined }));
       const approval = deps.toolGateway.rejectApproval(id, b.note);
+      if (pending.details?.acpPermission) {
+        deps.executorRouter?.acpExecutor.resolvePermission(id, "rejected");
+      }
       deps.runtime.emit({ type: "inbox.updated", approvalId: id });
       return json({ approval });
     }
@@ -657,7 +661,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       deps.runtime.emit({ type: "inbox.updated", approvalId: id });
       return json(res);
     }
-    const b = await readJson<{ note?: string; continueInChat?: boolean; dueIso?: string } | null>(req) ?? {};
+    const b = await readJson<{ note?: string; continueInChat?: boolean; dueIso?: string; optionId?: string } | null>(req) ?? {};
     if (pending.details.reminderDraft) {
       const session = deps.db.getSession(pending.sessionId);
       if (!session || pending.status !== "pending") return err("提醒已处理或失效。", 409);
@@ -667,8 +671,11 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     if (pending.details?.docKey) return err("Identity proposals must be approved via /api/identity/proposals/:id/approve");
     if (pending.kind === "confirmation" && !pending.toolExecutionId) {
       const approval = deps.toolGateway.ledger.resolveApproval(id, "approved", b.note);
+      const acpDelivered = pending.details?.acpPermission
+        ? (deps.executorRouter?.acpExecutor.resolvePermission(id, "approved", b.optionId) ?? false)
+        : undefined;
       deps.runtime.emit({ type: "inbox.updated", approvalId: id });
-      return json({ approval });
+      return json(acpDelivered === undefined ? { approval } : { approval, acpDelivered });
     }
     const outcome = await deps.toolGateway.approveAndExecute(id, b.note);
     deps.runtime.emit({ type: "inbox.updated", approvalId: id });
@@ -716,14 +723,17 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   if (m === "POST" && p === "/api/work/spawn") {
     const b = await readJson<{
       parentSessionId?: string; title?: string; goal?: string; dataClass?: string;
-      profile?: string; executor?: string; cwd?: string; hardBudget?: boolean;
+      profile?: string; executor?: string; acpAgentId?: string; cwd?: string; hardBudget?: boolean;
       projectId?: string; taskKind?: string;
     }>(req);
     if (!b.title?.trim() || !b.goal?.trim()) return err("`title` and `goal` are required.");
+    const validExec = b.executor === "internal" || b.executor === "acp" || b.executor === "agy_cli"
+      || (typeof b.executor === "string" && VALID_ACP_AGENT_IDS.has(b.executor as AcpAgentPresetId));
     const { workSession, completion } = deps.workSessions.spawnWorkSession({
       parentSessionId: b.parentSessionId ?? null, title: b.title, goal: b.goal, dataClass: parseClass(b.dataClass) ?? "personal",
       profile: b.profile === "coding" ? "coding" : "general",
-      executor: b.executor === "agy_cli" || b.executor === "internal" ? b.executor : undefined,
+      executor: validExec ? (b.executor as "internal" | "acp" | "agy_cli" | AcpAgentPresetId) : undefined,
+      acpAgentId: typeof b.acpAgentId === "string" && VALID_ACP_AGENT_IDS.has(b.acpAgentId as AcpAgentPresetId) ? b.acpAgentId : undefined,
       cwd: typeof b.cwd === "string" ? b.cwd : undefined,
       hardBudget: b.hardBudget === true,
       projectId: typeof b.projectId === "string" ? b.projectId : undefined,
@@ -792,7 +802,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     const id = decodeURIComponent(memCor[1]!);
     const b = await readJson<{ correctedTruth?: string }>(req).catch(() => ({ correctedTruth: undefined }));
     const rule = deps.cognitiveIndex?.getItem(id);
-    if (rule && deps.cognitiveIndex) {
+    if (rule && rule.kind === "rule" && deps.cognitiveIndex) {
       // 2A bridge (Red-Team P1-2): edit rule in-place preserving stable itemId (no ID swap, no full-text blacklisting).
       const nextBody = b.correctedTruth?.trim();
       if (!nextBody) {
@@ -817,7 +827,9 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   const memPurge = /^\/api\/memories\/([^/]+)\/privacy-purge$/.exec(p);
   if (m === "DELETE" && memPurge) {
     const id = decodeURIComponent(memPurge[1]!);
-    if (deps.cognitiveIndex?.getItem(id)) {
+    const cogItem = deps.cognitiveIndex?.getItem(id);
+    const isVaultMemoryNote = cogItem?.kind === "note" && Boolean(cogItem.scope.domain?.startsWith("memory:"));
+    if (cogItem && !isVaultMemoryNote && deps.cognitiveIndex) {
       const res = deps.cognitiveIndex.revokeAndForget(id, "user_privacy_purge");
       return json({ purged: res.revoked });
     }
@@ -965,17 +977,22 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     return json({ ...saved, ...deps.objectRegistry.listRailPrefs() });
   }
 
-  // --- Phase 2 External Coding Agent Executors (Antigravity CLI `agy`) ---
+  // --- Phase 2 Unified ACP External Coding Agent Executors ---
   if (deps.executorRouter) {
     if (p === "/api/settings/executors" && m === "GET") {
       return json(deps.executorRouter.getSnapshot());
     }
     if (p === "/api/settings/executors" && m === "PUT") {
-      const patch = await readJson<Partial<ExternalExecutorSettings>>(req);
+      const patch = await readJson<Record<string, unknown>>(req);
       return json(deps.executorRouter.updateSettings(patch));
     }
-    if (p === "/api/settings/executors/agy/probe" && m === "POST") {
-      return json({ agyStatus: deps.executorRouter.agyExecutor.checkStatus() });
+    if ((p === "/api/settings/executors/acp/probe" || p === "/api/settings/executors/agy/probe") && m === "POST") {
+      const body = await readJson<{ agentId?: string }>(req).catch(() => ({ agentId: undefined }));
+      const agentId = body?.agentId && VALID_ACP_AGENT_IDS.has(body.agentId as AcpAgentPresetId)
+        ? (body.agentId as AcpAgentPresetId)
+        : undefined;
+      const acpStatus = deps.executorRouter.probeStatus(agentId);
+      return json({ acpStatus });
     }
   }
 
