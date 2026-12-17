@@ -337,13 +337,15 @@ public final class AssistantAPIClient: @unchecked Sendable {
         (try await request(baseURL: baseURL, path: "/api/inbox") as InboxResponseDTO).approvals
     }
 
-    public func resolveApproval(baseURL: String, approval: ApprovalDTO, approve: Bool, continueInChat: Bool = false, due: Date? = nil) async throws -> ApproveInboxResponseDTO? {
+    public func resolveApproval(baseURL: String, approval: ApprovalDTO, approve: Bool, continueInChat: Bool = false, due: Date? = nil, allowSimilar: Bool = false, optionId: String? = nil) async throws -> ApproveInboxResponseDTO? {
         let action = approve ? "approve" : "reject"
         if approval.isIdentityProposal, let propId = approval.proposalId {
             let _: JSONValue = try await request(baseURL: baseURL, path: "/api/identity/proposals/\(encodePath(propId))/\(action)", method: "POST", body: [:])
             return nil
         }
         var body: [String: Any] = (approve && continueInChat) ? ["continueInChat": true] : [:]
+        if approve && allowSimilar { body["allowSimilar"] = true }
+        if approve, let optionId, !optionId.isEmpty { body["optionId"] = optionId }
         if let due, approve, approval.reminderDraft != nil { body["dueIso"] = ISO8601DateFormatter().string(from: due) }
         if approve {
             return try await request(baseURL: baseURL, path: "/api/inbox/\(encodePath(approval.id))/approve", method: "POST", body: body)

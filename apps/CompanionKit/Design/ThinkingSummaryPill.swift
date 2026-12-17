@@ -88,7 +88,7 @@ public struct ThinkingSummaryPill: View {
             .buttonStyle(.plain)
 
             if isExpanded {
-                ScrollView(.vertical, showsIndicators: true) {
+                ScrollView(.vertical, showsIndicators: false) {
                     Text(text)
                         .font(.system(size: compact ? 11 : 11.5))
                         .lineSpacing(3.5)
@@ -96,6 +96,7 @@ public struct ThinkingSummaryPill: View {
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .scrollIndicators(.hidden)
                 .frame(maxHeight: compact ? 160 : 220)
                 .padding(.horizontal, compact ? 10 : 12)
                 .padding(.top, 2)

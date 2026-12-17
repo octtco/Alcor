@@ -686,7 +686,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       deps.runtime.emit({ type: "inbox.updated", approvalId: id });
       return json(res);
     }
-    const b = await readJson<{ note?: string; continueInChat?: boolean; dueIso?: string; optionId?: string } | null>(req) ?? {};
+    const b = await readJson<{ note?: string; continueInChat?: boolean; dueIso?: string; optionId?: string; allowSimilar?: boolean } | null>(req) ?? {};
     if (pending.details.reminderDraft) {
       const session = deps.db.getSession(pending.sessionId);
       if (!session || pending.status !== "pending") return err("提醒已处理或失效。", 409);
@@ -719,9 +719,19 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
         deps.runtime.emit({ type: "inbox.updated", approvalId: id });
         return err(staleReason, 409);
       }
+      const allowSimilar = b.allowSimilar === true;
+      const optionId = typeof b.optionId === "string" && b.optionId.trim() ? b.optionId.trim() : undefined;
+      if (pending.details?.acpPermission && (allowSimilar || optionId)) {
+        const latestDetails = deps.toolGateway.ledger.getApproval(id)?.details ?? pending.details;
+        deps.toolGateway.ledger.updateApprovalDetails(id, {
+          ...latestDetails,
+          ...(allowSimilar ? { allowSimilar: true } : {}),
+          ...(optionId ? { selectedOptionId: optionId } : {}),
+        });
+      }
       const approval = deps.toolGateway.ledger.resolveApproval(id, "approved", b.note);
       const acpDelivered = pending.details?.acpPermission
-        ? (deps.executorRouter?.acpExecutor.resolvePermission(id, "approved", b.optionId) ?? false)
+        ? (deps.executorRouter?.acpExecutor.resolvePermission(id, "approved", optionId, { allowSimilar }) ?? false)
         : undefined;
       deps.runtime.emit({ type: "inbox.updated", approvalId: id });
       return json(acpDelivered === undefined ? { approval } : { approval, acpDelivered });

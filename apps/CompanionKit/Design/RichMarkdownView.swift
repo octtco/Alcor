@@ -374,7 +374,7 @@ public struct RichMarkdownView: View, Equatable {
     public let isZh: Bool
     public let isStreaming: Bool
     public let compact: Bool
-    @AppStorage("mori.fontSize") private var prefFontSize: Double = 15
+    @AppStorage("mori.fontSize") private var prefFontSize: Double = Double(MoriStyle.replySize)
     @AppStorage("mori.fontFamily") private var prefFontFamily: String = "system"
 
     public init(content: String, accent: ChromaticAccent, isZh: Bool = true, isStreaming: Bool = false, compact: Bool = false) {
@@ -395,11 +395,7 @@ public struct RichMarkdownView: View, Equatable {
     }
 
     private var bodySize: CGFloat {
-        #if os(macOS)
         CGFloat(max(13, min(18, prefFontSize)))
-        #else
-        13.5
-        #endif
     }
 
     @ViewBuilder
@@ -499,7 +495,6 @@ public struct RichMarkdownView: View, Equatable {
     }
 
     private func headingSize(_ level: Int) -> CGFloat {
-        #if os(macOS)
         let base = compact ? 13 : bodySize
         switch level {
         case 1: return base + 4.5
@@ -507,14 +502,6 @@ public struct RichMarkdownView: View, Equatable {
         case 3: return base + 1.25
         default: return base + 0.5
         }
-        #else
-        switch level {
-        case 1: return compact ? 16 : 17.5
-        case 2: return compact ? 15 : 15.5
-        case 3: return compact ? 14 : 14.5
-        default: return 13.5
-        }
-        #endif
     }
 
     private func inlineMarkdownText(_ raw: String, size: CGFloat, weight: Font.Weight, color: Color) -> Text {
@@ -801,13 +788,8 @@ public enum RichInlineMarkdown {
             weight: style.isBold ? .semibold : .regular,
             design: .monospaced
         )
-        #if os(macOS)
         run.backgroundColor = MoriStyle.surface
         run.foregroundColor = MoriStyle.ink
-        #else
-        run.backgroundColor = ChromaticPalette.bgWell
-        run.foregroundColor = style.accentColor
-        #endif
         if style.isStrikethrough {
             run.strikethroughStyle = Text.LineStyle.single
         }
@@ -1147,6 +1129,7 @@ private struct MarkdownLedgerTableView: View {
             }
             .frame(minWidth: compact ? 260 : 440, alignment: .leading)
         }
+        .scrollIndicators(.hidden)
         .overlay(alignment: .top) { Rectangle().fill(ChromaticPalette.hairline).frame(height: 1) }
         .overlay(alignment: .bottom) { Rectangle().fill(ChromaticPalette.hairline).frame(height: 1) }
         .padding(.vertical, 2)
@@ -1219,6 +1202,7 @@ private struct MarkdownCodeBlockView: View {
                     .padding(.top, 1)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .scrollIndicators(.hidden)
         }
         .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
         .frame(maxWidth: MoriStyle.readingWidth, alignment: .leading)

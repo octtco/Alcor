@@ -6,9 +6,9 @@ import UIKit
 // MARK: - Accent preferences
 
 public enum ChromaticAccent: String, CaseIterable, Identifiable, Sendable {
-    #if os(macOS)
     case iris = "smoked-iris", sky = "cobalt", jade, coral = "terracotta", berry, graphite
     public var id: String { rawValue }
+    #if os(macOS)
     private var swatch: (zh: String, en: String, deco: UInt32, lightText: UInt32, dark: UInt32) {
         switch self {
         case .iris: return ("鸢尾紫", "Iris", 0x785CEF, 0x6547CF, 0xB9AAFA)
@@ -24,60 +24,49 @@ public enum ChromaticAccent: String, CaseIterable, Identifiable, Sendable {
     public var hex: UInt32 { swatch.deco }
     public var color: Color { MoriStyle.adaptive(swatch.deco, swatch.dark) }
     public var textColor: Color { MoriStyle.adaptive(swatch.lightText, swatch.dark) }
+    #else
+    private var swatch: (zh: String, en: String, light: UInt32, dark: UInt32) {
+        switch self {
+        case .iris: return ("鸢尾紫", "Iris", 0x785CEF, 0xA591FF)
+        case .sky: return ("晴空蓝", "Sky", 0x377CE8, 0x8ABBFF)
+        case .jade: return ("松石绿", "Jade", 0x168765, 0x60D8B1)
+        case .coral: return ("珊瑚橙", "Coral", 0xD85B35, 0xFF9C80)
+        case .berry: return ("莓果粉", "Berry", 0xCE4679, 0xFF94BD)
+        case .graphite: return ("石墨灰", "Graphite", 0x616371, 0xBBC0CF)
+        }
+    }
+    public var displayNameZh: String { swatch.zh }
+    public var displayNameEn: String { swatch.en }
+    public var hex: UInt32 { swatch.light }
+    public var color: Color { MoriStyle.adaptive(swatch.light, swatch.dark) }
+    public var textColor: Color {
+        MoriStyle.adaptive(
+            MoriStyle.srgbMix(swatch.light, 0x1D1D24, ratio: 0.86),
+            MoriStyle.srgbMix(swatch.dark, 0xF7F7FA, ratio: 0.86)
+        )
+    }
+    #endif
     public var sparkColors: [Color] { [color, MoriStyle.adaptive(0x5AA9F5, 0x97BBF3), MoriStyle.adaptive(0xE872A8, 0xEBA4BF)] }
     static var saved: Self {
         let key = UserDefaults.standard.string(forKey: "pa.beta.accent") ?? ""
-        if key == "misty-indigo" { return .sky }
-        if key == "espresso" { return .graphite }
-        return Self(rawValue: key) ?? .iris
-    }
-    #else
-    static var saved: Self { UserDefaults.standard.string(forKey: "pa.beta.accent").flatMap(Self.init(rawValue:)) ?? .terracotta }
-    case mistyIndigo = "misty-indigo"
-    case cobalt = "cobalt"
-    case smokedIris = "smoked-iris"
-    case terracotta = "terracotta"
-    case espresso = "espresso"
-    case graphite = "graphite"
-
-    public var id: String { rawValue }
-
-    public var displayNameZh: String {
-        switch self {
-        case .mistyIndigo: return "晴雾靛蓝"
-        case .cobalt: return "画廊暮蓝"
-        case .smokedIris: return "烟熏灰紫"
-        case .terracotta: return "温润赤陶"
-        case .espresso: return "沉静褐墨"
-        case .graphite: return "冷调石墨"
+        switch key {
+        case "iris", "smoked-iris": return .iris
+        case "sky", "cobalt", "misty-indigo": return .sky
+        case "jade": return .jade
+        case "coral", "terracotta": return .coral
+        case "berry": return .berry
+        case "graphite", "espresso": return .graphite
+        default: return .iris
         }
     }
-
-    public var hex: UInt32 {
-        switch self {
-        case .mistyIndigo: return 0x3B5482
-        case .cobalt: return 0x284A99
-        case .smokedIris: return 0x594B7A
-        case .terracotta: return 0xA85540
-        case .espresso: return 0x473C35
-        case .graphite: return 0x333B48
-        }
-    }
-
-    public var color: Color { Color(hex: hex) }
-    public var textColor: Color { color }
-    public var displayNameEn: String { rawValue }
-    public var sparkColors: [Color] { [color, color, color] }
-    #endif
     public var soft: Color { color.opacity(0.10) }
     public var halo: Color { color.opacity(0.075) }
     public var bubbleShadow: Color { color.opacity(0.22) }
 }
 
-// MARK: - Palette Tokens (Snow-White Gallery + Neutral Precision)
+// MARK: - Palette Tokens (Unified Mori Adaptive Palette)
 
 public enum ChromaticPalette {
-    #if os(macOS)
     public static let bgDialogue = MoriStyle.canvas
     public static let bgCanvas = MoriStyle.canvas
     public static let bgPorcelain = MoriStyle.canvas
@@ -96,30 +85,6 @@ public enum ChromaticPalette {
     public static let diffDelFg = MoriStyle.adaptive(0x9C2B38, 0xFF9CA6)
     public static let diffAddBg = Color.blue.opacity(0.10)
     public static let diffAddFg = MoriStyle.adaptive(0x26468F, 0x9BB9FF)
-    #else
-    public static let bgDialogue = Color.white
-    public static let bgCanvas = Color(hex: 0xFAFAFA)
-    public static let bgPorcelain = Color(hex: 0xFCFCFD)
-    public static let bgWhite = Color.white
-    public static let bgWell = Color(hex: 0xF3F3F5)
-    public static let bgWellHover = Color(hex: 0xEAEAEF)
-    public static let bgHover = Color(hex: 0xF6F6F8)
-    public static let bgDiff = Color(hex: 0xFAFBFC)
-
-    public static let fgPrimary = Color(hex: 0x16181D)
-    public static let fgSecondary = Color(hex: 0x555B68)
-    public static let fgMuted = Color(hex: 0x9096A4)
-    public static let fgOnAccent = Color(hex: 0xFBFCFD)
-
-    public static let hairline = Color(hex: 0x16181D).opacity(0.065)
-    public static let hairlineStrong = Color(hex: 0x16181D).opacity(0.13)
-
-    public static let diffDelBg = Color(hex: 0xC4444E).opacity(0.085)
-    public static let diffDelFg = Color(hex: 0x9C2B38)
-    public static let diffAddBg = Color(hex: 0x34569E).opacity(0.09)
-    public static let diffAddFg = Color(hex: 0x26468F)
-
-    #endif
     public static let radiusCard: CGFloat = 20
     public static let radiusInner: CGFloat = 13
     public static let radiusHub: CGFloat = 26
@@ -152,7 +117,7 @@ public struct PorcelainElevationModifier: ViewModifier {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .strokeBorder(Color(hex: 0x141822).opacity(level == .floating ? 0.065 : 0.055), lineWidth: 1)
+                    .strokeBorder(MoriStyle.line, lineWidth: 1)
             )
             .shadow(
                 color: Color(hex: 0x141822).opacity(level == .floating ? 0.07 : 0.04),
@@ -225,9 +190,9 @@ public struct OrbitalSealAvatar: View {
         ZStack(alignment: .topTrailing) {
             ZStack {
                 Circle()
-                    .fill(Color.white)
+                    .fill(MoriStyle.elevated)
                     .overlay(
-                        Circle().strokeBorder(Color(hex: 0x141822).opacity(0.055), lineWidth: 1)
+                        Circle().strokeBorder(MoriStyle.line, lineWidth: 1)
                     )
                     .shadow(
                         color: elevated ? Color(hex: 0x141822).opacity(0.045) : .clear,
@@ -311,7 +276,7 @@ public struct OrbitalSealAvatar: View {
                 Circle()
                     .fill(accent.color)
                     .frame(width: dotSize, height: dotSize)
-                    .overlay(Circle().stroke(Color.white, lineWidth: 2))
+                    .overlay(Circle().stroke(MoriStyle.canvas, lineWidth: 2))
                     .offset(x: -1, y: 1)
             }
         }
@@ -340,7 +305,7 @@ public struct CircularCheckbox: View {
         } label: {
             ZStack {
                 Circle()
-                    .fill(isChecked ? accent.color : Color.white)
+                    .fill(isChecked ? accent.color : MoriStyle.canvas)
                     .overlay(
                         Circle()
                             .strokeBorder(
@@ -353,7 +318,7 @@ public struct CircularCheckbox: View {
                 if isChecked {
                     Image(systemName: "checkmark")
                         .font(.system(size: 8.5, weight: .bold))
-                        .foregroundStyle(Color.white)
+                        .foregroundStyle(MoriStyle.canvas)
                         .transition(.scale(scale: 0.45).combined(with: .opacity))
                 }
             }

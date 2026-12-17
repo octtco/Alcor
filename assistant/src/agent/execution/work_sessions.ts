@@ -1,10 +1,10 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import { resolveEffectiveDataClass, type KernelGateway } from "../../kernel/gateway.ts";
 import type { SideEffectLedger, ToolHandler } from "../../kernel/tool_gateway.ts";
-import type { ChannelDataScope, ModelInputMessage, SessionRecord, StoredDataClass, StructuredFactCard } from "../../types.ts";
+import type { ChannelDataScope, ModelInputMessage, SessionRecord, StoredDataClass, StructuredFactCard, ToolExecutionRecord, ToolExecutionStatus } from "../../types.ts";
 import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
 import { formatConstraintsForPrompt, resolveConstraints, type TemporaryConstraintOverride } from "../cognition/constraint_resolver.ts";
 import type { FeedbackLedger } from "../cognition/feedback_ledger.ts";
@@ -661,8 +661,79 @@ export class WorkSessionManager {
     const session = this.db.getSession(workSessionId);
     if (!session) throw new Error(`Work session not found: ${workSessionId}`);
     const state = this.workState(workSessionId);
+    const orderedExecutions = [...state.executions].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     const artifacts = this.listArtifacts(workSessionId);
-    return { session, spec: parseTaskSpec(session.taskSpecJson), messages: this.db.listMessages(workSessionId), artifacts, executions: state.executions, factCard: this.buildWorkFactCard(session, state, artifacts) };
+    return {
+      session,
+      spec: parseTaskSpec(session.taskSpecJson),
+      messages: this.db.listMessages(workSessionId),
+      artifacts,
+      executions: orderedExecutions,
+      factCard: this.buildWorkFactCard(session, { ...state, executions: orderedExecutions }, artifacts),
+    };
+  }
+
+  private persistUnrecordedToolExecutions(
+    workSessionId: string,
+    taskRevision: number,
+    attemptId: string,
+    toolExecutions: readonly ToolExecutionRecord[],
+  ): void {
+    if (!toolExecutions.length) return;
+    const existing = this.sideEffects.listExecutions(workSessionId, 200);
+    const existingIds = new Set(existing.map((e) => e.id));
+    const existingKeys = new Set(existing.map((e) => e.idempotencyKey).filter((k): k is string => Boolean(k)));
+
+    for (const exec of toolExecutions) {
+      if (exec.sessionId && exec.sessionId !== workSessionId) continue;
+      if (existingIds.has(exec.id)) continue;
+      if (exec.idempotencyKey && existingKeys.has(exec.idempotencyKey)) continue;
+
+      const rawStatus = String(exec.status);
+      const normalizedStatus: ToolExecutionStatus = rawStatus === "succeeded" ? "completed" : exec.status;
+      const args = exec.args && typeof exec.args === "object" && !Array.isArray(exec.args) ? exec.args : {};
+      const argsHash = exec.argsHash || createHash("sha256").update(JSON.stringify(args)).digest("hex").slice(0, 16);
+      try {
+        const created = this.sideEffects.createExecution({
+          sessionId: workSessionId,
+          messageId: null,
+          toolName: exec.toolName,
+          args,
+          argsHash,
+          idempotencyKey: exec.idempotencyKey ?? `${workSessionId}:${attemptId}:${exec.id}`,
+          taskId: workSessionId,
+          taskRevision,
+          attemptId,
+          permissionMode: exec.permissionMode ?? "auto_allow",
+          status: "pending",
+          approvalState: exec.approvalState ?? "not_required",
+          executionState: "dispatching",
+          sideEffect: Boolean(exec.sideEffect),
+          dataClass: exec.dataClass,
+        });
+        existingIds.add(created.id);
+        if (created.idempotencyKey) existingKeys.add(created.idempotencyKey);
+        if (normalizedStatus !== "pending" || exec.result !== null || exec.errorText !== null) {
+          const executionState = normalizedStatus === "completed"
+            ? "succeeded"
+            : normalizedStatus === "failed"
+              ? "failed"
+              : normalizedStatus === "rejected"
+                ? "cancelled"
+                : normalizedStatus === "unknown"
+                  ? "unknown"
+                  : "dispatching";
+          this.sideEffects.transitionExecution(created.id, normalizedStatus, {
+            result: exec.result ?? undefined,
+            errorText: exec.errorText,
+            approvalState: exec.approvalState ?? (normalizedStatus === "rejected" ? "rejected" : "not_required"),
+            executionState,
+          });
+        }
+      } catch {
+        // Best-effort fallback persistence; never fail task completion.
+      }
+    }
   }
 
   private async runWorkPass(workSessionId: string, token: number, initial = false): Promise<void> {
@@ -722,34 +793,76 @@ export class WorkSessionManager {
     }
     const dataClass = resolveEffectiveDataClass([current.dataClass, ...prior.map((e) => e.dataClass)]) as StoredDataClass;
     if (dataClass !== current.dataClass) this.db.updateSessionDataClass(workSessionId, dataClass);
-    const result = await this.executor.execute({
-      workSession: this.db.getSession(workSessionId)!,
-      prompt,
-      dataClass,
-      allowRestrictedModelEgress: initSpec.allowRestrictedModelEgress === true,
-      cwd: initSpec.cwd ?? undefined,
-      agentId: initSpec.acpAgentId ?? undefined,
-      externalConversationId: initSpec.externalConversationId ?? null,
-      worktreePath: initSpec.worktreePath ?? null,
-      attemptId: attempt.id,
-      requireHardBudgetCap: initSpec.requireHardBudgetCap === true,
-      isAuthorized: () => {
-        try {
-          const cur = this.db.getSession(workSessionId);
-          return this.runTokens.get(workSessionId) === token
-            && Boolean(cur && cur.status === "active")
-            && (cur!.taskRevision ?? 1) === taskRevision
-            && this.activeAttempts.get(workSessionId) === attempt.id
-            && this.ownerGeneration === ownerGeneration;
-        } catch {
-          return false;
-        }
-      },
-    });
+    const WORK_PROGRESS_THROTTLE_MS = 250;
+    let lastProgressEmitAt = 0;
+    let progressEmitTimer: ReturnType<typeof setTimeout> | null = null;
+    const emitLiveWorkProgress = () => {
+      try {
+        const cur = this.db.getSession(workSessionId);
+        if (this.runTokens.get(workSessionId) !== token || cur?.status !== "active") return;
+        lastProgressEmitAt = Date.now();
+        this.runtime.emit({ type: "work.updated", sessionId: workSessionId, status: "active" });
+      } catch {
+        // Ignore progress emission if DB closed during shutdown.
+      }
+    };
+    const scheduleLiveWorkProgress = () => {
+      const elapsed = Date.now() - lastProgressEmitAt;
+      if (elapsed >= WORK_PROGRESS_THROTTLE_MS) {
+        if (progressEmitTimer) { clearTimeout(progressEmitTimer); progressEmitTimer = null; }
+        emitLiveWorkProgress();
+        return;
+      }
+      if (!progressEmitTimer) {
+        progressEmitTimer = setTimeout(() => {
+          progressEmitTimer = null;
+          emitLiveWorkProgress();
+        }, Math.max(20, WORK_PROGRESS_THROTTLE_MS - elapsed));
+        progressEmitTimer.unref?.();
+      }
+    };
+    let result: TaskExecutionResult;
+    try {
+      result = await this.executor.execute({
+        workSession: this.db.getSession(workSessionId)!,
+        prompt,
+        dataClass,
+        allowRestrictedModelEgress: initSpec.allowRestrictedModelEgress === true,
+        cwd: initSpec.cwd ?? undefined,
+        agentId: initSpec.acpAgentId ?? undefined,
+        externalConversationId: initSpec.externalConversationId ?? null,
+        worktreePath: initSpec.worktreePath ?? null,
+        attemptId: attempt.id,
+        requireHardBudgetCap: initSpec.requireHardBudgetCap === true,
+        isAuthorized: () => {
+          try {
+            const cur = this.db.getSession(workSessionId);
+            return this.runTokens.get(workSessionId) === token
+              && Boolean(cur && cur.status === "active")
+              && (cur!.taskRevision ?? 1) === taskRevision
+              && this.activeAttempts.get(workSessionId) === attempt.id
+              && this.ownerGeneration === ownerGeneration;
+          } catch {
+            return false;
+          }
+        },
+        onProgress: (ev) => {
+          if (ev.toolName) scheduleLiveWorkProgress();
+        },
+      });
+    } finally {
+      if (progressEmitTimer) {
+        clearTimeout(progressEmitTimer);
+        progressEmitTimer = null;
+      }
+    }
     // Await any in-flight ACP steer attempts BEFORE deciding completion so rejected steers stay queued!
     await this.awaitPendingSteers(workSessionId);
     let latest: SessionRecord | null;
     try {
+      if (result.toolExecutions.length > 0) {
+        this.persistUnrecordedToolExecutions(workSessionId, taskRevision, attempt.id, result.toolExecutions);
+      }
       if (result.externalConversationId || result.worktreePath) {
         const curForMeta = this.db.getSession(workSessionId);
         if (curForMeta) {
@@ -941,7 +1054,8 @@ export class WorkSessionManager {
 
   private buildWorkFactCard(session: SessionRecord, state: ReturnType<WorkSessionManager["workState"]>, artifacts: ArtifactRecord[]): StructuredFactCard {
     const { executions: execs, unknownCount } = state;
-    const succeededCount = execs.filter((e) => e.status === "completed").length, failedCount = execs.filter((e) => e.status === "failed" || e.status === "rejected").length;
+    const succeededCount = execs.filter((e) => e.status === "completed" || (e.status as string) === "succeeded").length;
+    const failedCount = execs.filter((e) => e.status === "failed" || e.status === "rejected").length;
     const pendingCount = execs.filter((e) => e.status === "awaiting_approval" || e.status === "pending").length;
     const status: StructuredFactCard["status"] = session.status === "cancelled" ? "cancelled"
       : unknownCount > 0 ? "unknown" : session.status === "paused" ? "paused" : pendingCount > 0 ? "awaiting_approval"

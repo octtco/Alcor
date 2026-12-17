@@ -267,9 +267,7 @@ public struct SessionDTO: Codable, Identifiable, Equatable, Sendable {
     public let channel: String?
     public let dataClass: String?
     public let isPrimary: Bool?
-    #if os(macOS)
     let taskSpecJson: String?
-    #endif
     public let createdAt: String?
     public let updatedAt: String?
 }
@@ -493,6 +491,7 @@ public struct ApprovalDTO: Codable, Identifiable, Equatable, Sendable {
     public let createdAt: String?
 
     public var reminderDraft: [String: JSONValue]? { details?["reminderDraft"]?.objectValue }
+    public var isAcpPermission: Bool { details?["acpPermission"] != nil }
     public var isIdentityProposal: Bool { details?["docKey"] != nil || details?["proposalId"] != nil }
     public var isUnknownSideEffect: Bool { kind == "unknown_side_effect" }
     public var supportsContinueInChat: Bool { !isIdentityProposal && !isUnknownSideEffect && toolExecutionId != nil }
@@ -781,15 +780,37 @@ public struct WorkPendingClarificationDTO: Codable, Sendable {
 }
 
 public struct WorkExecutionDTO: Codable, Identifiable, Sendable {
-    #if os(macOS)
-    let args: [String: JSONValue]?
-    #endif
+    public let args: [String: JSONValue]?
     public let id: String
     public let toolName: String?
     public let status: String?
+    public let result: JSONValue?
     public let errorText: String?
     public let sideEffect: Bool?
     public let createdAt: String?
+    public let updatedAt: String?
+
+    public init(
+        id: String,
+        toolName: String? = nil,
+        status: String? = nil,
+        args: [String: JSONValue]? = nil,
+        result: JSONValue? = nil,
+        errorText: String? = nil,
+        sideEffect: Bool? = nil,
+        createdAt: String? = nil,
+        updatedAt: String? = nil
+    ) {
+        self.id = id
+        self.toolName = toolName
+        self.status = status
+        self.args = args
+        self.result = result
+        self.errorText = errorText
+        self.sideEffect = sideEffect
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
 }
 
 public struct WorkFactCardDTO: Codable, Sendable {

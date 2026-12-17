@@ -12,10 +12,11 @@ public struct InlineApprovalCard: View {
     public let onSelectLayer: (ApprovalLayer) -> Void
     public let onApprove: () -> Void
     public let onApproveAndContinue: (() -> Void)?
+    public let onApproveSimilar: (() -> Void)?
     public let onReject: () -> Void
     public let onResolveUnknown: ((String) -> Void)?
 
-    @State private var isHovered = false
+    @State private var inspectorDiffOpen = false
 
     public init(
         store: CompanionStore? = nil,
@@ -29,28 +30,23 @@ public struct InlineApprovalCard: View {
         onApproveAndContinue: (() -> Void)? = nil,
         onReject: @escaping () -> Void,
         onResolveUnknown: ((String) -> Void)? = nil,
-        inInspector: Bool = false
+        inInspector: Bool = false,
+        onApproveSimilar: (() -> Void)? = nil
     ) {
         self.store = store
         self.inInspector = inInspector
         self.approval = approval; self.layer = layer; self.accent = accent; self.isZh = isZh; self.isBusy = isBusy
         self.onSelectLayer = onSelectLayer; self.onApprove = onApprove
-        self.onApproveAndContinue = onApproveAndContinue; self.onReject = onReject; self.onResolveUnknown = onResolveUnknown
+        self.onApproveAndContinue = onApproveAndContinue; self.onApproveSimilar = onApproveSimilar
+        self.onReject = onReject; self.onResolveUnknown = onResolveUnknown
     }
 
     public var body: some View {
-        #if os(macOS)
         if let store, approval.reminderDraft != nil {
             MoriReminderCard(store: store, approval: approval).id(approval.id)
         } else if inInspector { inspector }
         else { moriInline }
-        #else
-        standard
-        #endif
     }
-
-    #if os(macOS)
-    @State private var inspectorDiffOpen = false
 
     private var moriInline: some View {
         Group {
@@ -96,13 +92,29 @@ public struct InlineApprovalCard: View {
                         moriDiffBlock
                     }
 
-                    HStack(alignment: .center, spacing: 10) {
-                        Text(isZh ? approval.scopeHintZh : approval.scopeHintEn)
-                            .font(.system(size: 12))
-                            .foregroundStyle(MoriStyle.quiet)
-                            .lineLimit(1)
-                        Spacer(minLength: 8)
-                        HStack(spacing: 8) { moriActionButtons }.opacity(isBusy ? 0.65 : 1)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .center, spacing: 10) {
+                            Text(isZh ? approval.scopeHintZh : approval.scopeHintEn)
+                                .font(.system(size: 12))
+                                .foregroundStyle(MoriStyle.quiet)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                            Spacer(minLength: 8)
+                            HStack(spacing: 8) { moriActionButtons }
+                                .fixedSize(horizontal: true, vertical: false)
+                                .opacity(isBusy ? 0.65 : 1)
+                        }
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(isZh ? approval.scopeHintZh : approval.scopeHintEn)
+                                .font(.system(size: 12))
+                                .foregroundStyle(MoriStyle.quiet)
+                                .lineLimit(2)
+                            HStack(spacing: 8) {
+                                Spacer(minLength: 0)
+                                moriActionButtons
+                            }
+                            .opacity(isBusy ? 0.65 : 1)
+                        }
                     }
                     .padding(.top, 2)
                 }
@@ -124,7 +136,10 @@ public struct InlineApprovalCard: View {
     }
 
     private func moriTabButton(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        Button {
+            ChromaticHaptics.soft()
+            action()
+        } label: {
             Text(title)
                 .font(.system(size: 12, weight: active ? .medium : .regular))
                 .foregroundStyle(active ? MoriStyle.ink : MoriStyle.secondary)
@@ -137,7 +152,7 @@ public struct InlineApprovalCard: View {
 
     private var moriDiffBlock: some View {
         let lines = approval.diffText.components(separatedBy: .newlines)
-        return ScrollView([.vertical, .horizontal], showsIndicators: true) {
+        return ScrollView([.vertical, .horizontal], showsIndicators: false) {
             LazyVStack(alignment: .leading, spacing: 3) {
                 ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                     let isDel = line.hasPrefix("-") && !line.hasPrefix("---")
@@ -151,6 +166,7 @@ public struct InlineApprovalCard: View {
             .padding(.horizontal, 12).padding(.vertical, 10)
             .textSelection(.enabled)
         }
+        .scrollIndicators(.hidden)
         .frame(maxHeight: 240)
         .background(MoriStyle.canvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
@@ -164,24 +180,35 @@ public struct InlineApprovalCard: View {
             }
         } else {
             moriButton(isZh ? "暂不调整" : "Skip", primary: false, action: onReject)
+            if let onApproveSimilar, approval.isAcpPermission {
+                moriButton(isZh ? "本次任务放行同类" : "Allow similar", primary: false, action: onApproveSimilar)
+            }
             if let onApproveAndContinue, approval.supportsContinueInChat {
                 moriButton(isZh ? "仅批准" : "Approve", primary: false, action: onApprove)
                 moriButton(isZh ? "确认并继续" : "Confirm & Continue", primary: true, action: onApproveAndContinue)
             } else {
-                moriButton(isZh ? "确认写入" : "Confirm", primary: true, action: onApprove)
+                moriButton(isZh ? (approval.isAcpPermission ? "批准" : "确认写入") : (approval.isAcpPermission ? "Approve" : "Confirm"), primary: true, action: onApprove)
             }
         }
     }
 
     private func moriButton(_ label: String, primary: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        #if os(iOS)
+        let height: CGFloat = 36
+        #else
+        let height: CGFloat = 30
+        #endif
+        return Button {
+            ChromaticHaptics.light()
+            action()
+        } label: {
             HStack(spacing: 5) {
                 if primary && isBusy { ProgressView().controlSize(.mini) }
                 Text(label)
                     .font(.system(size: 12.5, weight: primary ? .medium : .regular))
                     .foregroundStyle(primary ? MoriStyle.canvas : MoriStyle.quiet)
             }
-            .padding(.horizontal, primary ? 15 : 10).frame(height: 30)
+            .padding(.horizontal, primary ? 15 : 10).frame(height: height)
             .background(primary ? MoriStyle.ink : .clear, in: Capsule())
             .contentShape(Rectangle())
         }
@@ -220,120 +247,6 @@ public struct InlineApprovalCard: View {
             }
         }
     }
-    #endif
-
-    private var standard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center, spacing: 10) {
-                DiaMiniStack(
-                    systemIcon: approval.isIdentityProposal ? "sparkles"
-                        : (approval.isUnknownSideEffect ? "questionmark.circle" : "chevron.left.forwardslash.chevron.right"),
-                    accent: accent, isHovered: isHovered
-                )
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(approval.title).font(.system(size: 13.5, weight: .semibold)).foregroundStyle(ChromaticPalette.fgPrimary).lineLimit(1)
-                    Text(approval.kindLabel).font(.system(size: 11)).foregroundStyle(ChromaticPalette.fgMuted)
-                }
-                Spacer(minLength: 8)
-                CosmosSegmentedTabs(
-                    selection: Binding(get: { layer }, set: { onSelectLayer($0) }),
-                    items: [CosmosTabItem(value: .summary, title: isZh ? "摘要" : "Summary"), CosmosTabItem(value: .diff, title: isZh ? "改动明细" : "Diff")],
-                    accent: accent, compact: true
-                )
-            }
-
-            if layer == .summary {
-                if let action = approval.browserActionSummary {
-                    Text(verbatim: action).font(.system(size: 12.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(ChromaticPalette.fgPrimary).textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Text(approval.summary).font(.system(size: 13)).lineSpacing(3.5).foregroundStyle(ChromaticPalette.fgSecondary)
-                    .fixedSize(horizontal: false, vertical: true).transition(.opacity)
-            } else {
-                diffBlockView.transition(.opacity)
-            }
-
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .center, spacing: 8) {
-                    scopeHint.fixedSize(horizontal: true, vertical: false)
-                    Spacer(minLength: 6)
-                    singleLineControls.fixedSize(horizontal: true, vertical: false)
-                }
-                VStack(alignment: .leading, spacing: 8) { scopeHint; approvalControls }
-            }
-        }
-        .padding(.horizontal, 15).padding(.vertical, 14)
-        .frame(maxWidth: ChromaticPalette.desktopColumnMax, alignment: .leading)
-        .porcelainSurface(.card, radius: ChromaticPalette.radiusCard, accent: accent)
-        .animation(.easeOut(duration: 0.16), value: layer)
-        .onHover { isHovered = $0 }
-    }
-
-    private var scopeHint: some View {
-        Text(isZh ? approval.scopeHintZh : approval.scopeHintEn)
-            .font(.system(size: 11.5, weight: .medium)).foregroundStyle(accent.color)
-    }
-
-    @ViewBuilder
-    private var singleLineControls: some View {
-        if approval.status == "pending" {
-            HStack(spacing: 6) { actionButtons }.opacity(isBusy ? 0.72 : 1.0)
-        } else {
-            resolvedStatusText
-        }
-    }
-
-    @ViewBuilder
-    private var approvalControls: some View {
-        if approval.status == "pending" {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 6) { actionButtons }.fixedSize(horizontal: true, vertical: false)
-                VStack(alignment: .leading, spacing: 6) { actionButtons }
-            }.opacity(isBusy ? 0.72 : 1.0)
-        } else {
-            resolvedStatusText
-        }
-    }
-
-    private var resolvedStatusText: some View {
-        Text(resolvedLabel).font(.system(size: 12, weight: .medium))
-            .foregroundStyle(approval.status == "approved_failed" ? ChromaticPalette.diffDelFg : (approval.status == "approved_unknown" ? accent.color : ChromaticPalette.fgMuted))
-    }
-
-    @ViewBuilder
-    private var actionButtons: some View {
-        if approval.isUnknownSideEffect {
-            if let onResolveUnknown {
-                pillButton(isZh ? "未生效" : "Not Applied", primary: false) { onResolveUnknown("failed") }
-                pillButton(isZh ? "已生效" : "Applied", primary: true) { onResolveUnknown("completed") }
-            } else {
-                Text(isZh ? "请在桌面端待处理中核实" : "Verify in Inbox").font(.system(size: 11.5)).foregroundStyle(ChromaticPalette.fgMuted)
-            }
-        } else {
-            pillButton(isZh ? "拒绝" : "Reject", primary: false, action: onReject)
-            if let onApproveAndContinue, approval.supportsContinueInChat {
-                pillButton(isZh ? "仅批准" : "Approve", primary: false, action: onApprove)
-                pillButton(isZh ? "批准并继续" : "Approve & Continue", primary: true, action: onApproveAndContinue)
-            } else {
-                pillButton(isZh ? "批准执行" : "Approve", primary: true, action: onApprove)
-            }
-        }
-    }
-
-    private func pillButton(_ label: String, primary: Bool, action: @escaping () -> Void) -> some View {
-        let fill = inInspector ? (primary ? MoriStyle.ink : Color.clear) : (primary ? accent.color : ChromaticPalette.bgWell)
-        return Button { ChromaticHaptics.light(); action() } label: {
-            HStack(spacing: 5) {
-                if primary && isBusy { ProgressView().controlSize(.mini).tint(ChromaticPalette.fgOnAccent) }
-                Text(label).font(.system(size: 12, weight: .medium)).foregroundStyle(primary ? ChromaticPalette.fgOnAccent : ChromaticPalette.fgSecondary)
-            }
-            .padding(.horizontal, primary ? 13 : inInspector ? 5 : 11).frame(height: 28)
-            .background(fill, in: Capsule()).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(isBusy)
-    }
 
     private var resolvedLabel: String {
         switch approval.status {
@@ -344,26 +257,5 @@ public struct InlineApprovalCard: View {
         case "expired": return isZh ? "已过期归档" : "Expired"
         default: return isZh ? "已拒绝并归档" : "Rejected"
         }
-    }
-
-    private var diffBlockView: some View {
-        let lines = approval.diffText.components(separatedBy: .newlines)
-        return ScrollView([.vertical, .horizontal], showsIndicators: true) {
-            LazyVStack(alignment: .leading, spacing: 2) {
-                ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                    let isDel = line.hasPrefix("-") && !line.hasPrefix("---"), isAdd = line.hasPrefix("+") && !line.hasPrefix("+++")
-                    Text(line.isEmpty ? " " : line).font(.system(size: 11.5, design: .monospaced))
-                        .foregroundStyle(isDel ? ChromaticPalette.diffDelFg : (isAdd ? ChromaticPalette.diffAddFg : ChromaticPalette.fgSecondary))
-                        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 11).padding(.vertical, 2)
-                        .background(isDel ? ChromaticPalette.diffDelBg : (isAdd ? ChromaticPalette.diffAddBg : Color.clear))
-                }
-            }
-            .padding(.vertical, 5).textSelection(.enabled)
-        }
-        .frame(maxHeight: 280)
-        .background(
-            RoundedRectangle(cornerRadius: ChromaticPalette.radiusInner, style: .continuous).fill(ChromaticPalette.bgDiff)
-                .overlay(RoundedRectangle(cornerRadius: ChromaticPalette.radiusInner, style: .continuous).strokeBorder(Color(hex: 0x141822).opacity(0.055), lineWidth: 1))
-        )
     }
 }

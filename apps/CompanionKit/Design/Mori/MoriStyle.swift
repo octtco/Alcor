@@ -7,12 +7,17 @@ enum MoriStyle {
     static let ink = adaptive(0x1D1D24, desktop ? 0xF5F5F9 : 0xF7F7FA)
     static let secondary = mixed(desktop ? 0.69 : 0.71)
     static let quiet = mixed(desktop ? 0.62 : 0.61)
+    static let dim = mixed(0.37)
     static let line = mixed(0.085)
+    static let hair = mixed(0.09)
+    static let soft = mixed(0.06)
     static let bubble = mixed(desktop ? 0.0425 : 0.04)
     static let composer = mixed(desktop ? 0.035 : 0.04)
     static let surface = mixed(desktop ? 0.03 : 0.0315)
     static let hover = mixed(0.048)
     static let selected = mixed(0.066)
+    static let leaf = adaptive(0xFFFFFF, 0x3A393E)
+    static let fold = adaptive(srgbMix(lightInk, 0xFFFFFF, ratio: 0.09), srgbMix(darkInk, 0x3A393E, ratio: 0.09))
     static let danger = adaptive(0xA43844, 0xF39AA4)
     static let replySize: CGFloat = desktop ? 15 : 16
     static let messageSize: CGFloat = desktop ? 14.5 : 15.5

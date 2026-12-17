@@ -26,11 +26,16 @@ targets:
     info:
       path: MacApp/Info.plist
       properties:
-        CFBundleDisplayName: Personal Agent
+        CFBundleDisplayName: Mori
         CFBundleShortVersionString: "0.2.0"
         CFBundleVersion: "1"
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Editor
+            CFBundleURLName: "$(PRODUCT_BUNDLE_IDENTIFIER)"
+            CFBundleURLSchemes:
+              - personalagent
         LSMinimumSystemVersion: "14.0"
-        NSLocalNetworkUsageDescription: "Personal Agent 连接您本机或局域网中的 Personal Agent 服务。"
+        NSLocalNetworkUsageDescription: "Mori 连接您本机或局域网中的本地服务。"
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
           NSAllowsArbitraryLoads: true
@@ -57,6 +62,11 @@ targets:
       path: CompanionApp/Info.plist
       properties:
         CFBundleDisplayName: PersonalAgent
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Editor
+            CFBundleURLName: "$(PRODUCT_BUNDLE_IDENTIFIER)"
+            CFBundleURLSchemes:
+              - personalagent
         UILaunchScreen: {}
         UIBackgroundModes:
           - fetch

@@ -1,49 +1,5 @@
 import SwiftUI
 
-// Durable right-rail ordering backed by Phase 1.5 `object_registry` + `rail_user_prefs` (survives restarts & file renames).
-struct MoriRecentOrder: Equatable {
-    var pinnedObjectIds: [String] = []
-    var hiddenObjectIds: Set<String> = []
-    var visits: [MoriVisit] = []
-
-    mutating func visit(_ key: MoriVisit) {
-        visits.removeAll { $0 == key }
-        visits.insert(key, at: 0)
-        visits = Array(visits.prefix(64))
-    }
-
-    func isPinned(_ objectId: String) -> Bool { pinnedObjectIds.contains(objectId) }
-    func isHidden(_ objectId: String) -> Bool { hiddenObjectIds.contains(objectId) }
-
-    mutating func togglePin(_ objectId: String) -> Bool {
-        if pinnedObjectIds.contains(objectId) {
-            pinnedObjectIds.removeAll { $0 == objectId }
-            return false
-        } else {
-            hiddenObjectIds.remove(objectId)
-            pinnedObjectIds.insert(objectId, at: 0)
-            return true
-        }
-    }
-
-    mutating func toggleHidden(_ objectId: String) -> Bool {
-        if hiddenObjectIds.contains(objectId) {
-            hiddenObjectIds.remove(objectId)
-            return false
-        } else {
-            hiddenObjectIds.insert(objectId)
-            return true
-        }
-    }
-
-    mutating func syncFromBackend(prefs: [RailUserPrefDTO]) {
-        pinnedObjectIds = prefs.filter(\.pinned)
-            .sorted { a, b in a.pinOrder != b.pinOrder ? a.pinOrder < b.pinOrder : a.updatedAt > b.updatedAt }
-            .map(\.objectId)
-        hiddenObjectIds = Set(prefs.filter { $0.hidden && !$0.pinned }.map(\.objectId))
-    }
-}
-
 struct MoriRecents: View {
     @ObservedObject var store: CompanionStore
     @Binding var order: MoriRecentOrder
@@ -533,30 +489,5 @@ struct MoriRecents: View {
             } else { Text(zh ? "记录已不可用" : "No longer available") }
             Button(zh ? "打开记忆" : "Open memory") { navigate(.cognitive) }.buttonStyle(.plain).foregroundStyle(store.accent.textColor)
         }.frame(maxWidth: .infinity, alignment: .leading).padding(20)
-    }
-}
-
-private struct MoriPaperText: View {
-    let store: CompanionStore
-    let file: WorkspaceFileItemDTO
-    let ext: String
-    @State private var snippet = ""
-    var body: some View {
-        Group {
-            if snippet.isEmpty {
-                Spacer(minLength: 0)
-                Text(ext.isEmpty ? "FILE" : ext.uppercased()).font(.system(size: 8, weight: .medium)).foregroundStyle(MoriStyle.secondary).lineLimit(1)
-                Text(ByteFormatHelper.format(file.sizeBytes)).font(.system(size: 7)).foregroundStyle(MoriStyle.quiet).lineLimit(1)
-            } else {
-                Text(snippet).font(.system(size: 5.5)).lineSpacing(1.5).lineLimit(5).foregroundStyle(MoriStyle.quiet)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).accessibilityHidden(true)
-            }
-        }
-        .task(id: file.path) {
-            guard file.isText, file.sizeBytes < 64000 else { return }
-            let detail = try? await store.api.getWorkspaceFile(baseURL: store.serverURL, path: file.path)
-            guard !Task.isCancelled, let body = detail?.content else { return }
-            snippet = MessageDTO.previewText(body, filename: file.basename) ?? ""
-        }
     }
 }

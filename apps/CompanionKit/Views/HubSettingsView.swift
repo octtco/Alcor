@@ -367,7 +367,7 @@ struct ModelConfigSheetView: View {
             .padding(.horizontal, 22).padding(.bottom, 12)
             Rectangle().fill(ChromaticPalette.hairline).frame(height: 1)
 
-            ScrollView(.vertical) {
+            ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 14) {
                     if selectedSlot != "companion" {
                         Toggle(isZh ? "跟随主对话模型配置" : "Inherit Companion Model", isOn: $inheritCompanion)
@@ -462,6 +462,7 @@ struct ModelConfigSheetView: View {
                 .onTapGesture { NativeKeyboard.dismiss() }
                 #endif
             }
+            .scrollIndicators(.hidden)
             .scrollDismissesKeyboard(.interactively)
 
             Rectangle().fill(ChromaticPalette.hairline).frame(height: 1)

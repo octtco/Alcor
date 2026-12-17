@@ -420,34 +420,6 @@ struct MoriMacShell: View {
     }
 }
 
-struct MoriRowStyle: ButtonStyle {
-    var selected = false
-    func makeBody(configuration: Configuration) -> some View {
-        Row(configuration: configuration, selected: selected)
-    }
-    private struct Row: View {
-        let configuration: ButtonStyleConfiguration
-        let selected: Bool
-        @State private var hovering = false
-        var body: some View {
-            configuration.label.background(MoriStyle.ink.opacity(configuration.isPressed ? 0.085 : selected ? 0.035 : hovering ? 0.023 : 0), in: RoundedRectangle(cornerRadius: 10))
-                .onHover { hovering = $0 }
-        }
-    }
-}
-
-struct MoriIconButton: View {
-    let symbol: String
-    let label: String
-    let action: () -> Void
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 15, weight: .light)).foregroundStyle(MoriStyle.secondary)
-                .frame(width: 30, height: 30).contentShape(Rectangle())
-        }.buttonStyle(MoriRowStyle()).accessibilityLabel(label).help(label)
-    }
-}
-
 private struct WindowDragGestureArea: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView { DragArea() }
     func updateNSView(_ view: NSView, context: Context) {}

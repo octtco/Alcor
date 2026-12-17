@@ -396,34 +396,6 @@ struct MoriReader: View {
     }
 }
 
-enum MoriEditTarget {
-    case profile(MoriProfile), memory(MemoryDTO), file(WorkspaceFileItemDTO), cognitiveDoc(CognitiveDocDTO)
-    @MainActor func immediateText(in store: CompanionStore) -> String? {
-        switch self {
-        case .profile(let doc): return store.identityDocs.first { $0.id == doc.id }?.content
-        case .memory(let memory): return store.memories.first { $0.id == memory.id }?.content
-        case .cognitiveDoc(let doc): return store.cognitiveDocs.first { $0.id == doc.id }?.body ?? doc.body
-        case .file: return nil
-        }
-    }
-    @MainActor func immediateHash(in store: CompanionStore) -> String? {
-        switch self {
-        case .profile(let doc): return store.identityDocs.first { $0.id == doc.id }?.contentHash
-        case .cognitiveDoc(let doc): return store.cognitiveDocs.first { $0.id == doc.id }?.contentHash ?? doc.contentHash
-        case .file(let file): return file.contentHash
-        case .memory: return nil
-        }
-    }
-    func displayTitle(_ zh: Bool) -> String {
-        switch self {
-        case .profile(let doc): return doc.title(zh)
-        case .memory: return zh ? "长期记忆" : "Memory"
-        case .file(let file): return file.basename
-        case .cognitiveDoc(let doc): return doc.title
-        }
-    }
-}
-
 struct MoriInlineEditor: View {
     @ObservedObject var store: CompanionStore
     let target: MoriEditTarget
@@ -558,6 +530,8 @@ struct MoriInlineEditor: View {
             outcome = await store.saveWorkspaceFileChecked(path: file.path, content: draft, expectedHash: expectedHash, force: force)
         case .cognitiveDoc(let doc):
             outcome = await store.saveCognitiveDocChecked(id: doc.id, title: doc.title, body: draft, expectedHash: expectedHash, force: force)
+        case .newMemory:
+            outcome = .failed("Unsupported")
         }
         switch outcome {
         case .saved:

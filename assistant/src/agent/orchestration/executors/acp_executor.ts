@@ -4,12 +4,13 @@ import path from "node:path";
 import {
   cleanupWorktreeIsolation, inspectWorktreeChanges, prepareWorktreeIsolation, type WorktreeHandle,
 } from "../../../kernel/process_control.ts";
-import type { SideEffectLedger } from "../../../kernel/tool_gateway.ts";
-import type { BudgetCapMode, ExecutorCapabilities, ToolExecutionRecord } from "../../../types.ts";
+import { classifyLocalSensitivity, type SideEffectLedger } from "../../../kernel/tool_gateway.ts";
+import type { BudgetCapMode, ExecutionState, ExecutorCapabilities, ToolExecutionRecord, ToolExecutionStatus } from "../../../types.ts";
 import type { ExternalExecutorUsage, TaskExecutionRequest, TaskExecutionResult, TaskExecutor } from "../../extensions/types.ts";
 import {
   AcpRpcError, AcpStdioClient, type AcpMcpServerConfig, type AcpPermissionOption, type AcpPermissionRequest,
-  type AcpPermissionResponse, type AcpSessionUpdateEvent, type AcpUsageMetrics,
+  type AcpPermissionResponse, type AcpSessionUpdateEvent, type AcpSessionUpdatePayload, type AcpToolCallInfo,
+  type AcpUsageMetrics,
 } from "./acp_client.ts";
 import {
   buildAcpLaunchSpec, probeAcpAgentStatus, VALID_ACP_AGENT_IDS,
@@ -68,7 +69,1381 @@ interface PendingPermissionEntry {
   workSessionId: string;
   agentId: AcpAgentPresetId;
   options: AcpPermissionOption[];
+  permissionFamilyKey: string | null;
   resolve: (response: AcpPermissionResponse) => void;
+}
+
+interface ParsedShellToken {
+  value: string;
+  wasQuoted: boolean;
+}
+
+interface ParsedShellSegment {
+  tokens: string[];
+  rawTokens: ParsedShellToken[];
+}
+
+const MAX_SAFE_SHELL_COMMAND_LENGTH = 2048;
+const MAX_SAFE_SHELL_SEGMENTS = 12;
+
+const SHELL_TOOL_KINDS = new Set(["execute", "shell", "terminal", "command"]);
+const SHELL_TOOL_NAMES = new Set([
+  "run_command",
+  "run_shell",
+  "run_shell_command",
+  "shell",
+  "bash",
+  "zsh",
+  "sh",
+  "terminal",
+  "execute",
+  "execute_command",
+  "exec_command",
+  "command",
+]);
+
+const RAW_INPUT_COMMAND_KEYS = [
+  "command",
+  "CommandLine",
+  "commandLine",
+  "command_line",
+  "cmd",
+  "shellCommand",
+  "shell_command",
+] as const;
+
+const RAW_INPUT_NON_COMMAND_PAYLOAD_KEYS = new Set([
+  "script",
+  "code",
+  "stdin",
+  "content",
+  "patch",
+  "diff",
+  "newText",
+  "new_text",
+  "edits",
+  "file_text",
+  "fileText",
+  "body",
+  "payload",
+]);
+
+const RAW_INPUT_PATH_KEYS = [
+  "path",
+  "Path",
+  "filePath",
+  "file_path",
+  "AbsolutePath",
+  "TargetFile",
+  "SearchPath",
+  "DirectoryPath",
+  "dir",
+] as const;
+
+const IFCONFIG_MUTATING_WORDS = new Set([
+  "up",
+  "down",
+  "inet",
+  "inet6",
+  "ether",
+  "lladdr",
+  "link",
+  "alias",
+  "-alias",
+  "delete",
+  "destroy",
+  "create",
+  "mtu",
+  "media",
+  "mediaopt",
+  "-mediaopt",
+  "promisc",
+  "-promisc",
+  "arp",
+  "-arp",
+  "netmask",
+  "broadcast",
+  "add",
+  "remove",
+  "metric",
+  "vlan",
+  "vlandev",
+  "tunnel",
+  "deletetunnel",
+  "bonddev",
+  "name",
+  "description",
+  "group",
+  "wol",
+  "-wol",
+  "tso",
+  "-tso",
+  "rxcsum",
+  "-rxcsum",
+  "txcsum",
+  "-txcsum",
+]);
+
+const NON_GENERALIZABLE_BINARIES = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "ksh",
+  "fish",
+  "csh",
+  "tcsh",
+  "eval",
+  "exec",
+  "source",
+  ".",
+  "sudo",
+  "su",
+  "doas",
+  "pkexec",
+  "xargs",
+  "env",
+  "nohup",
+  "osascript",
+]);
+
+const INLINE_CODE_INTERPRETERS = new Set([
+  "python",
+  "python3",
+  "node",
+  "bun",
+  "ruby",
+  "perl",
+  "php",
+  "lua",
+]);
+
+const MULTI_SUBCOMMAND_BINARIES = new Set([
+  "git",
+  "docker",
+  "kubectl",
+  "brew",
+  "npm",
+  "pnpm",
+  "yarn",
+  "bun",
+  "cargo",
+  "go",
+  "swift",
+  "xcodebuild",
+  "diskutil",
+  "launchctl",
+  "defaults",
+  "pmset",
+  "scutil",
+  "networksetup",
+  "systemctl",
+  "gh",
+  "aws",
+  "gcloud",
+  "uv",
+  "pip",
+  "pip3",
+  "pod",
+  "fastlane",
+]);
+
+/** High-confidence secret paths (used to guard even `read`/`search` auto-approval). */
+function isHighConfidenceSecretFilePath(rawPath: string): boolean {
+  const p = rawPath.trim();
+  if (!p) return false;
+  if (/(?:^|[\\/])\.env(?:\.[A-Za-z0-9_.-]+)?$/i.test(p)) return true;
+  if (/(?:^|[\\/])\.(?:ssh|gnupg|gpg|aws|kube|netrc|npmrc|pypirc|git-credentials|pgpass|my\.cnf)(?:$|[\\/])/i.test(p)) {
+    return true;
+  }
+  if (/^\/(?:private\/)?etc\/(?:shadow|gshadow|master\.passwd|sudoers)(?:$|[\\/])/i.test(p)) return true;
+  if (/keychain|login\.keychain|cookies\.sqlite|login data|personal-agent-relay/i.test(p)) return true;
+  if (/(?:^|[\\/])(?:id_(?:rsa|dsa|ecdsa|ed25519)|authorized_keys)(?:\.[A-Za-z0-9_-]+)?$/i.test(p)) return true;
+  if (/\.(?:pem|key|p12|pfx|jks|keystore|kdbx|token|secret|secrets)$/i.test(p)) return true;
+  if (/(?:^|[\\/])credentials?(?:\.[A-Za-z0-9_-]+)?$/i.test(p)) return true;
+  return false;
+}
+
+/** Conservative secret path/filename guard for shell file-reading tools (`cat`, `head`, `tail`, etc.). */
+function hasSensitivePathArg(arg: string): boolean {
+  const trimmed = arg.trim();
+  if (!trimmed) return false;
+  if (isHighConfidenceSecretFilePath(trimmed)) return true;
+  if (/(?:^|[\\/])\.env(?:$|[\\/.])/i.test(trimmed)) return true;
+  if (/(?:^|[\\/])\.(?:bash_history|zsh_history|docker)(?:$|[\\/])/i.test(trimmed)) return true;
+  if (/(?:^|[\\/._-])(?:secret|secrets|token|tokens|apikey|api_key|api-key|private_key|private-key|access_key|access-key|auth_key|auth-key|passwd|password|passwords|shadow|keystore|keyfile|credential|credentials)(?:$|[\\/._-])/i.test(trimmed)) {
+    return true;
+  }
+  if (/(?:^|[\\/._-])keys?(?:$|[\\/._-])/i.test(trimmed)) return true;
+  return false;
+}
+
+/** Sensitive file-target check for search commands (`grep`/`rg`) so patterns like `grep token src/app.ts` still work. */
+function hasSensitiveSearchTargetArg(arg: string): boolean {
+  const trimmed = arg.trim();
+  if (!trimmed) return false;
+  if (isHighConfidenceSecretFilePath(trimmed)) return true;
+  if ((trimmed.includes("/") || trimmed.includes("\\") || trimmed.startsWith("~") || trimmed.startsWith(".")) && hasSensitivePathArg(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
+function hasGlobMeta(arg: string): boolean {
+  return /[*?[\]]/.test(arg);
+}
+
+/** Allows bare binary names or standard trusted POSIX/Homebrew binary directories (never relative `./foo` or `/tmp/foo`). */
+function extractTrustedBinaryName(token: string): string | null {
+  if (!token || token.includes("..")) return null;
+  if (!token.includes("/")) {
+    return /^[A-Za-z0-9._-]+$/.test(token) ? token : null;
+  }
+  const match = /^\/(?:bin|sbin|usr\/bin|usr\/sbin|usr\/local\/bin|opt\/homebrew\/bin)\/([A-Za-z0-9._-]+)$/.exec(token);
+  return match ? match[1]! : null;
+}
+
+/**
+ * Conservative, zero-dependency POSIX shell pipeline parser for permission auditing.
+ * Immediately rejects control chars/newlines, unclosed quotes, redirections (`>`, `<`),
+ * command substitutions (`` ` ``, `$(`, `${`, unquoted/double-quoted `$`), subshells `( )`,
+ * unquoted braces `{ }`, unquoted backslashes, background `&`, and empty/trailing pipeline segments.
+ * Allows safe segment chaining via `|`, `&&`, `||`, `;` so every segment is validated independently.
+ */
+function parseSafeShellPipeline(command: string): ParsedShellSegment[] | null {
+  if (!command || typeof command !== "string") return null;
+  // Reject newlines, carriage returns, NUL, and other control chars (except space and tab).
+  if (/[\r\n\0\x01-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(command)) return null;
+  const trimmed = command.trim();
+  if (!trimmed || trimmed.length > MAX_SAFE_SHELL_COMMAND_LENGTH) return null;
+
+  const segments: ParsedShellSegment[] = [];
+  let currentTokens: ParsedShellToken[] = [];
+  let buf = "";
+  let hasToken = false;
+  let tokenWasQuoted = false;
+  let quote: "'" | '"' | null = null;
+
+  const flushToken = (): void => {
+    if (!hasToken) return;
+    currentTokens.push({ value: buf, wasQuoted: tokenWasQuoted });
+    buf = "";
+    hasToken = false;
+    tokenWasQuoted = false;
+  };
+
+  const flushSegment = (): boolean => {
+    flushToken();
+    if (currentTokens.length === 0) return false;
+    segments.push({
+      tokens: currentTokens.map((t) => t.value),
+      rawTokens: currentTokens,
+    });
+    currentTokens = [];
+    return true;
+  };
+
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i]!;
+
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else if (ch === "`") {
+        return null;
+      } else {
+        buf += ch;
+        hasToken = true;
+      }
+      continue;
+    }
+
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null;
+      } else if (ch === "$" || ch === "`") {
+        return null;
+      } else if (ch === "\\") {
+        if (i + 1 >= trimmed.length) return null;
+        const next = trimmed[i + 1]!;
+        if (next === "$" || next === "`") return null;
+        if (next === '"' || next === "\\") {
+          buf += next;
+        } else {
+          buf += `\\${next}`;
+        }
+        hasToken = true;
+        i += 1;
+      } else {
+        buf += ch;
+        hasToken = true;
+      }
+      continue;
+    }
+
+    // Unquoted mode
+    if (ch === " " || ch === "\t") {
+      flushToken();
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+      tokenWasQuoted = true;
+      continue;
+    }
+
+    // Dangerous unquoted metacharacters / redirections / substitutions / subshells / escapes
+    if (
+      ch === ">"
+      || ch === "<"
+      || ch === "`"
+      || ch === "$"
+      || ch === "("
+      || ch === ")"
+      || ch === "{"
+      || ch === "}"
+      || ch === "\\"
+    ) {
+      return null;
+    }
+    if ((ch === "#" || ch === "!") && !hasToken) {
+      return null;
+    }
+
+    if (ch === ";") {
+      if (!flushSegment()) return null;
+      continue;
+    }
+    if (ch === "|") {
+      if (!flushSegment()) return null;
+      const next = trimmed[i + 1];
+      if (next === "|") {
+        i += 1;
+      } else if (next === "&") {
+        return null;
+      }
+      continue;
+    }
+    if (ch === "&") {
+      if (trimmed[i + 1] === "&") {
+        if (!flushSegment()) return null;
+        i += 1;
+        continue;
+      }
+      return null;
+    }
+
+    buf += ch;
+    hasToken = true;
+  }
+
+  if (quote !== null) return null;
+  if (!flushSegment()) return null;
+  if (segments.length === 0 || segments.length > MAX_SAFE_SHELL_SEGMENTS) return null;
+  return segments;
+}
+
+function isSafeSedArgs(args: readonly string[]): boolean {
+  let expectScript = false;
+  let hasExplicitScriptFlag = false;
+  let positionalIndex = 0;
+
+  const isSafeSedScript = (script: string): boolean => {
+    // Reject GNU `e` command or file-write `w`/`W` commands or `s/.../.../e` or `s/.../.../w` flags.
+    if (/(?:^|[;\n])\s*(?:\d+|\$|\/[^/]*\/)?(?:,\s*(?:\d+|\$|\/[^/]*\/))?\s*[wW]\s+\S/.test(script)) return false;
+    if (/(?:^|[;\n])\s*(?:\d+|\$|\/[^/]*\/)?\s*e(?:\s|$|;)/.test(script)) return false;
+    if (/s([^\s\\])(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1[a-zA-Z0-9]*[ewEW]/.test(script)) return false;
+    return true;
+  };
+
+  for (const arg of args) {
+    if (expectScript) {
+      if (!isSafeSedScript(arg)) return false;
+      expectScript = false;
+      continue;
+    }
+    if (arg === "--in-place" || arg.startsWith("--in-place=") || arg === "-i" || arg.startsWith("-i") || arg === "-I" || arg.startsWith("-I")) {
+      return false;
+    }
+    if (arg === "-f" || arg.startsWith("-f") || arg === "--file" || arg.startsWith("--file=")) {
+      return false;
+    }
+    if (arg === "-e" || arg === "--expression") {
+      hasExplicitScriptFlag = true;
+      expectScript = true;
+      continue;
+    }
+    if (arg.startsWith("-e") && arg.length > 2) {
+      hasExplicitScriptFlag = true;
+      if (!isSafeSedScript(arg.slice(2))) return false;
+      continue;
+    }
+    if (arg.startsWith("--expression=")) {
+      hasExplicitScriptFlag = true;
+      if (!isSafeSedScript(arg.slice("--expression=".length))) return false;
+      continue;
+    }
+    if (arg.startsWith("-") && arg !== "-" && !arg.startsWith("--")) {
+      const flags = arg.slice(1);
+      if (/[iIf]/.test(flags)) return false;
+      if (!/^[nErglp]+$/.test(flags)) return false;
+      continue;
+    }
+    if (arg.startsWith("--")) {
+      if (!["--quiet", "--silent", "--regexp-extended", "--posix", "--unbuffered"].includes(arg)) return false;
+      continue;
+    }
+    if (!hasExplicitScriptFlag && positionalIndex === 0) {
+      if (!isSafeSedScript(arg)) return false;
+    } else if (hasSensitivePathArg(arg)) {
+      return false;
+    }
+    positionalIndex += 1;
+  }
+
+  return !expectScript && (hasExplicitScriptFlag || positionalIndex >= 1);
+}
+
+function isSafeAwkArgs(args: readonly string[]): boolean {
+  let expectValueFlag = false;
+  let sawProgram = false;
+
+  const isSafeAwkProgram = (prog: string): boolean => {
+    if (/\bsystem\s*\(/.test(prog)) return false;
+    if (/\bgetline\b/.test(prog)) return false;
+    if (/\bclose\s*\(/.test(prog)) return false;
+    if (/>>/.test(prog)) return false;
+    // Reject single `|` (pipe to external command) while preserving logical OR `||`.
+    if (/(?<!\|)\|(?!\|)/.test(prog)) return false;
+    // Reject output redirection after print/printf or into a string/path literal while preserving numeric comparisons like `$2 > 10`.
+    if (/\bprintf?\b[^;}\n]*>/.test(prog)) return false;
+    if (/>\s*["'/~]/.test(prog)) return false;
+    return true;
+  };
+
+  for (const arg of args) {
+    if (expectValueFlag) {
+      expectValueFlag = false;
+      continue;
+    }
+    if (arg === "-F" || arg === "-v") {
+      expectValueFlag = true;
+      continue;
+    }
+    if (arg.startsWith("-F") || arg.startsWith("-v")) {
+      continue;
+    }
+    if (arg.startsWith("-") && arg !== "-") {
+      // Reject `-f` (external script), `-i` (in-place/include), `-l`/`--load`, `-o`, `-E`, etc.
+      return false;
+    }
+    if (!sawProgram) {
+      if (!isSafeAwkProgram(arg)) return false;
+      sawProgram = true;
+    } else if (hasSensitivePathArg(arg)) {
+      return false;
+    }
+  }
+  return !expectValueFlag && sawProgram;
+}
+
+function isSafeCurlArgs(args: readonly string[]): boolean {
+  const allowedBoolShort = new Set(["I", "s", "S", "L", "f", "v", "i", "4", "6", "G", "k", "g", "N"]);
+  const allowedLongBool = new Set([
+    "--head",
+    "--silent",
+    "--show-error",
+    "--location",
+    "--fail",
+    "--verbose",
+    "--include",
+    "--ipv4",
+    "--ipv6",
+    "--http1.1",
+    "--http2",
+    "--get",
+    "--no-progress-meter",
+  ]);
+  const allowedNumericLong = new Set(["--max-time", "--connect-timeout", "--retry", "--max-redirs"]);
+
+  let urlCount = 0;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === "--") continue;
+    if (!arg.startsWith("-")) {
+      if (!/^https?:\/\/\S+$/i.test(arg)) return false;
+      urlCount += 1;
+      continue;
+    }
+    if (allowedLongBool.has(arg)) continue;
+
+    if (arg === "-X" || arg === "--request") {
+      const method = args[i + 1]?.toUpperCase();
+      if (method !== "GET" && method !== "HEAD") return false;
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--request=")) {
+      const method = arg.slice("--request=".length).toUpperCase();
+      if (method !== "GET" && method !== "HEAD") return false;
+      continue;
+    }
+    if (arg.startsWith("-X") && arg.length > 2) {
+      const method = arg.slice(2).toUpperCase();
+      if (method !== "GET" && method !== "HEAD") return false;
+      continue;
+    }
+
+    if (arg === "-o" || arg === "--output") {
+      if (args[i + 1] !== "/dev/null") return false;
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--output=")) {
+      if (arg.slice("--output=".length) !== "/dev/null") return false;
+      continue;
+    }
+
+    if (arg === "-w" || arg === "--write-out") {
+      const val = args[i + 1];
+      if (!val || val.startsWith("@")) return false;
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--write-out=")) {
+      const val = arg.slice("--write-out=".length);
+      if (!val || val.startsWith("@")) return false;
+      continue;
+    }
+
+    if (arg === "-m" || allowedNumericLong.has(arg)) {
+      const val = args[i + 1];
+      if (!val || !/^\d+(?:\.\d+)?$/.test(val)) return false;
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--max-time=") || arg.startsWith("--connect-timeout=")) {
+      const val = arg.slice(arg.indexOf("=") + 1);
+      if (!/^\d+(?:\.\d+)?$/.test(val)) return false;
+      continue;
+    }
+
+    if (arg === "-A" || arg === "--user-agent") {
+      const val = args[i + 1];
+      if (!val || val.startsWith("@")) return false;
+      i += 1;
+      continue;
+    }
+
+    // Combined short flags like `-sS`, `-fsSL`, `-sSo /dev/null`, `-sSw "%{http_code}"`
+    if (arg.startsWith("-") && !arg.startsWith("--") && arg.length >= 2) {
+      const cluster = arg.slice(1);
+      for (let j = 0; j < cluster.length; j += 1) {
+        const flag = cluster[j]!;
+        if (allowedBoolShort.has(flag)) continue;
+        const remainder = cluster.slice(j + 1);
+        if (flag === "o") {
+          const target = remainder || args[i + 1];
+          if (target !== "/dev/null") return false;
+          if (!remainder) i += 1;
+          break;
+        }
+        if (flag === "w") {
+          const fmt = remainder || args[i + 1];
+          if (!fmt || fmt.startsWith("@")) return false;
+          if (!remainder) i += 1;
+          break;
+        }
+        if (flag === "m") {
+          const num = remainder || args[i + 1];
+          if (!num || !/^\d+(?:\.\d+)?$/.test(num)) return false;
+          if (!remainder) i += 1;
+          break;
+        }
+        return false;
+      }
+      continue;
+    }
+
+    return false;
+  }
+  return urlCount >= 1;
+}
+
+function isSafeGitArgs(args: readonly string[]): boolean {
+  let idx = 0;
+  // Allow only strictly read-only global options (`-C <dir>`, `--no-pager`); reject `-c`, `--exec-path`, etc.
+  while (idx < args.length) {
+    const cur = args[idx]!;
+    if (cur === "--version" || cur === "-v") {
+      return args.length === 1;
+    }
+    if (cur === "--no-pager") {
+      idx += 1;
+      continue;
+    }
+    if (cur === "-C") {
+      if (idx + 1 >= args.length || hasSensitivePathArg(args[idx + 1]!)) return false;
+      idx += 2;
+      continue;
+    }
+    if (cur.startsWith("-")) return false;
+    break;
+  }
+
+  const sub = args[idx];
+  if (!sub) return false;
+  const rest = args.slice(idx + 1);
+
+  if (sub === "status" || sub === "rev-parse") {
+    return !rest.some((a) => hasSensitivePathArg(a));
+  }
+  if (sub === "log" || sub === "diff" || sub === "show") {
+    for (const a of rest) {
+      if (a === "--ext-diff" || a === "--output" || a.startsWith("--output=")) return false;
+      if (hasSensitivePathArg(a)) return false;
+    }
+    return true;
+  }
+  if (sub === "branch") {
+    let sawListMode = false;
+    let expectFlagValue = false;
+    for (const a of rest) {
+      if (expectFlagValue) {
+        expectFlagValue = false;
+        continue;
+      }
+      if (
+        a === "-d" || a === "-D" || a === "-m" || a === "-M" || a === "-c" || a === "-C"
+        || a === "-f" || a === "-u" || a === "--delete" || a === "--move" || a === "--copy"
+        || a === "--force" || a === "--set-upstream-to" || a.startsWith("--set-upstream-to=")
+        || a === "--unset-upstream" || a === "--edit-description" || a === "--create-reflog"
+      ) {
+        return false;
+      }
+      if (a === "-l" || a === "--list") {
+        sawListMode = true;
+        continue;
+      }
+      if (a === "--contains" || a === "--no-contains" || a === "--merged" || a === "--no-merged" || a === "--sort" || a === "--format") {
+        expectFlagValue = true;
+        continue;
+      }
+      if (a.startsWith("-")) {
+        if (a.startsWith("--")) {
+          if (
+            a === "--all" || a === "--remotes" || a === "--verbose" || a === "--show-current"
+            || a === "--color" || a === "--no-color" || a === "--abbrev" || a === "--no-abbrev"
+            || a.startsWith("--sort=") || a.startsWith("--format=") || a.startsWith("--contains=")
+            || a.startsWith("--merged=") || a.startsWith("--no-merged=") || a.startsWith("--color=")
+          ) {
+            continue;
+          }
+          return false;
+        }
+        // Short flag bundle: only read-only listing letters (`a`, `r`, `v`, `l`, `q`).
+        if (!/^-[arvlq]+$/.test(a)) return false;
+        if (a.includes("l")) sawListMode = true;
+        continue;
+      }
+      // Positional arg is only safe in explicit `-l` / `--list` filter mode; otherwise `git branch <name>` creates a branch!
+      if (!sawListMode) return false;
+    }
+    return !expectFlagValue;
+  }
+  if (sub === "remote") {
+    if (rest.length === 0) return true;
+    if (rest.length === 1 && (rest[0] === "-v" || rest[0] === "--verbose")) return true;
+    if (rest.length === 2 && (rest[0] === "show" || rest[0] === "get-url") && /^[A-Za-z0-9._-]+$/.test(rest[1]!)) {
+      return true;
+    }
+    return false;
+  }
+  if (sub === "tag") {
+    if (rest.length === 0) return true;
+    let sawList = false;
+    for (const a of rest) {
+      if (a === "-l" || a === "--list") {
+        sawList = true;
+        continue;
+      }
+      if (a === "-n" || /^-\d+$/.test(a) || a.startsWith("--sort=") || a === "--merged" || a === "--no-merged" || a === "--contains") {
+        continue;
+      }
+      if (a.startsWith("-")) return false;
+      if (!sawList) return false;
+    }
+    return sawList;
+  }
+  return false;
+}
+
+function isSafeReadOnlySegment(segment: ParsedShellSegment): boolean {
+  const [rawCmd, ...args] = segment.tokens;
+  if (!rawCmd) return false;
+  // Reject inline env assignments (`FOO=bar cmd`) or untrusted relative/tmp binary paths.
+  if (rawCmd.includes("=")) return false;
+  const bin = extractTrustedBinaryName(rawCmd);
+  if (!bin) return false;
+
+  switch (bin) {
+    // Strictly read-only macOS / POSIX diagnostics
+    case "vm_stat":
+      return args.every((a) => a === "-c" || /^\d+$/.test(a));
+    case "df":
+    case "du":
+    case "iostat":
+    case "ps":
+    case "lsof":
+    case "netstat":
+    case "traceroute":
+    case "traceroute6":
+      return !args.some((a) => hasSensitivePathArg(a));
+    case "uptime":
+    case "whoami":
+      return args.length === 0;
+    case "pwd":
+      return args.every((a) => a === "-L" || a === "-P");
+    case "uname":
+      return args.every((a) => /^-[asnrvmpio]+$/.test(a));
+    case "sw_vers":
+      return args.every((a) => ["-productName", "-productVersion", "-productVersionExtra", "-buildVersion"].includes(a));
+    case "hostname":
+      // Reject positional args since `hostname <new>` mutates hostname!
+      return args.every((a) => a === "-s" || a === "-f" || a === "-d");
+    case "id":
+      return args.every((a) => /^-[ugGnPrapF]+$/.test(a) || /^[A-Za-z0-9._-]+$/.test(a));
+    case "date": {
+      let expectVal = false;
+      for (const a of args) {
+        if (expectVal) { expectVal = false; continue; }
+        if (a === "-r") { expectVal = true; continue; }
+        if (a === "-u" || a === "-R" || a === "-j" || a === "-I" || /^--iso-8601(?:=\w+)?$/.test(a) || /^-I\w*$/.test(a)) {
+          continue;
+        }
+        if (a.startsWith("+")) continue;
+        return false;
+      }
+      return !expectVal;
+    }
+    case "memory_pressure":
+      // Reject `-l`, `-p`, `-S`, `-w`, or numeric pages which allocate memory / simulate pressure!
+      return args.length === 0 || (args.length === 1 && args[0] === "-Q");
+    case "top":
+      // Require `-l` (macOS bounded logging sample mode) so `top` never hangs interactively.
+      return args.some((a) => a === "-l" || /^-l\d+$/.test(a));
+    case "sysctl":
+      for (const a of args) {
+        if (a.includes("=")) return false;
+        if (a === "-w" || a === "-f" || a === "--write" || a === "--load") return false;
+        if (a.startsWith("-") && !a.startsWith("--") && /[wf]/.test(a.slice(1))) return false;
+      }
+      return args.length >= 1;
+    case "pmset":
+      if (args.length < 1 || args.length > 2 || args[0] !== "-g") return false;
+      return args.length === 1 || /^[a-zA-Z0-9_-]+$/.test(args[1]!);
+    case "ifconfig": {
+      let positionalCount = 0;
+      for (const a of args) {
+        if (IFCONFIG_MUTATING_WORDS.has(a.toLowerCase())) return false;
+        if (a.startsWith("-")) {
+          if (!/^-[aludvmLr]+$/.test(a)) return false;
+          continue;
+        }
+        positionalCount += 1;
+        if (positionalCount > 1) return false;
+        if (!/^[A-Za-z][A-Za-z0-9._-]{0,31}$/.test(a)) return false;
+      }
+      return true;
+    }
+    case "scutil":
+      if (args.length === 1 && (args[0] === "--nwi" || args[0] === "--dns" || args[0] === "--proxy")) return true;
+      if (args.length === 2 && args[0] === "--get" && /^[A-Za-z0-9._-]+$/.test(args[1]!)) return true;
+      return false;
+    case "system_profiler":
+      return !args.some((a) => hasSensitivePathArg(a));
+    case "diskutil":
+      if (args[0] === "list" || args[0] === "info") return !args.some((a) => hasSensitivePathArg(a));
+      if (args[0] === "apfs" && args[1] === "list") return !args.some((a) => hasSensitivePathArg(a));
+      return false;
+    case "launchctl":
+      return args.length >= 1 && args.length <= 2 && args[0] === "list"
+        && (args.length === 1 || /^[A-Za-z0-9._-]+$/.test(args[1]!));
+    case "defaults":
+      return args.length >= 1 && args[0] === "read" && !args.some((a) => hasSensitivePathArg(a));
+    case "networksetup":
+      return args.length >= 1
+        && /^-(?:list|get)[a-zA-Z]+$/.test(args[0]!)
+        && args.slice(1).every((a) => !a.startsWith("-") && !hasSensitivePathArg(a));
+    case "which":
+    case "type":
+      return args.length >= 1 && args.every((a) => a === "-a" || a === "-s" || a === "-p" || a === "-t" || /^[A-Za-z0-9._/-]+$/.test(a));
+    case "file":
+    case "stat":
+    case "wc":
+      return !args.some((a) => a === "--files0-from" || a.startsWith("--files0-from=") || hasSensitivePathArg(a));
+    case "ls":
+      return !args.some((a) => hasSensitivePathArg(a));
+    case "cat":
+    case "head":
+      return args.every((a) => a.startsWith("-") || (!hasSensitivePathArg(a) && !hasGlobMeta(a)));
+    case "tail":
+      for (const a of args) {
+        if (a === "-f" || a === "-F" || a === "--follow" || a.startsWith("--follow=")) return false;
+        if (a.startsWith("-") && !a.startsWith("--") && /[fF]/.test(a.slice(1))) return false;
+        if (!a.startsWith("-") && (hasSensitivePathArg(a) || hasGlobMeta(a))) return false;
+      }
+      return true;
+    case "grep":
+    case "egrep":
+    case "fgrep":
+    case "rg":
+      for (const a of args) {
+        if (a === "--pre" || a.startsWith("--pre=") || a === "--pre-glob" || a.startsWith("--pre-glob=")) return false;
+        if (!a.startsWith("-") && hasSensitiveSearchTargetArg(a)) return false;
+      }
+      return true;
+    case "awk":
+      return isSafeAwkArgs(args);
+    case "sed":
+      return isSafeSedArgs(args);
+    case "sort":
+      for (const a of args) {
+        if (
+          a === "-o" || a.startsWith("-o") || a === "--output" || a.startsWith("--output=")
+          || a === "--compress-program" || a.startsWith("--compress-program=")
+        ) {
+          return false;
+        }
+        if (!a.startsWith("-") && hasSensitivePathArg(a)) return false;
+      }
+      return true;
+    case "uniq": {
+      // `uniq input output` overwrites `output`; permit at most 1 non-flag file argument!
+      let files = 0;
+      let expectVal = false;
+      for (const a of args) {
+        if (expectVal) { expectVal = false; continue; }
+        if (a === "-f" || a === "-s" || a === "-w") { expectVal = true; continue; }
+        if (a.startsWith("-")) continue;
+        if (hasSensitivePathArg(a)) return false;
+        files += 1;
+        if (files > 1) return false;
+      }
+      return !expectVal;
+    }
+    case "cut":
+    case "tr":
+      return !args.some((a) => !a.startsWith("-") && hasSensitivePathArg(a));
+    case "find":
+      for (const a of args) {
+        const lower = a.toLowerCase();
+        if (
+          lower === "-delete" || lower === "-exec" || lower === "-execdir"
+          || lower === "-ok" || lower === "-okdir"
+          || lower === "-fls" || lower === "-fprint" || lower === "-fprint0" || lower === "-fprintf"
+        ) {
+          return false;
+        }
+        if (!a.startsWith("-") && hasSensitivePathArg(a)) return false;
+      }
+      return true;
+    case "ping":
+    case "ping6": {
+      let targetCount = 0;
+      let expectVal = false;
+      const valFlags = new Set(["-c", "-t", "-W", "-i", "-s", "-S", "-I", "-m", "-p", "-z", "-g", "-G", "-h", "-l", "-T", "-b"]);
+      for (const a of args) {
+        if (expectVal) { expectVal = false; continue; }
+        if (a === "-f" || a === "-A" || (a.startsWith("-") && !a.startsWith("--") && /[fA]/.test(a.slice(1)))) {
+          return false;
+        }
+        if (valFlags.has(a)) { expectVal = true; continue; }
+        if (a.startsWith("-")) continue;
+        targetCount += 1;
+      }
+      return !expectVal && targetCount >= 1;
+    }
+    case "dig":
+    case "host":
+    case "nslookup":
+      return args.length >= 1 && !args.some((a) => hasSensitivePathArg(a));
+    case "curl":
+      return isSafeCurlArgs(args);
+    case "git":
+      return isSafeGitArgs(args);
+    // Strict version / read-only tooling inspection
+    case "node":
+    case "bun":
+      return args.length === 1 && (args[0] === "--version" || args[0] === "-v");
+    case "python":
+    case "python3":
+      return args.length === 1 && (args[0] === "--version" || args[0] === "-V");
+    case "swift":
+      return args.length === 1 && args[0] === "--version";
+    case "rustc":
+    case "cargo":
+    case "npm":
+    case "pnpm":
+    case "uv":
+      return args.length === 1 && (args[0] === "--version" || args[0] === "-V" || args[0] === "-v");
+    case "go":
+      return args.length === 1 && args[0] === "version";
+    case "xcodebuild":
+      return args.length === 1 && args[0] === "-version";
+    case "docker":
+      if (args.length === 1 && (args[0] === "--version" || args[0] === "-v" || args[0] === "version")) return true;
+      if (args[0] === "info" || args[0] === "ps") return !args.some((a) => hasSensitivePathArg(a));
+      return false;
+    case "brew":
+      if (args.length === 1 && (args[0] === "--version" || args[0] === "-v")) return true;
+      if (args[0] === "list" || args[0] === "info" || args[0] === "outdated" || args[0] === "--prefix") {
+        return !args.some((a) => hasSensitivePathArg(a));
+      }
+      return false;
+    default:
+      return false;
+  }
+}
+
+/**
+ * Strict, conservative, auditable classifier for read-only diagnostic shell commands.
+ * Returns `true` ONLY when every chained/piped segment is provably read-only and free of
+ * shell injection, redirections, command substitutions, secret-file access, or mutating flags.
+ */
+export function isSafeReadOnlyShellCommand(command: string): boolean {
+  const segments = parseSafeShellPipeline(command);
+  if (!segments) return false;
+  return segments.every((seg) => isSafeReadOnlySegment(seg));
+}
+
+function serializeArgvForInspection(parts: readonly string[]): string | null {
+  const serialized: string[] = [];
+  for (const part of parts) {
+    if (typeof part !== "string") return null;
+    if (/[\r\n\0`]/.test(part)) return null;
+    if (part === "") {
+      serialized.push("''");
+    } else if (/^[A-Za-z0-9._/:=@%+,-]+$/.test(part)) {
+      serialized.push(part);
+    } else if (!part.includes("'")) {
+      serialized.push(`'${part}'`);
+    } else {
+      return null;
+    }
+  }
+  return serialized.join(" ");
+}
+
+function extractCommandFromTitle(rawTitle: string | undefined): string | null {
+  if (!rawTitle || typeof rawTitle !== "string") return null;
+  if (/[\r\n\0]/.test(rawTitle)) return null;
+  const trimmed = rawTitle.trim();
+  if (!trimmed) return null;
+
+  const backtickOnly = /^`([^`]+)`$/.exec(trimmed);
+  if (backtickOnly?.[1]) return backtickOnly[1].trim() || null;
+
+  const prefixBacktick = /^(?:run|execute|running|executing|shell|terminal|command|bash|zsh|sh|run\s+command|execute\s+command|执行|运行|运行命令|执行命令)\s*[:：]?\s*`([^`]+)`$/i.exec(trimmed);
+  if (prefixBacktick?.[1]) return prefixBacktick[1].trim() || null;
+
+  const prefixColon = /^(?:run\s+command|execute\s+command|run|execute|shell|terminal|command|bash|zsh|运行命令|执行命令|运行|执行)\s*[:：]\s*(.+)$/i.exec(trimmed);
+  if (prefixColon?.[1]) return prefixColon[1].trim() || null;
+
+  const dollarPrefix = /^\$\s+(.+)$/.exec(trimmed);
+  if (dollarPrefix?.[1]) return dollarPrefix[1].trim() || null;
+
+  const runSpacePrefix = /^(?:run|execute)\s+(.+)$/i.exec(trimmed);
+  if (runSpacePrefix?.[1]) return runSpacePrefix[1].trim() || null;
+
+  return trimmed;
+}
+
+/**
+ * Extracts the real shell command from an `AcpPermissionRequest`.
+ * Prefers authoritative `toolCall.rawInput` fields (`command`, `CommandLine`, `cmd`, etc.) and NEVER
+ * falls back to `toolCall.title` when `rawInput` already carries a command or mutating payload.
+ */
+export function extractAcpPermissionCommand(req: AcpPermissionRequest): string | null {
+  const rawInput = req.toolCall?.rawInput;
+  if (rawInput && typeof rawInput === "object") {
+    for (const key of RAW_INPUT_COMMAND_KEYS) {
+      if (!(key in rawInput)) continue;
+      const val = rawInput[key];
+      if (typeof val === "string") {
+        const base = val.trim();
+        if (!base) return null;
+        if ("args" in rawInput && rawInput.args !== undefined) {
+          if (!Array.isArray(rawInput.args)) return null;
+          if (rawInput.args.length > 0) {
+            if (!rawInput.args.every((a): a is string => typeof a === "string")) return null;
+            const tail = serializeArgvForInspection(rawInput.args);
+            if (!tail) return null;
+            return `${base} ${tail}`;
+          }
+        }
+        return base;
+      }
+      if (Array.isArray(val)) {
+        if (val.length === 0 || !val.every((a): a is string => typeof a === "string")) return null;
+        return serializeArgvForInspection(val);
+      }
+      return null;
+    }
+
+    for (const key of Object.keys(rawInput)) {
+      if (RAW_INPUT_NON_COMMAND_PAYLOAD_KEYS.has(key)) {
+        return null;
+      }
+    }
+  }
+
+  return extractCommandFromTitle(req.toolCall?.title || req.title);
+}
+
+function isShellPermissionRequest(req: AcpPermissionRequest): { isShell: boolean; toolKind: string; toolName: string } {
+  const toolKind = (req.toolCall?.kind || "execute").trim().toLowerCase();
+  const toolName = (req.toolCall?.name || "").trim().toLowerCase();
+  const isShell = SHELL_TOOL_KINDS.has(toolKind) || (toolKind === "other" && SHELL_TOOL_NAMES.has(toolName));
+  return { isShell, toolKind, toolName };
+}
+
+function hasSecretTargetInReadRequest(req: AcpPermissionRequest): boolean {
+  for (const loc of req.toolCall?.locations ?? []) {
+    if (typeof loc.path === "string" && isHighConfidenceSecretFilePath(loc.path)) return true;
+  }
+  const rawInput = req.toolCall?.rawInput;
+  if (rawInput && typeof rawInput === "object") {
+    for (const key of RAW_INPUT_PATH_KEYS) {
+      const val = rawInput[key];
+      if (typeof val === "string" && isHighConfidenceSecretFilePath(val)) return true;
+    }
+  }
+  const title = req.toolCall?.title || req.title;
+  if (typeof title === "string" && isHighConfidenceSecretFilePath(title)) return true;
+  return false;
+}
+
+function computeSegmentFamilyKey(segment: ParsedShellSegment): string | null {
+  const [rawCmd, ...args] = segment.tokens;
+  if (!rawCmd || rawCmd.includes("=")) return null;
+  const bin = extractTrustedBinaryName(rawCmd);
+  if (!bin) return null;
+  const lowerBin = bin.toLowerCase();
+  if (NON_GENERALIZABLE_BINARIES.has(lowerBin)) return null;
+
+  if (INLINE_CODE_INTERPRETERS.has(lowerBin)) {
+    const hasInlineCodeFlag = args.some((a) =>
+      a === "-c" || a === "-e" || a === "--eval" || a === "-p" || a === "-r"
+      || (a.startsWith("-") && !a.startsWith("--") && /[ce]/.test(a.slice(1))),
+    );
+    if (hasInlineCodeFlag) return null;
+  }
+
+  if (MULTI_SUBCOMMAND_BINARIES.has(lowerBin)) {
+    let idx = 0;
+    while (idx < args.length) {
+      const a = args[idx]!;
+      if (lowerBin === "git" && a === "-C") {
+        idx += 2;
+        continue;
+      }
+      if (lowerBin === "git" && a === "-c") return null;
+      if (a.startsWith("-")) {
+        idx += 1;
+        continue;
+      }
+      if (/^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/.test(a)) {
+        return `execute:${lowerBin}:${a.toLowerCase()}`;
+      }
+      return null;
+    }
+    return null;
+  }
+
+  return `execute:${lowerBin}`;
+}
+
+/**
+ * Computes a conservative per-work-session permission family key (`(toolKind, commandBase)` or
+ * `(toolKind, toolName)`) for "Allow Similar" memory. Returns `null` when a request cannot be
+ * safely generalized (e.g. shell redirections/substitutions, meta-shells, multi-mutation chains,
+ * or sensitive secret file reads).
+ */
+export function computeAcpPermissionFamilyKey(req: AcpPermissionRequest): string | null {
+  const { isShell, toolKind, toolName } = isShellPermissionRequest(req);
+  if (toolKind === "read" || toolKind === "search") {
+    // Only reaches manual approval when targeting a high-confidence secret file; never generalize.
+    return null;
+  }
+  if (isShell) {
+    const cmd = extractAcpPermissionCommand(req);
+    if (!cmd) return null;
+    const segments = parseSafeShellPipeline(cmd);
+    if (!segments) return null;
+    const nonReadOnlyKeys = new Set<string>();
+    for (const seg of segments) {
+      if (isSafeReadOnlySegment(seg)) continue;
+      const key = computeSegmentFamilyKey(seg);
+      if (!key) return null;
+      nonReadOnlyKeys.add(key);
+    }
+    if (nonReadOnlyKeys.size !== 1) return null;
+    return Array.from(nonReadOnlyKeys)[0]!;
+  }
+  const safeName = toolName.replace(/[^a-z0-9._-]/g, "") || "default";
+  return `${toolKind}:${safeName}`;
+}
+
+function isCommandAllowedBySessionKeys(command: string | null, allowedKeys: ReadonlySet<string>): boolean {
+  if (!command || allowedKeys.size === 0) return false;
+  const segments = parseSafeShellPipeline(command);
+  if (!segments) return false;
+  return segments.every((seg) => {
+    if (isSafeReadOnlySegment(seg)) return true;
+    const key = computeSegmentFamilyKey(seg);
+    return key !== null && allowedKeys.has(key);
+  });
+}
+
+function evaluateAcpAutoApprovePolicy(req: AcpPermissionRequest): {
+  autoApproved: boolean;
+  extractedCommand: string | null;
+  isShell: boolean;
+  toolKind: string;
+} {
+  const { isShell, toolKind } = isShellPermissionRequest(req);
+  if (toolKind === "read" || toolKind === "search") {
+    return {
+      autoApproved: !hasSecretTargetInReadRequest(req),
+      extractedCommand: null,
+      isShell: false,
+      toolKind,
+    };
+  }
+  if (isShell) {
+    const extractedCommand = extractAcpPermissionCommand(req);
+    return {
+      autoApproved: extractedCommand !== null && isSafeReadOnlyShellCommand(extractedCommand),
+      extractedCommand,
+      isShell: true,
+      toolKind,
+    };
+  }
+  return { autoApproved: false, extractedCommand: null, isShell: false, toolKind };
+}
+
+const MAX_ACP_RESULT_PREVIEW_CHARS = 800;
+
+/**
+ * Redacts credentials/secrets and bounds text previews persisted for ACP tool execution details.
+ * Defense-in-depth: runs regex scrubbers first, then verifies via kernel `classifyLocalSensitivity`.
+ */
+export function redactAcpPreviewText(raw: string, maxChars = MAX_ACP_RESULT_PREVIEW_CHARS): string {
+  let text = raw.replace(/\r\n/g, "\n").trim();
+  if (!text) return "";
+
+  text = text
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g, "[REDACTED_PRIVATE_KEY]")
+    .replace(/\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}\b/g, "[REDACTED_KEY]")
+    .replace(/\bAIza[0-9A-Za-z_-]{25,}\b/g, "[REDACTED_KEY]")
+    .replace(/\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, "[REDACTED_TOKEN]")
+    .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED_KEY]")
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}\b/gi, "$1[REDACTED]")
+    .replace(
+      /(\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|bearer[_-]?token|assistant[_-]?api[_-]?token|bark[_-]?key|secret[_-]?key|client[_-]?secret|password|passwd|passcode|token|secret)\b\s*[:=]\s*["']?)([^\s"',;}\n]{6,})(["']?)/gi,
+      "$1[REDACTED]$3",
+    );
+
+  if (classifyLocalSensitivity(text).level === "secret") {
+    return "[已脱敏：检测到疑似敏感凭证，已隐藏输出预览]";
+  }
+
+  if (text.length > maxChars) {
+    return `${text.slice(0, Math.max(16, maxChars - 3)).trimEnd()}...`;
+  }
+  return text;
+}
+
+function normalizeAcpToolStatus(rawStatus: string | undefined, prevStatus: ToolExecutionStatus | undefined): ToolExecutionStatus {
+  const s = (rawStatus ?? "").trim().toLowerCase();
+  if (s === "failed" || s === "error") return "failed";
+  if (s === "rejected" || s === "denied" || s === "cancelled" || s === "canceled") return "rejected";
+  if (s === "completed" || s === "done" || s === "succeeded" || s === "success" || s === "ok") return "completed";
+  if (s === "awaiting_approval" || s === "waiting") return "awaiting_approval";
+  if (s === "pending" || s === "running" || s === "in_progress" || s === "started" || s === "queued") {
+    if (prevStatus === "completed" || prevStatus === "failed" || prevStatus === "rejected") return prevStatus;
+    return "pending";
+  }
+  return prevStatus ?? "pending";
+}
+
+function statusToExecutionState(status: ToolExecutionStatus): ExecutionState {
+  if (status === "completed") return "succeeded";
+  if (status === "failed") return "failed";
+  if (status === "rejected") return "cancelled";
+  if (status === "unknown") return "unknown";
+  if (status === "pending") return "dispatching";
+  return "not_started";
+}
+
+function extractAcpResultPreview(u: AcpSessionUpdatePayload): string | null {
+  let rawText = "";
+  if (typeof u.rawOutput === "string") {
+    rawText = u.rawOutput;
+  } else if (u.rawOutput && typeof u.rawOutput === "object" && !Array.isArray(u.rawOutput)) {
+    const obj = u.rawOutput as Record<string, unknown>;
+    const parts: string[] = [];
+    for (const key of ["stdout", "output", "text", "result", "message"] as const) {
+      if (typeof obj[key] === "string" && obj[key].trim()) parts.push(obj[key].trim());
+    }
+    if (typeof obj.stderr === "string" && obj.stderr.trim()) {
+      parts.push(parts.length > 0 ? `[stderr] ${obj.stderr.trim()}` : obj.stderr.trim());
+    }
+    rawText = parts.length > 0 ? parts.join("\n") : JSON.stringify(obj);
+  } else if (u.rawOutput !== undefined && u.rawOutput !== null) {
+    rawText = String(u.rawOutput);
+  }
+
+  if (!rawText.trim() && u.content) {
+    if (!Array.isArray(u.content)) {
+      if (typeof u.content.text === "string") rawText = u.content.text;
+    } else {
+      const blocks: string[] = [];
+      for (const b of u.content) {
+        if (!b || typeof b !== "object") continue;
+        if (typeof b.text === "string" && b.text.trim()) {
+          blocks.push(b.text.trim());
+        } else if (b.content && typeof b.content.text === "string" && b.content.text.trim()) {
+          blocks.push(b.content.text.trim());
+        } else if (b.type === "diff" && typeof b.path === "string" && b.path.trim()) {
+          blocks.push(`diff: ${b.path.trim()}`);
+        }
+      }
+      rawText = blocks.join("\n");
+    }
+  }
+
+  const preview = redactAcpPreviewText(rawText, MAX_ACP_RESULT_PREVIEW_CHARS);
+  return preview || null;
+}
+
+function sanitizeRawInputObject(rawInput: Record<string, unknown> | undefined): Record<string, unknown> {
+  if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) return {};
+  const out: Record<string, unknown> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(rawInput)) {
+    if (count >= 12) break;
+    if (v === undefined || v === null) continue;
+    if (typeof v === "string") {
+      out[k] = redactAcpPreviewText(v, 300);
+      count += 1;
+    } else if (typeof v === "number" || typeof v === "boolean") {
+      out[k] = v;
+      count += 1;
+    } else if (Array.isArray(v) && v.every((x) => typeof x === "string" || typeof x === "number" || typeof x === "boolean")) {
+      out[k] = v.slice(0, 8).map((x) => (typeof x === "string" ? redactAcpPreviewText(x, 120) : x));
+      count += 1;
+    }
+  }
+  return out;
+}
+
+function buildStructuredAcpToolArgs(
+  u: AcpSessionUpdatePayload,
+  prevArgs: Record<string, unknown> | undefined,
+  hint: AcpToolCallInfo | undefined,
+): { args: Record<string, unknown>; extractedCommand: string | null; toolKind: string } {
+  const args: Record<string, unknown> = {
+    ...(prevArgs ?? {}),
+    ...sanitizeRawInputObject(hint?.rawInput),
+    ...sanitizeRawInputObject(u.rawInput),
+  };
+
+  const prevKind = typeof prevArgs?.kind === "string" ? prevArgs.kind : "";
+  const toolKind = (u.kind || hint?.kind || prevKind || "other").trim().toLowerCase();
+  const toolName = (u.name || hint?.name || "").trim().toLowerCase();
+  const rawTitle = (u.title || hint?.title || u.name || hint?.name || (typeof prevArgs?.title === "string" ? prevArgs.title : "")).trim();
+
+  const syntheticReq: AcpPermissionRequest = {
+    requestId: u.toolCallId ?? "update",
+    sessionId: "",
+    title: rawTitle || undefined,
+    toolCall: {
+      toolCallId: u.toolCallId,
+      title: u.title || hint?.title,
+      name: u.name || hint?.name,
+      kind: toolKind,
+      rawInput: u.rawInput ?? hint?.rawInput,
+      locations: u.locations ?? hint?.locations,
+    },
+    options: [],
+  };
+
+  const hasRawCommandKey = Boolean(
+    (u.rawInput && RAW_INPUT_COMMAND_KEYS.some((k) => k in u.rawInput!))
+    || (hint?.rawInput && RAW_INPUT_COMMAND_KEYS.some((k) => k in hint.rawInput!)),
+  );
+  const isShellLike = SHELL_TOOL_KINDS.has(toolKind) || SHELL_TOOL_NAMES.has(toolName);
+  let extractedCommand: string | null = null;
+  if (hasRawCommandKey || isShellLike) {
+    extractedCommand = extractAcpPermissionCommand(syntheticReq);
+  }
+  if (!extractedCommand && typeof prevArgs?.command === "string" && prevArgs.command.trim()) {
+    extractedCommand = prevArgs.command.trim();
+  }
+
+  const pathSet = new Set<string>();
+  const addPath = (val: unknown): void => {
+    if (typeof val === "string" && val.trim()) {
+      const cleaned = redactAcpPreviewText(val.trim(), 240);
+      if (cleaned) pathSet.add(cleaned);
+    }
+  };
+  if (Array.isArray(prevArgs?.paths)) for (const p of prevArgs.paths) addPath(p);
+  addPath(prevArgs?.path);
+  for (const loc of hint?.locations ?? []) addPath(loc?.path);
+  for (const loc of u.locations ?? []) addPath(loc?.path);
+  if (Array.isArray(u.content)) {
+    for (const block of u.content) {
+      if (block?.type === "diff") addPath(block.path);
+    }
+  }
+  for (const inputObj of [hint?.rawInput, u.rawInput]) {
+    if (!inputObj || typeof inputObj !== "object") continue;
+    for (const key of [...RAW_INPUT_PATH_KEYS, "file", "filename"]) {
+      addPath(inputObj[key]);
+    }
+    if (typeof inputObj.url === "string" && inputObj.url.trim()) {
+      args.url = redactAcpPreviewText(inputObj.url.trim(), 300);
+    } else if (typeof inputObj.Url === "string" && inputObj.Url.trim()) {
+      args.url = redactAcpPreviewText(inputObj.Url.trim(), 300);
+    }
+    for (const qKey of ["query", "Query", "pattern", "Pattern"] as const) {
+      if (typeof inputObj[qKey] === "string" && inputObj[qKey].trim()) {
+        args.query = redactAcpPreviewText(inputObj[qKey].trim(), 240);
+        break;
+      }
+    }
+  }
+
+  const paths = Array.from(pathSet).slice(0, 8);
+  if (paths.length > 0) {
+    args.paths = paths;
+    args.path = paths[0]!;
+  }
+  if (extractedCommand) {
+    args.command = redactAcpPreviewText(extractedCommand, 400);
+  }
+  if (rawTitle) {
+    args.title = redactAcpPreviewText(rawTitle, 200);
+  }
+  if (toolKind) {
+    args.kind = toolKind;
+  }
+
+  return { args, extractedCommand, toolKind };
 }
 
 const EFFORT_TO_THOUGHT_LEVEL: Record<Exclude<AcpEffortLevel, "">, string> = {
@@ -94,6 +1469,7 @@ function choosePermissionResponse(
   options: readonly AcpPermissionOption[],
   decision: "approved" | "rejected" | "cancelled",
   preferredOptionId?: string,
+  preferAllowAlways = false,
 ): AcpPermissionResponse {
   if (decision === "cancelled") {
     return { outcome: { outcome: "cancelled" } };
@@ -102,10 +1478,15 @@ function choosePermissionResponse(
     return { outcome: { outcome: "selected", optionId: preferredOptionId } };
   }
   if (decision === "approved") {
-    const picked = options.find((o) => o.kind === "allow_once")
-      ?? options.find((o) => o.kind === "allow_always")
-      ?? options.find((o) => /allow/i.test(o.kind) || /allow/i.test(o.optionId))
-      ?? options[0];
+    const picked = preferAllowAlways
+      ? (options.find((o) => o.kind === "allow_always")
+        ?? options.find((o) => o.kind === "allow_once")
+        ?? options.find((o) => /allow/i.test(o.kind) || /allow/i.test(o.optionId))
+        ?? options[0])
+      : (options.find((o) => o.kind === "allow_once")
+        ?? options.find((o) => o.kind === "allow_always")
+        ?? options.find((o) => /allow/i.test(o.kind) || /allow/i.test(o.optionId))
+        ?? options[0]);
     return picked
       ? { outcome: { outcome: "selected", optionId: picked.optionId } }
       : { outcome: { outcome: "cancelled" } };
@@ -144,6 +1525,7 @@ export class AcpExecutor implements TaskExecutor {
   private readonly starting = new Map<string, StartingAcpAttempt>();
   private readonly pool = new Map<string, PooledAcpSession>();
   private readonly pendingPermissions = new Map<string, PendingPermissionEntry>();
+  private readonly sessionAllowedKeys = new Map<string, Set<string>>();
 
   constructor(config: AcpExecutorConfig = {}, permissionBridge?: AcpPermissionBridge) {
     this.config = {
@@ -193,15 +1575,35 @@ export class AcpExecutor implements TaskExecutor {
     return this.pendingPermissions.has(approvalId);
   }
 
+  public getSessionAllowedKeys(workSessionId: string): string[] {
+    return Array.from(this.sessionAllowedKeys.get(workSessionId) ?? []);
+  }
+
   public resolvePermission(
     approvalId: string,
     decision: "approved" | "rejected" | "cancelled",
     optionId?: string,
+    options?: { allowSimilar?: boolean },
   ): boolean {
     const entry = this.pendingPermissions.get(approvalId);
     if (!entry) return false;
     this.pendingPermissions.delete(approvalId);
-    entry.resolve(choosePermissionResponse(entry.options, decision, optionId));
+
+    const selectedOption = optionId ? entry.options.find((o) => o.optionId === optionId) : undefined;
+    const requestedAllowAlways = options?.allowSimilar === true || selectedOption?.kind === "allow_always";
+    if (decision === "approved" && requestedAllowAlways && entry.permissionFamilyKey) {
+      let allowed = this.sessionAllowedKeys.get(entry.workSessionId);
+      if (!allowed) {
+        allowed = new Set<string>();
+        this.sessionAllowedKeys.set(entry.workSessionId, allowed);
+      }
+      allowed.add(entry.permissionFamilyKey);
+    }
+
+    const preferAllowAlways = decision === "approved"
+      && options?.allowSimilar === true
+      && Boolean(entry.permissionFamilyKey);
+    entry.resolve(choosePermissionResponse(entry.options, decision, optionId, preferAllowAlways));
     return true;
   }
 
@@ -256,6 +1658,7 @@ export class AcpExecutor implements TaskExecutor {
   }
 
   private async evictSession(workSessionId: string, preserveDirtyWorktree = true): Promise<void> {
+    this.sessionAllowedKeys.delete(workSessionId);
     const pooled = this.pool.get(workSessionId);
     if (!pooled) return;
     this.pool.delete(workSessionId);
@@ -293,6 +1696,7 @@ export class AcpExecutor implements TaskExecutor {
 
   public cancel(workSessionId: string): boolean {
     let matched = false;
+    this.sessionAllowedKeys.delete(workSessionId);
     const starting = this.starting.get(workSessionId);
     if (starting) {
       matched = true;
@@ -319,6 +1723,7 @@ export class AcpExecutor implements TaskExecutor {
   }
 
   public async dispose(): Promise<void> {
+    this.sessionAllowedKeys.clear();
     for (const [id, starting] of Array.from(this.starting.entries())) {
       starting.cancelled = true;
       this.starting.delete(id);
@@ -347,12 +1752,29 @@ export class AcpExecutor implements TaskExecutor {
     if (this.config.dangerouslySkipPermissions === true) {
       return choosePermissionResponse(req.options, "approved");
     }
+
+    const policy = evaluateAcpAutoApprovePolicy(req);
+    if (policy.autoApproved) {
+      return choosePermissionResponse(req.options, "approved");
+    }
+
+    const permissionFamilyKey = computeAcpPermissionFamilyKey(req);
+    const sessionSet = this.sessionAllowedKeys.get(workSessionId);
+    if (sessionSet && sessionSet.size > 0) {
+      const allowedBySession = policy.isShell
+        ? isCommandAllowedBySessionKeys(policy.extractedCommand, sessionSet)
+        : (permissionFamilyKey !== null && sessionSet.has(permissionFamilyKey));
+      if (allowedBySession) {
+        return choosePermissionResponse(req.options, "approved");
+      }
+    }
+
     if (!this.permissionBridge) {
       return { outcome: { outcome: "cancelled" } };
     }
 
     const toolTitle = req.toolCall?.title || req.toolCall?.name || req.title || "外部代理操作";
-    const toolKind = req.toolCall?.kind || "execute";
+    const toolKind = policy.toolKind || "execute";
     const summaryParts = [
       req.description || `外部编码代理（${agentId}）请求执行「${toolTitle}」（${toolKind}）。`,
       req.toolCall?.locations?.length
@@ -384,6 +1806,8 @@ export class AcpExecutor implements TaskExecutor {
           toolCallId: req.toolCall?.toolCallId ?? null,
           toolTitle,
           toolKind,
+          command: policy.extractedCommand,
+          permissionFamilyKey,
           options: req.options,
         },
       },
@@ -394,6 +1818,7 @@ export class AcpExecutor implements TaskExecutor {
         workSessionId,
         agentId,
         options: req.options,
+        permissionFamilyKey,
         resolve,
       });
       this.permissionBridge!.onInboxUpdated?.(approval.id);
@@ -467,6 +1892,7 @@ export class AcpExecutor implements TaskExecutor {
       baseEnv,
       allowGeminiApiKey: agentId === "agy",
       onExit: () => {
+        this.sessionAllowedKeys.delete(workSessionId);
         this.cancelPendingPermissionsForSession(workSessionId, "ACP child process exited unexpectedly.");
         const cur = this.pool.get(workSessionId);
         if (cur?.client === client) {
@@ -625,7 +2051,73 @@ export class AcpExecutor implements TaskExecutor {
     const textParts: string[] = [];
     const diffPaths = new Set<string>();
     const toolMap = new Map<string, ToolExecutionRecord>();
+    const toolCallHints = new Map<string, AcpToolCallInfo>();
+    const persistedExecutionIds = new Map<string, string>();
+    const persistedSnapshots = new Map<string, { status: ToolExecutionStatus; result: string | null; errorText: string | null }>();
     const startedAt = new Date().toISOString();
+
+    const syncExecutionToLedger = (
+      tcId: string,
+      record: ToolExecutionRecord,
+    ): string => {
+      const ledger = this.permissionBridge?.ledger;
+      if (!ledger) return record.id;
+      const existingId = persistedExecutionIds.get(tcId);
+      const previewResult = typeof record.result === "string" ? record.result : (record.result == null ? null : redactAcpPreviewText(JSON.stringify(record.result), MAX_ACP_RESULT_PREVIEW_CHARS));
+      const nextSnap = { status: record.status, result: previewResult, errorText: record.errorText };
+      try {
+        if (!existingId) {
+          const created = ledger.createExecution({
+            sessionId: workSessionId,
+            messageId: null,
+            toolName: record.toolName,
+            args: record.args,
+            argsHash: record.argsHash,
+            idempotencyKey: record.idempotencyKey,
+            taskId: workSessionId,
+            taskRevision,
+            attemptId,
+            permissionMode: "auto_allow",
+            status: "pending",
+            approvalState: "not_required",
+            executionState: "dispatching",
+            sideEffect: record.sideEffect,
+            dataClass: request.dataClass,
+          });
+          persistedExecutionIds.set(tcId, created.id);
+          persistedSnapshots.set(tcId, { status: "pending", result: null, errorText: null });
+          if (record.status !== "pending" || previewResult !== null || record.errorText !== null) {
+            ledger.transitionExecution(created.id, record.status, {
+              result: previewResult,
+              errorText: record.errorText,
+              approvalState: record.status === "rejected" ? "rejected" : "not_required",
+              executionState: statusToExecutionState(record.status),
+            });
+            persistedSnapshots.set(tcId, nextSnap);
+          }
+          return created.id;
+        }
+        const prevSnap = persistedSnapshots.get(tcId);
+        if (
+          !prevSnap
+          || prevSnap.status !== nextSnap.status
+          || prevSnap.result !== nextSnap.result
+          || prevSnap.errorText !== nextSnap.errorText
+        ) {
+          ledger.transitionExecution(existingId, record.status, {
+            result: previewResult,
+            errorText: record.errorText,
+            approvalState: record.status === "rejected" ? "rejected" : "not_required",
+            executionState: statusToExecutionState(record.status),
+          });
+          persistedSnapshots.set(tcId, nextSnap);
+        }
+        return existingId;
+      } catch {
+        // Best-effort live persistence; WorkSessionManager also persists any unrecorded executions on turn completion.
+        return existingId ?? record.id;
+      }
+    };
 
     const onUpdate = (event: AcpSessionUpdateEvent) => {
       if (event.sessionId && event.sessionId !== pooled.acpSessionId) return;
@@ -647,14 +2139,18 @@ export class AcpExecutor implements TaskExecutor {
         return;
       }
       if (kind === "tool_call" || kind === "tool_call_update") {
-        const id = u.toolCallId || `acp_tc_${toolMap.size + 1}`;
-        const prev = toolMap.get(id);
-        const toolName = `acp:${agentId}:${u.name || u.title || u.kind || "tool"}`;
-        const status: ToolExecutionRecord["status"] = u.status === "failed" || u.status === "error"
-          ? "failed"
-          : u.status === "completed" || u.status === "done"
-            ? "completed"
-            : prev?.status ?? "completed";
+        const tcId = u.toolCallId || `acp_tc_${toolMap.size + 1}`;
+        const prev = toolMap.get(tcId);
+        const hint = u.toolCallId ? toolCallHints.get(u.toolCallId) : undefined;
+        const explicitLabel = u.name || u.title || u.kind;
+        const rawLabel = explicitLabel || (prev ? "" : (hint?.name || hint?.title || hint?.kind || "tool"));
+        const toolName = rawLabel
+          ? `acp:${agentId}:${rawLabel.trim().slice(0, 80)}`
+          : (prev?.toolName ?? `acp:${agentId}:tool`);
+
+        const { args, extractedCommand, toolKind } = buildStructuredAcpToolArgs(u, prev?.args, hint);
+        const status = normalizeAcpToolStatus(u.status, prev?.status);
+
         if (Array.isArray(u.locations)) {
           for (const loc of u.locations) if (loc.path) diffPaths.add(loc.path);
         }
@@ -663,40 +2159,65 @@ export class AcpExecutor implements TaskExecutor {
             if (block.type === "diff" && block.path) diffPaths.add(block.path);
           }
         }
-        const record: ToolExecutionRecord = {
-          id,
+
+        const freshPreview = extractAcpResultPreview(u);
+        const resultPreview = freshPreview ?? (typeof prev?.result === "string" ? prev.result : prev?.result ?? null);
+        const errorText = status === "failed" || status === "rejected"
+          ? (freshPreview || (typeof prev?.errorText === "string" && prev.errorText ? prev.errorText : (status === "rejected" ? "ACP tool rejected" : "ACP tool failed")))
+          : null;
+        const isReadOnly = toolKind === "read"
+          || toolKind === "search"
+          || toolKind === "think"
+          || (extractedCommand !== null && isSafeReadOnlyShellCommand(extractedCommand));
+        const sideEffect = prev ? (prev.sideEffect && !isReadOnly) : !isReadOnly;
+
+        const now = new Date().toISOString();
+        const draftRecord: ToolExecutionRecord = {
+          id: persistedExecutionIds.get(tcId) ?? prev?.id ?? tcId,
           sessionId: workSessionId,
           messageId: null,
           toolName,
-          args: u.rawInput ?? prev?.args ?? {},
-          argsHash: crypto.createHash("sha256").update(JSON.stringify(u.rawInput ?? {})).digest("hex").slice(0, 16),
-          idempotencyKey: `${workSessionId}:${attemptId}:${id}`,
+          args,
+          argsHash: crypto.createHash("sha256").update(JSON.stringify(args)).digest("hex").slice(0, 16),
+          idempotencyKey: `${workSessionId}:${attemptId}:${tcId}`,
+          taskId: workSessionId,
+          taskRevision,
+          attemptId,
           permissionMode: "auto_allow",
-          sideEffect: u.kind !== "read" && u.kind !== "search",
+          sideEffect,
           status,
-          approvalState: "not_required",
-          executionState: status === "failed" ? "failed" : "succeeded",
+          approvalState: status === "rejected" ? "rejected" : "not_required",
+          executionState: statusToExecutionState(status),
           dataClass: request.dataClass,
-          result: u.rawOutput ?? prev?.result ?? null,
-          errorText: status === "failed" ? String(u.rawOutput ?? "ACP tool failed") : null,
-          createdAt: prev?.createdAt ?? startedAt,
-          updatedAt: new Date().toISOString(),
+          result: resultPreview,
+          errorText,
+          createdAt: prev?.createdAt ?? now ?? startedAt,
+          updatedAt: now,
         };
-        toolMap.set(id, record);
-        request.onProgress?.({ toolName, stepState: u.status ?? kind, conversationId: pooled.acpSessionId });
+        const persistedId = syncExecutionToLedger(tcId, draftRecord);
+        const finalRecord: ToolExecutionRecord = persistedId !== draftRecord.id
+          ? { ...draftRecord, id: persistedId }
+          : draftRecord;
+        toolMap.set(tcId, finalRecord);
+        request.onProgress?.({ toolName, stepState: status, conversationId: pooled.acpSessionId });
       }
     };
 
     pooled.client.setHandlers({
       onSessionUpdate: onUpdate,
-      onPermissionRequest: (permReq) => this.handlePermissionRequest(
-        workSessionId,
-        agentId,
-        taskRevision,
-        attemptId,
-        request.dataClass,
-        permReq,
-      ),
+      onPermissionRequest: (permReq) => {
+        if (permReq.toolCall?.toolCallId) {
+          toolCallHints.set(permReq.toolCall.toolCallId, permReq.toolCall);
+        }
+        return this.handlePermissionRequest(
+          workSessionId,
+          agentId,
+          taskRevision,
+          attemptId,
+          request.dataClass,
+          permReq,
+        );
+      },
     });
 
     const timeoutMs = Math.max(30, this.config.timeoutSec ?? 900) * 1000;
@@ -721,6 +2242,26 @@ export class AcpExecutor implements TaskExecutor {
     } finally {
       pooled.busy = false;
       this.cancelPendingPermissionsForSession(workSessionId, "ACP turn ended.");
+    }
+
+    // Finalize any tool calls that emitted only an initial `pending` event before turn completion.
+    const finalizePendingStatus: ToolExecutionStatus = (!promptError && !pooled.cancelled && stopReason === "end_turn")
+      ? "completed"
+      : "failed";
+    const finalizeErrorText = finalizePendingStatus === "failed"
+      ? redactAcpPreviewText(promptError || (pooled.cancelled ? "ACP session cancelled." : `ACP turn ended (${stopReason}).`), MAX_ACP_RESULT_PREVIEW_CHARS)
+      : null;
+    for (const [tcId, rec] of toolMap.entries()) {
+      if (rec.status !== "pending") continue;
+      const finalized: ToolExecutionRecord = {
+        ...rec,
+        status: finalizePendingStatus,
+        executionState: statusToExecutionState(finalizePendingStatus),
+        errorText: rec.errorText ?? finalizeErrorText,
+        updatedAt: new Date().toISOString(),
+      };
+      const persistedId = syncExecutionToLedger(tcId, finalized);
+      toolMap.set(tcId, persistedId !== finalized.id ? { ...finalized, id: persistedId } : finalized);
     }
 
     const wtSummary = pooled.worktree ? inspectWorktreeChanges(pooled.worktree) : null;

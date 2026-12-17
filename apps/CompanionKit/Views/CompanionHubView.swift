@@ -62,7 +62,7 @@ public struct CompanionHubView<CaptureSection: View>: View {
 
             #endif
 
-            ScrollView(.vertical) {
+            ScrollView(.vertical, showsIndicators: false) {
                 Group {
                     switch store.hubSection {
                     case .inbox: inboxAndWorkTab
@@ -77,6 +77,7 @@ public struct CompanionHubView<CaptureSection: View>: View {
                 .onTapGesture { NativeKeyboard.dismiss() }
                 #endif
             }
+            .scrollIndicators(.hidden)
             .scrollDismissesKeyboard(.interactively)
         }
         .background(ChromaticPalette.bgCanvas)
@@ -360,7 +361,7 @@ struct WorkSessionDetailSheet: View {
                 Button(isZh ? "完成" : "Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }.padding(20)
             Divider()
-            ScrollView {
+            ScrollView(.vertical, showsIndicators: false) {
                 if let detail = store.activeWorkDetail, detail.session.id == work.id {
                     VStack(alignment: .leading, spacing: 16) {
                         Text(status(detail)).font(.headline).foregroundStyle(store.accent.color)
@@ -397,6 +398,7 @@ struct WorkSessionDetailSheet: View {
                 } else if loading { ProgressView().padding() }
                 else { Button(isZh ? "重新加载" : "Reload") { Task { await load() } }.padding() }
             }
+            .scrollIndicators(.hidden)
         }
         .background(ChromaticPalette.bgCanvas).tint(store.accent.color)
         #if os(macOS)
@@ -468,6 +470,125 @@ struct WorkArtifactSheet: View {
     }
 
     var body: some View {
+        #if os(iOS)
+        iOSBody
+        #else
+        macBody
+        #endif
+    }
+
+    #if os(iOS)
+    private var iOSBody: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 2) {
+                Text(isZh ? "产出报告" : "Report")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(MoriStyle.quiet)
+                    .padding(.leading, 11)
+                Spacer(minLength: 8)
+                Button {
+                    guard let content = artifact.content, !content.isEmpty else { return }
+                    ChromaticHaptics.light()
+                    NativeClipboard.copy(content)
+                    copied = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { copied = false }
+                } label: {
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 16.5, weight: .light))
+                        .foregroundStyle(copied ? accent.textColor : MoriStyle.secondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(artifact.content?.isEmpty != false)
+                .accessibilityLabel(copied ? (isZh ? "已复制" : "Copied") : (isZh ? "复制全文" : "Copy all"))
+
+                if let content = artifact.content, !content.isEmpty {
+                    ExportFileButton(filename: exportName, isArtifact: true, isZh: isZh) { Data(content.utf8) }
+                        .labelStyle(.iconOnly)
+                        .font(.system(size: 16.5, weight: .light))
+                        .foregroundStyle(MoriStyle.secondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                }
+
+                Button {
+                    ChromaticHaptics.soft()
+                    dismiss()
+                } label: {
+                    Text(isZh ? "完成" : "Done")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(MoriStyle.ink)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 52)
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(artifact.title)
+                        .font(.system(size: 24, weight: .semibold))
+                        .foregroundStyle(MoriStyle.ink)
+                        .lineSpacing(4)
+                        .textSelection(.enabled)
+                        .padding(.top, 10)
+
+                    HStack(spacing: 6) {
+                        Text("v\(artifact.version)")
+                        if let date = artifact.updatedAt {
+                            let formatted = LocalTimestampFormatter.dialogueHeader(from: date, isZh: isZh)
+                            if !formatted.isEmpty {
+                                Text("·")
+                                Text(formatted)
+                            }
+                        }
+                    }
+                    .font(.system(size: 13))
+                    .monospacedDigit()
+                    .foregroundStyle(MoriStyle.quiet)
+                    .padding(.top, 8)
+
+                    if let raw = artifact.content, !raw.isEmpty {
+                        let heading = "# " + artifact.title
+                        let bodyText = raw.hasPrefix(heading + "\n")
+                            ? String(raw.dropFirst(heading.count)).trimmingCharacters(in: .newlines)
+                            : raw
+                        RichMarkdownView(content: bodyText, accent: accent, isZh: isZh)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, 18)
+                    } else {
+                        Text(isZh ? "此版本暂无正文。" : "No content for this version.")
+                            .font(.system(size: 15))
+                            .foregroundStyle(MoriStyle.quiet)
+                            .padding(.top, 24)
+                    }
+
+                    HStack {
+                        Spacer()
+                        MoriMark(accent: accent.color)
+                            .frame(width: 15, height: 15)
+                        Spacer()
+                    }
+                    .padding(.top, 28)
+                    .padding(.bottom, 12)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 23)
+                .padding(.bottom, 24)
+            }
+            .scrollIndicators(.hidden)
+        }
+        .background(MoriStyle.canvas.ignoresSafeArea())
+        .presentationDragIndicator(.visible)
+    }
+    #else
+    private var macBody: some View {
         VStack(spacing: 0) {
             HStack(spacing: 14) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -501,7 +622,7 @@ struct WorkArtifactSheet: View {
             }
             .buttonStyle(.plain).foregroundStyle(MoriStyle.secondary).padding(.horizontal, 20).padding(.vertical, 14)
             MoriStyle.line.frame(height: 0.5)
-            ScrollView {
+            ScrollView(.vertical, showsIndicators: false) {
                 if let content = artifact.content, !content.isEmpty {
                     RichMarkdownView(content: content, accent: accent, isZh: isZh)
                         .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(20)
@@ -509,12 +630,14 @@ struct WorkArtifactSheet: View {
                     Text(isZh ? "此版本暂无正文。" : "No content for this version.").foregroundStyle(MoriStyle.quiet).padding(20)
                 }
             }
+            .scrollIndicators(.hidden)
         }
         .background(MoriStyle.canvas)
         #if os(macOS)
         .frame(minWidth: 480, idealWidth: 680, minHeight: 360, idealHeight: 600)
         #endif
     }
+    #endif
 }
 
 struct WorkspaceFilePreviewSheet: View {
@@ -539,9 +662,10 @@ struct WorkspaceFilePreviewSheet: View {
             Divider()
             if loading { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
             else if let detail {
-                ScrollView {
+                ScrollView(.vertical, showsIndicators: false) {
                     preview(detail).frame(maxWidth: .infinity, alignment: .leading).padding(20)
                 }
+                .scrollIndicators(.hidden)
             } else {
                 Button(isZh ? "重新加载" : "Reload") { Task { await load() } }.frame(maxHeight: .infinity)
             }
@@ -775,7 +899,7 @@ struct RoutineEditorSheet: View {
                 Button(isZh ? "取消" : "Cancel") { dismiss() }
                     .buttonStyle(.plain).foregroundStyle(MoriStyle.secondary).keyboardShortcut(.cancelAction)
             }
-            ScrollView {
+            ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 14) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(isZh ? "标题" : "Title").font(.system(size: 12.5)).foregroundStyle(MoriStyle.secondary)
@@ -788,6 +912,7 @@ struct RoutineEditorSheet: View {
                         Text(isZh ? "任务目标" : "Goal").font(.system(size: 12.5)).foregroundStyle(MoriStyle.secondary)
                         TextEditor(text: $goal)
                             .scrollContentBackground(.hidden)
+                            .scrollIndicators(.hidden)
                             .font(.system(size: 13.5)).lineSpacing(4)
                             .frame(minHeight: 124).padding(10)
                             .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -836,6 +961,7 @@ struct RoutineEditorSheet: View {
                     if let failure { Text(failure).font(.caption).foregroundStyle(MoriStyle.danger) }
                 }
             }
+            .scrollIndicators(.hidden)
             HStack {
                 if let routine {
                     Button(isZh ? "删除" : "Delete", role: .destructive) { confirmingDelete = true }

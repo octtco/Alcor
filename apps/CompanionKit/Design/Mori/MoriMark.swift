@@ -10,11 +10,12 @@ struct MoriMark: View {
     @AppStorage("mori.reduceMotion") private var appReduceMotion = false
     @AppStorage("mori.multi") private var multi = true
     @Environment(\.scenePhase) private var phase
+    @Environment(\.moriSurfaceVisible) private var surfaceVisible
     private var still: Bool { reduceMotion || appReduceMotion }
 
     var body: some View {
         Group {
-            if orbital && !still && phase == .active {
+            if orbital && !still && phase == .active && surfaceVisible {
                 TimelineView(.animation(minimumInterval: 1 / 30)) { tick in
                     drawing(at: tick.date.timeIntervalSinceReferenceDate)
                 }
@@ -54,6 +55,7 @@ struct MoriMark: View {
             face.fill(Self.contour, with: .color(orbital ? MoriStyle.ink : accent))
             if mood == .waiting { face.translateBy(x: 10, y: -5) }
             if mood == .thinking { face.translateBy(x: 5, y: -10) }
+            if mood == .working { face.translateBy(x: 5, y: 0) }
             let blink = min(1, abs(time.truncatingRemainder(dividingBy: MoriStyle.blinkPeriod) - 5.7) * 10)
             var eyes = Path()
             for x: CGFloat in [-9, 9] {
@@ -69,11 +71,11 @@ struct MoriMark: View {
                 }
             }
             face.stroke(eyes, with: .color(MoriStyle.canvas), style: StrokeStyle(lineWidth: mood == .happy || mood == .resting ? 4 : 7, lineCap: .round))
-            if orbital { orbit(&context, front: true) }
+            if orbital { orbit(&context, front: true, width: size.width) }
         }
     }
 
-    private func orbit(_ context: inout GraphicsContext, front: Bool) {
+    private func orbit(_ context: inout GraphicsContext, front: Bool, width: CGFloat = 90) {
         var arc = Path()
         arc.move(to: CGPoint(x: 30, y: 75))
         arc.addCurve(to: CGPoint(x: 211, y: 124),
@@ -105,6 +107,7 @@ struct MoriMark: View {
         case .waiting: glyph = "?"
         case .resting: glyph = "z"
         }
-        context.draw(Text(glyph).font(.system(size: 26, weight: .bold)).foregroundColor(accent), at: CGPoint(x: 183, y: 39))
+        let glyphSize: CGFloat = width < 64 ? 36 : 28
+        context.draw(Text(glyph).font(.system(size: glyphSize, weight: .bold)).foregroundColor(accent), at: CGPoint(x: 183, y: 39))
     }
 }

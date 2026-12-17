@@ -115,16 +115,22 @@ struct PersonalAgentCompanionApp: App {
     @UIApplicationDelegateAdaptor(CompanionAppDelegate.self) private var appDelegate
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var store = CompanionStore()
+    @AppStorage("mori.appearance") private var appearance = "system"
+
+    private var preferredScheme: ColorScheme? {
+        appearance == "dark" ? .dark : appearance == "light" ? .light : nil
+    }
 
     var body: some Scene {
         WindowGroup {
             CompanionRootView(store: store) {
                 IOSCaptureBridgeCard(accent: store.accent)
             }
-            .preferredColorScheme(.light)
+            .preferredColorScheme(preferredScheme)
             .onChange(of: scenePhase) { _, newPhase in
                 switch newPhase {
                 case .active:
+                    store.handleAppFocusChanged(isFocused: true)
                     SyncUploader.shared.flush()
                     store.telemetry.track("app.foreground", category: "lifecycle", surface: "system")
                     Task {
@@ -132,6 +138,7 @@ struct PersonalAgentCompanionApp: App {
                         await store.bootstrapAndConnect()
                     }
                 case .background:
+                    store.handleAppFocusChanged(isFocused: false)
                     Task { @MainActor in
                         var bgTaskID: UIBackgroundTaskIdentifier = .invalid
                         bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "PABackgroundHandoff") {
@@ -168,41 +175,39 @@ private struct IOSCaptureBridgeCard: View {
     @State private var showCaptureSheet = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Apple Watch 与健康采集同步")
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(ChromaticPalette.fgMuted)
-                .padding(.top, 4)
-
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
+        Button {
+            ChromaticHaptics.light()
+            showCaptureSheet = true
+        } label: {
+            HStack(spacing: 13) {
+                Image(systemName: "applewatch.radiowaves.left.and.right")
+                    .font(.system(size: 18, weight: .light))
+                    .foregroundStyle(connectivity.isPaired ? accent.color : MoriStyle.secondary)
+                    .frame(width: 24)
+                VStack(alignment: .leading, spacing: 3) {
                     Text(connectivity.isPaired ? "手表已配对 · 待传 \(outbox.items.count) 项" : "健康与手表采集通道")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(ChromaticPalette.fgPrimary)
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(MoriStyle.ink)
                     Text(uploader.lastSyncMessage)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(ChromaticPalette.fgMuted)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(MoriStyle.quiet)
                         .lineLimit(1)
                 }
-                Spacer()
-                Button {
-                    showCaptureSheet = true
-                } label: {
-                    Text("管理采集")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(ChromaticPalette.fgSecondary)
-                        .padding(.horizontal, 11)
-                        .frame(height: 27)
-                        .background(Capsule().fill(ChromaticPalette.bgWell))
-                }
-                .buttonStyle(.plain)
+                Spacer(minLength: 8)
+                Text("管理采集")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(MoriStyle.secondary)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .light))
+                    .foregroundStyle(MoriStyle.quiet)
             }
-            .padding(12)
-            .background(
-                RoundedRectangle(cornerRadius: ChromaticPalette.radiusInner, style: .continuous)
-                    .fill(ChromaticPalette.bgCanvas)
-            )
+            .frame(minHeight: 54)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
         .sheet(isPresented: $showCaptureSheet) {
             CompanionContentView()
                 .presentationDragIndicator(.visible)

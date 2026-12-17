@@ -74,8 +74,6 @@ public struct SystemErrorNoticeView: View {
     @State private var expanded = false
     @State private var copied = false
 
-    private let mutedDot = MoriStyle.danger
-
     public init(
         code: String?, detail: String, providerModel: String? = nil, timestamp: String? = nil,
         isZh: Bool = true, compact: Bool = false, accent: ChromaticAccent? = nil,
@@ -89,8 +87,12 @@ public struct SystemErrorNoticeView: View {
     public var body: some View {
         let diag = SystemErrorDiagnostic.classify(code: code, detail: detail, isZh: isZh)
         let cleanedDetail = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        #if os(iOS)
+        let actionHeight: CGFloat = 34
+        #else
+        let actionHeight: CGFloat = 28
+        #endif
 
-        #if os(macOS)
         VStack(alignment: .leading, spacing: 6) {
             Text(diag.title)
                 .font(.system(size: 13))
@@ -99,45 +101,55 @@ public struct SystemErrorNoticeView: View {
 
             HStack(spacing: 16) {
                 if let onRetry {
-                    Button(action: onRetry) {
+                    Button {
+                        ChromaticHaptics.light()
+                        onRetry()
+                    } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "arrow.clockwise").font(.system(size: 11.5, weight: .medium))
                             Text(isZh ? "重试" : "Retry").font(.system(size: 13, weight: .medium))
                         }
                         .foregroundStyle(accent?.textColor ?? MoriStyle.ink)
-                        .frame(minHeight: 28)
+                        .frame(minHeight: actionHeight)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
                 if let onRestoreToComposer {
-                    Button(action: onRestoreToComposer) {
+                    Button {
+                        ChromaticHaptics.light()
+                        onRestoreToComposer()
+                    } label: {
                         Text(isZh ? "放回输入框" : "Put back in input")
                             .font(.system(size: 13))
                             .foregroundStyle(MoriStyle.quiet)
-                            .frame(minHeight: 28)
+                            .frame(minHeight: actionHeight)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
                 if !cleanedDetail.isEmpty {
                     Button {
+                        ChromaticHaptics.soft()
                         withAnimation(.easeOut(duration: 0.16)) { expanded.toggle() }
                     } label: {
                         Text(expanded ? (isZh ? "收起详情" : "Hide") : (isZh ? "详情" : "Details"))
                             .font(.system(size: 12.5))
                             .foregroundStyle(MoriStyle.quiet)
-                            .frame(minHeight: 28)
+                            .frame(minHeight: actionHeight)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
                 if diag.suggestSettings, let onOpenSettings {
-                    Button(action: onOpenSettings) {
+                    Button {
+                        ChromaticHaptics.light()
+                        onOpenSettings()
+                    } label: {
                         Text(isZh ? "打开设置" : "Settings")
                             .font(.system(size: 12.5))
                             .foregroundStyle(MoriStyle.quiet)
-                            .frame(minHeight: 28)
+                            .frame(minHeight: actionHeight)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -160,6 +172,7 @@ public struct SystemErrorNoticeView: View {
                         }
                         Spacer(minLength: 6)
                         Button {
+                            ChromaticHaptics.light()
                             NativeClipboard.copy(cleanedDetail); copied = true
                             DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copied = false }
                         } label: {
@@ -177,82 +190,5 @@ public struct SystemErrorNoticeView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 2)
-        #else
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Button {
-                    ChromaticHaptics.soft()
-                    withAnimation(.easeOut(duration: 0.16)) { expanded.toggle() }
-                } label: {
-                    HStack(spacing: 6) {
-                        Circle().fill(mutedDot).frame(width: 5, height: 5)
-                        Text("\(isZh ? "系统报错" : "System error") · \(diag.title)")
-                            .font(.system(size: compact ? 11 : 11.5)).foregroundStyle(ChromaticPalette.fgSecondary).lineLimit(1)
-                        Text(diag.badge).font(.system(size: 10, weight: .medium, design: .monospaced)).foregroundStyle(ChromaticPalette.fgMuted)
-                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 8.5, weight: .medium)).foregroundStyle(ChromaticPalette.fgMuted.opacity(0.85))
-                    }
-                    .padding(.horizontal, 11).frame(height: 26)
-                    .background(Capsule().fill(ChromaticPalette.bgWell.opacity(0.68)))
-                }
-                .buttonStyle(.plain)
-                if let onRetry {
-                    Button {
-                        ChromaticHaptics.light()
-                        onRetry()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.clockwise").font(.system(size: 10, weight: .semibold))
-                            Text(isZh ? "重试" : "Retry").font(.system(size: compact ? 10.5 : 11, weight: .medium))
-                        }
-                        .foregroundStyle(ChromaticPalette.fgSecondary)
-                        .padding(.horizontal, 10).frame(height: 26)
-                        .background(Capsule().fill(ChromaticPalette.bgWell.opacity(0.68)))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-
-            if expanded {
-                VStack(alignment: .leading, spacing: 6) {
-                    if !cleanedDetail.isEmpty {
-                        Text(cleanedDetail).font(.system(size: 11, design: .monospaced)).foregroundStyle(ChromaticPalette.fgSecondary)
-                            .lineSpacing(2.5).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    HStack(spacing: 10) {
-                        if let pm = providerModel {
-                            Text(pm).font(.system(size: 10, design: .monospaced)).foregroundStyle(ChromaticPalette.fgMuted).lineLimit(1)
-                        } else if let hint = diag.hint {
-                            Text(hint).font(.system(size: 10.5)).foregroundStyle(ChromaticPalette.fgMuted).lineLimit(1)
-                        }
-                        Spacer(minLength: 6)
-                        Button {
-                            ChromaticHaptics.light(); NativeClipboard.copy(cleanedDetail); copied = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copied = false }
-                        } label: {
-                            Text(copied ? (isZh ? "已复制" : "Copied") : (isZh ? "复制" : "Copy"))
-                                .font(.system(size: 10.5, weight: .medium)).foregroundStyle(ChromaticPalette.fgSecondary)
-                        }
-                        .buttonStyle(.plain)
-                        if diag.suggestSettings, let onOpenSettings {
-                            Button { ChromaticHaptics.light(); onOpenSettings() } label: {
-                                Text(isZh ? "设置" : "Settings").font(.system(size: 10.5, weight: .medium)).foregroundStyle(ChromaticPalette.fgSecondary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-                .padding(.horizontal, 11).padding(.vertical, 8)
-                .frame(maxWidth: compact ? .infinity : 440, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous).fill(ChromaticPalette.bgCanvas)
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(ChromaticPalette.hairline, lineWidth: 1))
-                )
-                .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, 2)
-        #endif
     }
 }

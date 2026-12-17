@@ -12,6 +12,8 @@ enum MoriTime {
 
 struct MoriNewReminder: View {
     @ObservedObject var store: CompanionStore
+    var inSheet: Bool = false
+    var onCreated: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var title = ""
     @State private var date = MoriTime.suggested
@@ -24,12 +26,14 @@ struct MoriNewReminder: View {
     private var valid: Bool { !clean.isEmpty && clean.count <= 160 && futureEnough && store.connectionState.isConnected }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            HStack(spacing: 8) {
-                Image(systemName: "bell").font(.system(size: 14, weight: .light)).foregroundStyle(MoriStyle.secondary)
-                Text(zh ? "新建提醒" : "New reminder").font(.system(size: 14, weight: .medium))
-                Spacer()
-                MoriIconButton(symbol: "xmark", label: zh ? "关闭" : "Close") { dismiss() }
+        let content = VStack(alignment: .leading, spacing: 20) {
+            if !inSheet {
+                HStack(spacing: 8) {
+                    Image(systemName: "bell").font(.system(size: 14, weight: .light)).foregroundStyle(MoriStyle.secondary)
+                    Text(zh ? "新建提醒" : "New reminder").font(.system(size: 14, weight: .medium))
+                    Spacer()
+                    MoriIconButton(symbol: "xmark", label: zh ? "关闭" : "Close") { dismiss() }
+                }
             }
             TextField(zh ? "提醒我做什么…" : "Remind me to…", text: $title, axis: .vertical)
                 .textFieldStyle(.plain).font(.system(size: 18)).focused($focused).lineLimit(1...3)
@@ -42,19 +46,41 @@ struct MoriNewReminder: View {
                 Spacer()
                 Button(zh ? "取消" : "Cancel") { dismiss() }.keyboardShortcut(.cancelAction).foregroundStyle(MoriStyle.secondary)
                 Button(action: submit) {
+                    #if os(iOS)
+                    Text(zh ? "确认提醒" : "Confirm")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .padding(.horizontal, 16).frame(height: 37)
+                        .foregroundStyle(valid ? MoriStyle.canvas : MoriStyle.quiet)
+                        .background(valid ? MoriStyle.ink : MoriStyle.bubble, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    #else
                     Text(zh ? "确认提醒" : "Confirm").padding(.horizontal, 15).frame(height: 31)
                         .foregroundStyle(valid ? MoriStyle.canvas : MoriStyle.quiet)
                         .background(valid ? MoriStyle.ink : MoriStyle.bubble, in: Capsule())
+                    #endif
                 }.keyboardShortcut(.defaultAction).disabled(!valid)
             }.font(.system(size: 12.5)).buttonStyle(.plain)
         }
-        .foregroundStyle(MoriStyle.ink).padding(24).frame(width: 418).background(MoriStyle.canvas)
-        .disabled(busy).interactiveDismissDisabled(busy).onAppear { focused = true }
-        .onChange(of: store.serverURL) { dismiss() }
+        .foregroundStyle(MoriStyle.ink)
+        .padding(inSheet ? 20 : 24)
+
+        #if os(macOS)
+        content
+            .frame(width: 418)
+            .background(MoriStyle.canvas)
+            .disabled(busy).interactiveDismissDisabled(busy).onAppear { focused = true }
+            .onChange(of: store.serverURL) { dismiss() }
+        #else
+        content
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(MoriStyle.canvas)
+            .disabled(busy).interactiveDismissDisabled(busy).onAppear { focused = true }
+            .onChange(of: store.serverURL) { dismiss() }
+        #endif
     }
 
     private func submit() {
         guard !busy, valid else { return }
+        ChromaticHaptics.light()
         let base = store.serverURL, due = date, text = clean
         busy = true; error = nil
         Task {
@@ -75,7 +101,7 @@ struct MoriNewReminder: View {
                     await store.refreshInbox()
                     guard store.serverURL == base else { return }
                 }
-                dismiss()
+                if let onCreated { onCreated() } else { dismiss() }
                 if !store.isHubOpen {
                     store.scrollToMessageRequest = (message.id, (store.scrollToMessageRequest?.nonce ?? 0) &+ 1)
                 }
@@ -86,20 +112,30 @@ struct MoriNewReminder: View {
     }
 }
 
-private struct MoriReminderClock: View {
+struct MoriReminderClock: View {
     @Binding var date: Date
     let accent: Color
     let zh: Bool
     var large = false
     @State private var precise = false
 
+    private func dayPrefix(for d: Date) -> String? {
+        let cal = Calendar.current
+        if cal.isDateInToday(d) { return zh ? "今天" : "Today" }
+        if cal.isDateInTomorrow(d) { return zh ? "明天" : "Tomorrow" }
+        if let dayAfter = cal.date(byAdding: .day, value: 2, to: Date()), cal.isDate(d, inSameDayAs: dayAfter) {
+            return zh ? "后天" : "In 2 days"
+        }
+        return nil
+    }
+
     var body: some View {
+        #if os(macOS)
         VStack(alignment: .leading, spacing: 10) {
             Button { precise.toggle() } label: {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 5) {
-                        if Calendar.current.isDateInToday(date) { Text(zh ? "今天 ·" : "Today ·") }
-                        else if Calendar.current.isDateInTomorrow(date) { Text(zh ? "明天 ·" : "Tomorrow ·") }
+                        if let prefix = dayPrefix(for: date) { Text("\(prefix) ·") }
                         Text(date, format: .dateTime.month().day().weekday())
                         Image(systemName: "chevron.down").font(.system(size: 9))
                     }.font(.system(size: 12)).foregroundStyle(MoriStyle.secondary)
@@ -121,8 +157,155 @@ private struct MoriReminderClock: View {
             }
             MoriRuler(date: $date, accent: accent, zh: zh)
         }
+        #else
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Spacer(minLength: 0)
+                Button {
+                    ChromaticHaptics.soft()
+                    precise = true
+                } label: {
+                    HStack(spacing: 4) {
+                        if let prefix = dayPrefix(for: date) { Text("\(prefix) ·") }
+                        Text(date, format: .dateTime.month().day())
+                        Image(systemName: "chevron.down").font(.system(size: 10, weight: .medium))
+                    }
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(MoriStyle.secondary)
+                    .frame(minHeight: 32)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            HStack(alignment: .center, spacing: 14) {
+                Button {
+                    ChromaticHaptics.soft()
+                    precise = true
+                } label: {
+                    Text(date, format: .dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+                        .font(.system(size: large ? 34 : 32, weight: .semibold))
+                        .tracking(-1.4)
+                        .monospacedDigit()
+                        .foregroundStyle(MoriStyle.ink)
+                        .frame(minHeight: 52)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                MoriRuler(date: $date, accent: accent, zh: zh)
+                    .frame(maxWidth: .infinity)
+            }
+        }
+        .sheet(isPresented: $precise) {
+            MoriIOSExactTimeSheet(date: $date, accent: accent, zh: zh)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+        #endif
     }
 }
+
+#if os(iOS)
+private struct MoriIOSExactTimeSheet: View {
+    @Binding var date: Date
+    let accent: Color
+    let zh: Bool
+    @Environment(\.dismiss) private var dismiss
+    @State private var showCalendar = false
+
+    private var quickDays: [(offset: Int, label: String)] {
+        [(0, zh ? "今天" : "Today"), (1, zh ? "明天" : "Tomorrow"), (2, zh ? "后天" : "Day after")]
+    }
+
+    private func isOffsetSelected(_ offset: Int) -> Bool {
+        let cal = Calendar.current
+        guard let target = cal.date(byAdding: .day, value: offset, to: Date()) else { return false }
+        return cal.isDate(date, inSameDayAs: target)
+    }
+
+    private func selectDayOffset(_ offset: Int) {
+        let cal = Calendar.current
+        guard let targetDay = cal.date(byAdding: .day, value: offset, to: Date()) else { return }
+        let time = cal.dateComponents([.hour, .minute], from: date)
+        let day = cal.dateComponents([.year, .month, .day], from: targetDay)
+        var merged = DateComponents()
+        merged.year = day.year; merged.month = day.month; merged.day = day.day
+        merged.hour = time.hour; merged.minute = time.minute
+        if let candidate = cal.date(from: merged) {
+            let minDate = MoriTime.date(MoriTime.earliest)
+            date = max(minDate, candidate)
+            ChromaticHaptics.soft()
+        }
+    }
+
+    var body: some View {
+        let minDate = MoriTime.date(MoriTime.earliest)
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack {
+                    Text(zh ? "提醒时间" : "Reminder time")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(MoriStyle.ink)
+                    Spacer()
+                    Button {
+                        showCalendar.toggle()
+                    } label: {
+                        Text(showCalendar ? (zh ? "收起日历" : "Hide calendar") : (zh ? "更多日期" : "More dates"))
+                            .font(.system(size: 13))
+                            .foregroundStyle(accent)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                HStack(spacing: 10) {
+                    ForEach(quickDays, id: \.offset) { item in
+                        let picked = isOffsetSelected(item.offset)
+                        Button { selectDayOffset(item.offset) } label: {
+                            Text(item.label)
+                                .font(.system(size: 14, weight: picked ? .semibold : .regular))
+                                .foregroundStyle(picked ? MoriStyle.canvas : MoriStyle.ink)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 40)
+                                .background(picked ? MoriStyle.ink : MoriStyle.bubble, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                if showCalendar {
+                    DatePicker(zh ? "日期" : "Date", selection: $date, in: minDate..., displayedComponents: .date)
+                        .datePickerStyle(.graphical)
+                        .labelsHidden()
+                        .tint(accent)
+                }
+
+                DatePicker(zh ? "时间" : "Time", selection: $date, in: minDate..., displayedComponents: .hourAndMinute)
+                    .datePickerStyle(.wheel)
+                    .labelsHidden()
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 150)
+                    .clipped()
+
+                Button {
+                    ChromaticHaptics.light()
+                    dismiss()
+                } label: {
+                    Text(zh ? "完成" : "Done")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(MoriStyle.canvas)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 46)
+                        .background(MoriStyle.ink, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(22)
+        }
+        .scrollIndicators(.hidden)
+        .background(MoriStyle.canvas.ignoresSafeArea())
+        .tint(accent)
+    }
+}
+#endif
 
 struct MoriReminderCard: View {
     @ObservedObject var store: CompanionStore
@@ -170,7 +353,21 @@ struct MoriReminderCard: View {
     private var editor: some View {
         let canConfirm = date.wrappedValue >= MoriTime.date(MoriTime.earliest) && !busy
         return VStack(alignment: .leading, spacing: 8) {
-            if !inInspector { Text(approval.summary).font(.system(size: 14)).textSelection(.enabled) }
+            if !inInspector {
+                #if os(iOS)
+                HStack(spacing: 7) {
+                    Image(systemName: "bell")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(store.accent.color)
+                    Text(approval.summary)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(MoriStyle.ink)
+                        .textSelection(.enabled)
+                }
+                #else
+                Text(approval.summary).font(.system(size: 14)).textSelection(.enabled)
+                #endif
+            }
             if let notes = draft["notes"]?.stringValue, !notes.isEmpty { Text(notes).font(.caption).foregroundStyle(MoriStyle.secondary) }
             MoriReminderClock(date: date, accent: store.accent.color, zh: zh)
             HStack(spacing: 14) {
@@ -183,17 +380,35 @@ struct MoriReminderCard: View {
                     Text(zh ? "时间已过，请重新选择" : "Pick a future time").font(.caption).foregroundStyle(MoriStyle.danger)
                 }
                 Spacer(minLength: 0)
-                Button(zh ? "跳过" : "Skip") { Task { await store.resolveApproval(approval, approve: false) } }
-                    .foregroundStyle(MoriStyle.quiet)
+                Button(zh ? "跳过" : "Skip") {
+                    ChromaticHaptics.light()
+                    Task { await store.resolveApproval(approval, approve: false) }
+                }
+                .foregroundStyle(MoriStyle.quiet)
+                #if os(iOS)
+                .frame(minHeight: 38).padding(.horizontal, 8)
+                #endif
                 Button {
+                    ChromaticHaptics.light()
                     store.reminderDates[approval.id] = date.wrappedValue
                     Task { await store.resolveApproval(approval, approve: true) }
                 } label: {
+                    #if os(iOS)
+                    HStack(spacing: 5) {
+                        Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold))
+                        Text(zh ? "确认提醒" : "Confirm")
+                    }
+                    .font(.system(size: 13.5, weight: .medium))
+                    .padding(.horizontal, 15).frame(height: 37)
+                    .foregroundStyle(canConfirm ? MoriStyle.canvas : MoriStyle.quiet)
+                    .background(canConfirm ? MoriStyle.ink : MoriStyle.bubble, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    #else
                     Text(zh ? "确认提醒" : "Confirm").padding(.horizontal, 14).frame(height: 29)
                         .foregroundStyle(canConfirm ? MoriStyle.canvas : MoriStyle.quiet)
                         .background(canConfirm ? MoriStyle.ink : MoriStyle.bubble, in: Capsule())
+                    #endif
                 }.disabled(!canConfirm)
-            }.buttonStyle(.plain).font(.system(size: 12))
+            }.buttonStyle(.plain).font(.system(size: 13))
         }.padding(.vertical, 6).frame(maxWidth: 452, alignment: .leading)
             .disabled(busy)
     }
@@ -209,15 +424,22 @@ struct MoriReminderCard: View {
                 Spacer(minLength: 0)
                 Button(zh ? "保留提醒" : "Keep reminder") { confirmCancel = false }.foregroundStyle(MoriStyle.secondary)
                 Button(action: cancel) {
+                    #if os(iOS)
+                    Text(zh ? "不再提醒" : "Stop reminder").padding(.horizontal, 14).frame(height: 36)
+                        .foregroundStyle(MoriStyle.canvas)
+                        .background(MoriStyle.ink, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    #else
                     Text(zh ? "不再提醒" : "Stop reminder").padding(.horizontal, 13).frame(height: 29)
                         .foregroundStyle(MoriStyle.canvas).background(MoriStyle.ink, in: Capsule())
+                    #endif
                 }
-            }.buttonStyle(.plain).font(.system(size: 12)).padding(.top, 3)
-        }.frame(maxWidth: 350, alignment: .leading).disabled(cancelling)
+            }.buttonStyle(.plain).font(.system(size: 12.5)).padding(.top, 3)
+        }.frame(maxWidth: 452, alignment: .leading).disabled(cancelling)
     }
 
     private func cancel() {
         guard !cancelling, approval.details?["canCancel"]?.boolValue == true else { return }
+        ChromaticHaptics.light()
         let base = store.serverURL
         cancelling = true
         Task {
@@ -256,9 +478,14 @@ struct MoriReminderCard: View {
             return zh ? "请核实提醒状态" : "Check reminder status"
         }()
         let due = LocalTimestampFormatter.parse(approval.details?["dueIso"]?.stringValue)
+        #if os(iOS)
+        let receiptFont: CGFloat = 14
+        #else
+        let receiptFont: CGFloat = 13
+        #endif
         return HStack(alignment: .firstTextBaseline, spacing: 7) {
             Image(systemName: done ? "checkmark" : "bell")
-                .font(.system(size: 11, weight: .medium))
+                .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(done ? store.accent.textColor : MoriStyle.quiet)
                 .scaleEffect(settledReveal ? 1 : 0.65)
                 .opacity(settledReveal ? 1 : 0)
@@ -275,12 +502,12 @@ struct MoriReminderCard: View {
             .opacity(settledReveal ? 1 : 0.35)
             if approval.details?["canCancel"]?.boolValue == true {
                 Button(zh ? "取消提醒" : "Cancel reminder") { confirmCancel = true }
-                    .buttonStyle(.plain).font(.system(size: 11.5)).foregroundStyle(MoriStyle.quiet).disabled(cancelling)
+                    .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(MoriStyle.quiet).disabled(cancelling)
             } else if skipped || outcome == "failed" {
                 Button(zh ? "重新调整" : "Reschedule") { store.showReminderPrompt = true }
-                    .buttonStyle(.plain).font(.system(size: 11.5)).foregroundStyle(store.accent.textColor)
+                    .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(store.accent.textColor)
             }
-        }.font(.system(size: 13)).foregroundStyle(MoriStyle.secondary).help(approval.summary)
+        }.font(.system(size: receiptFont)).foregroundStyle(MoriStyle.secondary).help(approval.summary)
     }
 
     private func receiptStatus(_ due: Date?, _ label: String) -> some View {
@@ -312,30 +539,48 @@ struct MoriRuler: View {
     @Environment(\.accessibilityReduceMotion) private var sysReduce
     @State private var p = 0.0
     @State private var origin: Double?
+    @State private var initialMinute: Double?
     @State private var lean = 0.0
-    @State private var squash = 0.0
+    @State private var faceLean = 0.0
+    @State private var squashX = 1.0
+    @State private var squashY = 1.0
+    @State private var touchLift = 0.0
     @State private var edge = 0.0
     @State private var motion: Task<Void, Never>?
     @State private var wheeling = false
     @State private var dragged = false
     @State private var wheelOrigin: Double?
+    #if os(macOS)
     @FocusState private var focus: Bool
+    #endif
     private var still: Bool { sysReduce || appReduce }
     private var minute: Double { (date.timeIntervalSince1970 / 60).rounded(.down) }
 
+    #if os(macOS)
+    private static let rulerHeight: CGFloat = 86
+    #else
+    private static let rulerHeight: CGFloat = 82
+    #endif
+
     var body: some View {
-        GeometryReader { geo in
+        let base = GeometryReader { geo in
             let width = max(1, geo.size.width), span = MoriTime.span(width)
             ZStack(alignment: .top) {
                 Canvas { ctx, size in paint(&ctx, size: size, span: span) }
+                    .allowsHitTesting(false)
                 MoriMark(accent: accent).frame(width: 22, height: 22)
-                    .scaleEffect(x: 1 + squash, y: 1 - squash, anchor: .bottom)
-                    .rotationEffect(.degrees(lean), anchor: .bottom).padding(.top, 3)
+                    .rotationEffect(.degrees(faceLean), anchor: .init(x: 0.5, y: 0.8))
+                    .scaleEffect(x: squashX, y: squashY, anchor: .bottom)
+                    .rotationEffect(.degrees(lean), anchor: .init(x: 0.5, y: 0.86))
+                    .offset(y: -touchLift)
+                    .padding(.top, simple ? 11 : 2)
+                    .allowsHitTesting(false)
             }
             .contentShape(Rectangle())
+            #if os(macOS)
             .gesture(DragGesture(minimumDistance: 0).onChanged { g in
                 focus = true
-                if origin == nil { motion?.cancel(); wheeling = false; wheelOrigin = nil; origin = p; squash = 0; dragged = false }
+                if origin == nil { motion?.cancel(); motion = nil; wheeling = false; wheelOrigin = nil; origin = p; initialMinute = minute; squashX = 1; squashY = 1; dragged = false }
                 guard dragged || abs(g.translation.width) >= 3 else { return }
                 dragged = true
                 let f = g.location.x / width
@@ -355,17 +600,57 @@ struct MoriRuler: View {
                     if !Task.isCancelled { settle(minute) }
                 }
             })
+            #else
+            .overlay {
+                MoriHorizontalTouchOverlay(
+                    onTap: { pt in
+                        let delta = (pt.x / width - 0.5) * span
+                        let target = abs(delta) < 2.5 ? minute : MoriTime.snap(p + delta)
+                        settle(target)
+                    },
+                    onDragBegan: { _ in
+                        motion?.cancel(); motion = nil
+                        wheeling = false; wheelOrigin = nil
+                        origin = p
+                        initialMinute = minute
+                        squashX = 1; squashY = 1
+                        dragged = false
+                        if !still {
+                            withAnimation(.easeOut(duration: 0.18)) { touchLift = 7 }
+                        }
+                    },
+                    onDragChanged: { loc, translation in
+                        guard dragged || abs(translation.width) >= max(3, abs(translation.height)) else { return }
+                        dragged = true
+                        let f = loc.x / width
+                        edge = f < 0.04 ? 1 : f > 0.96 ? -1 : 0
+                        move((origin ?? p) - translation.width * span / width)
+                    },
+                    onDragEnded: { loc, _ in
+                        let target: Double
+                        if dragged {
+                            target = minute
+                        } else {
+                            let delta = (loc.x / width - 0.5) * span
+                            target = abs(delta) < 2.5 ? (initialMinute ?? minute) : MoriTime.snap((origin ?? minute) + delta)
+                        }
+                        settle(target)
+                    },
+                    onDragCancelled: {
+                        let restore = initialMinute ?? minute
+                        motion?.cancel(); motion = nil
+                        origin = nil; initialMinute = nil; edge = 0; lean = 0; faceLean = 0
+                        touchLift = 0; squashX = 1; squashY = 1; dragged = false
+                        p = restore
+                        date = MoriTime.date(restore)
+                    }
+                )
+            }
+            #endif
         }
-        .frame(height: 86)
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(accent.opacity(focus ? 0.42 : 0), lineWidth: 1.4))
-        .focusable().focused($focus).focusEffectDisabled()
+        .frame(height: Self.rulerHeight)
         .accessibilityElement(children: .ignore).accessibilityLabel(zh ? "提醒时间" : "Reminder time").accessibilityValue(date.formatted())
         .accessibilityAdjustableAction { settle(minute + ($0 == .increment ? 5 : -5)) }
-        .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow, .pageUp, .pageDown]) { key in
-            let step = key.key == .pageUp || key.key == .pageDown ? 60.0 : key.modifiers.contains(.shift) ? 1 : 5
-            let forward = key.key == .rightArrow || key.key == .upArrow || key.key == .pageUp
-            settle(minute + (forward ? step : -step)); return .handled
-        }
         .onChange(of: date, initial: true) { if origin == nil && !wheeling && motion == nil { p = minute } }
         .task(id: edge) {
             guard edge != 0 else { return }
@@ -381,40 +666,97 @@ struct MoriRuler: View {
                 if applied != 0 { move(clamped) }
                 last = now
             }
-        }.onDisappear { motion?.cancel(); motion = nil; origin = nil; edge = 0; wheeling = false; wheelOrigin = nil }
+        }
+        .onDisappear { motion?.cancel(); motion = nil; origin = nil; initialMinute = nil; edge = 0; wheeling = false; wheelOrigin = nil; touchLift = 0 }
+
+        #if os(macOS)
+        base
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(accent.opacity(focus ? 0.42 : 0), lineWidth: 1.4))
+            .focusable().focused($focus).focusEffectDisabled()
+            .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow, .pageUp, .pageDown]) { key in
+                let step = key.key == .pageUp || key.key == .pageDown ? 60.0 : key.modifiers.contains(.shift) ? 1 : 5
+                let forward = key.key == .rightArrow || key.key == .upArrow || key.key == .pageUp
+                settle(minute + (forward ? step : -step)); return .handled
+            }
+        #else
+        base
+        #endif
     }
 
     private func move(_ value: Double) {
         let nextP = MoriTime.valid(value)
         let delta = nextP - p
         if still {
-            lean = 0
+            lean = 0; faceLean = 0
         } else if abs(delta) > 0.001 {
-            lean = max(-15, min(15, lean * 0.52 + delta * 2.4))
+            let dir = delta > 0 ? 1.0 : -1.0
+            lean = max(-15, min(15, lean * 0.52 + dir * min(15, abs(delta) * 2.4 + 6)))
+            faceLean = max(-6, min(6, faceLean * 0.5 + dir * 6))
         }
         p = nextP
-        let next = wheelOrigin.flatMap { abs(p - $0) < 2.5 ? $0 : nil } ?? MoriTime.snap(p)
-        if next != minute { date = MoriTime.date(next) }
+        let fineOrigin = wheelOrigin ?? initialMinute
+        let next = fineOrigin.flatMap { abs(p - $0) < 2.5 ? $0 : nil } ?? MoriTime.snap(p)
+        if next != minute {
+            date = MoriTime.date(next)
+            #if os(iOS)
+            ChromaticHaptics.soft()
+            #endif
+        }
     }
 
     private func settle(_ value: Double) {
         let target = MoriTime.valid(value), start = p, began = ProcessInfo.processInfo.systemUptime
-        motion?.cancel(); origin = nil; edge = 0; lean = 0; wheeling = false; wheelOrigin = nil
+        motion?.cancel(); origin = nil; initialMinute = nil; edge = 0; lean = 0; faceLean = 0; wheeling = false; wheelOrigin = nil; dragged = false
         date = MoriTime.date(target)
-        if still { p = target; motion = nil; return }
+        #if os(iOS)
+        withAnimation(still ? nil : .easeOut(duration: 0.22)) { touchLift = 0 }
+        ChromaticHaptics.soft()
+        #endif
+        if still { p = target; squashX = 1; squashY = 1; motion = nil; return }
         motion = Task { @MainActor in
             while !Task.isCancelled {
                 let ms = (ProcessInfo.processInfo.systemUptime - began) * 1000
-                p = target + (start - target) * pow(max(0, 1 - ms / 200), 3)
-                squash = 0.20 * sin(ms / 320 * 2 * .pi) * max(0, 1 - ms / 320)
-                if ms >= 320 { motion = nil; break }
+                let u = min(1, max(0, ms / 200))
+                p = target + (start - target) * pow(1 - u, 3)
+                // 320ms bounce: 1 -> (1.15, 0.88) -> (0.94, 1.08) -> 1
+                let b = min(1, max(0, ms / 320))
+                let (sx, sy) = bounceScale(at: b)
+                squashX = sx; squashY = sy
+                if ms >= 320 { p = target; squashX = 1; squashY = 1; motion = nil; break }
                 try? await Task.sleep(for: .milliseconds(12))
             }
         }
     }
 
+    private func smoothStep(_ x: Double) -> Double {
+        let u = min(1, max(0, x))
+        return u * u * (3 - 2 * u)
+    }
+
+    private func bounceScale(at t: Double) -> (Double, Double) {
+        // Keyframes at 0.0 -> (1, 1), 0.33 -> (1.15, 0.88), 0.67 -> (0.94, 1.08), 1.0 -> (1, 1)
+        if t < 1.0 / 3.0 {
+            let k = smoothStep(t * 3.0)
+            return (1.0 + 0.15 * k, 1.0 - 0.12 * k)
+        } else if t < 2.0 / 3.0 {
+            let k = smoothStep((t - 1.0 / 3.0) * 3.0)
+            return (1.15 - 0.21 * k, 0.88 + 0.20 * k)
+        } else {
+            let k = smoothStep((t - 2.0 / 3.0) * 3.0)
+            return (0.94 + 0.06 * k, 1.08 - 0.08 * k)
+        }
+    }
+
     private func paint(_ ctx: inout GraphicsContext, size: CGSize, span: Double) {
-        let w = size.width, base = size.height - 23, step = w > 500 || span == 180 ? 5 : 10
+        let w = size.width
+        #if os(iOS)
+        let base = size.height - 19
+        let maxH = base - 25
+        #else
+        let base = size.height - 23
+        let maxH = base - 29
+        #endif
+        let step = w > 500 || span == 180 ? 5 : 10
         let first = Int(floor((p - span / 2) / Double(step))) * step
         let earliest = MoriTime.earliest
         let colors: [Color] = [accent, Color(hex: 0x8774FA), Color(hex: 0x529BFF), Color(hex: 0xE674A8), Color(hex: 0xF69962)]
@@ -424,8 +766,8 @@ struct MoriRuler: View {
             let d = abs(x - w / 2) / (w / 2), fade = min(1, (1 - d) * 3.2 + 0.11)
             let beat = sin(a * 0.034 + 1.9) * 0.135 + sin(a * 0.068) * 0.052
             let amp = simple ? 0.22 + 0.35 * exp(-d * 7) + (n % 30 == 0 ? 0.18 : 0) : 0.105 + (1 - pow(d, 1.6)) * (0.55 + beat) + 0.34 * exp(-d * 7)
-            let h = (base - 29) * min(1, max(0.06, amp))
-            let bw = simple ? 3 : min(7.5, w / span * Double(step) * 0.64)
+            let h = max(2, maxH * min(1, max(0.06, amp)))
+            let bw = simple ? 3 : min(7.5, max(2, w / span * Double(step) * 0.64))
             let tone = multi ? colors[abs(n / 45) % colors.count] : accent
             let bar = Path(roundedRect: CGRect(x: x - bw / 2, y: base - h, width: bw, height: h), cornerRadius: bw / 2)
             ctx.fill(bar, with: .linearGradient(Gradient(colors: [tone.opacity(fade), accent.opacity(0.38 * fade)]), startPoint: CGPoint(x: x, y: base - h), endPoint: CGPoint(x: x, y: base)))
@@ -440,8 +782,13 @@ struct MoriRuler: View {
             }
             let local = n + TimeZone.current.secondsFromGMT(for: MoriTime.date(a)) / 60
             if local % 60 == 0 && x > 15 && x < w - 15 {
-                let time = String(format: "%02d:00", (local / 60) % 24)
+                #if os(iOS)
+                let time = String(format: "%02d", ((local / 60) % 24 + 24) % 24)
+                ctx.draw(Text(time).font(.system(size: 11, weight: .medium)).foregroundColor(MoriStyle.quiet), at: CGPoint(x: x, y: size.height - 6))
+                #else
+                let time = String(format: "%02d:00", ((local / 60) % 24 + 24) % 24)
                 ctx.draw(Text(time).font(.system(size: 10.5)).foregroundColor(MoriStyle.quiet), at: CGPoint(x: x, y: base + 14))
+                #endif
             }
         }
     }

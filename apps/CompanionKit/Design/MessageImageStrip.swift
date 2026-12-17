@@ -223,6 +223,7 @@ public struct MessageImageStrip: View {
                 }
             }
         }
+        .scrollIndicators(.hidden)
         .sheet(item: $inspectedImage) { item in
             WorkspaceImageLightbox(image: item, serverURL: serverURL, accent: accent)
         }

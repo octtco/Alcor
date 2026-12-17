@@ -57,10 +57,8 @@ public final class CompanionStore: ObservableObject {
             UserDefaults.standard.set(serverURL, forKey: "pa.beta.serverURL")
             if serverURL != oldValue {
                 reminderDates.removeAll()
-                #if os(macOS)
                 conversationOptions.removeAll(); quotedText = nil; inspectorPath = nil; takeawayDrafts.removeAll()
                 sideHistoryVisible = false; sideSearchTarget = nil; inspectorMemory = nil; inspectorTask = nil; waitingStyles.removeAll()
-                #endif
                 resolvedApprovalStatusById = [:]; hasLoadedInbox = false
                 browserSettingsSeq &+= 1
                 browserStatus = nil; browserReadPolicy = nil; browserActPolicy = nil
@@ -106,7 +104,6 @@ public final class CompanionStore: ObservableObject {
     @Published public var highlightedMessageId: String?
     @Published public var scrollToMessageRequest: (id: String, nonce: Int)?
     @Published var reminderDates: [String: Date] = [:]
-    #if os(macOS)
     @Published var conversationOptions: [String: [String: String]] = [:]
     @Published var sideSearchTarget: String?
     @Published var quotedText: String?
@@ -127,7 +124,6 @@ public final class CompanionStore: ObservableObject {
         waitingStyles[messageID] = next
         return next
     }
-    #endif
     @Published public var isSearchOpen = false
     @Published public var searchResults: [MessageSearchHitDTO] = []
     @Published public var isSearchingMessages = false
@@ -644,9 +640,7 @@ public final class CompanionStore: ObservableObject {
 
     private func finishTurnMessage(sessionId: String, message: MessageDTO) {
         upsertMessage(sessionId: sessionId, message: message)
-        #if os(macOS)
         waitingStyles.removeValue(forKey: message.id)
-        #endif
         liveActivitiesByMessage.removeValue(forKey: message.id)
         liveReasoningByMessage.removeValue(forKey: message.id)
         liveApprovalsByMessage.removeValue(forKey: message.id)

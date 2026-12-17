@@ -52,10 +52,8 @@ public extension CompanionStore {
                 guard seq == historySeq, let side = sides?.first(where: { $0.sessionId == hit.sessionId }) else { return }
                 if !sideChats.contains(where: { $0.sessionId == hit.sessionId }) { sideChats.append(side) }
             }
-            #if os(macOS)
             sideSearchTarget = hit.message.id
             sideHistoryVisible = false
-            #endif
             openSideChat(id: hit.sessionId)
             return
         }
@@ -298,12 +296,16 @@ public extension CompanionStore {
         for item in items.reversed() where !target.contains(where: { key($0) == key(item) }) { target.insert(item, at: 0) }
     }
 
-    private func optionsForTurn(_ sessionId: String) -> [String: String]? {
-        #if os(macOS)
-        return status?.chatControls == true ? (conversationOptions[sessionId] ?? [:]) : nil
-        #else
-        return nil
-        #endif
+    func optionsForTurn(_ sessionId: String) -> [String: String]? {
+        status?.chatControls == true ? (conversationOptions[sessionId] ?? [:]) : nil
+    }
+
+    func clearConversationOptions(for sessionId: String? = nil) {
+        if let sessionId {
+            conversationOptions[sessionId] = nil
+        } else {
+            conversationOptions.removeAll()
+        }
     }
 
     private func dispatchMessage(_ raw: String, sessionId: String, isSide: Bool) async -> Bool {
@@ -443,11 +445,9 @@ public extension CompanionStore {
     }
 
     func openSideChat(id: String? = nil, source: String = "pill") {
-        #if os(macOS)
         sideHistoryVisible = id == nil
         isDistillOpen = false
         inspectorPath = nil; inspectorMemory = nil
-        #endif
         if let id {
             guard sideChats.contains(where: { $0.id == id }) else {
                 showToast(language == .zh ? "未找到原旁聊，已保留结论。" : "The original side chat is unavailable.")
@@ -456,16 +456,12 @@ public extension CompanionStore {
             activeSideChatId = id
         }
         isSideChatOpen = true
-        #if os(macOS)
         if sideHistoryVisible { return }
-        #endif
         if let targetId = activeSideChat?.sessionId { Task { await loadSideChatMessages(sessionId: targetId) } }
     }
 
     func selectSideChat(_ sessionId: String) {
-        #if os(macOS)
         sideHistoryVisible = false
-        #endif
         activeSideChatId = sessionId; isDistillOpen = false
         Task { await loadSideChatMessages(sessionId: sessionId) }
     }
@@ -491,9 +487,7 @@ public extension CompanionStore {
         do {
             let sc = try await api.createSideChat(baseURL: serverURL, parentSessionId: mainSession?.id, topic: topic, anchorMessageId: anchorMessageId)
             if !sideChats.contains(where: { $0.sessionId == sc.sessionId }) { sideChats.insert(sc, at: 0) }
-            #if os(macOS)
             sideHistoryVisible = false; inspectorPath = nil
-            #endif
             activeSideChatId = sc.sessionId; isHubOpen = false; isSideChatOpen = true; isDistillOpen = false
             await loadSideChatMessages(sessionId: sc.sessionId)
         } catch { showToast(error.localizedDescription) }
@@ -539,14 +533,14 @@ public extension CompanionStore {
     }
 
     @discardableResult
-    func resolveApproval(_ approval: ApprovalDTO, approve: Bool, continueInChat: Bool = false, surface: String = "dialogue") async -> Bool {
+    func resolveApproval(_ approval: ApprovalDTO, approve: Bool, continueInChat: Bool = false, surface: String = "dialogue", allowSimilar: Bool = false, optionId: String? = nil) async -> Bool {
         guard !busyApprovalIds.contains(approval.id) else { return false }
         busyApprovalIds.insert(approval.id)
         defer { busyApprovalIds.remove(approval.id) }
         let source = serverURL
         let preFinishSeq = approval.sessionId.map { turnFinishSeqBySession[$0] ?? 0 } ?? 0
         do {
-            let res = try await api.resolveApproval(baseURL: serverURL, approval: approval, approve: approve, continueInChat: continueInChat, due: reminderDates[approval.id])
+            let res = try await api.resolveApproval(baseURL: serverURL, approval: approval, approve: approve, continueInChat: continueInChat, due: reminderDates[approval.id], allowSimilar: allowSimilar, optionId: optionId)
             guard source == serverURL else { return false }
             if approval.reminderDraft != nil {
                 if let updated = res?.approval {
@@ -593,6 +587,8 @@ public extension CompanionStore {
                 #if os(iOS)
                 if res?.continuedSessionId != nil {
                     showToast(language == .zh ? "已批准执行，正在继续回复…" : "Approved, continuing…")
+                } else if approve && allowSimilar {
+                    showToast(language == .zh ? "已批准并放行本次任务同类命令" : "Approved & allowing similar in task")
                 } else {
                     showToast(approve ? (language == .zh ? "已批准" : "Approved") : (language == .zh ? "已拒绝并归档" : "Rejected"))
                 }

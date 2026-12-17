@@ -96,10 +96,11 @@ public struct HTMLArtifactCard: View {
                 )
                 .frame(height: measuredHeight).background(MoriStyle.canvas)
             } else {
-                ScrollView([.horizontal, .vertical]) {
+                ScrollView([.horizontal, .vertical], showsIndicators: false) {
                     Text(rawHTML).font(.system(size: 12, design: .monospaced)).foregroundStyle(MoriStyle.ink)
                         .textSelection(.enabled).padding(12).frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .scrollIndicators(.hidden)
                 .frame(maxHeight: 280).background(MoriStyle.surface)
             }
         }
@@ -155,7 +156,7 @@ public struct HTMLArtifactCard: View {
         }
         let bodyContent = isSVG ? "<div style=\"display:flex;justify-content:center;align-items:center;padding:14px;\">\(raw)</div>" : raw
         return """
-        <!doctype html><html><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" /><style>*{box-sizing:border-box;}:root{color-scheme:light dark;}html,body{margin:0;padding:0;background:light-dark(#fff,#1b1b1f);color:light-dark(#1d1d24,#f5f5f9);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Inter",sans-serif;font-size:13.5px;line-height:1.6;-webkit-font-smoothing:antialiased;}body{padding:14px 16px;}svg{max-width:100%;height:auto;}table{border-collapse:collapse;width:100%;}th,td{border-bottom:1px solid light-dark(rgba(29,29,36,0.08),rgba(245,245,249,0.1));padding:7px 8px;text-align:left;}</style></head><body>\(bodyContent)\(heightScript)</body></html>
+        <!doctype html><html><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" /><style>*{box-sizing:border-box;}:root{color-scheme:light dark;}html,body{margin:0;padding:0;background:transparent;color:light-dark(#1d1d24,#f7f7fa);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Inter",sans-serif;font-size:13.5px;line-height:1.6;-webkit-font-smoothing:antialiased;}body{padding:14px 16px;}svg{max-width:100%;height:auto;}table{border-collapse:collapse;width:100%;}th,td{border-bottom:1px solid light-dark(rgba(29,29,36,0.08),rgba(245,245,249,0.1));padding:7px 8px;text-align:left;}</style></head><body>\(bodyContent)\(heightScript)</body></html>
         """
     }
 }
@@ -201,7 +202,7 @@ private struct SandboxedHTMLWebView: UIViewRepresentable {
         config.userContentController.add(context.coordinator, name: "paHeight")
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
-        webView.isOpaque = false; webView.backgroundColor = .white; webView.scrollView.backgroundColor = .white
+        webView.isOpaque = false; webView.backgroundColor = .clear; webView.scrollView.backgroundColor = .clear
         webView.scrollView.isScrollEnabled = allowVerticalScroll
         context.coordinator.lastLoadedHTML = html
         webView.loadHTMLString(html, baseURL: nil)
