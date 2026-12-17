@@ -15,7 +15,7 @@ import {
   isImageInputRejectionError, prepareWireItems, PRIVATE_SCOPE_TOOLS, readWorkspaceImage, selectContextHistory, toolAllowedInSession,
 } from "./context_builder.ts";
 import {
-  checkpointItem, compactConversation, estimateTokens, isContextOverflowError, modelMessagesFromItems,
+  checkpointItem, compactConversation, estimateTokens, isContextOverflowError, isTruncatedFinishReason, modelMessagesFromItems,
   repairConversationItemEdges, resolveContextWindow, withTurnContext, type CompactionEvent,
 } from "./rolling_context.ts";
 import { buildToolFactCard, executeToolBatch, formatHonestError, ToolRwLock } from "./tool_executor.ts";
@@ -140,11 +140,6 @@ function isReasoningRejection(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
   const { status, body, message } = err as { status?: number; body?: string; message?: string };
   return status === 400 && /reasoning|thinking|effort|unknown parameter/i.test([body, message].join("\n"));
-}
-function isTruncatedFinishReason(reason?: string): boolean {
-  if (!reason) return false;
-  const r = reason.toLowerCase();
-  return r === "length" || r === "max_tokens" || r === "max_output_tokens" || r === "model_context_window_exceeded" || r === "content_filter";
 }
 function isSystemSyntheticMessage(msg: Pick<MessageRecord, "content" | "metadata">): boolean {
   if (msg.metadata.systemContinuation === true) return true;

@@ -333,12 +333,19 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   );
   learningWorkerRef = learningWorker;
   const recoveryWatchdog = new RecoveryWatchdog(
-    db, toolGateway, cognitiveIndex, workSessions, () => acpExecutor.expireOrphanedPermissions(),
+    db, toolGateway, cognitiveIndex, workSessions,
+    () => acpExecutor.expireOrphanedPermissions(),
+    (approvalId) => {
+      acpExecutor.resolvePermission(approvalId, "cancelled");
+      runtime.emit({ type: "inbox.updated", approvalId });
+    },
   );
+  let routinesRef: RoutineManager | null = null;
   const forgetAndBackup = new ForgetAndBackupService(db, cognitiveIndex, () => {
     workSessions.reloadArtifactsFromDisk();
     identity.reloadFromDisk();
     modelSettings.reload();
+    routinesRef?.reloadFromDisk();
   });
   forgetAndBackupRef = forgetAndBackup;
   const multiDeviceSync = new MultiDeviceSyncService(db, cognitiveIndex, overrides.syncAdapter);
@@ -392,6 +399,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     isAnyDeviceFocused: overrides.suppressPushWhenDeviceFocused ? () => serverRef?.hasFocusedDevice() ?? false : undefined,
   });
   const routines = new RoutineManager({ dataDir: config.dataDir, db, workSessions, runtime });
+  routinesRef = routines;
   const apiDeps: ApiRouterDeps = {
     notifications, routines, browserAdapter,
     db, backupService, credBroker, gateway, toolGateway, workspace, runtime, workSessions, orchestrator, memoryStore,

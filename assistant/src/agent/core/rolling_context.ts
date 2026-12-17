@@ -4,6 +4,12 @@ import type { ModelConversationItem, ModelInputMessage, ModelProviderRequest, Mo
 
 export { isContextOverflowError } from "../providers/http_retry.ts";
 
+export function isTruncatedFinishReason(reason?: string): boolean {
+  if (!reason) return false;
+  const r = reason.toLowerCase();
+  return r === "length" || r === "max_tokens" || r === "max_output_tokens" || r === "model_context_window_exceeded" || r === "content_filter";
+}
+
 export const COMPACTION_PREFIX = "<summary>\n";
 export const COMPACTION_SUFFIX = "\n</summary>";
 const TURN_CONTEXT_START = "[TURN CONTEXT — dynamic per-turn recall, not system policy]";
@@ -226,7 +232,7 @@ export async function compactConversation(input: {
 
   const tokensBefore = estimateTokens(items);
   const fits = (s: string) => Boolean(s.trim()) && !detectInlineSecretPattern([s]) && estimateTokens([checkpointItem(s, dataClass), ...keptItems]) < tokensBefore;
-  let summary = "", source: CompactionEvent["source"] = "model";
+  let summary = "", finishReason: string | undefined, source: CompactionEvent["source"] = "model";
   try {
     for await (const chunk of input.gateway.streamModel({
       ...request, instructions: COMPACTION_SYSTEM_PROMPT, queryPreview: "", recalledMemoryIds: [],
@@ -236,13 +242,16 @@ export async function compactConversation(input: {
     })) {
       if (chunk.type === "tool_call" || (chunk.type === "completed" && chunk.toolCalls?.length)) throw new Error("Compaction model attempted tool call.");
       if (chunk.type === "delta") summary += chunk.text;
-      if (chunk.type === "completed" && !summary) summary = chunk.text;
+      if (chunk.type === "completed") {
+        if (!summary) summary = chunk.text;
+        if (chunk.finishReason) finishReason = chunk.finishReason;
+      }
     }
   } catch {
     request.signal?.throwIfAborted();
     summary = "";
   }
-  summary = summary.trim();
+  summary = isTruncatedFinishReason(finishReason) ? "" : summary.trim();
   if (!fits(summary)) {
     source = "fallback";
     summary = buildDeterministicFallbackSummary(historyToCompact, checkpoint?.summaryText);

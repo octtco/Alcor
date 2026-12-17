@@ -255,7 +255,16 @@ export class ReversibleWorkspace {
 }
 
 export function createWorkspaceTools(workspace: ReversibleWorkspace): ToolHandler[] {
-  const dcOf = (rel: string) => (rel.replace(/^\/+/, "").startsWith("private/") ? ("restricted" as const) : ("personal" as const));
+  const isPrivateCanonical = (rel: string): boolean => rel.split(/[\\/]+/).filter(Boolean)[0]?.toLowerCase() === "private";
+  const dcOf = (rawPath: string, allowRoot = false): "restricted" | "personal" => {
+    try {
+      const resolved = workspace.resolveSafePath(rawPath, { allowRoot });
+      return isPrivateCanonical(path.relative(workspace.workspaceDir, resolved)) ? "restricted" : "personal";
+    } catch {
+      const normalized = path.normalize(rawPath.trim()).replace(/^[\\/]+/, "");
+      return isPrivateCanonical(normalized) ? "restricted" : "personal";
+    }
+  };
   return [
     {
       descriptor: {
@@ -266,9 +275,13 @@ export function createWorkspaceTools(workspace: ReversibleWorkspace): ToolHandle
       },
       async execute(args) {
         const action = typeof args.action === "string" ? args.action : (typeof args.path === "string" && args.path.trim() ? "read" : "list");
-        if (action === "list") return { output: { files: workspace.listFiles(typeof args.dir === "string" ? args.dir : ".") }, dataClass: "personal" };
+        if (action === "list") {
+          const dir = typeof args.dir === "string" ? args.dir : ".";
+          return { output: { files: workspace.listFiles(dir) }, dataClass: dcOf(dir, true) };
+        }
         if (typeof args.path !== "string" || !args.path.trim()) throw new Error("`path` is required for workspace_read(action=read).");
-        return { output: workspace.readFile(args.path), dataClass: dcOf(args.path) };
+        const out = workspace.readFile(args.path);
+        return { output: out, dataClass: isPrivateCanonical(out.path) ? "restricted" : "personal" };
       },
     },
     {
@@ -279,11 +292,18 @@ export function createWorkspaceTools(workspace: ReversibleWorkspace): ToolHandle
         defaultPermission: "scoped", sideEffect: true, egressTarget: "local", resultDataClass: "personal",
       },
       async execute(args) {
-        const action = typeof args.action === "string" ? args.action : "write", rel = String(args.path), dataClass = dcOf(rel);
-        if (action === "delete") return { output: workspace.deleteFile(rel, { privacyPurge: args.privacyPurge === true }), dataClass };
-        if (action === "undo") return { output: workspace.undoLatest(rel), dataClass };
+        const action = typeof args.action === "string" ? args.action : "write", rel = String(args.path);
+        if (action === "delete") {
+          const out = workspace.deleteFile(rel, { privacyPurge: args.privacyPurge === true });
+          return { output: out, dataClass: isPrivateCanonical(out.path) ? "restricted" : "personal" };
+        }
+        if (action === "undo") {
+          const out = workspace.undoLatest(rel);
+          return { output: out, dataClass: isPrivateCanonical(out.path) ? "restricted" : "personal" };
+        }
         if (typeof args.content !== "string") throw new Error("`content` is required for workspace_write(action=write).");
-        return { output: workspace.writeFile(rel, args.content), dataClass };
+        const out = workspace.writeFile(rel, args.content);
+        return { output: out, dataClass: isPrivateCanonical(out.path) ? "restricted" : "personal" };
       },
     },
   ];

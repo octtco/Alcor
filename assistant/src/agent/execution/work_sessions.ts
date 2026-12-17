@@ -8,6 +8,7 @@ import type { ChannelDataScope, ModelInputMessage, SessionRecord, StoredDataClas
 import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
 import { formatConstraintsForPrompt, resolveConstraints, type TemporaryConstraintOverride } from "../cognition/constraint_resolver.ts";
 import type { FeedbackLedger } from "../cognition/feedback_ledger.ts";
+import { isTruncatedFinishReason } from "../core/rolling_context.ts";
 import { COMPANION_PROTOCOL_PREFIX, type AssistantRuntime } from "../core/turn_loop.ts";
 import type { TaskExecutionRequest, TaskExecutionResult, TaskExecutor } from "../extensions/types.ts";
 import type { IdentityStore } from "../identity/identity_store.ts";
@@ -880,6 +881,7 @@ export class WorkSessionManager {
         execLines.length ? `工具执行明细：\n${execLines.join("\n")}` : "", `Worker 输出：\n${output.slice(0, 14_000) || "（无正文输出）"}${notice}`,
       ].filter(Boolean).join("\n");
       let generated = "";
+      let finishReason: string | undefined;
       for await (const chunk of this.gateway.streamModel({
         sessionId: parent.id, roleSlot: "companion", taskKind: "main_chat", identityHashes: this.identity?.getHashes(),
         instructions, messages: [...recent, { role: "user", content: body, dataClass: work.dataClass }], maxOutputTokens: 1200,
@@ -888,9 +890,14 @@ export class WorkSessionManager {
         metadata: { cacheLane: "digest" },
       })) {
         if (chunk.type === "delta") generated += chunk.text;
-        if (chunk.type === "completed") generated = chunk.text || generated;
+        if (chunk.type === "completed") {
+          generated = chunk.text || generated;
+          if (chunk.finishReason) finishReason = chunk.finishReason;
+        }
       }
-      if (generated.trim()) return { text: generated.trim() + (notice && !generated.includes(notice.trim()) ? notice : ""), digestedByCompanion: true };
+      if (!isTruncatedFinishReason(finishReason) && generated.trim()) {
+        return { text: generated.trim() + (notice && !generated.includes(notice.trim()) ? notice : ""), digestedByCompanion: true };
+      }
     } catch { /* Fallback cleanly to deterministic output summary */ }
     return { text: fallback, digestedByCompanion: false };
   }

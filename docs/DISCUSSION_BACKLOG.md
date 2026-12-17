@@ -229,3 +229,26 @@
 
 - 已完成 Mac 端按 Mac 59 基线 + 61 版星轨跃下深度拨盘的原生 SwiftUI 重构，并补齐全部 7 类真实配置项与「服务商」独立入口（详见 [PROGRESS.md](./PROGRESS.md)）。
 - 上述 2026-12-15 的工作区任务详情主次、「…已完成」反馈触发场景与新建提醒弹窗信息密度仍保留为真机试用期重点观察项，待实际使用反馈后按需细调。
+
+---
+
+### 2026-12-17 · 第二轮对抗审查（`787fb2d`）延后排期项（`S02 / S03 / S09 / S10`）
+
+> 说明：针对 `refactor/backend-v1` @ `787fb2d` 第二轮独立对抗审查的 10 项发现，已当轮修复并回归验收第 1 档 6 项（`S01` 工作区 `private/` 规范化受限隔离、`S04` Watchdog/ACP 过期审批防死锁与拒批、`S05` Bark 监听 `inbox.updated`、`S06` Swift UI 记忆删除/空纠偏接通 T5 清洗、`S07` 清单备份纳入 `routines.json` 并重载、`S08` 压缩与 Worker 汇报拦截截断 `finishReason`）。以下 4 项按产品节奏记入待办，后续按需排期收口：
+
+- [ ] **`S02`（P1 · 多端同步）局部遗忘后语义收敛未对齐文件哈希 + 重同步不更新已有 `side_chats`**
+  - **位置**：[markdown_vault.ts](../assistant/src/agent/cognition/markdown_vault.ts#L1371-L1391)、[db.ts](../assistant/src/kernel/db.ts#L910-L936)
+  - **问题**：两端独立跑 `enforceRevocationsOnDisk()` 后内容语义一致但 `updatedAt`/`syncClock` 不同，导致磁盘 `contentHash` 分叉；`semanticSig` 仅返回 `unchanged` 不收敛哈希，下一次正常更新必触发假 `.conflict.*.md`。另 `importRemoteSessionIfMissing` 遇已有会话直接早退，不会同步更新对端 `side_chats` 标题、状态和蒸馏总结。
+  - **验收方向**：`semanticSig` 命中时按确定性平局规则收敛至同一 `contentHash`（并将 `evidence` 纳入语义签名）；`importRemoteSessionIfMissing` 按较新 `updatedAt` 更新 `sessions.title/status` 与 `side_chats.topic/status/distilled_summary/distilled_refs_json`。
+- [ ] **`S03`（P1 · 自动学习上下文）`listMessagesAround` 漏选隐式 `rowid` 致同毫秒乱序 + 宽批次丢弃新消息紧邻上文**
+  - **位置**：[db.ts](../assistant/src/kernel/db.ts#L837-L983)、[learning_worker.ts](../assistant/src/agent/orchestration/learning_worker.ts#L463-L485)
+  - **问题**：SQLite `SELECT * FROM messages` 不含 `rowid`，导致 `Number(row.rowid ?? 0)` 恒为 `0`、同毫秒消息退化为按随机 UUID 排序，极端情况下关闭学习期的助手回复排在用户消息前绕过 `prevUserExcluded`；另跨 >64 条消息的批次仍硬合并，导致后一条短回答丢失紧邻问句。
+  - **验收方向**：`listMessagesAround` 全部 SQL 显式 `SELECT rowid AS _rowid, *` 并按 `_rowid` 排序；`turnBatches` 按消息跨度/时间间隔拆桶，确保每条目标消息都携带紧邻上下文。
+- [ ] **`S09`（P2 · 自动学习容错）重试中的失败学习事件仍与健康新消息合并成批**
+  - **位置**：[learning_worker.ts](../assistant/src/agent/orchestration/learning_worker.ts#L463-L485)
+  - **问题**：已失败进入重试的单个毒丸事件（`retryCount > 0`）在退避到期后与健康新消息合并进同一 `turnBatch`，会把健康新消息一并拖入 `failed`。
+  - **验收方向**：凡 `event.retryCount > 0` 或 `status === "failed"` 的事件不参与多事件批合并，单独 1 条隔离重试。
+- [ ] **`S10`（P2 · 10 万行性能）`reviseMessage` 与 `supersedeMessagesFrom` 仍全表扫 `db.listMessages`**
+  - **位置**：[routes.ts](../assistant/src/agent/server/routes.ts#L243)、[db.ts](../assistant/src/kernel/db.ts#L922)
+  - **问题**：在 10 万条消息的主会话中编辑/重试最后一条消息仍触发 2 次全表扫（加载 200,004 行，~370ms）。
+  - **验收方向**：`reviseMessage` 改为 `db.getMessage(id)` + 有界索引邻近查询；`supersedeMessagesFrom` 直接按 `(created_at, rowid) >= (?, ?)` 做 SQL 范围更新。

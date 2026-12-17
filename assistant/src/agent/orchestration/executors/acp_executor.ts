@@ -388,8 +388,6 @@ export class AcpExecutor implements TaskExecutor {
         },
       },
     });
-    this.permissionBridge.onInboxUpdated?.(approval.id);
-
     return new Promise<AcpPermissionResponse>((resolve) => {
       this.pendingPermissions.set(approval.id, {
         approvalId: approval.id,
@@ -398,6 +396,7 @@ export class AcpExecutor implements TaskExecutor {
         options: req.options,
         resolve,
       });
+      this.permissionBridge!.onInboxUpdated?.(approval.id);
     });
   }
 

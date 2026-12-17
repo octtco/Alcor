@@ -695,6 +695,30 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     }
     if (pending.details?.docKey) return err("Identity proposals must be approved via /api/identity/proposals/:id/approve");
     if (pending.kind === "confirmation" && !pending.toolExecutionId) {
+      if (pending.status !== "pending") return err(`审批卡状态为 ${pending.status}，无法重复批准。`, 409);
+      const sess = deps.db.getSession(pending.sessionId);
+      let staleReason: string | null = null;
+      if (pending.expiresAt && Number.isFinite(Date.parse(pending.expiresAt)) && Date.now() > Date.parse(pending.expiresAt)) {
+        staleReason = "审批卡已过期，已自动取消，请按最新状态重新发起请求。";
+      } else if (sess?.status === "cancelled") {
+        staleReason = "关联任务已取消，旧审批卡已失效。";
+      } else if (pending.taskRevision != null && sess && (sess.taskRevision ?? 1) !== pending.taskRevision) {
+        staleReason = "任务版本已更新，旧审批卡已失效，请按新参数重新确认。";
+      }
+      if (staleReason) {
+        try {
+          deps.toolGateway.ledger.resolveApproval(id, "expired", staleReason, "expired");
+        } catch { /* already resolved concurrently */ }
+        if (pending.details?.acpPermission) {
+          deps.executorRouter?.acpExecutor.resolvePermission(id, "cancelled");
+        }
+        deps.db.appendAuditEvent({
+          eventType: "inbox.approval_stale_expired", sessionId: pending.sessionId, actor: "kernel", dataClass: "public",
+          payload: { approvalId: id, reason: staleReason },
+        });
+        deps.runtime.emit({ type: "inbox.updated", approvalId: id });
+        return err(staleReason, 409);
+      }
       const approval = deps.toolGateway.ledger.resolveApproval(id, "approved", b.note);
       const acpDelivered = pending.details?.acpPermission
         ? (deps.executorRouter?.acpExecutor.resolvePermission(id, "approved", b.optionId) ?? false)
@@ -833,6 +857,10 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       // 2A bridge (Red-Team P1-2): edit rule in-place preserving stable itemId (no ID swap, no full-text blacklisting).
       const nextBody = b.correctedTruth?.trim();
       if (!nextBody) {
+        if (deps.forgetAndBackup) {
+          const report = deps.forgetAndBackup.forget({ itemId: id, reason: "user_ui_removed" });
+          return json({ corrected: { id, status: "retired" }, replacement: null, revoked: report.deletedCognitiveIds.includes(id), report });
+        }
         const res = deps.cognitiveIndex.revokeAndForget(id, "user_ui_removed");
         return json({ corrected: { id, status: "retired" }, replacement: null, revoked: res.revoked });
       }
@@ -849,7 +877,11 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       };
       return json({ corrected: projected, replacement: projected });
     }
-    return json(deps.memoryStore.correct(id, { correctedTruth: b.correctedTruth }));
+    const res = deps.memoryStore.correct(id, { correctedTruth: b.correctedTruth });
+    if (!b.correctedTruth?.trim() && deps.forgetAndBackup && rule) {
+      deps.forgetAndBackup.forget({ itemId: id, extraMatchTokens: rule.sourceRefs, reason: "memory_corrected" });
+    }
+    return json(res);
   }
   const memPurge = /^\/api\/memories\/([^/]+)\/privacy-purge$/.exec(p);
   if (m === "DELETE" && memPurge) {
@@ -857,10 +889,24 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     const cogItem = deps.cognitiveIndex?.getItem(id);
     const isVaultMemoryNote = cogItem?.kind === "note" && Boolean(cogItem.scope.domain?.startsWith("memory:"));
     if (cogItem && !isVaultMemoryNote && deps.cognitiveIndex) {
+      if (deps.forgetAndBackup) {
+        const report = deps.forgetAndBackup.forget({ itemId: id, reason: "user_privacy_purge" });
+        return json({ purged: report.deletedCognitiveIds.includes(id), report });
+      }
       const res = deps.cognitiveIndex.revokeAndForget(id, "user_privacy_purge");
       return json({ purged: res.revoked });
     }
-    return json(deps.memoryStore.purge(id));
+    const vaultRes = deps.memoryStore.purge(id);
+    if (deps.forgetAndBackup && (vaultRes.purged || cogItem)) {
+      const report = deps.forgetAndBackup.forget({
+        itemId: id,
+        matchText: cogItem?.body,
+        extraMatchTokens: cogItem?.sourceRefs,
+        reason: "user_privacy_purge",
+      });
+      return json({ purged: vaultRes.purged || report.deletedCognitiveIds.includes(id), report });
+    }
+    return json(vaultRes);
   }
 
   // --- V1.3 1C Cognitive Rules & Artifact Delivery Feedback ---

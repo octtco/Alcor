@@ -98,6 +98,16 @@ export class RoutineManager {
     return structuredClone(record);
   }
 
+  public reloadFromDisk(): void {
+    this.skipped.clear();
+    if (fs.existsSync(this.file)) {
+      const records: RoutineRecord[] = JSON.parse(fs.readFileSync(this.file, "utf8"));
+      this.records = records.map((r) => ({ ...r, ...validate(r) }));
+    } else {
+      this.records = [];
+    }
+  }
+
   public listRoutines(): RoutineRecord[] { return structuredClone(this.records); }
   public getRoutine(id: string): RoutineRecord {
     const record = this.records.find((r) => r.id === id);

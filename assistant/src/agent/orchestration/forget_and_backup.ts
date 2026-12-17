@@ -96,7 +96,7 @@ export class ForgetAndBackupService {
    * T5 Full Forget (reverse order: fsync tombstone FIRST, then scrub MD, snapshots, derived index,
    * learning_outbox, session compactions, work_attempts Task Briefs, and linked tool_spills/).
    */
-  public forget(params: { itemId?: string; sourceRef?: string; matchText?: string; reason?: string }): ForgetReport {
+  public forget(params: { itemId?: string; sourceRef?: string; matchText?: string; extraMatchTokens?: string[]; reason?: string }): ForgetReport {
     const reason = params.reason ?? "user_forgotten";
     const deletedCognitiveIds: string[] = [];
     const rewrittenCognitiveIds: string[] = [];
@@ -107,6 +107,11 @@ export class ForgetAndBackupService {
     if (params.itemId) matchTokens.add(params.itemId);
     if (params.sourceRef) matchTokens.add(params.sourceRef);
     if (params.matchText?.trim()) matchTokens.add(params.matchText.trim());
+    if (params.extraMatchTokens) {
+      for (const token of params.extraMatchTokens) {
+        if (token.trim()) matchTokens.add(token.trim());
+      }
+    }
 
     if (params.itemId) {
       const existing = this.cognitiveIndex.vault.readDocumentById(params.itemId);
@@ -188,7 +193,7 @@ export class ForgetAndBackupService {
 
   /**
    * T6 Consistent Manifest Snapshot Backup:
-   * Bundles `assistant.sqlite` (VACUUM INTO) + `state.json` + `audit.jsonl` + `identity/` + `memory/` + `work_artifacts/`
+   * Bundles `assistant.sqlite` (VACUUM INTO) + `state.json` + `audit.jsonl` + `routines.json` + `identity/` + `memory/` + `work_artifacts/`
    * with SHA-256 `manifest.json`. Strictly EXCLUDES `memory_meta/revocations.jsonl`!
    */
   public createManifestBackup(reason = "manual"): ManifestBackupResult {
@@ -202,9 +207,11 @@ export class ForgetAndBackupService {
     const sqliteDest = path.join(snapshotDir, "assistant.sqlite");
     fs.renameSync(vac.path, sqliteDest);
 
-    // 2. state.json (permissions & settings, P1-3) + audit.jsonl
+    // 2. state.json (permissions & settings, P1-3) + audit.jsonl + routines.json (S07)
     if (fs.existsSync(this.db.statePath)) fs.copyFileSync(this.db.statePath, path.join(snapshotDir, "state.json"));
     if (fs.existsSync(this.db.auditPath)) fs.copyFileSync(this.db.auditPath, path.join(snapshotDir, "audit.jsonl"));
+    const routinesPath = path.join(this.db.dataDir, "routines.json");
+    if (fs.existsSync(routinesPath)) fs.copyFileSync(routinesPath, path.join(snapshotDir, "routines.json"));
 
     // 3. identity/, memory/, work_artifacts/ (never memory_meta/revocations.jsonl!)
     copyTreeFiltered(path.join(this.db.dataDir, "identity"), path.join(snapshotDir, "identity"));
@@ -301,13 +308,20 @@ export class ForgetAndBackupService {
       };
     }
 
-    // Restore SQLite + state.json + audit.jsonl + identity/ + memory/ + work_artifacts/
+    // Restore SQLite + state.json + audit.jsonl + routines.json + identity/ + memory/ + work_artifacts/
     this.db.replaceDatabaseFile(sqliteBackup);
     if (fs.existsSync(path.join(resolved, "state.json"))) {
       fs.copyFileSync(path.join(resolved, "state.json"), this.db.statePath);
     }
     if (fs.existsSync(path.join(resolved, "audit.jsonl"))) {
       fs.copyFileSync(path.join(resolved, "audit.jsonl"), this.db.auditPath);
+    }
+    const routinesBackup = path.join(resolved, "routines.json");
+    const routinesLive = path.join(this.db.dataDir, "routines.json");
+    if (fs.existsSync(routinesBackup)) {
+      fs.copyFileSync(routinesBackup, routinesLive);
+    } else if (fs.existsSync(routinesLive)) {
+      fs.unlinkSync(routinesLive);
     }
     // CRITICAL: Reload state.json from disk into memory BEFORE writing restore_paused,
     // so stale pre-restore in-memory settings NEVER clobber the restored snapshot!

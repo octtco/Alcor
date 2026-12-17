@@ -32,6 +32,7 @@ export class RecoveryWatchdog {
     private readonly cognitiveIndex: CognitiveIndex,
     private readonly workSessions: WorkSessionManager,
     private readonly expireOrphanedAcpPermissions?: () => number,
+    private readonly onApprovalExpired?: (approvalId: string) => void,
   ) {}
 
   public async runSweep(nowDate = new Date()): Promise<WatchdogSweepReport> {
@@ -58,6 +59,7 @@ export class RecoveryWatchdog {
             });
           }
         }
+        this.onApprovalExpired?.(approval.id);
         expiredApprovalsCleaned += 1;
       }
     }

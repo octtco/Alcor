@@ -157,6 +157,18 @@ export class NotificationManager {
     if (event.type === "tool.completed" && event.approval?.status === "pending") {
       return this.automatic("approval_required", `approval:${event.approval.id}`);
     }
+    if (event.type === "inbox.updated") {
+      const row = this.deps.db.raw.query<{ id: string; kind: string; status: string; details_json: string }, [string]>(
+        "SELECT id, kind, status, details_json FROM approvals_executions WHERE id = ? AND record_kind = 'approval'",
+      ).get(event.approvalId);
+      if (!row || row.status !== "pending") return;
+      let details: Record<string, unknown> = {};
+      try { details = JSON.parse(row.details_json || "{}") as Record<string, unknown>; } catch { /* ignore malformed details */ }
+      if (details.acpPermission || row.kind === "unknown_side_effect" || details.docKey) {
+        return this.automatic("approval_required", `approval:${row.id}`);
+      }
+      return;
+    }
     if (event.type !== "message.created") return;
     const { id, metadata } = event.message;
     if (metadata.workClarification) return this.automatic("clarification", `clarification:${id}`);
