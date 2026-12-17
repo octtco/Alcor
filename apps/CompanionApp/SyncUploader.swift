@@ -15,9 +15,10 @@ import UIKit
 @MainActor
 final class SyncUploader: NSObject, ObservableObject {
     static let shared = SyncUploader()
-    static let backgroundSessionIdentifier = "com.local.personalagent.companion.bgupload"
-    static let bgRefreshTaskIdentifier = "com.local.personalagent.companion.refresh"
-    static let bgProcessingTaskIdentifier = "com.local.personalagent.companion.sync"
+    private static let bundleIdPrefix = Bundle.main.bundleIdentifier ?? "com.local.personalagent.companion"
+    static let backgroundSessionIdentifier = "\(bundleIdPrefix).bgupload"
+    static let bgRefreshTaskIdentifier = "\(bundleIdPrefix).refresh"
+    static let bgProcessingTaskIdentifier = "\(bundleIdPrefix).sync"
 
     @Published var config: SyncConfig = SyncConfig.load() {
         didSet { config.save() }

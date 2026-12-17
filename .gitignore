@@ -33,6 +33,7 @@ build/
 # Secrets & local configs
 .env
 .env.local
+apps/LocalSigning.xcconfig
 pipeline/config/local.yaml
 pipeline/config/*.local.yaml
 *.key

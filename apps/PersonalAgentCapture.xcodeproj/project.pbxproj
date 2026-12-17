@@ -148,6 +148,7 @@
 		975BC4AB0E43B1BA03A0701A /* DiaMiniStack.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiaMiniStack.swift; sourceTree = "<group>"; };
 		9947FF29EE53ECDB61A26355 /* SystemErrorNoticeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemErrorNoticeView.swift; sourceTree = "<group>"; };
 		9AE3B241DE49FAF297FDEADE /* PersonalAgentWatch.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PersonalAgentWatch.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A1B2C3D4E5F60718293A4B5C /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
 		AA15026FF358741A5374BA1F /* PersonalAgentCompanion.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = PersonalAgentCompanion.entitlements; sourceTree = "<group>"; };
 		AC9B46F2D28B72EEB6855CE4 /* PersonalAgentMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PersonalAgentMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		AD1131AB8B090AC7700ECBD1 /* PersonalAgentMacApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PersonalAgentMacApp.swift; sourceTree = "<group>"; };
@@ -247,6 +248,7 @@
 		58F04C19B1869D89F98C1171 = {
 			isa = PBXGroup;
 			children = (
+				A1B2C3D4E5F60718293A4B5C /* Signing.xcconfig */,
 				C7AC73382B10DE6CE0C678B9 /* CompanionApp */,
 				21AADEE26A86A88D59780350 /* CompanionKit */,
 				45FD589E643499C172EB922F /* MacApp */,
@@ -390,15 +392,12 @@
 				LastUpgradeCheck = 1600;
 				TargetAttributes = {
 					6B8D0AE33C8B6D4A19B18782 = {
-						DevelopmentTeam = 3RWQ8W6R6M;
 						ProvisioningStyle = Automatic;
 					};
 					C816B84F6DCCFB4DBB4BE91F = {
-						DevelopmentTeam = 3RWQ8W6R6M;
 						ProvisioningStyle = Automatic;
 					};
 					E487C0F06B159C50F0A16AC1 = {
-						DevelopmentTeam = 3RWQ8W6R6M;
 						ProvisioningStyle = Automatic;
 					};
 				};
@@ -550,6 +549,7 @@
 /* Begin XCBuildConfiguration section */
 		3647989F50967147DC33FC17 /* Debug */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = A1B2C3D4E5F60718293A4B5C /* Signing.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;
@@ -584,7 +584,6 @@
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
 				DEBUG_INFORMATION_FORMAT = dwarf;
-				DEVELOPMENT_TEAM = 3RWQ8W6R6M;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
@@ -617,6 +616,7 @@
 		};
 		3F78066002A52C90A5DD2D8A /* Release */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = A1B2C3D4E5F60718293A4B5C /* Signing.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;
@@ -651,7 +651,6 @@
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
-				DEVELOPMENT_TEAM = 3RWQ8W6R6M;
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
@@ -687,7 +686,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.local.personalagent.mac;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(BUNDLE_ID_PREFIX).mac";
 				PRODUCT_NAME = PersonalAgentMac;
 				SDKROOT = macosx;
 			};
@@ -698,7 +697,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				INFOPLIST_FILE = WatchApp/Info.plist;
-				PRODUCT_BUNDLE_IDENTIFIER = com.local.personalagent.companion.watchkitapp;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(BUNDLE_ID_PREFIX).companion.watchkitapp";
 				PRODUCT_NAME = PersonalAgentWatch;
 				SDKROOT = watchos;
 				SKIP_INSTALL = YES;
@@ -717,7 +716,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.local.personalagent.companion;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(BUNDLE_ID_PREFIX).companion";
 				PRODUCT_NAME = PersonalAgent;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -729,7 +728,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				INFOPLIST_FILE = WatchApp/Info.plist;
-				PRODUCT_BUNDLE_IDENTIFIER = com.local.personalagent.companion.watchkitapp;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(BUNDLE_ID_PREFIX).companion.watchkitapp";
 				PRODUCT_NAME = PersonalAgentWatch;
 				SDKROOT = watchos;
 				SKIP_INSTALL = YES;
@@ -748,7 +747,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.local.personalagent.companion;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(BUNDLE_ID_PREFIX).companion";
 				PRODUCT_NAME = PersonalAgent;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -767,7 +766,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.local.personalagent.mac;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(BUNDLE_ID_PREFIX).mac";
 				PRODUCT_NAME = PersonalAgentMac;
 				SDKROOT = macosx;
 			};

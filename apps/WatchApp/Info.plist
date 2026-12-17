@@ -29,6 +29,6 @@
 	<key>WKApplication</key>
 	<true/>
 	<key>WKCompanionAppBundleIdentifier</key>
-	<string>com.local.personalagent.companion</string>
+	<string>$(BUNDLE_ID_PREFIX).companion</string>
 </dict>
 </plist>

@@ -1,0 +1,7 @@
+// Shared signing defaults for PersonalAgentCapture.
+// To build with your own Apple Development Team or custom bundle prefix, copy
+// LocalSigning.xcconfig.example to LocalSigning.xcconfig (gitignored).
+BUNDLE_ID_PREFIX = com.local.personalagent
+DEVELOPMENT_TEAM =
+
+#include? "LocalSigning.xcconfig"
