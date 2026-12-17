@@ -367,4 +367,61 @@ export class ForgetAndBackupService {
       rebuiltIndexCount: rebuilt.synced,
     };
   }
+
+  /** R02: Lists managed T6 manifest snapshot directories under `backups/`. */
+  public listManifestBackups(): Array<{ name: string; snapshotDir: string; createdAt: string; reason: string; fileCount: number }> {
+    if (!fs.existsSync(this.db.backupsDir)) return [];
+    const results: Array<{ name: string; snapshotDir: string; createdAt: string; reason: string; fileCount: number }> = [];
+    for (const entry of fs.readdirSync(this.db.backupsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      const snapshotDir = path.join(this.db.backupsDir, entry.name);
+      const manifestPath = path.join(snapshotDir, "manifest.json");
+      if (!fs.existsSync(manifestPath)) continue;
+      try {
+        const m = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as BackupManifest;
+        results.push({
+          name: entry.name,
+          snapshotDir,
+          createdAt: typeof m.createdAt === "string" ? m.createdAt : "",
+          reason: typeof m.reason === "string" ? m.reason : "manual",
+          fileCount: Array.isArray(m.files) ? m.files.length : 0,
+        });
+      } catch { /* skip unreadable manifest dir */ }
+    }
+    return results.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.name.localeCompare(a.name));
+  }
+
+  /** Resolves a managed manifest snapshot name or path strictly inside `backupsDir` (prevents path traversal). */
+  public resolveManagedManifestBackup(nameOrPath: string): string {
+    const raw = nameOrPath.trim();
+    if (!raw) throw new Error("Manifest backup name or snapshotDir is required.");
+    const root = path.resolve(this.db.backupsDir);
+    const candidate = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(root, raw);
+    if (!candidate.startsWith(`${root}${path.sep}`)) {
+      throw new Error("Manifest backup path must be inside managed backups directory.");
+    }
+    return candidate;
+  }
+
+  /**
+   * R02: Post-restore T5 revocation enforcement & derived-index reconciliation for SQLite-only restores
+   * (`POST /api/backups/restore`), ensuring forgotten rules/facts never resurrect from restored SQLite tables.
+   */
+  public reconcileAfterSqliteRestore(): { scrubbedFiles: number; scrubbedSnapshots: number; rebuiltIndexCount: number } {
+    this.db.reloadStateFromDisk({ preserveLocalDeviceIdentity: true });
+    const scrubbed = this.cognitiveIndex.vault.enforceRevocationsOnDisk();
+    for (const tomb of this.cognitiveIndex.vault.readRevocations()) {
+      for (const ref of tomb.sourceRefs) {
+        if (!ref.startsWith("session:")) this.db.deleteLearningEventsBySourceRef(ref);
+      }
+    }
+    const rebuilt = this.cognitiveIndex.rebuildFromScratch();
+    this.cognitiveIndex.backfillMessages({ reset: true, batchSize: 1000 });
+    this.onArtifactsRestored?.();
+    return {
+      scrubbedFiles: scrubbed.scrubbedFiles,
+      scrubbedSnapshots: scrubbed.scrubbedSnapshots,
+      rebuiltIndexCount: rebuilt.synced,
+    };
+  }
 }

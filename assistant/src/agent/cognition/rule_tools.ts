@@ -4,7 +4,11 @@ import type { ToolHandler } from "../../kernel/tool_gateway.ts";
 import type { CognitiveScope, CognitiveVisibility } from "../../types.ts";
 import type { CognitiveIndex } from "./cognitive_index.ts";
 
-export function createRuleTools(db: KernelDatabase, cognitiveIndex: CognitiveIndex): ToolHandler[] {
+export function createRuleTools(
+  db: KernelDatabase,
+  cognitiveIndex: CognitiveIndex,
+  onRevokeItem?: (itemId: string, reason: string) => unknown,
+): ToolHandler[] {
   return [
     {
       descriptor: {
@@ -103,7 +107,13 @@ export function createRuleTools(db: KernelDatabase, cognitiveIndex: CognitiveInd
         resultDataClass: "personal",
       },
       execute: async (args) => {
-        const res = cognitiveIndex.revokeAndForget(String(args.ruleId), typeof args.reason === "string" ? args.reason : "user_revoked");
+        const ruleId = String(args.ruleId);
+        const reason = typeof args.reason === "string" ? args.reason : "user_revoked";
+        if (onRevokeItem) {
+          const report = onRevokeItem(ruleId, reason);
+          return { output: { revoked: true, report }, dataClass: "personal" };
+        }
+        const res = cognitiveIndex.revokeAndForget(ruleId, reason);
         return { output: res, dataClass: "personal" };
       },
     },

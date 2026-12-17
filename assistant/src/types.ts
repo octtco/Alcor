@@ -31,6 +31,8 @@ export type SensitivityClassificationReserved = string | null;
 
 export interface CognitiveEvidenceEntry {
   sourceRef: string;
+  /** Optional full set of sourceRefs when a single logical observation cites multiple messages in one burst (R11). */
+  sourceRefs?: string[];
   taskId?: string;
   occurredAt: string;
   origin: "user" | "web" | "tool" | "system";
@@ -191,6 +193,15 @@ export interface SyncRevocationPayload {
   syncClock?: string;
 }
 
+export interface SyncSideChatMetadata {
+  parentSessionId: string;
+  anchorMessageId: string | null;
+  topic: string;
+  status: "active" | "distilled" | "archived";
+  distilledSummary: string | null;
+  distilledRefs: string[];
+}
+
 export interface SyncSessionPayload {
   id: string;
   kind: SessionKind;
@@ -201,6 +212,7 @@ export interface SyncSessionPayload {
   projectId?: string | null;
   taskKind?: string | null;
   parentSessionId?: string | null;
+  sideChat?: SyncSideChatMetadata | null;
   isPrimary: boolean;
   createdAt: string;
   updatedAt: string;

@@ -106,7 +106,11 @@ export class SideChatManager {
     });
     this.runtime.emit({ type: "message.created", sessionId: parent.id, message });
     if (input.toMemory) {
-      this.memory.add({ kind: "hypothesis", content: summary, sourceRefs: [`side_chat:${id}`, ...refs], dataClass: parent.dataClass });
+      // R08: Use canonical `message:<id>` provenance refs so T5 forget works cleanly,
+      // and inherit parent's project visibility instead of leaking project conclusions to global!
+      const canonicalRefs = [`side_chat:${id}`, ...refs.map((mid) => `message:${mid}`)];
+      const visibility = parent.projectId ? { kind: "project" as const, id: parent.projectId } : { kind: "global" as const };
+      this.memory.add({ kind: "hypothesis", content: summary, sourceRefs: canonicalRefs, visibility, dataClass: parent.dataClass });
     }
     this.db.raw.query("UPDATE side_chats SET status = 'distilled', distilled_summary = ?, distilled_refs_json = ?, updated_at = ? WHERE session_id = ?")
       .run(summary, JSON.stringify([...refs, message.id]), new Date().toISOString(), id);
@@ -158,6 +162,7 @@ export class SideChatManager {
               : `请将以下关于「${side.topic}」的旁聊记录提炼成清晰简洁的结论要点（2-5 句，保留关键决策与遗留问题）：\n\n${transcript}`;
             const promptClass: StoredDataClass = parent.dataClass === "public" ? "public" : "personal";
             let generated = "";
+            let finishReason: string | undefined;
             for await (const chunk of this.gateway.streamModel({
               sessionId: parent.id, roleSlot: "companion", taskKind: "side_chat", identityHashes: this.identity?.getHashes(),
               instructions, messages: [{ role: "user", content: prompt, dataClass: promptClass }], maxOutputTokens: 500,
@@ -165,7 +170,16 @@ export class SideChatManager {
               allowRestrictedModelEgress: false,
             })) {
               if (chunk.type === "delta") generated += chunk.text;
-              if (chunk.type === "completed") generated = chunk.text || generated;
+              if (chunk.type === "completed") {
+                generated = chunk.text || generated;
+                finishReason = chunk.finishReason;
+              }
+            }
+            const fr = finishReason?.toLowerCase() ?? "";
+            const truncated = fr === "length" || fr === "max_tokens" || fr === "max_output_tokens" || fr === "model_context_window_exceeded" || fr === "content_filter";
+            // R08: Reject truncated automatic distillation outputs instead of committing half-cut summaries!
+            if (truncated) {
+              throw new Error(`自动总结输出因上限截断（${finishReason}），已保留原旁聊未落盘，请重试或手动填写总结。`);
             }
             const cleaned = generated.trim();
             if (cleaned) {

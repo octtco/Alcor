@@ -189,10 +189,12 @@ export function collectDynamicTurnContext(params: {
         const lines = [`旁聊主题：${side.topic}`];
         let anchorClass: StoredDataClass = "personal";
         if (side.anchor_message_id) {
-          const parentMsgs = db.listMessages(side.parent_session_id).filter((m) => m.status === "committed");
-          const idx = parentMsgs.findIndex((m) => m.id === side.anchor_message_id);
+          // R13: Bounded O(window) query around anchor_message_id (zero full-table scan on 100k-message main chat!).
+          const nearby = db.listMessagesAround(side.parent_session_id, [side.anchor_message_id], { before: 1, after: 1 })
+            .filter((m) => m.status === "committed");
+          const idx = nearby.findIndex((m) => m.id === side.anchor_message_id);
           if (idx >= 0) {
-            for (const m of parentMsgs.slice(Math.max(0, idx - 1), Math.min(parentMsgs.length, idx + 2))) {
+            for (const m of nearby.slice(Math.max(0, idx - 1), Math.min(nearby.length, idx + 2))) {
               if (m.dataClass === "restricted" && !allowRestricted) continue;
               if (m.dataClass === "restricted") anchorClass = "restricted";
               lines.push(`${m.id === side.anchor_message_id ? "[锚定消息]" : "[邻近上文]"} ${m.role === "user" ? "用户" : "助手"}：${m.content.slice(0, 1200)}`);

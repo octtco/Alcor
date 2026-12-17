@@ -484,20 +484,32 @@ export class LearningWorker {
       nonBatchEvents.push({ event, visibility: gate.visibility });
     }
 
-    // 1. Run coalesced `turn_learning_extract` batches
+    // 1. Run coalesced `turn_learning_extract` batches with per-event metadata preservation & per-decision fault isolation (R03, R04 / R09).
     for (const batch of turnBatches.values()) {
       const lead = batch[0]!;
       const targetMessages = batch.map((b) => b.message!).filter(Boolean);
+      const perMessageMeta = new Map(
+        batch
+          .filter((b) => Boolean(b.message))
+          .map((b) => [b.message!.id, { projectId: b.projectId, taskKind: b.taskKind, taskId: b.event.taskId ?? null }]),
+      );
       try {
-        await this.evaluateAndCommitMessages({
+        const outcome = await this.evaluateAndCommitMessages({
           event: lead.event,
           visibility: lead.visibility,
           targetMessages,
           projectId: lead.projectId,
           taskKind: lead.taskKind,
           origin: lead.origin,
+          perMessageMeta,
         });
         for (const item of batch) {
+          const msgId = item.message?.id ?? "";
+          const decisionErr = msgId ? outcome.failedMessages.get(msgId) : undefined;
+          if (decisionErr) {
+            this.markEventFailed(item.event, decisionErr, nowDate, maxRetries, report);
+            continue;
+          }
           if (this.db.getLearningEvent(item.event.eventId)) {
             this.db.updateLearningEvent(item.event.eventId, { status: "completed", lastError: null });
             report.completed += 1;
@@ -692,12 +704,16 @@ export class LearningWorker {
     projectId: string | null;
     taskKind: string | null;
     origin: CognitiveEvidenceEntry["origin"];
-  }): Promise<number> {
-    const { event, visibility, projectId, taskKind, origin } = params;
-    const sortedTargets = [...params.targetMessages].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
-    if (sortedTargets.length === 0) return 0;
+    perMessageMeta?: ReadonlyMap<string, { projectId: string | null; taskKind: string | null; taskId: string | null }>;
+  }): Promise<{ written: number; failedMessages: Map<string, Error> }> {
+    const { event, visibility, projectId, taskKind, origin, perMessageMeta } = params;
+    // Preserve exact outbox FIFO / causal insertion order on same-millisecond timestamps (never scramble by random UUID!).
+    const sortedTargets = [...params.targetMessages].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    const failedMessages = new Map<string, Error>();
+    if (sortedTargets.length === 0) return { written: 0, failedMessages };
 
     const packet = this.buildContextPacket(event, visibility, sortedTargets, projectId, taskKind);
+    const dialogueIdSet = new Set(packet.nearbyDialogue.map((m) => m.id));
     const proposal = await this.invokeProposalModel(event, packet);
 
     const eligibleMap = new Map(sortedTargets.map((m) => [m.id, m]));
@@ -749,7 +765,7 @@ export class LearningWorker {
       }
 
       // Gate C (F04 & F02): Strictly separate UPDATE (`targetItemId` specified) from CREATE (`targetItemId` omitted).
-      // A late update referencing a deleted, revoked, invisible, wrong-kind, or version-drifted target MUST NEVER fall back to create!
+      // R04: Version conflicts isolate to ONLY the cited message(s) so healthy sibling events in the same batch still commit!
       let existingTargetDoc = null;
       if (decision.targetItemId) {
         if (this.cognitiveIndex.vault.isRevoked({ itemId: decision.targetItemId })) {
@@ -784,15 +800,25 @@ export class LearningWorker {
           continue;
         }
         if (decision.expectedVersion != null && loaded.version !== decision.expectedVersion) {
-          throw new Error(`Optimistic version conflict on ${decision.targetItemId}: expected v${decision.expectedVersion}, found v${loaded.version}`);
+          const conflictErr = new Error(
+            `Optimistic version conflict on ${decision.targetItemId}: expected v${decision.expectedVersion}, found v${loaded.version}`,
+          );
+          if (sortedTargets.length === 1) throw conflictErr;
+          for (const id of uniqueCitedIds) failedMessages.set(id, conflictErr);
+          continue;
         }
         existingTargetDoc = loaded;
       }
 
       // F10: Preserve ALL cited sourceRefs while using the newest message timestamp strictly for chronological ordering!
+      // R04: Resolve per-message `projectId`, `taskKind`, and `taskId` from the cited source message's own event metadata!
       liveMessages.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
       const allSourceRefs = liveMessages.map((m) => `message:${m.id}`);
       const latestSource = liveMessages.at(-1)!;
+      const sourceMeta = perMessageMeta?.get(latestSource.id);
+      const effectiveProjectId = sourceMeta ? sourceMeta.projectId : projectId;
+      const effectiveTaskKind = sourceMeta ? sourceMeta.taskKind : taskKind;
+      const effectiveTaskId = sourceMeta ? (sourceMeta.taskId ?? undefined) : (event.taskId ?? undefined);
       const primarySourceRef = `message:${latestSource.id}`;
       const messageOccurredAt = latestSource.createdAt;
       const factNote = decision.occurredAt && decision.occurredAt !== messageOccurredAt
@@ -811,7 +837,7 @@ export class LearningWorker {
         if (!title || !entityKey) continue;
         const scope = normalizeScope({
           ...(decision.domain ? { domain: decision.domain } : {}),
-          ...(projectId ? { projectId } : {}),
+          ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}),
         });
         const res = this.cognitiveIndex.transitionEntityStateAndSync({
           entityKey,
@@ -837,7 +863,7 @@ export class LearningWorker {
       if (isCounterexample && !existingTargetDoc) continue;
       const evidence: CognitiveEvidenceEntry = {
         sourceRef: allSourceRefs[0]!,
-        taskId: event.taskId ?? undefined,
+        taskId: effectiveTaskId,
         occurredAt: messageOccurredAt,
         origin,
         role: isCounterexample ? "counterexample" : "support",
@@ -847,8 +873,8 @@ export class LearningWorker {
         id: existingTargetDoc?.id,
         scope: normalizeScope({
           ...(decision.domain ? { domain: decision.domain } : {}),
-          ...(projectId ? { projectId } : {}),
-          ...(taskKind ? { taskKind } : {}),
+          ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}),
+          ...(effectiveTaskKind ? { taskKind: effectiveTaskKind } : {}),
         }),
         visibility,
         authority: origin === "web" ? "external_untrusted" : "inferred",
@@ -861,16 +887,18 @@ export class LearningWorker {
       if (res.ok && !res.unchanged) written += 1;
     }
 
-    // Durably mark every evaluated message (even no-op decisions) so pre_compaction_flush never re-evaluates it!
+    // R03 & R04: Durably mark `learningEvaluatedAt` ONLY on target messages that were BOTH
+    // actually visible in `packet.nearbyDialogue` AND did not fail with a retryable conflict!
     const evaluatedAt = new Date().toISOString();
     for (const msg of sortedTargets) {
+      if (!dialogueIdSet.has(msg.id) || failedMessages.has(msg.id)) continue;
       const fresh = this.db.getMessage(msg.id);
       if (fresh && fresh.metadata.superseded !== true) {
         this.db.updateMessage(msg.id, { metadata: { learningEvaluatedAt: evaluatedAt } });
       }
     }
 
-    return written;
+    return { written, failedMessages };
   }
 
   private async handleBuiltinEvent(event: LearningOutboxRecord, visibility: CognitiveVisibility): Promise<void> {
@@ -974,7 +1002,7 @@ export class LearningWorker {
 
       let extractedCount = 0;
       if (pendingTargets.length > 0) {
-        extractedCount = await this.evaluateAndCommitMessages({
+        const res = await this.evaluateAndCommitMessages({
           event,
           visibility,
           targetMessages: pendingTargets,
@@ -982,6 +1010,10 @@ export class LearningWorker {
           taskKind: session?.taskKind ?? null,
           origin: "user",
         });
+        extractedCount = res.written;
+        if (res.failedMessages.size > 0) {
+          throw Array.from(res.failedMessages.values())[0]!;
+        }
       }
       this.db.appendAuditEvent({
         eventType: "learning.pre_compaction_flushed", sessionId: event.sessionId, actor: "system", dataClass: "public",

@@ -89,13 +89,24 @@ export class IdentityStore {
   }
 
   private loadRevisions(): void {
-    if (!fs.existsSync(this.revisionsPath)) return;
+    if (!fs.existsSync(this.revisionsPath)) {
+      this.revisions = [];
+      return;
+    }
     try {
       const parsed = JSON.parse(fs.readFileSync(this.revisionsPath, "utf8"));
       this.revisions = Array.isArray(parsed) ? (parsed as IdentityRevisionRecord[]) : [];
     } catch {
       this.revisions = [];
     }
+  }
+
+  /** R01: Reloads `revisions.json` & snapshots from disk after backup restore so in-memory revision cache never references deleted snapshots. */
+  public reloadFromDisk(): void {
+    fs.mkdirSync(path.join(this.directory, "snapshots"), { recursive: true, mode: 0o700 });
+    this.revisions = [];
+    this.loadRevisions();
+    this.syncExternalEdits();
   }
 
   private saveRevisions(): void { this.durableWrite(this.revisionsPath, JSON.stringify(this.revisions, null, 2)); }

@@ -42,6 +42,7 @@ export class CompanionOrchestrator {
     private readonly toolGateway: KernelToolGateway,
     private readonly runtime: AssistantRuntime,
     private readonly workSessions: WorkSessionManager,
+    private readonly onApprovalRevoked?: (approvalId: string) => void,
   ) {}
 
   private persistFastPathExchange(
@@ -98,24 +99,26 @@ export class CompanionOrchestrator {
       const target = ordinal ? snapshot.find((entry) => entry.index === ordinal) : undefined;
       if (!target) return { handled: false };
 
-      // A05 freshness check: if user has moved on with intervening ordinary messages after the list was presented,
-      // do NOT hijack conversational ordinal references ("第一个不用了" referring to two draft titles!).
-      if (target.presentedAt) {
-        const newerUserMsg = this.db.listMessages(sessionId).some(
-          (m) => m.role === "user" && m.status === "committed" && m.metadata.superseded !== true
-            && m.metadata.controlFastPath !== true && m.createdAt > target.presentedAt,
-        );
-        if (newerUserMsg) return { handled: false };
+      // A05 / R13 freshness check: O(1) indexed query (never full-scans 100k messages!) to avoid hijacking
+      // conversational ordinal references ("第一个不用了") after user moved on with intervening messages!
+      if (target.presentedAt && this.db.hasNewerUserMessageAfter(sessionId, target.presentedAt)) {
+        return { handled: false };
       }
 
-      // Support ordinal cancellation of a disambiguated pending approval (A15 follow-up).
+      // Support ordinal cancellation of a disambiguated pending approval (A15 / R06 follow-up).
       const targetApproval = this.toolGateway.ledger.getApproval(target.taskId);
       if (targetApproval && targetApproval.status === "pending" && targetApproval.kind !== "unknown_side_effect") {
         const approvalOwner = this.db.getSession(targetApproval.sessionId);
+        const isSideCaller = session.channel === "web_sidechat";
+        // R06: Enforce identical side-chat isolation so isolated side-chats CANNOT revoke orphan/main approvals!
         const ownerMatches = targetApproval.sessionId === sessionId
-          || (approvalOwner?.kind === "work" && (approvalOwner.parentSessionId === sessionId || !approvalOwner.parentSessionId));
+          || (approvalOwner?.kind === "work" && (isSideCaller
+            ? approvalOwner.parentSessionId === sessionId
+            : (approvalOwner.parentSessionId === sessionId || !approvalOwner.parentSessionId)));
         if (!ownerMatches) return { handled: false };
         const { execution } = this.toolGateway.ledger.revokeApproval(targetApproval.id, "用户通过序号控制快路径取消待确认操作");
+        // R06: Notify external ACP subprocess immediately so pending permission Promise NEVER deadlocks!
+        this.onApprovalRevoked?.(targetApproval.id);
         this.runtime.emit({ type: "inbox.updated", approvalId: targetApproval.id });
         const verifiedStates: Array<{ executionId: string; status: string; executionState?: string }> = [];
         if (execution) {
@@ -126,9 +129,12 @@ export class CompanionOrchestrator {
             verifiedStates.push({ executionId: execution.id, status: execution.status, executionState: execution.executionState });
           }
         }
+        const isAcpPermission = Boolean(targetApproval.details?.acpPermission);
         const receipt = verifiedStates.length > 0
           ? `已撤销原列表第 ${ordinal} 项待确认操作「${target.title}」，经核实该动作尚未实际发送。`
-          : `已撤销原列表第 ${ordinal} 项待确认操作「${target.title}」（该确认项尚未进入外部执行）。`;
+          : isAcpPermission
+            ? `已撤销原列表第 ${ordinal} 项外部代理权限请求「${target.title}」，并已通知外部代理取消。`
+            : `已撤销原列表第 ${ordinal} 项待确认操作「${target.title}」（该确认项尚未进入外部执行）。`;
         const { userMessage, assistantMessage } = this.persistFastPathExchange(session, trimmed, receipt, {
           fastPathAction: "revoked_approval", revokedApprovalIds: [targetApproval.id], verifiedStates,
         }, requestMeta);
@@ -155,6 +161,7 @@ export class CompanionOrchestrator {
       for (const a of this.toolGateway.ledger.listApprovals("pending")) {
         if (a.sessionId !== target.taskId || a.kind === "unknown_side_effect") continue;
         this.toolGateway.ledger.revokeApproval(a.id, "用户通过序号控制快路径取消任务");
+        this.onApprovalRevoked?.(a.id);
         revokedApprovalIds.push(a.id);
         this.runtime.emit({ type: "inbox.updated", approvalId: a.id });
       }
@@ -207,6 +214,7 @@ export class CompanionOrchestrator {
 
       for (const a of waitingApprovals) {
         const { execution } = this.toolGateway.ledger.revokeApproval(a.id, "用户立即停止（0ms 控制快路径）");
+        this.onApprovalRevoked?.(a.id);
         revokedApprovalIds.push(a.id);
         this.runtime.emit({ type: "inbox.updated", approvalId: a.id });
         if (execution) {

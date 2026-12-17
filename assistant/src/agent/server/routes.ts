@@ -611,8 +611,16 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     if (!rtIdle || !wkIdle) { deps.runtime.resumeAccepting(); return err("Active tasks did not stop in time; restore aborted.", 409); }
     try {
       const result = deps.backupService.restoreFromBackup(deps.backupService.resolveManagedBackup(b.filename));
+      // R02: Enforce T5 revocations, rebuild derived cognitive_index, and reload in-memory caches after SQLite restore!
+      const reconciled = deps.forgetAndBackup
+        ? deps.forgetAndBackup.reconcileAfterSqliteRestore()
+        : (deps.cognitiveIndex ? (() => {
+            const s = deps.cognitiveIndex!.vault.enforceRevocationsOnDisk();
+            const r = deps.cognitiveIndex!.rebuildFromScratch();
+            return { scrubbedFiles: s.scrubbedFiles, scrubbedSnapshots: s.scrubbedSnapshots, rebuiltIndexCount: r.synced };
+          })() : null);
       deps.runtime.emit({ type: "system.status", status: { restorePaused: true, restoredFrom: b.filename } });
-      return json({ result, backups: deps.backupService.listBackups() });
+      return json({ result, reconciled, backups: deps.backupService.listBackups() });
     } finally { deps.runtime.resumeAccepting(); }
   }
   if (m === "GET" && p === "/api/audit") {
@@ -885,7 +893,13 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   }
   const ruleDel = /^\/api\/rules\/([^/]+)$/.exec(p);
   if (deps.cognitiveIndex && m === "DELETE" && ruleDel) {
-    return json(deps.cognitiveIndex.revokeAndForget(decodeURIComponent(ruleDel[1]!), "user_api_revoke"));
+    const itemId = decodeURIComponent(ruleDel[1]!);
+    if (deps.forgetAndBackup) {
+      // R12: Delegate rule deletion to full T5 forget pipeline (scrubs compaction_json, work_attempts briefs, outbox & spills).
+      const report = deps.forgetAndBackup.forget({ itemId, reason: "user_api_revoke" });
+      return json({ revoked: report.deletedCognitiveIds.includes(itemId), report });
+    }
+    return json(deps.cognitiveIndex.revokeAndForget(itemId, "user_api_revoke"));
   }
   if (deps.feedbackLedger && m === "POST" && p === "/api/feedback/artifacts") {
     const b = await readJson<{
@@ -913,9 +927,27 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     if (!b.itemId && !b.sourceRef) return err("`itemId` or `sourceRef` is required.");
     return json({ report: deps.forgetAndBackup.forget(b) });
   }
+  if (deps.forgetAndBackup && p === "/api/backups/manifest" && m === "GET") {
+    return json({ snapshots: deps.forgetAndBackup.listManifestBackups() });
+  }
   if (deps.forgetAndBackup && p === "/api/backups/manifest" && m === "POST") {
     const b = req.headers.get("content-length") === "0" ? {} : await readJson<{ reason?: string }>(req).catch(() => ({ reason: "manual" }));
     return json({ snapshot: deps.forgetAndBackup.createManifestBackup(b.reason || "manual") }, 201);
+  }
+  if (deps.forgetAndBackup && p === "/api/backups/manifest/restore" && m === "POST") {
+    const b = await readJson<{ snapshotDir?: string; name?: string }>(req);
+    const rawTarget = (b.snapshotDir ?? b.name ?? "").trim();
+    if (!rawTarget) return err("`snapshotDir` or `name` is required.");
+    let resolvedDir: string;
+    try { resolvedDir = deps.forgetAndBackup.resolveManagedManifestBackup(rawTarget); }
+    catch (e) { return err(e instanceof Error ? e.message : String(e), 400); }
+    const [rtIdle, wkIdle] = await Promise.all([deps.runtime.quiesce(5000), deps.workSessions.quiesce(5000)]);
+    if (!rtIdle || !wkIdle) { deps.runtime.resumeAccepting(); return err("Active tasks did not stop in time; restore aborted.", 409); }
+    try {
+      const result = deps.forgetAndBackup.restoreFromManifestBackup(resolvedDir);
+      deps.runtime.emit({ type: "system.status", status: { restorePaused: true, restoredFrom: path.basename(resolvedDir) } });
+      return json({ result, snapshots: deps.forgetAndBackup.listManifestBackups() }, result.ok ? 200 : 400);
+    } finally { deps.runtime.resumeAccepting(); }
   }
 
   // --- Phase 1.5 1C Cognitive Vault Docs, Conflict Resolution & Durable Right-Rail Prefs ---

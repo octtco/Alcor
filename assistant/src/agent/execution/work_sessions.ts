@@ -69,40 +69,46 @@ function escapeRegExp(s: string): string {
 }
 
 const CLARIFICATION_NEGATION_BEFORE_RE = /(?:不要用|不要|别用|别|不用|不是|禁止|避免|排除|不希望|不想|不需要|取消|拒绝|改为|改用|换成|而非|而不是|除了|不采用|\b(?:no|not|never|don't|do not|avoid|without|except|instead of|rather than|ban|forbid)\b)/i;
-const CLARIFICATION_NEGATION_AFTER_RE = /^(?:\s*(?:不行|不要|不用|不好|算了|排除|除外|禁止|\b(?:is not|isn't|no|never)\b))/i;
+const CLARIFICATION_NEGATION_AFTER_RE = /(?:^(?:\s*(?:不行|不要|不用|不好|不合适|不太合适|不太好|不建议|不推荐|太长|太慢|太贵|算了|排除|除外|禁止|别选|不要选|\b(?:is not|isn't|no|never|won't work|not suitable)\b))|的话.{0,8}(?:不行|不要|不用|不好|不合适|不太合适|不太好|不建议|不推荐|太长|太慢|太贵|算了|别|改|换))/i;
 const CLARIFICATION_AMBIGUOUS_CLAUSE_RE = /[?？]|(?:还是|或者|\bor\b)/i;
-// F07: Deferral, stop, or unresolved uncertainty ANYWHERE in the reply body hands off to Companion instead of blindly resuming!
-const CLARIFICATION_DEFER_REPLY_RE = /(?:(?:先|暂)?(?:不要|别|暂不|不用)(?:继续|恢复|开始|执行)|先暂停|先等等|先别|取消|算了|还没(?:定|确定|想好|决定|定下来)|没(?:确定|想好|定下来)|不确定|待定|不清楚|不知道|等我想想|[?？])/;
+// F07 + R10: Deferral, stop, pause, or unresolved uncertainty ANYWHERE in the reply body hands off to Companion instead of blindly resuming!
+const CLARIFICATION_DEFER_REPLY_RE = /(?:(?:先|暂)?(?:不要|别|暂不|不用)(?:继续|恢复|开始|执行)|先暂停|先停一下|先停|停一下|等一下|稍等|先等等|先别|取消|算了|暂定|还没(?:定|确定|想好|决定|定下来)|没(?:确定|想好|定下来)|不确定|待定|不清楚|不知道|等我想想|[?？]|\b(?:hold on|wait|pause|not sure|undecided|tbd|don't continue|do not continue)\b)/i;
+
+/**
+ * Finds `candidate` inside `text` respecting ASCII token boundaries (R10: `"C"` must NEVER match inside `"doc"`!).
+ */
+function findCandidateMatchIndex(text: string, candidate: string): number {
+  const isPureAsciiToken = /^[a-z0-9_+#.-]+$/i.test(candidate);
+  if (!isPureAsciiToken) {
+    return text.toLowerCase().indexOf(candidate.toLowerCase());
+  }
+  const re = new RegExp(`(?<![a-z0-9_])${escapeRegExp(candidate)}(?![a-z0-9_])`, "i");
+  const m = re.exec(text);
+  return m ? m.index : -1;
+}
 
 /**
  * Checks whether the LATEST committed user message provides affirmative, unnegated,
  * unambiguous evidence for `candidate`.
- * - A04: `"报告不要用英文，统一用中文。"` never confirms `"英文"`.
+ * - A04 & R10: `"报告不要用英文"` / `"报告用英文的话不合适"` never confirm `"英文"`, and `"doc"` never matches `"C"`.
  * - F08: Earlier messages superseded by a later user turn (`"报告用英文。"` -> `"刚才的决定作废，改成中文。"`)
  *   are NEVER silently auto-confirmed; task pauses so user or Companion resolves cleanly!
  */
-function hasPositiveContextEvidence(messages: ReadonlyArray<{ role: string; status: string; content: string; metadata?: Record<string, unknown> }>, candidateRaw: string | undefined): boolean {
+function hasPositiveContextEvidence(latestUserMsg: { role: string; status: string; content: string; metadata?: Record<string, unknown> } | null, candidateRaw: string | undefined): boolean {
   const candidate = candidateRaw?.trim() ?? "";
-  if (!candidate) return false;
-  const candLower = candidate.toLowerCase();
-  let latestUserMsg: { role: string; status: string; content: string; metadata?: Record<string, unknown> } | null = null;
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const m = messages[i]!;
-    if (m.role !== "user" || m.status !== "committed" || m.metadata?.superseded === true) continue;
-    latestUserMsg = m;
-    break;
-  }
-  if (!latestUserMsg) return false;
+  if (!candidate || !latestUserMsg) return false;
+  if (latestUserMsg.role !== "user" || latestUserMsg.status !== "committed" || latestUserMsg.metadata?.superseded === true) return false;
   const text = latestUserMsg.content;
-  if (!text.toLowerCase().includes(candLower)) return false;
+  if (findCandidateMatchIndex(text, candidate) < 0) return false;
   const clauses = text.split(/[。！？；\n,，!?;]+/u).map((c) => c.trim()).filter(Boolean);
-  const matchingClauses = clauses.filter((c) => c.toLowerCase().includes(candLower));
+  const matchingClauses = clauses.filter((c) => findCandidateMatchIndex(c, candidate) >= 0);
   if (matchingClauses.length === 0) return false;
   for (const clause of matchingClauses) {
     if (CLARIFICATION_AMBIGUOUS_CLAUSE_RE.test(clause)) return false;
-    const idx = clause.toLowerCase().indexOf(candLower);
+    const idx = findCandidateMatchIndex(clause, candidate);
+    if (idx < 0) continue;
     const before = clause.slice(0, idx);
-    const after = clause.slice(idx + candLower.length);
+    const after = clause.slice(idx + candidate.length);
     if (CLARIFICATION_NEGATION_BEFORE_RE.test(before) || CLARIFICATION_NEGATION_AFTER_RE.test(after)) {
       return false;
     }
@@ -385,8 +391,9 @@ export class WorkSessionManager {
     const session = this.db.getSession(workSessionId);
     if (!session || session.kind !== "work") throw new Error("Work session not found.");
     const spec = parseTaskSpec(session.taskSpecJson);
+    // R13: O(1) indexed latest user message lookup (never full-scans 100k messages!).
     const known = spec.parentSessionId
-      ? hasPositiveContextEvidence(this.db.listMessages(spec.parentSessionId), input.answerFromContext)
+      ? hasPositiveContextEvidence(this.db.getLatestCommittedUserMessage(spec.parentSessionId), input.answerFromContext)
       : false;
     const risky = /删除|覆盖|支付|提交|推送|授权|购买|发布|转账|不可逆|delete|overwrite|pay|publish|deploy/i.test(input.question);
     const safe = input.objective && input.reversible && !input.introducesNewIntent && !risky && spec.clarificationCount === 0 && known;
@@ -860,8 +867,9 @@ export class WorkSessionManager {
       let instructions = this.identity ? this.identity.compileSystemInstructions(COMPANION_PROTOCOL_PREFIX, "bot") : COMPANION_PROTOCOL_PREFIX;
       if (scope !== "full_trust") instructions = instructions.replace(/(?:^|\n)\[USER\.md\][\s\S]*?(?=\n\[|$)/, "");
       instructions += "\n\n[WORKER RESULT HANDOFF]\n你的后台 Worker 刚完成一项委派任务。请用你自己的口吻自然向用户汇报核心结论与产出，如实披露失败步骤或副作用，不要说机械模板句。";
-      const recent: ModelInputMessage[] = this.db.listMessages(parent.id)
-        .filter((m) => (m.role === "user" || m.role === "assistant") && m.status === "committed" && m.content.trim()
+      // R13: Bounded O(limit) recent committed message lookup instead of full-table `listMessages` scan!
+      const recent: ModelInputMessage[] = this.db.listRecentCommittedMessages(parent.id, 12)
+        .filter((m) => m.content.trim()
           && (scope !== "public_only" || m.dataClass === "public")
           && (spec.allowRestrictedModelEgress === true || m.dataClass !== "restricted"))
         .slice(-6).map((m) => ({ role: m.role as "user" | "assistant", content: m.content.slice(0, 1200), dataClass: m.dataClass }));

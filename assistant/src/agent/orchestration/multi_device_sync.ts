@@ -158,12 +158,18 @@ export class MultiDeviceSyncService {
     const sessionIdMap = new Map<string, string>();
     let sessionsImported = 0;
 
+    // First map primary sessions so side-chat parentSessionId resolves to localPrimary.id!
     for (const remoteSess of bundle.sessions) {
+      if (remoteSess.dataClass === "restricted") continue;
       if (remoteSess.isPrimary) {
         sessionIdMap.set(remoteSess.id, localPrimary.id);
-        continue;
       }
-      const res = this.db.importRemoteSessionIfMissing(remoteSess);
+    }
+    for (const remoteSess of bundle.sessions) {
+      if (remoteSess.dataClass === "restricted" || remoteSess.isPrimary) continue;
+      const rawParent = remoteSess.sideChat?.parentSessionId ?? remoteSess.parentSessionId ?? null;
+      const mappedParent = rawParent ? (sessionIdMap.get(rawParent) ?? rawParent) : null;
+      const res = this.db.importRemoteSessionIfMissing(remoteSess, mappedParent);
       sessionIdMap.set(remoteSess.id, res.session.id);
       if (res.imported) sessionsImported += 1;
     }
@@ -171,12 +177,21 @@ export class MultiDeviceSyncService {
     let messagesImported = 0;
     let messagesSkippedDuplicate = 0;
     for (const remoteMsg of bundle.messages) {
+      // R09 / V05: Defensively refuse restricted remote messages even if sent by an older peer!
+      if (remoteMsg.dataClass === "restricted") continue;
       const targetSessionId = sessionIdMap.get(remoteMsg.sessionId) ?? remoteMsg.sessionId;
       if (!this.db.getSession(targetSessionId)) continue;
       const res = this.db.importRemoteMessageIdempotent(remoteMsg, targetSessionId);
       if (res.imported) {
         messagesImported += 1;
-        this.cognitiveIndex.indexMessage(res.message);
+        // R09: Only index committed/interrupted, non-superseded, non-restricted messages!
+        if (
+          (res.message.status === "committed" || res.message.status === "interrupted")
+          && res.message.metadata.superseded !== true
+          && res.message.dataClass !== "restricted"
+        ) {
+          this.cognitiveIndex.indexMessage(res.message);
+        }
       } else {
         messagesSkippedDuplicate += 1;
       }

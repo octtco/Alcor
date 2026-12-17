@@ -512,6 +512,7 @@ export class AssistantRuntime {
     this.emit({ type: "message.created", sessionId: session.id, message: assistantMessage });
 
     const executedTools: ToolExecutionRecord[] = [], turnApprovals: ApprovalRequestRecord[] = [], turnToolTrace: PersistedToolTraceEntry[] = [];
+    const drainedSteerMessages: MessageRecord[] = [];
     const aggregateUsage: ModelUsage = { inputTokens: 0, cachedTokens: 0, outputTokens: 0, estimatedCostUsd: 0 };
     const rwLock = new ToolRwLock();
     let accumulated = "", reasoningAccumulated = "", lastResponseId: string | null = null, lastFlushAt = Date.now();
@@ -531,6 +532,7 @@ export class AssistantRuntime {
       snapshot.pendingSteerCount = 0;
       if (stepText) items.push({ type: "message", role: "assistant", content: stepText, dataClass: responseDataClass });
       const steerMessageIds = queue.map(({ message, images, allowRestrictedModelEgress: allowed }) => {
+        drainedSteerMessages.push(message);
         const item: ModelConversationItem = { type: "message", role: "user", content: message.content, dataClass: message.dataClass };
         items.push(item); itemMessageIds.set(item, message.id);
         if (images.length) imageAttachments.set(message.id, images);
@@ -700,38 +702,45 @@ export class AssistantRuntime {
       });
 
       // LLM-driven Turn Learning Producer (Zero regex/keyword semantic gating!):
-      // Uses `learningEligible` stamped at message creation (#04, #06) without mutating retried user records,
-      // and enqueues ONLY a source reference ID (zero duplicated raw text!).
+      // Enqueues `turn_learning_extract` for BOTH the primary turn user message AND any eligible steered messages
+      // drained mid-turn (R05), storing ONLY source reference IDs (zero duplicated raw text!).
       const untrustedTurn = Boolean(opts.toolGateway?.isUntrustedTurn(session.id, assistantMessage.id));
-      const learningEligible = session.kind === "bot"
-        && !untrustedTurn
-        && this.db.getState("auto_learning_enabled") !== "false"
-        && userMessage.metadata.learningEligible !== false
-        && isMessageStructurallyEligibleForLearning(userMessage);
-      if (session.kind === "bot" && untrustedTurn && userMessage.metadata.learningEligible !== false) {
-        userMessage = this.db.updateMessage(userMessage.id, { metadata: { learningEligible: false } });
-      }
-      if (learningEligible) {
-        const isSideChat = session.channel === "web_sidechat";
-        this.db.enqueueLearningEvent({
-          eventType: "turn_learning_extract",
-          idempotencyKey: `turn_learn:${userMessage.id}`,
-          sessionId: session.id,
-          visibility: isSideChat
-            ? { kind: "side_chat", id: session.id }
-            : session.projectId ? { kind: "project", id: session.projectId } : { kind: "global" },
-          sourceRefs: [`message:${userMessage.id}`],
-          payload: {
-            userMessageId: userMessage.id,
-            projectId: session.projectId ?? null,
-            taskKind: session.taskKind ?? null,
-            origin: "user",
-            requiresModel: true,
-          },
-          pinnedProvider: providerInfo.name,
-          pinnedModel: providerInfo.model,
-          pinnedSlot: roleSlot,
-        });
+      const autoLearningEnabled = this.db.getState("auto_learning_enabled") !== "false";
+      const isSideChat = session.channel === "web_sidechat";
+      const turnVisibility = isSideChat
+        ? { kind: "side_chat" as const, id: session.id }
+        : session.projectId ? { kind: "project" as const, id: session.projectId } : { kind: "global" as const };
+      const learningCandidates = [userMessage, ...drainedSteerMessages];
+      for (let i = 0; i < learningCandidates.length; i += 1) {
+        let candidateMsg = learningCandidates[i]!;
+        const eligible = session.kind === "bot"
+          && !untrustedTurn
+          && autoLearningEnabled
+          && candidateMsg.metadata.learningEligible !== false
+          && isMessageStructurallyEligibleForLearning(candidateMsg);
+        if (session.kind === "bot" && untrustedTurn && candidateMsg.metadata.learningEligible !== false) {
+          candidateMsg = this.db.updateMessage(candidateMsg.id, { metadata: { learningEligible: false } });
+          if (i === 0) userMessage = candidateMsg;
+        }
+        if (eligible) {
+          this.db.enqueueLearningEvent({
+            eventType: "turn_learning_extract",
+            idempotencyKey: `turn_learn:${candidateMsg.id}`,
+            sessionId: session.id,
+            visibility: turnVisibility,
+            sourceRefs: [`message:${candidateMsg.id}`],
+            payload: {
+              userMessageId: candidateMsg.id,
+              projectId: session.projectId ?? null,
+              taskKind: session.taskKind ?? null,
+              origin: "user",
+              requiresModel: true,
+            },
+            pinnedProvider: providerInfo.name,
+            pinnedModel: providerInfo.model,
+            pinnedSlot: roleSlot,
+          });
+        }
       }
 
       this.emit({ type: "message.completed", sessionId: session.id, message: assistantMessage, usage: aggregateUsage });

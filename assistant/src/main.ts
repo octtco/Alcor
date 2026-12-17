@@ -198,7 +198,10 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   cognitiveIndex.syncFromVault();
   cognitiveIndex.backfillMessages({ batchSize: 1000 });
   const feedbackLedger = new FeedbackLedger(db);
-  for (const t of createRuleTools(db, cognitiveIndex)) toolGateway.registerTool(t);
+  let forgetAndBackupRef: ForgetAndBackupService | null = null;
+  for (const t of createRuleTools(db, cognitiveIndex, (itemId, reason) =>
+    forgetAndBackupRef ? forgetAndBackupRef.forget({ itemId, reason }) : cognitiveIndex.revokeAndForget(itemId, reason),
+  )) toolGateway.registerTool(t);
 
   let legacyMemoryMigration: LegacyFileMemoryMigrationReport | null = null;
   const memoryStore: MemoryModule = overrides.memoryModule ?? (() => {
@@ -321,7 +324,10 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const workSessions = new WorkSessionManager(
     db, sideEffectLedger, runtime, gateway, identity, overrides.taskExecutor ?? executorRouter, cognitiveIndex, feedbackLedger,
   );
-  const orchestrator = new CompanionOrchestrator(db, toolGateway, runtime, workSessions);
+  const orchestrator = new CompanionOrchestrator(
+    db, toolGateway, runtime, workSessions,
+    (approvalId) => { acpExecutor.resolvePermission(approvalId, "cancelled"); },
+  );
   const learningWorker = new LearningWorker(
     db, cognitiveIndex, feedbackLedger, gateway, overrides.checkPinnedModel, overrides.learningProposalExtractor,
   );
@@ -329,7 +335,12 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const recoveryWatchdog = new RecoveryWatchdog(
     db, toolGateway, cognitiveIndex, workSessions, () => acpExecutor.expireOrphanedPermissions(),
   );
-  const forgetAndBackup = new ForgetAndBackupService(db, cognitiveIndex, () => workSessions.reloadArtifactsFromDisk());
+  const forgetAndBackup = new ForgetAndBackupService(db, cognitiveIndex, () => {
+    workSessions.reloadArtifactsFromDisk();
+    identity.reloadFromDisk();
+    modelSettings.reload();
+  });
+  forgetAndBackupRef = forgetAndBackup;
   const multiDeviceSync = new MultiDeviceSyncService(db, cognitiveIndex, overrides.syncAdapter);
   const objectRegistry = new ObjectRegistryService(db);
   for (const t of workSessions.createTools()) toolGateway.registerTool(t);

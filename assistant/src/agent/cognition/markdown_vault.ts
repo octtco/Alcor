@@ -977,21 +977,20 @@ export class MarkdownVault {
     }
 
     const prevEvidence = existing?.evidence ?? [];
-    const incomingEvidenceList: CognitiveEvidenceEntry[] = [
-      input.evidence,
-      ...(input.additionalSourceRefs ?? [])
-        .map((r) => r.trim())
-        .filter((r) => Boolean(r) && r !== input.evidence.sourceRef)
-        .map((sourceRef) => ({ ...input.evidence, sourceRef })),
-    ];
+    const extraRefs = (input.additionalSourceRefs ?? [])
+      .map((r) => r.trim())
+      .filter((r) => Boolean(r) && r !== input.evidence.sourceRef);
+    // R11: A single logical observation citing multiple messages in one burst MUST count as ONE evidence entry
+    // (preserving all cited refs in `evidence.sourceRefs` + `doc.sourceRefs` without inflating D03 independent samples!).
+    const normalizedEntry: CognitiveEvidenceEntry = extraRefs.length > 0
+      ? { ...input.evidence, sourceRefs: Array.from(new Set([input.evidence.sourceRef, ...extraRefs])) }
+      : input.evidence;
     const nextEvidence = [...prevEvidence];
-    for (const ev of incomingEvidenceList) {
-      // D03: deduplicate repeated retries within the same taskId (count 1 independent sample per taskId).
-      const duplicate = ev.taskId
-        ? nextEvidence.some((e) => e.taskId === ev.taskId && e.role === ev.role)
-        : nextEvidence.some((e) => e.sourceRef === ev.sourceRef && e.role === ev.role);
-      if (!duplicate) nextEvidence.push(ev);
-    }
+    // D03: deduplicate repeated retries within the same taskId (count 1 independent sample per taskId).
+    const duplicate = normalizedEntry.taskId
+      ? nextEvidence.some((e) => e.taskId === normalizedEntry.taskId && e.role === normalizedEntry.role)
+      : nextEvidence.some((e) => e.sourceRef === normalizedEntry.sourceRef && e.role === normalizedEntry.role);
+    if (!duplicate) nextEvidence.push(normalizedEntry);
 
     // F02: When attaching a counterexample to an existing candidate, preserve the original observation body
     // and record the correction reason inside evidence.note rather than overwriting the original claim!
@@ -1000,7 +999,8 @@ export class MarkdownVault {
       : body;
     const allSourceRefs = Array.from(new Set([
       ...(existing?.sourceRefs ?? []),
-      ...incomingEvidenceList.map((e) => e.sourceRef),
+      normalizedEntry.sourceRef,
+      ...(normalizedEntry.sourceRefs ?? []),
     ]));
 
     const now = new Date().toISOString();
@@ -1151,14 +1151,20 @@ export class MarkdownVault {
     let nextHistory = sections.historyLines.filter(keepLine);
     const nextLinks = sections.linkLines.filter(keepLine).map((l) => l.replace(/^- /, ""));
     let nextStatus = doc.currentStatus;
+    let nextValidFrom = doc.validFrom;
+    let nextLastEventAt = doc.lastEventAt ?? null;
 
     if (nextCurrent.length === 0 && nextHistory.length > 0) {
-      // Promote the most recent surviving history entry back to `## 当前` and restore its status!
+      // Promote the most recent surviving history entry back to `## 当前` and restore its status AND date/lastEventAt (R07)!
       const promoted = nextHistory.shift()!;
+      const dateMatch = /^-\s*(\d{4}-\d{2}-\d{2})/.exec(promoted);
+      const promotedDate = dateMatch?.[1] ?? null;
       const cleanedPromoted = promoted.replace(/^-\s*(?:(?:\d{4}-\d{2}-\d{2}\s*[–-]\s*\d{4}-\d{2}-\d{2})|(?:截至\s*\d{4}-\d{2}-\d{2})|\d{4}-\d{2}-\d{2})[：:]\s*/, "");
       nextCurrent = [`- ${cleanedPromoted}`];
       const statusMatch = /\[status=([a-zA-Z0-9_-]+)\]/.exec(cleanedPromoted);
       nextStatus = statusMatch?.[1] ?? "known";
+      nextValidFrom = promotedDate;
+      nextLastEventAt = promotedDate;
     } else if (nextCurrent.length === 0 && nextHistory.length === 0) {
       try { if (fs.existsSync(doc.filePath)) fs.unlinkSync(doc.filePath); } catch { /* ignore */ }
       if (fs.existsSync(snapDir)) {
@@ -1176,6 +1182,8 @@ export class MarkdownVault {
       ...doc,
       version: doc.version + 1,
       currentStatus: nextStatus,
+      validFrom: nextValidFrom,
+      lastEventAt: nextLastEventAt,
       body: rebuiltBody,
       sourceRefs: remainingRefs,
       supersedes: `${doc.id}@${doc.version}`,
@@ -1361,6 +1369,27 @@ export class MarkdownVault {
       return { status: "imported", filePath: targetPath };
     }
     if (local.contentHash === remoteHash) {
+      return { status: "unchanged", filePath: local.filePath };
+    }
+    // R09: If both nodes independently produced semantically identical content (e.g. applying the same partial-forget tombstone),
+    // converge cleanly as `unchanged` instead of emitting a false `.conflict.*.md` file!
+    const semanticSig = (d: VaultDocument) => JSON.stringify({
+      id: d.id,
+      kind: d.kind,
+      key: d.key,
+      entityKey: d.entityKey,
+      scope: normalizeScope(d.scope),
+      visibility: normalizeVisibility(d.visibility),
+      authority: d.authority,
+      state: d.state,
+      currentStatus: d.currentStatus,
+      validFrom: d.validFrom,
+      validTo: d.validTo,
+      title: d.title,
+      body: d.body,
+      sourceRefs: [...d.sourceRefs].sort(),
+    });
+    if (semanticSig(local) === semanticSig(parsed)) {
       return { status: "unchanged", filePath: local.filePath };
     }
 

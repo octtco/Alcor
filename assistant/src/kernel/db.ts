@@ -704,17 +704,39 @@ export class KernelDatabase {
     return r ? this.mapMessage(r) : null;
   }
   public listSessionsForSync(): SyncSessionPayload[] {
-    return this.db.query<RowObj, []>("SELECT * FROM sessions ORDER BY created_at ASC").all().map((r) => {
+    // R09: Enforce V05 local isolation (never export restricted sessions) AND carry side_chats metadata so side chats remain visible on peers!
+    return this.db.query<RowObj, []>(
+      `SELECT s.*, sc.parent_session_id AS sc_parent_id, sc.anchor_message_id AS sc_anchor_id,
+              sc.topic AS sc_topic, sc.status AS sc_status, sc.distilled_summary AS sc_summary, sc.distilled_refs_json AS sc_refs
+       FROM sessions s
+       LEFT JOIN side_chats sc ON sc.session_id = s.id
+       WHERE s.data_class != 'restricted'
+       ORDER BY s.created_at ASC`,
+    ).all().map((r) => {
       const s = this.mapSession(r);
+      const sideChat = r.sc_parent_id != null
+        ? {
+            parentSessionId: str(r.sc_parent_id),
+            anchorMessageId: opt(r.sc_anchor_id),
+            topic: str(r.sc_topic, s.title),
+            status: (str(r.sc_status, "active") as "active" | "distilled" | "archived"),
+            distilledSummary: opt(r.sc_summary),
+            distilledRefs: parseJsonArray(opt(r.sc_refs)),
+          }
+        : null;
       return {
         id: s.id, kind: s.kind, title: s.title, status: s.status, channel: s.channel, dataClass: s.dataClass,
         projectId: s.projectId ?? null, taskKind: s.taskKind ?? null, parentSessionId: s.parentSessionId ?? null,
+        ...(sideChat ? { sideChat } : {}),
         isPrimary: s.isPrimary, createdAt: s.createdAt, updatedAt: s.updatedAt,
       };
     });
   }
   public listMessagesForSync(sinceClock?: string | null): SyncMessagePayload[] {
-    const rows = this.db.query<RowObj, []>("SELECT * FROM messages ORDER BY created_at ASC, rowid ASC").all().map((r) => this.mapMessage(r));
+    // R09 / V05: Never export restricted messages into cross-device sync delta bundles!
+    const rows = this.db.query<RowObj, []>(
+      "SELECT * FROM messages WHERE data_class != 'restricted' ORDER BY created_at ASC, rowid ASC",
+    ).all().map((r) => this.mapMessage(r));
     const filtered = sinceClock
       ? rows.filter((m) => {
           const clock = typeof m.metadata.syncClock === "string" ? m.metadata.syncClock : "";
@@ -726,16 +748,46 @@ export class KernelDatabase {
       dataClass: m.dataClass, metadata: m.metadata, createdAt: m.createdAt, updatedAt: m.updatedAt,
     }));
   }
-  public importRemoteSessionIfMissing(remote: SyncSessionPayload): { imported: boolean; session: SessionRecord } {
+  public importRemoteSessionIfMissing(
+    remote: SyncSessionPayload,
+    mappedSideChatParentId?: string | null,
+  ): { imported: boolean; session: SessionRecord } {
     const existing = this.getSession(remote.id);
-    if (existing) return { imported: false, session: existing };
+    const ensureSideChatRow = () => {
+      if (remote.channel !== "web_sidechat") return;
+      const scExists = this.db.query<{ session_id: string }, [string]>("SELECT session_id FROM side_chats WHERE session_id = ?").get(remote.id);
+      if (scExists) return;
+      const parentId = mappedSideChatParentId
+        ?? remote.sideChat?.parentSessionId
+        ?? remote.parentSessionId
+        ?? this.getOrCreatePrimaryBotSession().id;
+      this.db.query(
+        `INSERT OR IGNORE INTO side_chats (session_id, parent_session_id, anchor_message_id, topic, status, distilled_summary, distilled_refs_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        remote.id,
+        parentId,
+        remote.sideChat?.anchorMessageId ?? null,
+        remote.sideChat?.topic ?? remote.title,
+        remote.sideChat?.status ?? "active",
+        remote.sideChat?.distilledSummary ?? null,
+        JSON.stringify(remote.sideChat?.distilledRefs ?? []),
+        remote.createdAt,
+        remote.updatedAt,
+      );
+    };
+    if (existing) {
+      ensureSideChatRow();
+      return { imported: false, session: existing };
+    }
     this.db.query(
       "INSERT INTO sessions (id, kind, title, status, channel, data_class, is_primary, parent_session_id, project_id, task_kind, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)"
     ).run(
       remote.id, remote.kind, remote.title, remote.status, remote.channel, remote.dataClass,
-      remote.parentSessionId ?? null, remote.projectId ?? null, remote.taskKind ?? null,
+      mappedSideChatParentId ?? remote.parentSessionId ?? null, remote.projectId ?? null, remote.taskKind ?? null,
       remote.createdAt, remote.updatedAt,
     );
+    ensureSideChatRow();
     return { imported: true, session: this.getSession(remote.id)! };
   }
   public importRemoteMessageIdempotent(
@@ -858,15 +910,63 @@ export class KernelDatabase {
         ).all(sessionId, last.created_at, last.rowid, afterLimit)
       : [];
 
-    const seen = new Set<string>();
-    const combined: MessageRecord[] = [];
-    for (const row of [...beforeRows, ...betweenRows, ...afterRows]) {
-      const mapped = this.mapMessage(row);
-      if (seen.has(mapped.id)) continue;
-      seen.add(mapped.id);
-      combined.push(mapped);
-    }
-    return combined;
+    // R03: Explicitly fetch EVERY requested targetMessageId so `maxBetween` truncation can NEVER drop a target message!
+    const explicitTargetRows = this.db.query<RowObj, string[]>(
+      `SELECT * FROM messages WHERE session_id = ? AND id IN (${placeholders}) AND ${visibleMessage} ORDER BY created_at ASC, rowid ASC`,
+    ).all(sessionId, ...ids);
+
+    const byId = new Map<string, { createdAt: string; rowid: number; msg: MessageRecord }>();
+    const addRows = (rows: RowObj[]) => {
+      for (const row of rows) {
+        const mapped = this.mapMessage(row);
+        if (byId.has(mapped.id)) continue;
+        byId.set(mapped.id, { createdAt: mapped.createdAt, rowid: Number(row.rowid ?? 0), msg: mapped });
+      }
+    };
+    addRows(beforeRows);
+    addRows(betweenRows);
+    addRows(explicitTargetRows);
+    addRows(afterRows);
+
+    return Array.from(byId.values())
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.rowid - b.rowid || a.msg.id.localeCompare(b.msg.id))
+      .map((e) => e.msg);
+  }
+
+  /** R13: O(1) indexed freshness probe for control fast-path without scanning 100k messages. */
+  public hasNewerUserMessageAfter(sessionId: string, isoTimestamp: string): boolean {
+    const row = this.db.query<{ ok: number }, [string, string]>(
+      `SELECT 1 AS ok FROM messages
+       WHERE session_id = ?
+         AND role = 'user'
+         AND status = 'committed'
+         AND ${visibleMessage}
+         AND created_at > ?
+         AND (metadata_json IS NULL OR metadata_json NOT LIKE '%"controlFastPath":true%')
+       LIMIT 1`,
+    ).get(sessionId, isoTimestamp);
+    return Boolean(row);
+  }
+
+  /** R13: O(1) indexed lookup for the latest committed user message in a session (avoids full-table scan). */
+  public getLatestCommittedUserMessage(sessionId: string): MessageRecord | null {
+    const row = this.db.query<RowObj, [string]>(
+      `SELECT * FROM messages
+       WHERE session_id = ? AND role = 'user' AND status = 'committed' AND ${visibleMessage}
+       ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+    ).get(sessionId);
+    return row ? this.mapMessage(row) : null;
+  }
+
+  /** R13: Bounded O(limit) recent committed user/assistant messages for handoff digests (avoids full-table scan). */
+  public listRecentCommittedMessages(sessionId: string, limit = 12): MessageRecord[] {
+    const lim = boundedInt(limit, 12, 1, 200);
+    const rows = this.db.query<RowObj, [string, number]>(
+      `SELECT * FROM messages
+       WHERE session_id = ? AND role IN ('user', 'assistant') AND status = 'committed' AND ${visibleMessage}
+       ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+    ).all(sessionId, lim);
+    return rows.reverse().map((r) => this.mapMessage(r));
   }
 
   public listMessagesPage(sessionId: string, options: {
