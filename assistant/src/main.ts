@@ -303,7 +303,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     onBeforeBotTurn: (session, userContent) => {
       const matched = workSessions?.matchClarificationReference(session.id, userContent);
       return matched
-        ? `[CLARIFICATION TARGET MATCHED — DO NOT ASSUME RESUME]\n用户消息显式指向等待澄清的后台事务「${matched.title}」(workSessionId=${matched.workSessionId})，待答问题：「${matched.question}」。\n请根据用户原话自然语义决策：\n1. 若用户已明确回答问题且同意立即继续，调用 work_session(action="resume", workSessionId="${matched.workSessionId}", note=用户答案)。\n2. 若用户给出了信息但要求暂缓/稍后再执行，调用 work_session(action="update", workSessionId="${matched.workSessionId}", note=已确认信息) 仅记录信息而不启动执行。\n3. 若用户表示推迟/明天再说/先放一放/尚未决定，不要调用 resume，保留原待答问题并自然回复。\n[/CLARIFICATION TARGET MATCHED]`
+        ? `[CLARIFICATION TARGET MATCHED — DO NOT ASSUME RESUME]\n用户消息显式指向等待澄清的后台事务「${matched.title}」(workSessionId=${matched.workSessionId})，待答问题：「${matched.question}」。\n请根据用户原话自然语义决策：\n1. 若用户已完整回答所有待答问题且同意立即继续，调用 work_session(action="resume", workSessionId="${matched.workSessionId}", note=用户答案)。\n2. 若用户只回答了部分问题或要求暂缓/稍后再执行，调用 work_session(action="update", workSessionId="${matched.workSessionId}", note=已确认信息) 仅记录信息而不启动执行（默认保留待答问题；若仅剩部分未答可传 remainingQuestion，全部答完才传 clearPendingClarification=true）。\n3. 若用户表示推迟/明天再说/先放一放/尚未决定，不要调用 resume，保留原待答问题并自然回复。\n[/CLARIFICATION TARGET MATCHED]`
         : null;
     },
     getBudgetSummary: () => budgetLedger.getSummary(),

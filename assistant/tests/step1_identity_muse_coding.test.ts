@@ -128,6 +128,12 @@ describe("Step 1 identity, Muse and coding", () => {
       title: "代码验证", goal: "建立测试用例并运行", profile: "coding" });
     expect(workSession.lockedSlot).toBe("worker");
     expect(workSession.lockedModel).toBe(gateway.getSlotInfo("worker").model);
+    // C1: Unconfirmed free-text candidate pauses for verification instead of regex-upgrading;
+    // once explicitly confirmed on this task, subsequent identical objective clarification reuses it cleanly.
+    const firstClar = manager.requestClarification(workSession.id, { question: "用什么语言？", objective: true,
+      reversible: true, answerFromContext: "TypeScript" });
+    expect(firstClar).toEqual({ status: "paused", suggestedAnswer: "TypeScript" });
+    manager.controlWorkSession(workSession.id, "update", "TypeScript", { clearPendingClarification: true });
     expect(manager.requestClarification(workSession.id, { question: "用什么语言？", objective: true,
       reversible: true, answerFromContext: "TypeScript" })).toEqual({ status: "answered", answer: "TypeScript" });
     expect(manager.requestClarification(workSession.id, { question: "可删除旧项目吗？", objective: false,

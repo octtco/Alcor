@@ -260,3 +260,14 @@
 - [ ] **`UX7`（观察项 · 自动学习防抖合批频率）**
   - **位置**：[main.ts](../assistant/src/main.ts#L261)（默认 5 秒防抖合并窗口）
   - **现状**：快速连发 3 条合并为 1 批，间隔 > 5.6 秒则分批触发。先在真实日常聊天中收集延迟与模型费用，再决定是否调整窗口或按空闲触发。
+
+### 2026-12-17 · 自然语言与硬编码规则专项审查（`78d7ebc`）后排项（`E / G`）
+
+> 说明：专项审查的 `A`（停一下/先别发暂停止血 vs 取消终态拆分）、`B`（禁止模型自由 `list` 写入序号快路径）、`C`（删除 `hasPositiveContextEvidence` 正则升级，仅复用任务内已确认记录）、`D`（`update` 默认保留 `pendingClarification` 并支持 `remainingQuestion` / `clearPendingClarification`）与 `F`（`domain` SQL 下推 + 翻页防挤出）已当轮收口。以下 2 项按优先级记入待办：
+
+- [ ] **`E`（候选偏好召回策略 · 词项数阈值）**
+  - **位置**：[cognitive_index.ts](../assistant/src/agent/cognition/cognitive_index.ts#L548)
+  - **现状**：未指定 `domain` 时短查询（1 词）比完整长句更容易命中单次观察 `candidate`（如“键盘”命中而“给我推荐一把键盘”未命中，“这件外套的羽毛图案怎么洗”反而命中）。后续结合物品类别/场景分类与反例机制统一升级，不硬补词表。
+- [ ] **`G`（冻结区 `pipeline/` · MLX Whisper 幻觉短语过滤）**
+  - **位置**：[processor.py](../pipeline/audio/processor.py#L512)（`is_hallucinated_segment`）
+  - **现状**：含“字幕由”的高置信度正常口语（如“视频的字幕由小陈来做，周五交付。”）会被整段丢弃。因 `pipeline/` 处于冻结区暂不修改，后续解冻手表录音采集管线时改为将短语仅作辅助信号，结合静音、重复率与置信度联合判定。

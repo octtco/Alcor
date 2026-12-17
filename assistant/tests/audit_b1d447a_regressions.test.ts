@@ -207,7 +207,7 @@ describe("GPT b1d447a Full-Repo & LLM-Proposal Learning Audit Regressions", () =
       expect((negRes.execution.result as { status: string; answer?: string }).status).toBe("paused");
       expect((negRes.execution.result as { answer?: string }).answer).not.toBe("英文");
 
-      // Positive affirmative context still answers cleanly
+      // C1: Free-text candidate from chat is NEVER regex-upgraded to confirmedNotes; it stays an unconfirmed suggestion until confirmed on the task.
       const reportWork2 = app.db.createSession({
         kind: "work", title: "报告2", channel: "work", parentSessionId: s,
         taskSpecJson: JSON.stringify({ parentSessionId: s, goal: "写报告", pendingUpdates: [], clarificationCount: 0 }),
@@ -217,7 +217,14 @@ describe("GPT b1d447a Full-Repo & LLM-Proposal Learning Audit Regressions", () =
         { question: "报告用什么语言？", objective: true, reversible: true, answerFromContext: "中文" },
         { sessionId: reportWork2, channel: "work", contextDataClasses: ["personal"] },
       );
-      expect((posRes.execution.result as { status: string; answer?: string })).toEqual({ status: "answered", answer: "中文" });
+      expect((posRes.execution.result as { status: string; suggestedAnswer?: string })).toEqual({ status: "paused", suggestedAnswer: "中文" });
+      app.workSessions.controlWorkSession(reportWork2, "update", "中文", { clearPendingClarification: true });
+      const confirmedRes = await app.toolGateway.invoke(
+        "work_request_clarification",
+        { question: "报告用什么语言？", objective: true, reversible: true, answerFromContext: "中文" },
+        { sessionId: reportWork2, channel: "work", contextDataClasses: ["personal"] },
+      );
+      expect((confirmedRes.execution.result as { status: string; answer?: string })).toEqual({ status: "answered", answer: "中文" });
     } finally {
       await app.workSessions.quiesce();
       app.shutdown();

@@ -9,7 +9,7 @@ export type FastPathControlResult =
   | {
       handled: true;
       fastPath: true;
-      action: "revoked_approval" | "cancelled_task" | "aborted_stream" | "disambiguation_needed";
+      action: "revoked_approval" | "cancelled_task" | "paused_task" | "aborted_stream" | "disambiguation_needed";
       session: SessionRecord;
       userMessage: MessageRecord;
       assistantMessage: MessageRecord;
@@ -19,7 +19,9 @@ export type FastPathControlResult =
     };
 
 const META_OR_QUOTED_RE = /(?:帮我写|怎么写|写一句|写一段|翻译|意思是|举例|解释|改成|润色|「|」|“|”|")/;
-const DIRECT_STOP_RE = /^(?:别发了|不要发了|别执行了|先别发|停止|停一下|停下|取消|不用发了|算了不用了|撤回|别动了)[！!。.\s]*$/;
+// A: Strictly separate reversible pause/hold-send utterances from explicit terminal cancel!
+const DIRECT_PAUSE_RE = /^(?:别发了|不要发了|别执行了|先别发|停止|停一下|停下|暂停|暂停一下|先停一下|先暂停|撤回|别动了)[！!。.\s]*$/;
+const DIRECT_CANCEL_RE = /^(?:取消|不用发了|算了不用了)[！!。.\s]*$/;
 const ORDINAL_CANCEL_RE = /^(?:刚才|上面|前面)?第\s*([一二三四五六七八九十\d]+)\s*个?(?:任务|事务)?\s*(?:不用了|取消|停掉|停了|别做了|删掉|算了)[！!。.\s]*$/;
 
 const CN_NUM: Record<string, number> = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
@@ -177,8 +179,10 @@ export class CompanionOrchestrator {
       };
     }
 
-    // 2. Direct urgent stop/cancel (C09: "别发了" / "停止" / "取消") — ONLY if controllable target exists!
-    if (!DIRECT_STOP_RE.test(trimmed)) return { handled: false };
+    // 2. Direct urgent stop/pause/cancel (C09 / A): separate reversible pause & send-revoke from terminal cancel!
+    const isTerminalCancel = DIRECT_CANCEL_RE.test(trimmed);
+    const isPauseOrHold = !isTerminalCancel && DIRECT_PAUSE_RE.test(trimmed);
+    if (!isTerminalCancel && !isPauseOrHold) return { handled: false };
 
     const childWorkSessions = this.db.listSessions("work")
       .filter((w) => (w.parentSessionId === sessionId || (w.taskSpecJson && w.taskSpecJson.includes(sessionId))) && w.status === "active");
@@ -196,9 +200,9 @@ export class CompanionOrchestrator {
       return { handled: false };
     }
 
-    // 2a. Pending waiting approvals: revoke permission, verify execution status, cancel target (C09 / A15).
+    // 2a. Pending waiting approvals: revoke send/execution permission immediately; pause owning work on hold/pause, cancel ONLY on explicit cancel!
     if (waitingApprovals.length > 0) {
-      // A15: Whenever >1 independent waiting approvals exist (even within the same session!), NEVER bulk-cancel on an ambiguous "取消"!
+      // A15: Whenever >1 independent waiting approvals exist (even within the same session!), NEVER bulk-cancel on an ambiguous stop!
       if (waitingApprovals.length > 1) {
         const presentedAt = new Date().toISOString();
         const list = waitingApprovals.map((a, i) => ({ index: i + 1, taskId: a.id, title: a.title, presentedAt }));
@@ -210,7 +214,7 @@ export class CompanionOrchestrator {
 
       const revokedApprovalIds: string[] = [];
       const verifiedStates: Array<{ executionId: string; status: string; executionState?: string }> = [];
-      let cancelledTaskId: string | undefined;
+      let affectedTaskId: string | undefined;
 
       for (const a of waitingApprovals) {
         const { execution } = this.toolGateway.ledger.revokeApproval(a.id, "用户立即停止（0ms 控制快路径）");
@@ -227,8 +231,13 @@ export class CompanionOrchestrator {
         }
         const owner = this.db.getSession(a.sessionId);
         if (owner?.kind === "work" && owner.status !== "cancelled") {
-          this.workSessions.controlWorkSession(owner.id, "cancel", "关联待批操作已撤销");
-          cancelledTaskId = owner.id;
+          if (isTerminalCancel) {
+            this.workSessions.controlWorkSession(owner.id, "cancel", "关联待批操作已取消");
+          } else {
+            // A: Revoking a send/execution approval on "先别发"/"停一下" pauses the work session so drafts stay editable!
+            this.workSessions.controlWorkSession(owner.id, "pause", "关联待批操作已撤销，任务已暂停，草稿可继续修改");
+          }
+          affectedTaskId = owner.id;
         } else if (a.sessionId === sessionId && fgActive) {
           this.runtime.abortSession(sessionId);
         }
@@ -236,31 +245,62 @@ export class CompanionOrchestrator {
 
       const hasVerifiedExecutions = verifiedStates.length > 0;
       const allCancelledBeforeSend = hasVerifiedExecutions && verifiedStates.every((v) => v.executionState === "cancelled" || v.status === "rejected");
+      const taskTail = affectedTaskId
+        ? (isTerminalCancel ? "关联任务已取消。" : "关联任务已暂停，草稿可继续编辑或稍后恢复。")
+        : "";
       const receipt = !hasVerifiedExecutions
-        ? `已撤销待确认操作（共 ${revokedApprovalIds.length} 项，该确认项尚未进入外部执行）。`
+        ? `已撤销待确认操作（共 ${revokedApprovalIds.length} 项，该确认项尚未进入外部执行）。${taskTail}`
         : allCancelledBeforeSend
-          ? `已撤销发送/执行许可（共 ${revokedApprovalIds.length} 项），经核实该动作尚未实际发送，已安全取消。`
-          : `已撤销许可（共 ${revokedApprovalIds.length} 项），当前核实状态：${verifiedStates.map((v) => `${v.executionId}=${v.executionState ?? v.status}`).join("、")}。`;
+          ? `已撤销发送/执行许可（共 ${revokedApprovalIds.length} 项），经核实该动作尚未实际发送，已安全拦停。${taskTail}`
+          : `已撤销许可（共 ${revokedApprovalIds.length} 项），当前核实状态：${verifiedStates.map((v) => `${v.executionId}=${v.executionState ?? v.status}`).join("、")}。${taskTail}`;
       const { userMessage, assistantMessage } = this.persistFastPathExchange(session, trimmed, receipt, {
-        fastPathAction: "revoked_approval", revokedApprovalIds, verifiedStates, targetTaskId: cancelledTaskId,
+        fastPathAction: "revoked_approval", revokedApprovalIds, verifiedStates, targetTaskId: affectedTaskId,
       }, requestMeta);
       return {
         handled: true, fastPath: true, action: "revoked_approval",
         session: this.db.getSession(sessionId) ?? session, userMessage, assistantMessage,
-        revokedApprovalIds, verifiedStates, targetTaskId: cancelledTaskId,
+        revokedApprovalIds, verifiedStates, targetTaskId: affectedTaskId,
       };
     }
 
-    // 2b. Single active child work session -> cancel cleanly; multiple -> disambiguate (never guess!).
-    if (childWorkSessions.length === 1 && !fgActive) {
-      const target = childWorkSessions[0]!;
-      const ctrl = this.workSessions.controlWorkSession(target.id, "cancel", "用户通过控制快路径取消");
-      const receipt = `已取消正在进行的任务「${target.title}」（${ctrl.effectTiming}）。`;
+    // 2b. Both foreground streaming AND background work active -> stop foreground immediately without blindly killing background!
+    if (fgActive && childWorkSessions.length > 0) {
+      this.runtime.abortSession(sessionId);
+      const presentedAt = new Date().toISOString();
+      const list = childWorkSessions.map((w, i) => ({ index: i + 1, taskId: w.id, title: w.title, presentedAt }));
+      this.db.setLastPresentedTaskList(sessionId, list);
+      const bgDesc = list.map((x) => `${x.index}. ${x.title}`).join("；");
+      const receipt = `已立即停止当前前台生成。另检测到 ${list.length} 项后台任务仍在运行（${bgDesc}），尚未改动；如需暂停或取消请直接说明。`;
       const { userMessage, assistantMessage } = this.persistFastPathExchange(session, trimmed, receipt, {
-        fastPathAction: "cancelled_task", targetTaskId: target.id,
+        fastPathAction: "aborted_stream",
       }, requestMeta);
       return {
-        handled: true, fastPath: true, action: "cancelled_task",
+        handled: true, fastPath: true, action: "aborted_stream",
+        session: this.db.getSession(sessionId) ?? session, userMessage, assistantMessage,
+      };
+    }
+
+    // 2c. Single active child work session -> pause on pause/hold ("停一下"/"先别发"), cancel ONLY on explicit terminal cancel ("取消")!
+    if (childWorkSessions.length === 1 && !fgActive) {
+      const target = childWorkSessions[0]!;
+      if (isTerminalCancel) {
+        const ctrl = this.workSessions.controlWorkSession(target.id, "cancel", "用户通过控制快路径取消");
+        const receipt = `已取消正在进行的任务「${target.title}」（${ctrl.effectTiming}）。`;
+        const { userMessage, assistantMessage } = this.persistFastPathExchange(session, trimmed, receipt, {
+          fastPathAction: "cancelled_task", targetTaskId: target.id,
+        }, requestMeta);
+        return {
+          handled: true, fastPath: true, action: "cancelled_task",
+          session: this.db.getSession(sessionId) ?? session, userMessage, assistantMessage, targetTaskId: target.id,
+        };
+      }
+      const ctrl = this.workSessions.controlWorkSession(target.id, "pause", "用户通过快速停止暂停任务");
+      const receipt = `已立即暂停正在进行的任务「${target.title}」（${ctrl.effectTiming}），随时可以继续或修改。`;
+      const { userMessage, assistantMessage } = this.persistFastPathExchange(session, trimmed, receipt, {
+        fastPathAction: "paused_task", targetTaskId: target.id,
+      }, requestMeta);
+      return {
+        handled: true, fastPath: true, action: "paused_task",
         session: this.db.getSession(sessionId) ?? session, userMessage, assistantMessage, targetTaskId: target.id,
       };
     }
@@ -268,12 +308,13 @@ export class CompanionOrchestrator {
       const presentedAt = new Date().toISOString();
       const list = childWorkSessions.map((w, i) => ({ index: i + 1, taskId: w.id, title: w.title, presentedAt }));
       this.db.setLastPresentedTaskList(sessionId, list);
-      const receipt = `当前有 ${list.length} 项进行中的后台任务（${list.map((x) => `${x.index}. ${x.title}`).join("；")}），请说明要取消第几个。`;
+      const verb = isTerminalCancel ? "取消" : "暂停或取消";
+      const receipt = `当前有 ${list.length} 项进行中的后台任务（${list.map((x) => `${x.index}. ${x.title}`).join("；")}），请说明要${verb}第几个。`;
       const { userMessage, assistantMessage } = this.persistFastPathExchange(session, trimmed, receipt, { fastPathAction: "disambiguation_needed" }, requestMeta);
       return { handled: true, fastPath: true, action: "disambiguation_needed", session: this.db.getSession(sessionId) ?? session, userMessage, assistantMessage };
     }
 
-    // 2c. Active foreground streaming turn -> abort foreground immediately.
+    // 2d. Active foreground streaming turn -> abort foreground immediately.
     if (fgActive) {
       this.runtime.abortSession(sessionId);
       const receipt = "已立即停止当前生成。";

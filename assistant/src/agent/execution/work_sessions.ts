@@ -28,7 +28,8 @@ export interface WorkTaskSpec {
   projectId?: string | null; taskKind?: string | null; domain?: string | null;
   temporaryOverrides?: TemporaryConstraintOverride[]; sharedSideChatRuleIds?: string[];
   profile?: "general" | "coding"; clarificationCount?: number; allowRestrictedModelEgress?: boolean;
-  pendingClarification?: { question: string; requestedAt: string } | null;
+  pendingClarification?: { question: string; requestedAt: string; suggestedAnswer?: string } | null;
+  confirmedAnswers?: Record<string, string>;
   executor?: WorkExecutorChoice;
   acpAgentId?: string | null;
   cwd?: string | null;
@@ -54,7 +55,17 @@ function parseTaskSpec(raw: string | null): WorkTaskSpec {
       confirmedNotes: Array.isArray(p.confirmedNotes) ? p.confirmedNotes.filter((n) => typeof n === "string").slice(-12) : [],
       clarificationCount: p.clarificationCount ?? 0, allowRestrictedModelEgress: p.allowRestrictedModelEgress === true,
       pendingClarification: p.pendingClarification && typeof p.pendingClarification.question === "string"
-        ? { question: p.pendingClarification.question, requestedAt: String(p.pendingClarification.requestedAt ?? "") } : null,
+        ? {
+            question: p.pendingClarification.question,
+            requestedAt: String(p.pendingClarification.requestedAt ?? ""),
+            ...(typeof (p.pendingClarification as { suggestedAnswer?: unknown }).suggestedAnswer === "string" && (p.pendingClarification as { suggestedAnswer?: string }).suggestedAnswer!.trim()
+              ? { suggestedAnswer: (p.pendingClarification as { suggestedAnswer: string }).suggestedAnswer.trim() }
+              : {}),
+          }
+        : null,
+      confirmedAnswers: p.confirmedAnswers && typeof p.confirmedAnswers === "object" && !Array.isArray(p.confirmedAnswers)
+        ? Object.fromEntries(Object.entries(p.confirmedAnswers as Record<string, unknown>).filter(([, v]) => typeof v === "string" && v.trim()).map(([k, v]) => [k, String(v).trim()]))
+        : undefined,
       executor: typeof p.executor === "string" && VALID_EXECUTOR_CHOICES.has(p.executor) ? (p.executor as WorkExecutorChoice) : undefined,
       acpAgentId: typeof p.acpAgentId === "string" && p.acpAgentId.trim() ? p.acpAgentId.trim() : null,
       cwd: typeof p.cwd === "string" && p.cwd.trim() ? p.cwd.trim() : null,
@@ -69,50 +80,8 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-const CLARIFICATION_NEGATION_BEFORE_RE = /(?:不要用|不要|别用|别|不用|不是|禁止|避免|排除|不希望|不想|不需要|取消|拒绝|改为|改用|换成|而非|而不是|除了|不采用|\b(?:no|not|never|don't|do not|avoid|without|except|instead of|rather than|ban|forbid)\b)/i;
-const CLARIFICATION_NEGATION_AFTER_RE = /(?:^(?:\s*(?:不行|不要|不用|不好|不合适|不太合适|不太好|不建议|不推荐|太长|太慢|太贵|算了|排除|除外|禁止|别选|不要选|\b(?:is not|isn't|no|never|won't work|not suitable)\b))|的话.{0,8}(?:不行|不要|不用|不好|不合适|不太合适|不太好|不建议|不推荐|太长|太慢|太贵|算了|别|改|换))/i;
-const CLARIFICATION_AMBIGUOUS_CLAUSE_RE = /[?？]|(?:还是|或者|\bor\b)/i;
-
-/**
- * Finds `candidate` inside `text` respecting ASCII token boundaries (R10: `"C"` must NEVER match inside `"doc"`!).
- */
-function findCandidateMatchIndex(text: string, candidate: string): number {
-  const isPureAsciiToken = /^[a-z0-9_+#.-]+$/i.test(candidate);
-  if (!isPureAsciiToken) {
-    return text.toLowerCase().indexOf(candidate.toLowerCase());
-  }
-  const re = new RegExp(`(?<![a-z0-9_])${escapeRegExp(candidate)}(?![a-z0-9_])`, "i");
-  const m = re.exec(text);
-  return m ? m.index : -1;
-}
-
-/**
- * Checks whether the LATEST committed user message provides affirmative, unnegated,
- * unambiguous evidence for `candidate`.
- * - A04 & R10: `"报告不要用英文"` / `"报告用英文的话不合适"` never confirm `"英文"`, and `"doc"` never matches `"C"`.
- * - F08: Earlier messages superseded by a later user turn (`"报告用英文。"` -> `"刚才的决定作废，改成中文。"`)
- *   are NEVER silently auto-confirmed; task pauses so user or Companion resolves cleanly!
- */
-function hasPositiveContextEvidence(latestUserMsg: { role: string; status: string; content: string; metadata?: Record<string, unknown> } | null, candidateRaw: string | undefined): boolean {
-  const candidate = candidateRaw?.trim() ?? "";
-  if (!candidate || !latestUserMsg) return false;
-  if (latestUserMsg.role !== "user" || latestUserMsg.status !== "committed" || latestUserMsg.metadata?.superseded === true) return false;
-  const text = latestUserMsg.content;
-  if (findCandidateMatchIndex(text, candidate) < 0) return false;
-  const clauses = text.split(/[。！？；\n,，!?;]+/u).map((c) => c.trim()).filter(Boolean);
-  const matchingClauses = clauses.filter((c) => findCandidateMatchIndex(c, candidate) >= 0);
-  if (matchingClauses.length === 0) return false;
-  for (const clause of matchingClauses) {
-    if (CLARIFICATION_AMBIGUOUS_CLAUSE_RE.test(clause)) return false;
-    const idx = findCandidateMatchIndex(clause, candidate);
-    if (idx < 0) continue;
-    const before = clause.slice(0, idx);
-    const after = clause.slice(idx + candidate.length);
-    if (CLARIFICATION_NEGATION_BEFORE_RE.test(before) || CLARIFICATION_NEGATION_AFTER_RE.test(after)) {
-      return false;
-    }
-  }
-  return true;
+function normalizeClarificationQuestionKey(question: string): string {
+  return question.trim().replace(/[？?！!。.\s]+$/gu, "").toLowerCase();
 }
 
 function rememberNotes(spec: WorkTaskSpec, notes: string[]): void {
@@ -391,45 +360,59 @@ export class WorkSessionManager {
 
   public requestClarification(workSessionId: string, input: {
     question: string; objective: boolean; reversible: boolean; introducesNewIntent?: boolean; answerFromContext?: string;
-  }): { status: "answered" | "paused"; answer?: string } {
+  }): { status: "answered" | "paused"; answer?: string; suggestedAnswer?: string } {
     const session = this.db.getSession(workSessionId);
     if (!session || session.kind !== "work") throw new Error("Work session not found.");
     const spec = parseTaskSpec(session.taskSpecJson);
-    // R13: O(1) indexed latest user message lookup (never full-scans 100k messages!).
-    const known = spec.parentSessionId
-      ? hasPositiveContextEvidence(this.db.getLatestCommittedUserMessage(spec.parentSessionId), input.answerFromContext)
-      : false;
+    const qKey = normalizeClarificationQuestionKey(input.question);
+    // C1: ZERO regex inference on free-text chat! ONLY reuse an answer already explicitly confirmed
+    // for this task (`spec.confirmedAnswers[qKey]`). Any Worker-proposed free-text `answerFromContext`
+    // stays an unconfirmed suggestion for user/Companion verification instead of upgrading to confirmedNotes.
+    const priorConfirmedAnswer = qKey ? spec.confirmedAnswers?.[qKey] : undefined;
     const risky = /删除|覆盖|支付|提交|推送|授权|购买|发布|转账|不可逆|delete|overwrite|pay|publish|deploy/i.test(input.question);
-    const safe = input.objective && input.reversible && !input.introducesNewIntent && !risky && spec.clarificationCount === 0 && known;
+    const canReuseConfirmed = Boolean(priorConfirmedAnswer) && input.objective && input.reversible && !input.introducesNewIntent && !risky;
     spec.clarificationCount = (spec.clarificationCount ?? 0) + 1;
-    if (safe) rememberNotes(spec, [`${input.question}：${input.answerFromContext!.trim()}`]);
     this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(spec));
-    this.db.appendAuditEvent({ eventType: safe ? "work.clarification_internal" : "work.clarification_user_required", sessionId: workSessionId, actor: "agent", dataClass: session.dataClass, payload: { question: input.question, count: spec.clarificationCount } });
-    if (safe) return { status: "answered", answer: input.answerFromContext!.trim() };
+    this.db.appendAuditEvent({ eventType: canReuseConfirmed ? "work.clarification_internal" : "work.clarification_user_required", sessionId: workSessionId, actor: "agent", dataClass: session.dataClass, payload: { question: input.question, count: spec.clarificationCount } });
+    if (canReuseConfirmed) return { status: "answered", answer: priorConfirmedAnswer! };
 
+    const suggestedAnswer = input.answerFromContext?.trim() || undefined;
     spec.pauseReason = undefined;
-    spec.pendingClarification = { question: input.question.trim(), requestedAt: new Date().toISOString() };
+    spec.pendingClarification = {
+      question: input.question.trim(),
+      requestedAt: new Date().toISOString(),
+      ...(suggestedAnswer ? { suggestedAnswer } : {}),
+    };
     this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(spec));
     this.runTokens.set(workSessionId, (this.runTokens.get(workSessionId) ?? 0) + 1);
     this.executor.cancel?.(workSessionId);
     this.db.updateSessionStatus(workSessionId, "paused");
     this.runtime.emit({ type: "work.updated", sessionId: workSessionId, status: "paused" });
     if (spec.parentSessionId) {
+      const suggestionHint = suggestedAnswer ? `（待核实参考：「${suggestedAnswer}」）` : "";
       const msg = this.db.insertMessage({
         sessionId: spec.parentSessionId, role: "assistant", status: "committed", dataClass: session.dataClass,
-        content: `「${session.title}」这边暂停等你确认一下：${input.question}（可直接点下方「回复此任务」，或在聊天里带上「${session.title}：」告诉我你的决定）`,
-        metadata: { workClarification: { workSessionId, requiresUser: true, question: input.question } },
+        content: `「${session.title}」这边暂停等你确认一下：${input.question}${suggestionHint}（可直接点下方「回复此任务」，或在聊天里带上「${session.title}：」告诉我你的决定）`,
+        metadata: { workClarification: { workSessionId, requiresUser: true, question: input.question, ...(suggestedAnswer ? { suggestedAnswer } : {}) } },
       });
       this.runtime.emit({ type: "message.created", sessionId: spec.parentSessionId, message: msg });
     }
-    return { status: "paused" };
+    return suggestedAnswer ? { status: "paused", suggestedAnswer } : { status: "paused" };
   }
 
   private waitingClarifications(parentSessionId: string) {
     return this.db.listSessions("work").filter((w) => w.status === "paused").flatMap((w) => {
       const spec = parseTaskSpec(w.taskSpecJson);
       return spec.parentSessionId === parentSessionId && spec.pendingClarification
-        ? [{ workSessionId: w.id, title: w.title, question: spec.pendingClarification.question, dataClass: w.dataClass }] : [];
+        ? [{
+            workSessionId: w.id,
+            title: w.title,
+            question: spec.pendingClarification.question,
+            ...(spec.pendingClarification.suggestedAnswer ? { suggestedAnswer: spec.pendingClarification.suggestedAnswer } : {}),
+            ...(spec.confirmedNotes?.length ? { confirmedNotes: spec.confirmedNotes } : {}),
+            dataClass: w.dataClass,
+          }]
+        : [];
     });
   }
 
@@ -438,7 +421,7 @@ export class WorkSessionManager {
       .filter((w) => (allowRestricted && scope === "full_trust") || w.dataClass !== "restricted");
     if (!waiting.length) return null;
     return {
-      text: `[LIVE WORK MAP]\n以下事务暂停等待澄清。请结合用户自然语言意图决策：\n- 仅当用户已明确回答问题且同意立即执行时，调用 work_session(action="resume", workSessionId=对应ID, note=用户答案)。\n- 若用户提供了部分/完整信息但要求先别执行、稍后再做（如“人数是两人，但等我订完票再做”），调用 work_session(action="update", workSessionId=对应ID, note=已确认信息) 仅记录信息并保持暂停（执行次数为 0）。\n- 若用户表示推迟/明天再说/先放一放/尚未决定，不要调用 resume，也不要写入确认记录，保留原待答问题即可。\n${JSON.stringify(waiting)}\n[/LIVE WORK MAP]`,
+      text: `[LIVE WORK MAP]\n以下事务暂停等待澄清。请结合用户自然语言意图决策：\n- 仅当用户已完整回答所有待答问题且同意立即执行时，调用 work_session(action="resume", workSessionId=对应ID, note=用户答案)。\n- 若用户提供了部分或完整信息但要求暂缓/稍后再做，调用 work_session(action="update", workSessionId=对应ID, note=已确认信息) 仅记录信息并保持暂停（执行次数为 0；默认保留原待答问题，如只需继续追问剩余项可传 remainingQuestion，全部答完才传 clearPendingClarification=true）。\n- 若用户表示推迟/明天再说/先放一放/尚未决定，不要调用 resume，也不要写入确认记录，保留原待答问题即可。\n${JSON.stringify(waiting)}\n[/LIVE WORK MAP]`,
       dataClass: resolveEffectiveDataClass(["personal", ...waiting.map((w) => w.dataClass)]) as StoredDataClass,
     };
   }
@@ -520,6 +503,8 @@ export class WorkSessionManager {
       bumpTaskRevision?: boolean;
       temporaryOverride?: Omit<TemporaryConstraintOverride, "taskRevision">;
       keepPendingClarification?: boolean;
+      clearPendingClarification?: boolean;
+      remainingQuestion?: string;
     },
   ) {
     const session = this.db.getSession(workSessionId);
@@ -556,17 +541,37 @@ export class WorkSessionManager {
 
     let updateId: string | null = null;
     if ((action === "update" || action === "resume") && note?.trim()) {
-      const text = spec.pendingClarification ? `用户已回复澄清问题「${spec.pendingClarification.question}」：${note.trim()}` : note.trim();
-      if (action === "resume" || options?.keepPendingClarification !== true) {
+      const pendingQ = spec.pendingClarification?.question;
+      const text = pendingQ ? `用户已回复澄清问题「${pendingQ}」：${note.trim()}` : note.trim();
+      const shouldClearPending = action === "resume"
+        ? options?.keepPendingClarification !== true
+        : (options?.clearPendingClarification === true && options?.keepPendingClarification !== true);
+      if (shouldClearPending) {
+        if (pendingQ) {
+          const qKey = normalizeClarificationQuestionKey(pendingQ);
+          if (qKey) spec.confirmedAnswers = { ...(spec.confirmedAnswers ?? {}), [qKey]: note.trim() };
+        }
         spec.pendingClarification = null;
+      } else if (action === "update" && spec.pendingClarification && options?.remainingQuestion?.trim()) {
+        // D: Narrow multi-part pending clarification to only the unanswered sub-question!
+        spec.pendingClarification = {
+          question: options.remainingQuestion.trim(),
+          requestedAt: new Date().toISOString(),
+        };
       }
       if (action === "update" && session.status === "paused") {
-        // UX4: Record user-supplied clarification/answer durably while keeping the task paused (0 executions).
+        // UX4 + D: Record user-supplied info durably while keeping the task paused (0 executions).
         rememberNotes(spec, [text]);
       }
       updateId = `upd_${randomUUID().replace(/-/g, "").slice(0, 10)}`;
       // Always persist the update BEFORE attempting any async steer so rejection/disconnect NEVER drops user input!
       spec.pendingUpdates.push({ id: updateId, text, createdAt: new Date().toISOString() });
+    } else if (action === "update" && spec.pendingClarification) {
+      if (options?.clearPendingClarification === true && options?.keepPendingClarification !== true) {
+        spec.pendingClarification = null;
+      } else if (options?.remainingQuestion?.trim()) {
+        spec.pendingClarification = { question: options.remainingQuestion.trim(), requestedAt: new Date().toISOString() };
+      }
     }
     this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(spec));
     if (action === "update") {
@@ -972,6 +977,8 @@ export class WorkSessionManager {
               overrideKey: { type: "string", maxLength: 120 },
               suppressKeys: { type: "array", items: { type: "string" } },
               keepPendingClarification: { type: "boolean" },
+              clearPendingClarification: { type: "boolean" },
+              remainingQuestion: { type: "string", maxLength: 400 },
               note: { type: "string", maxLength: 1000 },
             },
             required: ["action"],
@@ -991,10 +998,9 @@ export class WorkSessionManager {
               return ownerId === ctx.sessionId || ownerId === null;
             });
             const workers = visibleWorkers.map((w) => ({ id: w.id, title: w.title, status: w.status, updatedAt: w.updatedAt }));
-            // A05: Snapshot ONLY actionable (active/paused) visible tasks for ordinal control fast-path.
-            const actionable = workers.filter((w) => w.status === "active" || w.status === "paused");
-            const presentedAt = new Date().toISOString();
-            this.db.setLastPresentedTaskList(ctx.sessionId, actionable.map((w, i) => ({ index: i + 1, taskId: w.id, title: w.title, presentedAt })));
+            // B: Do NOT write `lastPresentedTaskList` from tool `list` — the LLM may display completed items,
+            // reorder, filter, or omit the list in free text. Ordinal fast-path cancel is strictly bound ONLY
+            // to system-rendered numbered disambiguation lists where displayed index === taskId!
             return { output: { count: workers.length, workers }, dataClass: "personal" };
           }
           if (action === "spawn") {
@@ -1039,6 +1045,8 @@ export class WorkSessionManager {
               {
                 ...(temporaryOverride ? { temporaryOverride } : {}),
                 ...(args.keepPendingClarification === true ? { keepPendingClarification: true } : {}),
+                ...(args.clearPendingClarification === true ? { clearPendingClarification: true } : {}),
+                ...(typeof args.remainingQuestion === "string" && args.remainingQuestion.trim() ? { remainingQuestion: args.remainingQuestion.trim() } : {}),
               },
             ),
             dataClass: "personal",

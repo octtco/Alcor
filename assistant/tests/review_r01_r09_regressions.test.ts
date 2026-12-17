@@ -88,7 +88,7 @@ test("R01: work_only keeps original goal, answers, approved results and bounded 
   const app = setup();
   const id = waiting(app, "旅行计划");
   app.db.insertMessage({ sessionId: app.parent.id, role: "user", status: "committed", content: "无关的月食聊天" });
-  app.workSessions.controlWorkSession(id, "update", "两人同行");
+  app.workSessions.controlWorkSession(id, "update", "两人同行", { clearPendingClarification: true });
   expect(app.workSessions.getWorkSessionDetail(id).spec.pendingClarification).toBeNull();
   app.workSessions.controlWorkSession(id, "resume", "只坐高铁");
   await finished(app, id);

@@ -634,6 +634,17 @@ export class CognitiveIndex {
     return "";
   }
 
+  private buildSqlDomainClause(domain: string | null, colPrefix = ""): { sql: string; params: string[] } {
+    if (!domain) return { sql: "", params: [] };
+    const escaped = domain.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+    const col = `${colPrefix}scope_json`;
+    const expr = `LOWER(COALESCE(json_extract(${col}, '$.domain'), ''))`;
+    return {
+      sql: `AND ${expr} != '' AND (${expr} LIKE ? ESCAPE '\\' OR INSTR(?, ${expr}) > 0)`,
+      params: [`%${escaped}%`, domain],
+    };
+  }
+
   public listVisibleActiveEpisodes(params: {
     projectId?: string | null;
     sideChatId?: string | null;
@@ -646,41 +657,49 @@ export class CognitiveIndex {
     const domain = params.domain?.trim().toLowerCase() || null;
     const allowRestricted = params.allowRestricted === true;
     const limit = Math.min(Math.max(1, params.limit ?? 16), 40);
-    const rows = this.db.raw.query<RowObj, (string | number)[]>(
-      `SELECT * FROM cognitive_index
-       WHERE kind = 'episode'
-         AND state = 'active'
-         AND (
-           visibility_kind = 'global'
-           OR (visibility_kind = 'project' AND LOWER(COALESCE(visibility_id, '')) = ?)
-           OR (visibility_kind = 'side_chat' AND visibility_id = ?)
-         )
-         AND (classification IS NULL OR classification != 'restricted' OR ? = 1)
-       ORDER BY updated_at DESC
-       LIMIT ?`
-    ).all(projectId ?? "__none__", sideChatId ?? "__none__", allowRestricted ? 1 : 0, limit * 2);
-
+    // F: Push `domain` filter into SQL BEFORE ORDER BY / LIMIT and paginate if JS revocation filters drop rows!
+    const dom = this.buildSqlDomainClause(domain);
+    const pageSize = Math.max(limit * 2, 24);
     const out: CognitiveIndexRecord[] = [];
-    for (const r of rows) {
-      const item = this.mapRow(r);
-      if (this.vault.isRevoked({ itemId: item.itemId, sourceRefs: item.sourceRefs, contentHash: item.contentHash })) continue;
-      if (item.classification === "restricted" && !allowRestricted) continue;
-      if (item.visibility.kind === "side_chat" && item.visibility.id !== sideChatId) continue;
-      if (item.visibility.kind === "project" && (!projectId || item.visibility.id?.toLowerCase() !== projectId)) continue;
-      if (item.scope.projectId && (!projectId || item.scope.projectId.toLowerCase() !== projectId)) continue;
-      if (domain) {
-        const itemDomain = item.scope.domain?.toLowerCase() ?? "";
-        if (!itemDomain || (!itemDomain.includes(domain) && !domain.includes(itemDomain))) continue;
+    for (let offset = 0; out.length < limit; offset += pageSize) {
+      const rows = this.db.raw.query<RowObj, (string | number)[]>(
+        `SELECT * FROM cognitive_index
+         WHERE kind = 'episode'
+           AND state = 'active'
+           AND (
+             visibility_kind = 'global'
+             OR (visibility_kind = 'project' AND LOWER(COALESCE(visibility_id, '')) = ?)
+             OR (visibility_kind = 'side_chat' AND visibility_id = ?)
+           )
+           AND (classification IS NULL OR classification != 'restricted' OR ? = 1)
+           ${dom.sql}
+         ORDER BY updated_at DESC
+         LIMIT ? OFFSET ?`
+      ).all(projectId ?? "__none__", sideChatId ?? "__none__", allowRestricted ? 1 : 0, ...dom.params, pageSize, offset);
+      if (rows.length === 0) break;
+      for (const r of rows) {
+        const item = this.mapRow(r);
+        if (this.vault.isRevoked({ itemId: item.itemId, sourceRefs: item.sourceRefs, contentHash: item.contentHash })) continue;
+        if (item.classification === "restricted" && !allowRestricted) continue;
+        if (item.visibility.kind === "side_chat" && item.visibility.id !== sideChatId) continue;
+        if (item.visibility.kind === "project" && (!projectId || item.visibility.id?.toLowerCase() !== projectId)) continue;
+        if (item.scope.projectId && (!projectId || item.scope.projectId.toLowerCase() !== projectId)) continue;
+        if (domain) {
+          const itemDomain = item.scope.domain?.toLowerCase() ?? "";
+          if (!itemDomain || (!itemDomain.includes(domain) && !domain.includes(itemDomain))) continue;
+        }
+        out.push(item);
+        if (out.length >= limit) break;
       }
-      out.push(item);
-      if (out.length >= limit) break;
+      if (rows.length < pageSize) break;
     }
     return out;
   }
 
   /**
-   * UX2: Unified visibility- & revocation-safe search across Wiki episodes, rules, notes, and labeled candidates.
-   * Supports exact lexical queries, domain filtering, and empty-query directory browsing.
+   * UX2 + F: Unified visibility- & revocation-safe search across Wiki episodes, rules, notes, and labeled candidates.
+   * Pushes `domain` & visibility predicates into SQL BEFORE ORDER BY / LIMIT and paginates past revoked rows
+   * so older domain records are NEVER crowded out by unrelated newer entries!
    */
   public searchCognitiveItems(params: {
     query?: string;
@@ -729,22 +748,37 @@ export class CognitiveIndex {
     const kindPlaceholders = allowedKinds.map(() => "?").join(", ");
     const terms = query ? extractLexicalTerms(query) : [];
     const qLower = query.toLowerCase();
+    const domNoPrefix = this.buildSqlDomainClause(domain);
+    const domCi = this.buildSqlDomainClause(domain, "ci.");
 
     if (!query) {
-      const rows = this.db.raw.query<RowObj, (string | number)[]>(
-        `SELECT * FROM cognitive_index
-         WHERE kind IN (${kindPlaceholders})
-           AND state IN ('active', 'candidate')
-           AND (
-             visibility_kind = 'global'
-             OR (visibility_kind = 'project' AND LOWER(COALESCE(visibility_id, '')) = ?)
-             OR (visibility_kind = 'side_chat' AND visibility_id = ?)
-           )
-           AND (classification IS NULL OR classification != 'restricted' OR ? = 1)
-         ORDER BY CASE kind WHEN 'episode' THEN 0 WHEN 'rule' THEN 1 WHEN 'note' THEN 2 ELSE 3 END, updated_at DESC
-         LIMIT ?`
-      ).all(...allowedKinds, projectId ?? "__none__", sideChatId ?? "__none__", allowRestricted ? 1 : 0, limit * 3);
-      return rows.map((r) => this.mapRow(r)).filter(isVisible).slice(0, limit);
+      const pageSize = Math.max(limit * 3, 24);
+      const out: CognitiveIndexRecord[] = [];
+      for (let offset = 0; out.length < limit; offset += pageSize) {
+        const rows = this.db.raw.query<RowObj, (string | number)[]>(
+          `SELECT * FROM cognitive_index
+           WHERE kind IN (${kindPlaceholders})
+             AND state IN ('active', 'candidate')
+             AND (
+               visibility_kind = 'global'
+               OR (visibility_kind = 'project' AND LOWER(COALESCE(visibility_id, '')) = ?)
+               OR (visibility_kind = 'side_chat' AND visibility_id = ?)
+             )
+             AND (classification IS NULL OR classification != 'restricted' OR ? = 1)
+             ${domNoPrefix.sql}
+           ORDER BY CASE kind WHEN 'episode' THEN 0 WHEN 'rule' THEN 1 WHEN 'note' THEN 2 ELSE 3 END, updated_at DESC
+           LIMIT ? OFFSET ?`
+        ).all(...allowedKinds, projectId ?? "__none__", sideChatId ?? "__none__", allowRestricted ? 1 : 0, ...domNoPrefix.params, pageSize, offset);
+        if (rows.length === 0) break;
+        for (const r of rows) {
+          const item = this.mapRow(r);
+          if (!isVisible(item)) continue;
+          out.push(item);
+          if (out.length >= limit) break;
+        }
+        if (rows.length < pageSize) break;
+      }
+      return out;
     }
 
     const candidates = new Map<string, { item: CognitiveIndexRecord; score: number }>();
@@ -764,10 +798,11 @@ export class CognitiveIndex {
              OR (ci.visibility_kind = 'side_chat' AND ci.visibility_id = ?)
            )
            AND (ci.classification IS NULL OR ci.classification != 'restricted' OR ? = 1)
+           ${domCi.sql}
          GROUP BY ci.item_id
          ORDER BY match_count DESC, ci.updated_at DESC
          LIMIT 40`
-      ).all(...terms, ...allowedKinds, projectId ?? "__none__", sideChatId ?? "__none__", allowRestricted ? 1 : 0);
+      ).all(...terms, ...allowedKinds, projectId ?? "__none__", sideChatId ?? "__none__", allowRestricted ? 1 : 0, ...domCi.params);
       for (const r of rows) {
         const item = this.mapRow(r);
         if (!isVisible(item)) continue;
@@ -780,26 +815,33 @@ export class CognitiveIndex {
 
     // Substring fallback for single-char or short exact tokens not indexed as 2-grams (e.g. "C", "R")
     if (candidates.size < limit && qLower.length >= 1) {
-      const rows = this.db.raw.query<RowObj, (string | number)[]>(
-        `SELECT * FROM cognitive_index
-         WHERE kind IN (${kindPlaceholders})
-           AND state IN ('active', 'candidate')
-           AND (
-             visibility_kind = 'global'
-             OR (visibility_kind = 'project' AND LOWER(COALESCE(visibility_id, '')) = ?)
-             OR (visibility_kind = 'side_chat' AND visibility_id = ?)
-           )
-           AND (classification IS NULL OR classification != 'restricted' OR ? = 1)
-         ORDER BY updated_at DESC
-         LIMIT 60`
-      ).all(...allowedKinds, projectId ?? "__none__", sideChatId ?? "__none__", allowRestricted ? 1 : 0);
-      for (const r of rows) {
-        const item = this.mapRow(r);
-        if (candidates.has(item.itemId) || !isVisible(item)) continue;
-        const hay = `${item.title} ${item.body} ${item.scope.domain ?? ""} ${item.entityKey ?? ""}`.toLowerCase();
-        if (hay.includes(qLower)) {
-          candidates.set(item.itemId, { item, score: 8 });
+      const pageSize = 60;
+      for (let offset = 0; candidates.size < limit && offset < 300; offset += pageSize) {
+        const rows = this.db.raw.query<RowObj, (string | number)[]>(
+          `SELECT * FROM cognitive_index
+           WHERE kind IN (${kindPlaceholders})
+             AND state IN ('active', 'candidate')
+             AND (
+               visibility_kind = 'global'
+               OR (visibility_kind = 'project' AND LOWER(COALESCE(visibility_id, '')) = ?)
+               OR (visibility_kind = 'side_chat' AND visibility_id = ?)
+             )
+             AND (classification IS NULL OR classification != 'restricted' OR ? = 1)
+             ${domNoPrefix.sql}
+           ORDER BY updated_at DESC
+           LIMIT ? OFFSET ?`
+        ).all(...allowedKinds, projectId ?? "__none__", sideChatId ?? "__none__", allowRestricted ? 1 : 0, ...domNoPrefix.params, pageSize, offset);
+        if (rows.length === 0) break;
+        for (const r of rows) {
+          const item = this.mapRow(r);
+          if (candidates.has(item.itemId) || !isVisible(item)) continue;
+          const hay = `${item.title} ${item.body} ${item.scope.domain ?? ""} ${item.entityKey ?? ""}`.toLowerCase();
+          if (hay.includes(qLower)) {
+            candidates.set(item.itemId, { item, score: 8 });
+            if (candidates.size >= limit) break;
+          }
         }
+        if (rows.length < pageSize) break;
       }
     }
 
