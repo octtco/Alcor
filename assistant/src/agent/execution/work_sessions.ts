@@ -72,8 +72,6 @@ function escapeRegExp(s: string): string {
 const CLARIFICATION_NEGATION_BEFORE_RE = /(?:不要用|不要|别用|别|不用|不是|禁止|避免|排除|不希望|不想|不需要|取消|拒绝|改为|改用|换成|而非|而不是|除了|不采用|\b(?:no|not|never|don't|do not|avoid|without|except|instead of|rather than|ban|forbid)\b)/i;
 const CLARIFICATION_NEGATION_AFTER_RE = /(?:^(?:\s*(?:不行|不要|不用|不好|不合适|不太合适|不太好|不建议|不推荐|太长|太慢|太贵|算了|排除|除外|禁止|别选|不要选|\b(?:is not|isn't|no|never|won't work|not suitable)\b))|的话.{0,8}(?:不行|不要|不用|不好|不合适|不太合适|不太好|不建议|不推荐|太长|太慢|太贵|算了|别|改|换))/i;
 const CLARIFICATION_AMBIGUOUS_CLAUSE_RE = /[?？]|(?:还是|或者|\bor\b)/i;
-// F07 + R10: Deferral, stop, pause, or unresolved uncertainty ANYWHERE in the reply body hands off to Companion instead of blindly resuming!
-const CLARIFICATION_DEFER_REPLY_RE = /(?:(?:先|暂)?(?:不要|别|暂不|不用)(?:继续|恢复|开始|执行)|先暂停|先停一下|先停|停一下|等一下|稍等|先等等|先别|取消|算了|暂定|还没(?:定|确定|想好|决定|定下来)|没(?:确定|想好|定下来)|不确定|待定|不清楚|不知道|等我想想|[?？]|\b(?:hold on|wait|pause|not sure|undecided|tbd|don't continue|do not continue)\b)/i;
 
 /**
  * Finds `candidate` inside `text` respecting ASCII token boundaries (R10: `"C"` must NEVER match inside `"doc"`!).
@@ -118,7 +116,12 @@ function hasPositiveContextEvidence(latestUserMsg: { role: string; status: strin
 }
 
 function rememberNotes(spec: WorkTaskSpec, notes: string[]): void {
-  spec.confirmedNotes = [...(spec.confirmedNotes ?? []), ...notes].slice(-12).map((n) => n.slice(0, 500));
+  const merged = [...(spec.confirmedNotes ?? [])];
+  for (const raw of notes) {
+    const clipped = raw.slice(0, 500);
+    if (clipped && !merged.includes(clipped)) merged.push(clipped);
+  }
+  spec.confirmedNotes = merged.slice(-12);
 }
 
 function composeWorkPrompt(spec: WorkTaskSpec, executions: ReturnType<SideEffectLedger["listExecutions"]>, updates: string[]): string {
@@ -414,7 +417,7 @@ export class WorkSessionManager {
     if (spec.parentSessionId) {
       const msg = this.db.insertMessage({
         sessionId: spec.parentSessionId, role: "assistant", status: "committed", dataClass: session.dataClass,
-        content: `「${session.title}」这边暂停等你确认一下：${input.question}（请带上事务名回复，例如「${session.title}：你的答案」）`,
+        content: `「${session.title}」这边暂停等你确认一下：${input.question}（可直接点下方「回复此任务」，或在聊天里带上「${session.title}：」告诉我你的决定）`,
         metadata: { workClarification: { workSessionId, requiresUser: true, question: input.question } },
       });
       this.runtime.emit({ type: "message.created", sessionId: spec.parentSessionId, message: msg });
@@ -435,54 +438,56 @@ export class WorkSessionManager {
       .filter((w) => (allowRestricted && scope === "full_trust") || w.dataClass !== "restricted");
     if (!waiting.length) return null;
     return {
-      text: `[LIVE WORK MAP]\n以下事务暂停等待澄清。仅当用户明确回答了对应问题时，调用 work_session(action="resume", workSessionId=对应ID, note=用户答案)。无关或不明确的消息不要恢复事务。\n${JSON.stringify(waiting)}\n[/LIVE WORK MAP]`,
+      text: `[LIVE WORK MAP]\n以下事务暂停等待澄清。请结合用户自然语言意图决策：\n- 仅当用户已明确回答问题且同意立即执行时，调用 work_session(action="resume", workSessionId=对应ID, note=用户答案)。\n- 若用户提供了部分/完整信息但要求先别执行、稍后再做（如“人数是两人，但等我订完票再做”），调用 work_session(action="update", workSessionId=对应ID, note=已确认信息) 仅记录信息并保持暂停（执行次数为 0）。\n- 若用户表示推迟/明天再说/先放一放/尚未决定，不要调用 resume，也不要写入确认记录，保留原待答问题即可。\n${JSON.stringify(waiting)}\n[/LIVE WORK MAP]`,
       dataClass: resolveEffectiveDataClass(["personal", ...waiting.map((w) => w.dataClass)]) as StoredDataClass,
     };
   }
 
-  public tryResumePendingClarification(parentSessionId: string, userReply: string) {
+  /**
+   * UX4: Read-only prefix matcher for clarifying which paused task a user message addresses.
+   * NEVER auto-resumes or mutates task state on natural language (deferrals like "明天再说" / "先放一放"
+   * are judged semantically by Companion, while explicit UI buttons call POST /api/work/:id/resume directly).
+   */
+  public matchClarificationReference(parentSessionId: string, userReply: string): {
+    workSessionId: string; title: string; question: string; body: string;
+  } | null {
     const parent = this.db.getSession(parentSessionId), reply = userReply.trim();
     if (!parent || parent.kind !== "bot" || !reply || reply.startsWith("[系统通知：")) return null;
     if (this.backgroundPaused()) return null;
     const waiting = this.waitingClarifications(parentSessionId);
     if (waiting.length === 0) return null;
 
-    // Require explicit prefixed clarification syntax (`<id>：答案` / `<title>：答案` / `回复任务：答案`),
-    // NEVER incidental title mentions like `"上海出行先不要继续，我还没确定人数。"` (A03 / A14 / R02).
     const matchPrefixed = (prefix: string): string | null => {
       const m = new RegExp(`^(?:@|「)?${escapeRegExp(prefix)}(?:」)?\\s*[:：]\\s*(.+)$`, "s").exec(reply);
       return m?.[1]?.trim() || null;
     };
 
-    let picked: (typeof waiting)[number] | null = null;
-    let answerBody: string | null = null;
-
     const byId = waiting
       .map((w) => ({ w, body: matchPrefixed(w.workSessionId) }))
       .filter((x): x is { w: (typeof waiting)[number]; body: string } => Boolean(x.body));
     if (byId.length === 1) {
-      picked = byId[0]!.w;
-      answerBody = byId[0]!.body;
-    } else if (byId.length === 0) {
+      return { workSessionId: byId[0]!.w.workSessionId, title: byId[0]!.w.title, question: byId[0]!.w.question, body: byId[0]!.body };
+    }
+    if (byId.length === 0) {
       const byTitle = waiting
         .map((w) => ({ w, body: w.title ? matchPrefixed(w.title) : null }))
         .filter((x): x is { w: (typeof waiting)[number]; body: string } => Boolean(x.body));
       if (byTitle.length === 1) {
-        picked = byTitle[0]!.w;
-        answerBody = byTitle[0]!.body;
-      } else if (byTitle.length === 0 && waiting.length === 1) {
+        return { workSessionId: byTitle[0]!.w.workSessionId, title: byTitle[0]!.w.title, question: byTitle[0]!.w.question, body: byTitle[0]!.body };
+      }
+      if (byTitle.length === 0 && waiting.length === 1) {
         const generic = /^(?:回复任务|回复事务|@(?:任务|事务))\s*[:：]\s*(.+)$/s.exec(reply);
         if (generic?.[1]?.trim()) {
-          picked = waiting[0]!;
-          answerBody = generic[1].trim();
+          return { workSessionId: waiting[0]!.workSessionId, title: waiting[0]!.title, question: waiting[0]!.question, body: generic[1].trim() };
         }
       }
     }
+    return null;
+  }
 
-    if (!picked || !answerBody) return null;
-    if (CLARIFICATION_DEFER_REPLY_RE.test(answerBody)) return null;
-    this.controlWorkSession(picked.workSessionId, "resume", reply);
-    return { resumedWorkSessionId: picked.workSessionId, title: picked.title, question: picked.question };
+  /** @deprecated UX4 removed regex auto-resume on natural language; always returns null so Companion judges intent. */
+  public tryResumePendingClarification(_parentSessionId: string, _userReply: string): { resumedWorkSessionId: string; title: string; question: string } | null {
+    return null;
   }
 
   private backgroundPaused(): boolean {
@@ -511,7 +516,11 @@ export class WorkSessionManager {
     workSessionId: string,
     action: "update" | "pause" | "cancel" | "resume",
     note?: string,
-    options?: { bumpTaskRevision?: boolean; temporaryOverride?: Omit<TemporaryConstraintOverride, "taskRevision"> },
+    options?: {
+      bumpTaskRevision?: boolean;
+      temporaryOverride?: Omit<TemporaryConstraintOverride, "taskRevision">;
+      keepPendingClarification?: boolean;
+    },
   ) {
     const session = this.db.getSession(workSessionId);
     if (!session || session.kind !== "work") throw new Error(`Work session not found: ${workSessionId}`);
@@ -548,7 +557,13 @@ export class WorkSessionManager {
     let updateId: string | null = null;
     if ((action === "update" || action === "resume") && note?.trim()) {
       const text = spec.pendingClarification ? `用户已回复澄清问题「${spec.pendingClarification.question}」：${note.trim()}` : note.trim();
-      spec.pendingClarification = null;
+      if (action === "resume" || options?.keepPendingClarification !== true) {
+        spec.pendingClarification = null;
+      }
+      if (action === "update" && session.status === "paused") {
+        // UX4: Record user-supplied clarification/answer durably while keeping the task paused (0 executions).
+        rememberNotes(spec, [text]);
+      }
       updateId = `upd_${randomUUID().replace(/-/g, "").slice(0, 10)}`;
       // Always persist the update BEFORE attempting any async steer so rejection/disconnect NEVER drops user input!
       spec.pendingUpdates.push({ id: updateId, text, createdAt: new Date().toISOString() });
@@ -599,7 +614,9 @@ export class WorkSessionManager {
         disclosedSideEffects,
         effectTiming: canLiveSteerExternal
           ? "已收到补充要求并已持久化排队，正在转发给运行中的外部编码代理；若代理繁忙或拒绝插话，将在本轮结束后自动继续执行。"
-          : "已即时记录补充要求，将在下一个安全执行边界生效。",
+          : updated.status === "paused"
+            ? "已记录补充信息，任务保持暂停状态，待你明确确认后再继续执行。"
+            : "已即时记录补充要求，将在下一个安全执行边界生效。",
       };
     }
 
@@ -954,6 +971,7 @@ export class WorkSessionManager {
               temporaryOverride: { type: "string", maxLength: 600 },
               overrideKey: { type: "string", maxLength: 120 },
               suppressKeys: { type: "array", items: { type: "string" } },
+              keepPendingClarification: { type: "boolean" },
               note: { type: "string", maxLength: 1000 },
             },
             required: ["action"],
@@ -1018,7 +1036,10 @@ export class WorkSessionManager {
               workerId,
               action as "update" | "pause" | "resume" | "cancel",
               typeof args.note === "string" ? args.note : undefined,
-              temporaryOverride ? { temporaryOverride } : undefined,
+              {
+                ...(temporaryOverride ? { temporaryOverride } : {}),
+                ...(args.keepPendingClarification === true ? { keepPendingClarification: true } : {}),
+              },
             ),
             dataClass: "personal",
           };

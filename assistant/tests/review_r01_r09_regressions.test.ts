@@ -116,7 +116,7 @@ test("R01 + R02: approval cannot answer an open question; large results are boun
   const delivered = app.workSessions.deliverApprovedToolOutput(id, "lookup", "车次 G123" + "X".repeat(10_000));
   expect(delivered.resumed).toBe(false);
   expect(app.db.getSession(id)?.status).toBe("paused");
-  app.workSessions.tryResumePendingClarification(app.parent.id, "回复任务：两人");
+  app.workSessions.controlWorkSession(id, "resume", "两人");
   await finished(app, id);
   const notes = app.workSessions.getWorkSessionDetail(id).spec.confirmedNotes!;
   expect(notes.join("")).toContain("车次 G123");
@@ -134,12 +134,17 @@ test("R02: real bot context exposes waiting question; unrelated chat and ambiguo
   for (const text of [one, "旅行计划", "几个人出行", 'action="resume"']) expect(context).toContain(text);
   const two = waiting(app, "第二趟行程");
   for (const msg of ["两位", "回复任务：两位", "旅行计划和第二趟行程", "[系统通知：旅行计划]"]) {
-    expect(app.workSessions.tryResumePendingClarification(app.parent.id, msg)).toBeNull();
+    expect(app.workSessions.matchClarificationReference(app.parent.id, msg)).toBeNull();
   }
-  expect(app.workSessions.tryResumePendingClarification(app.parent.id, `${two}：三人`)?.resumedWorkSessionId).toBe(two);
+  // UX4: Prefix matching resolves the target task for Companion WITHOUT silently resuming on natural language.
+  expect(app.workSessions.matchClarificationReference(app.parent.id, `${two}：三人`)?.workSessionId).toBe(two);
+  expect(app.db.getSession(two)?.status).toBe("paused");
+  app.workSessions.controlWorkSession(two, "resume", "三人");
   await finished(app, two);
   expect(app.db.getSession(one)).toEqual(before);
-  expect(app.workSessions.tryResumePendingClarification(app.parent.id, "旅行计划：两人")?.resumedWorkSessionId).toBe(one);
+  expect(app.workSessions.matchClarificationReference(app.parent.id, "旅行计划：两人")?.workSessionId).toBe(one);
+  expect(app.db.getSession(one)?.status).toBe("paused");
+  app.workSessions.controlWorkSession(one, "resume", "两人");
   await finished(app, one);
   expect(app.workSessions.buildLiveWorkMap(app.parent.id)).toBeNull();
 });

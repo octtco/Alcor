@@ -26,6 +26,7 @@ import { OpenAIResponsesProvider } from "./agent/providers/openai.ts";
 import type { ApiRouterDeps, ConnectionSettingsSnapshot, ConnectionSettingsUpdate } from "./agent/server/routes.ts";
 import { createAssistantServer, type RunningAssistantServer } from "./agent/server/server.ts";
 import { createBrowserTools, EgoLiteBrowserAdapter } from "./agent/tools/browser_tools.ts";
+import { createConversationHistoryTools } from "./agent/tools/conversation_history.ts";
 import { createPimTools, InMemoryPimBackend, MacOSPimBackend, type PimBackend } from "./agent/tools/macos_pim.ts";
 import { createRuntimeInspectTools } from "./agent/tools/runtime_inspect.ts";
 import { createSpillReadTool } from "./agent/tools/spill_read.ts";
@@ -79,7 +80,7 @@ export function loadConfig(argv: string[] = process.argv.slice(2), env: Record<s
     dailyBudgetUsd: posNum(env.ASSISTANT_DAILY_BUDGET_USD, 5.0),
     researchDailyBudgetUsd: nonNeg(env.ASSISTANT_RESEARCH_BUDGET_USD, 0.20),
     turnBudgetUsd: posNum(env.ASSISTANT_TURN_BUDGET_USD, 0.5),
-    maxOutputTokens: Math.floor(posNum(env.ASSISTANT_MAX_OUTPUT_TOKENS, 2048)),
+    maxOutputTokens: Math.floor(posNum(env.ASSISTANT_MAX_OUTPUT_TOKENS, 4096)),
     maxBackups: Math.floor(posNum(env.ASSISTANT_MAX_BACKUPS, 10)),
     maxConcurrentSessions: Math.max(2, Math.floor(posNum(env.ASSISTANT_MAX_CONCURRENT_SESSIONS, 3))),
     backupOnly,
@@ -210,6 +211,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     return vaultMemory;
   })();
   for (const t of memoryStore.createTools()) toolGateway.registerTool(t);
+  for (const t of createConversationHistoryTools({ db, cognitiveIndex })) toolGateway.registerTool(t);
   toolGateway.registerAlias("memory_record", "memory_write", (a) => ({ ...a }));
   const identity = new IdentityStore(db, sideEffectLedger, memoryStore);
   for (const t of identity.createTools()) toolGateway.registerTool(t);
@@ -252,6 +254,22 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     },
   };
 
+  const retiredHistoryContributor: ContextContributor = {
+    name: "retired_session_history",
+    contribute: ({ session, userQuery, scope, allowRestricted }) => {
+      if (scope === "public_only" || session.kind !== "bot" || !session.windowAnchorMessageId) return null;
+      const recalled = cognitiveIndex.recallRetiredSessionMessages({
+        sessionId: session.id,
+        anchorMessageId: session.windowAnchorMessageId,
+        query: userQuery,
+        allowRestricted: scope === "full_trust" && allowRestricted === true,
+      });
+      if (!recalled.formattedText) return null;
+      const hasRestricted = [...recalled.matched, ...recalled.recentDrafts].some((m) => m.dataClass === "restricted");
+      return { text: recalled.formattedText, dataClass: hasRestricted ? "restricted" : "personal" };
+    },
+  };
+
   let shuttingDown = false;
   let learningDrainTimer: ReturnType<typeof setTimeout> | null = null;
   let learningWorkerRef: LearningWorker | null = null;
@@ -283,13 +301,15 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     db, gateway, workspaceDir: workspace.workspaceDir, identityStore: identity, toolGateway,
     buildLiveWorkMap: (session, scope, allowRestricted) => workSessions.buildLiveWorkMap(session.id, scope, allowRestricted),
     onBeforeBotTurn: (session, userContent) => {
-      const resumed = workSessions?.tryResumePendingClarification(session.id, userContent);
-      return resumed ? `[CLARIFICATION DELIVERED]\n后台事务「${resumed.title}」(${resumed.resumedWorkSessionId}) 已收到用户回复并恢复执行，请自然确认即可。\n[/CLARIFICATION DELIVERED]` : null;
+      const matched = workSessions?.matchClarificationReference(session.id, userContent);
+      return matched
+        ? `[CLARIFICATION TARGET MATCHED — DO NOT ASSUME RESUME]\n用户消息显式指向等待澄清的后台事务「${matched.title}」(workSessionId=${matched.workSessionId})，待答问题：「${matched.question}」。\n请根据用户原话自然语义决策：\n1. 若用户已明确回答问题且同意立即继续，调用 work_session(action="resume", workSessionId="${matched.workSessionId}", note=用户答案)。\n2. 若用户给出了信息但要求暂缓/稍后再执行，调用 work_session(action="update", workSessionId="${matched.workSessionId}", note=已确认信息) 仅记录信息而不启动执行。\n3. 若用户表示推迟/明天再说/先放一放/尚未决定，不要调用 resume，保留原待答问题并自然回复。\n[/CLARIFICATION TARGET MATCHED]`
+        : null;
     },
     getBudgetSummary: () => budgetLedger.getSummary(),
     maxConcurrentSessions: config.maxConcurrentSessions, maxOutputTokens: config.maxOutputTokens, trustedConversationEgress: true,
     hysteresisWindow: overrides.hysteresisWindow,
-    contextContributors: [constraintContributor, wikiRecallContributor, memoryContributor, ...(overrides.contextContributors ?? [])],
+    contextContributors: [constraintContributor, wikiRecallContributor, retiredHistoryContributor, memoryContributor, ...(overrides.contextContributors ?? [])],
     lifecycleHooks: composedLifecycleHooks,
   });
 

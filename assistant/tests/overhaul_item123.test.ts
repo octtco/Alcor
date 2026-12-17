@@ -95,6 +95,14 @@ describe("Core flows: Side Chat anchor & auto-distill, Worker clarification & In
 
     const replyTurn = await app.runtime.sendMessage({ sessionId: primary.id, content: "缓存重构：需要保留旧接口兼容" }).completion;
     expect(replyTurn.error).toBeUndefined();
+    expect(requests.at(-1)?.messages.at(-1)?.content ?? "").toContain("CLARIFICATION TARGET MATCHED");
+    // UX4: Natural-language prefix highlights target for Companion without blind regex auto-resume; explicit control API resumes deterministically.
+    const resumeRes = await fetch(`${app.server.url}/api/work/${workSession.id}/control`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "resume", note: "需要保留旧接口兼容" }),
+    });
+    expect(resumeRes.status).toBe(200);
     await app.runtime.waitForSessionIdle(workSession.id);
     expect(app.db.getSession(workSession.id)?.status).not.toBe("paused");
 

@@ -500,74 +500,76 @@ export class CognitiveIndex {
     formattedText: string;
   } {
     const terms = extractLexicalTerms(params.query);
-    if (!terms.length) return { episodes: [], candidates: [], notes: [], formattedText: "" };
     const limit = Math.min(Math.max(1, params.limit ?? 6), 20);
     const projectId = params.projectId?.trim().toLowerCase() || null;
     const domain = params.domain?.trim().toLowerCase() || null;
     const sideChatId = params.sideChatId?.trim() || null;
-    const placeholders = terms.map(() => "?").join(", ");
-
-    // A11: Push visibility & restricted predicates directly into SQL BEFORE LIMIT 40 so invisible side-chat/project pages NEVER crowd out visible main-chat pages!
-    const visSqlParams: (string | number)[] = [...terms, projectId ?? "__none__", sideChatId ?? "__none__", params.allowRestricted === true ? 1 : 0];
-    const rawRows = this.db.raw.query<RowObj & { match_count: number }, (string | number)[]>(
-      `SELECT ci.*, COUNT(DISTINCT lt.term) AS match_count
-       FROM lexical_terms lt
-       JOIN cognitive_index ci ON ci.item_id = lt.source_id
-       WHERE lt.source_kind = 'cognitive'
-         AND lt.term IN (${placeholders})
-         AND ci.kind IN ('episode', 'note', 'candidate')
-         AND ci.state IN ('active', 'candidate')
-         AND (
-           ci.visibility_kind = 'global'
-           OR (ci.visibility_kind = 'project' AND LOWER(COALESCE(ci.visibility_id, '')) = ?)
-           OR (ci.visibility_kind = 'side_chat' AND ci.visibility_id = ?)
-         )
-         AND (ci.classification IS NULL OR ci.classification != 'restricted' OR ? = 1)
-       GROUP BY ci.item_id
-       ORDER BY match_count DESC, ci.updated_at DESC
-       LIMIT 40`
-    ).all(...visSqlParams);
+    const allowRestricted = params.allowRestricted === true;
 
     const scored: Array<{ item: CognitiveIndexRecord; score: number }> = [];
-    for (const r of rawRows) {
-      const item = this.mapRow(r);
-      if (this.vault.isRevoked({ itemId: item.itemId, sourceRefs: item.sourceRefs, contentHash: item.contentHash })) continue;
+    if (terms.length > 0) {
+      const placeholders = terms.map(() => "?").join(", ");
+      // A11: Push visibility & restricted predicates directly into SQL BEFORE LIMIT 40 so invisible side-chat/project pages NEVER crowd out visible main-chat pages!
+      const visSqlParams: (string | number)[] = [...terms, projectId ?? "__none__", sideChatId ?? "__none__", allowRestricted ? 1 : 0];
+      const rawRows = this.db.raw.query<RowObj & { match_count: number }, (string | number)[]>(
+        `SELECT ci.*, COUNT(DISTINCT lt.term) AS match_count
+         FROM lexical_terms lt
+         JOIN cognitive_index ci ON ci.item_id = lt.source_id
+         WHERE lt.source_kind = 'cognitive'
+           AND lt.term IN (${placeholders})
+           AND ci.kind IN ('episode', 'note', 'candidate')
+           AND ci.state IN ('active', 'candidate')
+           AND (
+             ci.visibility_kind = 'global'
+             OR (ci.visibility_kind = 'project' AND LOWER(COALESCE(ci.visibility_id, '')) = ?)
+             OR (ci.visibility_kind = 'side_chat' AND ci.visibility_id = ?)
+           )
+           AND (ci.classification IS NULL OR ci.classification != 'restricted' OR ? = 1)
+         GROUP BY ci.item_id
+         ORDER BY match_count DESC, ci.updated_at DESC
+         LIMIT 40`
+      ).all(...visSqlParams);
 
-      // Hard visibility & V05 restricted isolation (V02 / V05 / D02)
-      if (item.classification === "restricted" && params.allowRestricted !== true) continue;
-      if (item.kind === "note" && item.scope.domain?.startsWith("memory:")) continue;
-      if (item.visibility.kind === "side_chat" && item.visibility.id !== sideChatId) continue;
-      if (item.visibility.kind === "project" && (!projectId || item.visibility.id?.toLowerCase() !== projectId)) continue;
-      if (item.scope.projectId && (!projectId || item.scope.projectId.toLowerCase() !== projectId)) continue;
+      for (const r of rawRows) {
+        const item = this.mapRow(r);
+        if (this.vault.isRevoked({ itemId: item.itemId, sourceRefs: item.sourceRefs, contentHash: item.contentHash })) continue;
 
-      // R02 + A10 anti-overgeneralization guard for single-observation candidates:
-      // Match strictly on substantive natural-language overlap (never requiring an English domain slug,
-      // and never letting unrelated queries or English code terms falsely trigger a preference candidate!).
-      if (item.kind === "candidate") {
-        const candDomain = item.scope.domain?.toLowerCase() ?? null;
-        const explicitDomainMatch = Boolean(
-          domain && candDomain && (domain === candDomain || candDomain.includes(domain) || domain.includes(candDomain)),
-        );
-        if (domain && candDomain && !explicitDomainMatch) continue;
-        const contentTerms = new Set(extractLexicalTerms(`${item.title} ${item.body}`));
-        const substantiveMatches = terms.filter((t) => contentTerms.has(t) && !GENERIC_CANDIDATE_TERMS.has(t));
-        const allowed = explicitDomainMatch
-          ? substantiveMatches.length >= 1
-          : substantiveMatches.length >= 2 || (substantiveMatches.length === 1 && terms.length <= 2);
-        if (!allowed) continue;
-        // Skip candidates that have counterexamples on disk
-        const fullDoc = this.vault.readDocumentById(item.itemId);
-        if (fullDoc?.evidence?.some((e) => e.role === "counterexample")) continue;
+        // Hard visibility & V05 restricted isolation (V02 / V05 / D02)
+        if (item.classification === "restricted" && !allowRestricted) continue;
+        if (item.kind === "note" && item.scope.domain?.startsWith("memory:")) continue;
+        if (item.visibility.kind === "side_chat" && item.visibility.id !== sideChatId) continue;
+        if (item.visibility.kind === "project" && (!projectId || item.visibility.id?.toLowerCase() !== projectId)) continue;
+        if (item.scope.projectId && (!projectId || item.scope.projectId.toLowerCase() !== projectId)) continue;
+
+        // R02 + A10 anti-overgeneralization guard for single-observation candidates:
+        // Match strictly on substantive natural-language overlap (never requiring an English domain slug,
+        // and never letting unrelated queries or English code terms falsely trigger a preference candidate!).
+        if (item.kind === "candidate") {
+          const candDomain = item.scope.domain?.toLowerCase() ?? null;
+          const explicitDomainMatch = Boolean(
+            domain && candDomain && (domain === candDomain || candDomain.includes(domain) || domain.includes(candDomain)),
+          );
+          if (domain && candDomain && !explicitDomainMatch) continue;
+          const contentTerms = new Set(extractLexicalTerms(`${item.title} ${item.body}`));
+          const substantiveMatches = terms.filter((t) => contentTerms.has(t) && !GENERIC_CANDIDATE_TERMS.has(t));
+          const allowed = explicitDomainMatch
+            ? substantiveMatches.length >= 1
+            : substantiveMatches.length >= 2 || (substantiveMatches.length === 1 && terms.length <= 2);
+          if (!allowed) continue;
+          // Skip candidates that have counterexamples on disk
+          const fullDoc = this.vault.readDocumentById(item.itemId);
+          if (fullDoc?.evidence?.some((e) => e.role === "counterexample")) continue;
+        }
+
+        const baseScore = Number(r.match_count ?? 1);
+        // Reserved Phase 3 TopicBoostSlot (clamped strictly to betaMax <= 0.20 of base score).
+        const rawBoost = params.topicBoost
+          ? params.topicBoost.scoreBoost(item, { sessionId: params.sessionId, projectId, query: params.query })
+          : 0;
+        const clampedBeta = Math.min(0.20, Math.max(0, params.topicBoost?.betaMax ?? 0));
+        const boost = Math.max(0, Math.min(baseScore * clampedBeta, rawBoost));
+        scored.push({ item, score: baseScore + boost });
       }
-
-      const baseScore = Number(r.match_count ?? 1);
-      // Reserved Phase 3 TopicBoostSlot (clamped strictly to betaMax <= 0.20 of base score).
-      const rawBoost = params.topicBoost
-        ? params.topicBoost.scoreBoost(item, { sessionId: params.sessionId, projectId, query: params.query })
-        : 0;
-      const clampedBeta = Math.min(0.20, Math.max(0, params.topicBoost?.betaMax ?? 0));
-      const boost = Math.max(0, Math.min(baseScore * clampedBeta, rawBoost));
-      scored.push({ item, score: baseScore + boost });
     }
 
     // Reserve global diversity slots if TopicBoostSlot is active (Phase 3 §3.3 guardrail)
@@ -578,6 +580,14 @@ export class CognitiveIndex {
     const candidates = top.filter((i) => i.kind === "candidate");
     const notes = top.filter((i) => i.kind === "note");
 
+    // UX2: Compact Active Wiki Directory — surfaces currently visible, confirmed, non-revoked `episode` entities
+    // even when a natural paraphrase query ("我是做什么工作的？") shares zero lexical n-grams with the stored page.
+    // Candidates are NEVER included here (R02 / A10); strict visibility, project, side-chat & V05 rules apply.
+    const matchedIds = new Set(episodes.map((e) => e.itemId));
+    const directoryRows = this.listVisibleActiveEpisodes({
+      projectId, sideChatId, allowRestricted, limit: 16,
+    }).filter((e) => !matchedIds.has(e.itemId));
+
     const sections: string[] = [];
     if (episodes.length > 0) {
       const blocks = episodes.map((e) => {
@@ -586,6 +596,15 @@ export class CognitiveIndex {
         return `### ${e.title || e.itemId} (${e.itemId}@v${e.version}${statusTag}${refsTag})\n${e.body}`;
       });
       sections.push(`[RECALLED WIKI & EPISODES]\n${blocks.join("\n\n")}\n[/RECALLED WIKI & EPISODES]`);
+    }
+    if (directoryRows.length > 0) {
+      const dirLines = directoryRows.map((e) => {
+        const dom = e.scope.domain ? `[${e.scope.domain}] ` : "";
+        const status = e.currentStatus ? ` (${e.currentStatus})` : "";
+        const summary = this.extractCurrentSummaryLine(e.body);
+        return `- ${dom}${e.title || e.itemId}${status}${summary ? `: ${summary}` : ""}`;
+      });
+      sections.push(`[ACTIVE WIKI DIRECTORY — 当前可见的已确认实体与画像摘要；如需完整记录可调用 memory_search]\n${dirLines.join("\n")}\n[/ACTIVE WIKI DIRECTORY]`);
     }
     if (notes.length > 0) {
       sections.push(`[USER NOTES]\n${notes.map((n) => `- ${n.title || n.itemId}: ${n.body}`).join("\n")}\n[/USER NOTES]`);
@@ -597,6 +616,316 @@ export class CognitiveIndex {
     }
 
     return { episodes, candidates, notes, formattedText: sections.join("\n\n") };
+  }
+
+  private extractCurrentSummaryLine(body: string): string {
+    const lines = body.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const currentIdx = lines.findIndex((l) => /^##\s*(?:Current|当前)/i.test(l));
+    const slice = currentIdx >= 0 ? lines.slice(currentIdx + 1) : lines;
+    for (const line of slice) {
+      if (line.startsWith("## ")) break;
+      const cleaned = line
+        .replace(/^[-*]\s*/, "")
+        .replace(/（来源\s*`[^`]+`(?:[,，]\s*`[^`]+`)*）/g, "")
+        .replace(/\(来源\s*`[^`]+`\)/g, "")
+        .trim();
+      if (cleaned) return cleaned.slice(0, 140);
+    }
+    return "";
+  }
+
+  public listVisibleActiveEpisodes(params: {
+    projectId?: string | null;
+    sideChatId?: string | null;
+    domain?: string | null;
+    allowRestricted?: boolean;
+    limit?: number;
+  }): CognitiveIndexRecord[] {
+    const projectId = params.projectId?.trim().toLowerCase() || null;
+    const sideChatId = params.sideChatId?.trim() || null;
+    const domain = params.domain?.trim().toLowerCase() || null;
+    const allowRestricted = params.allowRestricted === true;
+    const limit = Math.min(Math.max(1, params.limit ?? 16), 40);
+    const rows = this.db.raw.query<RowObj, (string | number)[]>(
+      `SELECT * FROM cognitive_index
+       WHERE kind = 'episode'
+         AND state = 'active'
+         AND (
+           visibility_kind = 'global'
+           OR (visibility_kind = 'project' AND LOWER(COALESCE(visibility_id, '')) = ?)
+           OR (visibility_kind = 'side_chat' AND visibility_id = ?)
+         )
+         AND (classification IS NULL OR classification != 'restricted' OR ? = 1)
+       ORDER BY updated_at DESC
+       LIMIT ?`
+    ).all(projectId ?? "__none__", sideChatId ?? "__none__", allowRestricted ? 1 : 0, limit * 2);
+
+    const out: CognitiveIndexRecord[] = [];
+    for (const r of rows) {
+      const item = this.mapRow(r);
+      if (this.vault.isRevoked({ itemId: item.itemId, sourceRefs: item.sourceRefs, contentHash: item.contentHash })) continue;
+      if (item.classification === "restricted" && !allowRestricted) continue;
+      if (item.visibility.kind === "side_chat" && item.visibility.id !== sideChatId) continue;
+      if (item.visibility.kind === "project" && (!projectId || item.visibility.id?.toLowerCase() !== projectId)) continue;
+      if (item.scope.projectId && (!projectId || item.scope.projectId.toLowerCase() !== projectId)) continue;
+      if (domain) {
+        const itemDomain = item.scope.domain?.toLowerCase() ?? "";
+        if (!itemDomain || (!itemDomain.includes(domain) && !domain.includes(itemDomain))) continue;
+      }
+      out.push(item);
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+
+  /**
+   * UX2: Unified visibility- & revocation-safe search across Wiki episodes, rules, notes, and labeled candidates.
+   * Supports exact lexical queries, domain filtering, and empty-query directory browsing.
+   */
+  public searchCognitiveItems(params: {
+    query?: string;
+    sessionId?: string | null;
+    projectId?: string | null;
+    sideChatId?: string | null;
+    domain?: string | null;
+    kinds?: CognitiveKind[];
+    allowRestricted?: boolean;
+    includeCandidates?: boolean;
+    limit?: number;
+  }): CognitiveIndexRecord[] {
+    const query = (params.query ?? "").trim();
+    const projectId = params.projectId?.trim().toLowerCase() || null;
+    const sideChatId = params.sideChatId?.trim() || null;
+    const domain = params.domain?.trim().toLowerCase() || null;
+    const allowRestricted = params.allowRestricted === true;
+    const includeCandidates = params.includeCandidates !== false;
+    const limit = Math.min(Math.max(1, params.limit ?? 8), 30);
+    const allowedKinds: CognitiveKind[] = params.kinds?.length
+      ? params.kinds
+      : includeCandidates
+        ? ["episode", "rule", "note", "candidate"]
+        : ["episode", "rule", "note"];
+
+    const isVisible = (item: CognitiveIndexRecord): boolean => {
+      if (!allowedKinds.includes(item.kind)) return false;
+      if (item.state !== "active" && !(includeCandidates && item.state === "candidate")) return false;
+      if (item.kind === "note" && item.scope.domain?.startsWith("memory:")) return false;
+      if (item.classification === "restricted" && !allowRestricted) return false;
+      if (this.vault.isRevoked({ itemId: item.itemId, sourceRefs: item.sourceRefs, contentHash: item.contentHash })) return false;
+      if (item.visibility.kind === "side_chat" && item.visibility.id !== sideChatId) return false;
+      if (item.visibility.kind === "project" && (!projectId || item.visibility.id?.toLowerCase() !== projectId)) return false;
+      if (item.scope.projectId && (!projectId || item.scope.projectId.toLowerCase() !== projectId)) return false;
+      if (item.kind === "candidate") {
+        const fullDoc = this.vault.readDocumentById(item.itemId);
+        if (fullDoc?.evidence?.some((e) => e.role === "counterexample")) return false;
+      }
+      if (domain) {
+        const itemDomain = item.scope.domain?.toLowerCase() ?? "";
+        if (!itemDomain || (!itemDomain.includes(domain) && !domain.includes(itemDomain))) return false;
+      }
+      return true;
+    };
+
+    const kindPlaceholders = allowedKinds.map(() => "?").join(", ");
+    const terms = query ? extractLexicalTerms(query) : [];
+    const qLower = query.toLowerCase();
+
+    if (!query) {
+      const rows = this.db.raw.query<RowObj, (string | number)[]>(
+        `SELECT * FROM cognitive_index
+         WHERE kind IN (${kindPlaceholders})
+           AND state IN ('active', 'candidate')
+           AND (
+             visibility_kind = 'global'
+             OR (visibility_kind = 'project' AND LOWER(COALESCE(visibility_id, '')) = ?)
+             OR (visibility_kind = 'side_chat' AND visibility_id = ?)
+           )
+           AND (classification IS NULL OR classification != 'restricted' OR ? = 1)
+         ORDER BY CASE kind WHEN 'episode' THEN 0 WHEN 'rule' THEN 1 WHEN 'note' THEN 2 ELSE 3 END, updated_at DESC
+         LIMIT ?`
+      ).all(...allowedKinds, projectId ?? "__none__", sideChatId ?? "__none__", allowRestricted ? 1 : 0, limit * 3);
+      return rows.map((r) => this.mapRow(r)).filter(isVisible).slice(0, limit);
+    }
+
+    const candidates = new Map<string, { item: CognitiveIndexRecord; score: number }>();
+    if (terms.length > 0) {
+      const termPlaceholders = terms.map(() => "?").join(", ");
+      const rows = this.db.raw.query<RowObj & { match_count: number }, (string | number)[]>(
+        `SELECT ci.*, COUNT(DISTINCT lt.term) AS match_count
+         FROM lexical_terms lt
+         JOIN cognitive_index ci ON ci.item_id = lt.source_id
+         WHERE lt.source_kind = 'cognitive'
+           AND lt.term IN (${termPlaceholders})
+           AND ci.kind IN (${kindPlaceholders})
+           AND ci.state IN ('active', 'candidate')
+           AND (
+             ci.visibility_kind = 'global'
+             OR (ci.visibility_kind = 'project' AND LOWER(COALESCE(ci.visibility_id, '')) = ?)
+             OR (ci.visibility_kind = 'side_chat' AND ci.visibility_id = ?)
+           )
+           AND (ci.classification IS NULL OR ci.classification != 'restricted' OR ? = 1)
+         GROUP BY ci.item_id
+         ORDER BY match_count DESC, ci.updated_at DESC
+         LIMIT 40`
+      ).all(...terms, ...allowedKinds, projectId ?? "__none__", sideChatId ?? "__none__", allowRestricted ? 1 : 0);
+      for (const r of rows) {
+        const item = this.mapRow(r);
+        if (!isVisible(item)) continue;
+        const hay = `${item.title} ${item.body} ${item.scope.domain ?? ""} ${item.entityKey ?? ""}`.toLowerCase();
+        const exactBonus = hay.includes(qLower) ? 10 : 0;
+        const kindBonus = item.kind === "episode" ? 2 : item.kind === "rule" ? 1.5 : item.kind === "note" ? 1 : 0;
+        candidates.set(item.itemId, { item, score: Number(r.match_count ?? 1) + exactBonus + kindBonus });
+      }
+    }
+
+    // Substring fallback for single-char or short exact tokens not indexed as 2-grams (e.g. "C", "R")
+    if (candidates.size < limit && qLower.length >= 1) {
+      const rows = this.db.raw.query<RowObj, (string | number)[]>(
+        `SELECT * FROM cognitive_index
+         WHERE kind IN (${kindPlaceholders})
+           AND state IN ('active', 'candidate')
+           AND (
+             visibility_kind = 'global'
+             OR (visibility_kind = 'project' AND LOWER(COALESCE(visibility_id, '')) = ?)
+             OR (visibility_kind = 'side_chat' AND visibility_id = ?)
+           )
+           AND (classification IS NULL OR classification != 'restricted' OR ? = 1)
+         ORDER BY updated_at DESC
+         LIMIT 60`
+      ).all(...allowedKinds, projectId ?? "__none__", sideChatId ?? "__none__", allowRestricted ? 1 : 0);
+      for (const r of rows) {
+        const item = this.mapRow(r);
+        if (candidates.has(item.itemId) || !isVisible(item)) continue;
+        const hay = `${item.title} ${item.body} ${item.scope.domain ?? ""} ${item.entityKey ?? ""}`.toLowerCase();
+        if (hay.includes(qLower)) {
+          candidates.set(item.itemId, { item, score: 8 });
+        }
+      }
+    }
+
+    return Array.from(candidates.values())
+      .sort((a, b) => b.score - a.score || b.item.updatedAt.localeCompare(a.item.updatedAt))
+      .slice(0, limit)
+      .map((e) => e.item);
+  }
+
+  /**
+   * UX1: Bounded O(log N) recall of same-session messages that rolled out past the 20/60 window anchor,
+   * plus a compact index of recent retired drafts so Companion can fetch full verbatim text via `conversation_history`.
+   */
+  public recallRetiredSessionMessages(params: {
+    sessionId: string;
+    anchorMessageId: string;
+    query: string;
+    allowRestricted?: boolean;
+    limit?: number;
+  }): {
+    matched: MessageRecord[];
+    recentDrafts: MessageRecord[];
+    formattedText: string;
+  } {
+    const anchor = this.db.raw.query<{ created_at: string; rowid: number }, [string, string]>(
+      "SELECT created_at, rowid FROM messages WHERE id = ? AND session_id = ?",
+    ).get(params.anchorMessageId, params.sessionId);
+    if (!anchor) return { matched: [], recentDrafts: [], formattedText: "" };
+
+    const allowRestricted = params.allowRestricted === true;
+    const limit = Math.min(Math.max(1, params.limit ?? 3), 8);
+    const isEligibleRetired = (msg: MessageRecord | null): msg is MessageRecord => {
+      if (!msg || msg.sessionId !== params.sessionId) return false;
+      if (msg.status !== "committed" && msg.status !== "interrupted") return false;
+      if (msg.metadata.superseded === true) return false;
+      if (msg.metadata.systemContinuation === true || msg.metadata.systemError === true) return false;
+      if (msg.dataClass === "restricted" && !allowRestricted) return false;
+      if (msg.content.trim().startsWith("[系统通知：")) return false;
+      if (this.vault.isRevoked({ sourceRefs: [`message:${msg.id}`], matchItemDerivedSources: true })) return false;
+      return true;
+    };
+
+    const matched: MessageRecord[] = [];
+    const seenIds = new Set<string>();
+    const terms = extractLexicalTerms(params.query);
+    if (terms.length > 0) {
+      const termPlaceholders = terms.map(() => "?").join(", ");
+      const hitRows = this.db.raw.query<{ source_id: string; match_count: number }, (string | number)[]>(
+        `SELECT lt.source_id, COUNT(DISTINCT lt.term) AS match_count
+         FROM lexical_terms lt
+         JOIN messages m ON m.id = lt.source_id
+         WHERE lt.source_kind = 'message'
+           AND lt.session_id = ?
+           AND lt.term IN (${termPlaceholders})
+           AND (m.created_at < ? OR (m.created_at = ? AND m.rowid <= ?))
+           AND m.status IN ('committed', 'interrupted')
+           AND (m.metadata_json IS NULL OR m.metadata_json NOT LIKE '%"superseded":true%')
+           AND (m.data_class != 'restricted' OR ? = 1)
+         GROUP BY lt.source_id
+         ORDER BY match_count DESC, m.created_at DESC, m.rowid DESC
+         LIMIT 12`
+      ).all(params.sessionId, ...terms, anchor.created_at, anchor.created_at, anchor.rowid, allowRestricted ? 1 : 0);
+
+      for (const row of hitRows) {
+        const msg = this.db.getMessage(row.source_id);
+        if (!isEligibleRetired(msg)) continue;
+        if (msg.content.trim().length < 8) continue;
+        matched.push(msg);
+        seenIds.add(msg.id);
+        if (matched.length >= limit) break;
+      }
+    }
+
+    // Recent substantive retired assistant outputs (drafts / multi-line artifacts) right before the anchor.
+    const recentRows = this.db.raw.query<{ id: string }, (string | number)[]>(
+      `SELECT id FROM messages
+       WHERE session_id = ?
+         AND role = 'assistant'
+         AND status = 'committed'
+         AND (created_at < ? OR (created_at = ? AND rowid <= ?))
+         AND (metadata_json IS NULL OR metadata_json NOT LIKE '%"superseded":true%')
+         AND (data_class != 'restricted' OR ? = 1)
+       ORDER BY created_at DESC, rowid DESC
+       LIMIT 40`
+    ).all(params.sessionId, anchor.created_at, anchor.created_at, anchor.rowid, allowRestricted ? 1 : 0);
+
+    const recentDrafts: MessageRecord[] = [];
+    for (const row of recentRows) {
+      if (seenIds.has(row.id)) continue;
+      const msg = this.db.getMessage(row.id);
+      if (!isEligibleRetired(msg)) continue;
+      const trimmed = msg.content.trim();
+      if (trimmed.length < 18) continue;
+      recentDrafts.push(msg);
+      seenIds.add(msg.id);
+      if (recentDrafts.length >= 4) break;
+    }
+
+    if (matched.length === 0 && recentDrafts.length === 0) {
+      return { matched: [], recentDrafts: [], formattedText: "" };
+    }
+
+    const lines: string[] = [];
+    if (matched.length > 0) {
+      lines.push("与当前问题相关的较早消息：");
+      for (const m of matched) {
+        const trimmed = m.content.trim();
+        const body = trimmed.length <= 600
+          ? trimmed
+          : `${trimmed.slice(0, 600)}… [共 ${trimmed.length} 字，请调用 conversation_history(action="read", messageId="${m.id}") 获取完整原文]`;
+        lines.push(`- [${m.id}] (${m.role}, ${m.createdAt.slice(0, 16)}): ${body}`);
+      }
+    }
+    if (recentDrafts.length > 0) {
+      lines.push("近期滑出窗口的助手产出/草稿索引（如需逐字修改请调用 conversation_history(action=\"read\", messageId=...)）：");
+      for (const d of recentDrafts) {
+        const firstLine = d.content.trim().split(/\r?\n/)[0]?.slice(0, 100) ?? "";
+        lines.push(`- [${d.id}] (${d.createdAt.slice(0, 16)}, ${d.content.length}字): ${firstLine}`);
+      }
+    }
+
+    return {
+      matched,
+      recentDrafts,
+      formattedText: `[EARLIER SESSION HISTORY & DRAFTS — 当前会话早先内容；若用户要求修改原文或“其他不变”，务必基于原文或调用 conversation_history 读取完整内容]\n${lines.join("\n")}\n[/EARLIER SESSION HISTORY & DRAFTS]`,
+    };
   }
 
   private mapRow(r: RowObj): CognitiveIndexRecord {

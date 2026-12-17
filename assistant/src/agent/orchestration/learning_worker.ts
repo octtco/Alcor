@@ -30,6 +30,8 @@ export interface LearningContextMessage {
   createdAt: string;
   target: boolean;
   contextOnly?: boolean;
+  partIndex?: number;
+  partCount?: number;
 }
 
 export interface LearningVisibleEntitySummary {
@@ -78,6 +80,7 @@ export type LearningProposalExtractor = (packet: LearningContextPacket) => Promi
 const LEARNING_PROPOSAL_SYSTEM_PROMPT = [
   "You are Mori's asynchronous background cognitive learning judge.",
   "Given a JSON context packet containing `targetMessageIds`, `nearbyDialogue` (assistant turns have `contextOnly: true`), and `visibleItems` (existing Wiki entities / candidates visible in this scope), decide whether any durable long-term facts, entity state transitions, or domain-scoped preference observations about the USER should be proposed.",
+  "If a long target user message is split across consecutive `partIndex`/`partCount` entries sharing the same `id`, evaluate all parts holistically and prioritize final decisions or corrections stated later in the message over earlier drafts.",
   "",
   "STRICT JSON SCHEMA (return ONLY valid JSON, zero extra prose):",
   "{",
@@ -586,7 +589,8 @@ export class LearningWorker {
         if (excluded) continue;
         filtered.push(m);
       } else {
-        if (prevUserExcluded || isRevoked) continue;
+        // UX6 / V03: Exclude assistant replies that followed excluded user turns OR saw untrusted web/browser tool results!
+        if (prevUserExcluded || isRevoked || m.metadata.untrustedTurn === true) continue;
         filtered.push(m);
       }
     }
@@ -601,14 +605,67 @@ export class LearningWorker {
     }
     const windowStart = Math.max(0, firstIdx === filtered.length ? Math.max(0, filtered.length - 8) : firstIdx - 6);
     const windowEnd = lastIdx < 0 ? filtered.length : Math.min(filtered.length, lastIdx + 3);
-    const nearbyDialogue: LearningContextMessage[] = filtered.slice(windowStart, windowEnd).map((m) => ({
-      id: m.id,
-      role: m.role as "user" | "assistant",
-      content: m.content.slice(0, 1200),
-      createdAt: m.createdAt,
-      target: targetIdSet.has(m.id),
-      ...(m.role === "assistant" ? { contextOnly: true } : {}),
-    }));
+
+    // UX3: Keep surrounding non-target chat compact (800 chars) while giving target user messages
+    // full verbatim coverage (up to 8,000 chars in one entry; longer messages split into sequential
+    // full-coverage parts sharing the same `id` so middle & tail conclusions are never silently dropped!).
+    const CONTEXT_MAX_CHARS = 800;
+    const TARGET_SEGMENT_CHARS = 8_000;
+    const TARGET_MAX_SEGMENTS = 4;
+    const nearbyDialogue: LearningContextMessage[] = [];
+    for (const m of filtered.slice(windowStart, windowEnd)) {
+      const isTarget = targetIdSet.has(m.id);
+      if (!isTarget) {
+        nearbyDialogue.push({
+          id: m.id,
+          role: m.role as "user" | "assistant",
+          content: m.content.slice(0, CONTEXT_MAX_CHARS),
+          createdAt: m.createdAt,
+          target: false,
+          ...(m.role === "assistant" ? { contextOnly: true } : {}),
+        });
+        continue;
+      }
+      if (m.content.length <= TARGET_SEGMENT_CHARS) {
+        nearbyDialogue.push({
+          id: m.id,
+          role: "user",
+          content: m.content,
+          createdAt: m.createdAt,
+          target: true,
+        });
+        continue;
+      }
+      const chunks: string[] = [];
+      if (m.content.length <= TARGET_SEGMENT_CHARS * TARGET_MAX_SEGMENTS) {
+        for (let off = 0; off < m.content.length; off += TARGET_SEGMENT_CHARS) {
+          chunks.push(m.content.slice(off, off + TARGET_SEGMENT_CHARS));
+        }
+      } else {
+        // Ultra-long message (>32k chars): preserve head, evenly sampled middle windows, AND exact tail!
+        const head = m.content.slice(0, TARGET_SEGMENT_CHARS);
+        const tail = m.content.slice(-TARGET_SEGMENT_CHARS);
+        const midStart1 = Math.floor(m.content.length / 3);
+        const midStart2 = Math.floor((m.content.length * 2) / 3) - Math.floor(TARGET_SEGMENT_CHARS / 2);
+        chunks.push(
+          head,
+          m.content.slice(midStart1, midStart1 + TARGET_SEGMENT_CHARS),
+          m.content.slice(Math.max(midStart1 + TARGET_SEGMENT_CHARS, midStart2), Math.min(m.content.length - TARGET_SEGMENT_CHARS, Math.max(midStart1 + TARGET_SEGMENT_CHARS, midStart2) + TARGET_SEGMENT_CHARS)),
+          tail,
+        );
+      }
+      for (let partIdx = 0; partIdx < chunks.length; partIdx += 1) {
+        nearbyDialogue.push({
+          id: m.id,
+          role: "user",
+          content: chunks[partIdx]!,
+          createdAt: m.createdAt,
+          target: true,
+          partIndex: partIdx + 1,
+          partCount: chunks.length,
+        });
+      }
+    }
 
     // Visibility-isolated existing items (V02: strictly global + current scope; NEVER cross-project or cross-side-chat!)
     const visibleItems: LearningVisibleEntitySummary[] = this.cognitiveIndex

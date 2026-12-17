@@ -180,14 +180,16 @@ describe("GPT b1d447a Full-Repo & LLM-Proposal Learning Audit Regressions", () =
       app.workSessions.requestClarification(workId, { question: "几个人出行？", objective: false, reversible: true });
       expect(app.db.getSession(workId)?.status).toBe("paused");
 
-      // A03: incidental title mention with deferral MUST NOT resume!
+      // A03 + UX4: Neither incidental mention NOR prefixed natural-language deferral silently auto-resumes!
       await sendHttpMessage(app, s, "上海出行先不要继续，我还没确定人数。");
+      await sendHttpMessage(app, s, "上海出行：明天再说。");
       await Bun.sleep(40);
       expect(runs).toBe(0);
       expect(app.db.getSession(workId)?.status).toBe("paused");
 
-      // A14: explicit prefixed reply resumes cleanly!
-      await sendHttpMessage(app, s, "上海出行：两个人，继续。");
+      // A14 + UX4: Explicit prefix identifies the target for Companion; explicit resume (UI button / Companion tool) resumes cleanly!
+      expect(app.workSessions.matchClarificationReference(s, "上海出行：两个人，继续。")?.workSessionId).toBe(workId);
+      app.workSessions.controlWorkSession(workId, "resume", "两个人，继续。");
       await waitFor(() => !app.workSessions.isRunning(workId) && app.db.getSession(workId)?.status === "completed");
       expect(runs).toBe(1);
 

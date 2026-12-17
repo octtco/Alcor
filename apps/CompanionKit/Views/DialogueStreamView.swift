@@ -906,6 +906,28 @@ private struct MessageRowView: View {
                     #endif
                 if streaming { md } else { md.textSelection(.enabled) }
             }
+            if message.isTruncated && message.status != "streaming" {
+                HStack(spacing: 8) {
+                    Label(isZh ? "内容因长度上限未完整生成" : "Reply truncated at length limit", systemImage: "text.badge.minus")
+                        .font(.system(size: 11.5))
+                        #if os(macOS)
+                        .foregroundStyle(MoriStyle.quiet)
+                        #else
+                        .foregroundStyle(ChromaticPalette.fgMuted)
+                        #endif
+                    if !store.isSendingMain {
+                        Button(isZh ? "继续生成" : "Continue") {
+                            Task {
+                                _ = await store.sendMainMessage(isZh ? "请接着刚才被截断的地方继续生成剩余内容。" : "Please continue from where the previous reply was truncated.")
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(accent.color)
+                    }
+                }
+                .padding(.top, 2)
+            }
             #if os(iOS)
             if message.content.isEmpty && message.status == "streaming" && traceSteps.isEmpty && reasoningSummary.isEmpty {
                 HStack(spacing: 5) {

@@ -382,19 +382,13 @@ export class AssistantRuntime {
     const chat = chatOptions(userMessage.metadata.chat, session, this.gateway);
     const roleSlot = session.kind === "work" ? "worker" : chat?.slot ?? "companion";
     const scope = this.gateway.getChannelDataScope(roleSlot);
-    const maxOutputTokens = opts.maxOutputTokens ?? 2048;
+    const maxOutputTokens = opts.maxOutputTokens ?? 4096;
     const maxContextMessages = opts.maxContextMessages ?? 200;
     const compactionReserveTokens = Math.max(0, opts.compactionReserveTokens ?? 16_384);
     const compactionKeepRecentTokens = Math.max(0, opts.compactionKeepRecentTokens ?? 20_000);
     const effectiveMaxSteps = Math.max(1, session.kind === "work" ? (opts.maxWorkerToolSteps ?? opts.maxToolSteps ?? 36) : (opts.maxToolSteps ?? 12));
 
     const { instructions, identityHashes } = buildStaticInstructions({ identityStore: opts.identityStore, dataDir: this.db.dataDir, sessionKind: session.kind, scope });
-    const dynamic = collectDynamicTurnContext({
-      db: this.db, session, userMessage, scope, allowRestricted: initialRestrictedOptIn === true, onBeforeBotTurn: opts.onBeforeBotTurn,
-      buildLiveWorkMap: opts.buildLiveWorkMap, contextContributors: opts.contextContributors ?? [], contextAugmenter: opts.contextAugmenter,
-    });
-    const contextDataClasses = dynamic.dataClasses;
-
     const enabledTools = (opts.toolGateway?.listDescriptors(false) ?? [])
       .filter((t) => toolAllowedInSession(t.name, session.kind) && (scope !== "public_only" || !PRIVATE_SCOPE_TOOLS.has(t.name)));
     const replayableTools = new Set(enabledTools.filter((t) => t.effectiveMode !== "deny").map((t) => t.name));
@@ -403,6 +397,7 @@ export class AssistantRuntime {
     const contextWindow = opts.contextWindowTokens ?? resolveContextWindow(providerInfo.model);
 
     // 3A Anchored Hysteresis Window (20 -> 60 pure append, coarse batch advance + pre-compaction flush, O(window) DB read):
+    // Advance anchor BEFORE collecting dynamic turn context so retired-session history recall sees the new boundary immediately on the rollover turn (UX1).
     const canCompact = this.gateway.retainsModelHistory(session.id, roleSlot);
     const storedCp = canCompact ? this.db.getSessionCompaction(session.id) : null;
     const hysteresisMin = Math.max(4, opts.hysteresisWindow?.minMessages ?? 20);
@@ -431,14 +426,14 @@ export class AssistantRuntime {
         const retireCount = Math.max(1, priorWindow.length - hysteresisMin);
         const retired = priorWindow.slice(0, retireCount);
         const newAnchor = retired.at(-1)!;
-        // #01, #04, #06: Exclude restricted, superseded, synthetic notifications, and off-period (`learningEligible === false`) messages.
+        // #01, #04, #06, UX6: Exclude restricted, superseded, synthetic notifications, untrusted assistant replies, and off-period (`learningEligible === false`) messages.
         // Assistant messages remain in `sourceRefs` for compaction provenance (`U02`) while `LearningWorker` strictly evaluates eligible user messages only.
         const autoLearningOn = this.db.getState("auto_learning_enabled") !== "false";
         const flushRefs = autoLearningOn
           ? retired
               .filter((m) => {
                 if (m.dataClass === "restricted" || m.metadata.superseded === true) return false;
-                if (m.role === "assistant") return true;
+                if (m.role === "assistant") return m.metadata.untrustedTurn !== true;
                 if (!isMessageStructurallyEligibleForLearning(m)) return false;
                 // F09: Require explicit `learningEligible === true`; missing or false (disabled-period/legacy) NEVER enters compaction targets!
                 if (m.metadata.learningEligible !== true) return false;
@@ -463,10 +458,17 @@ export class AssistantRuntime {
           });
         }
         this.db.updateSessionWindowAnchor(session.id, newAnchor.id);
+        session = { ...session, windowAnchorMessageId: newAnchor.id };
         const newAnchorIdx = allMessages.findIndex((m) => m.id === newAnchor.id);
         if (newAnchorIdx >= 0) includedStart = newAnchorIdx;
       }
     }
+
+    const dynamic = collectDynamicTurnContext({
+      db: this.db, session, userMessage, scope, allowRestricted: initialRestrictedOptIn === true, onBeforeBotTurn: opts.onBeforeBotTurn,
+      buildLiveWorkMap: opts.buildLiveWorkMap, contextContributors: opts.contextContributors ?? [], contextAugmenter: opts.contextAugmenter,
+    });
+    const contextDataClasses = dynamic.dataClasses;
 
     const history = selectContextHistory(allMessages, userMessage.id, scope, includedStart, maxContextMessages, initialRestrictedOptIn === true);
     const itemMessageIds = new Map<ModelConversationItem, string>();
@@ -684,12 +686,14 @@ export class AssistantRuntime {
         : factCard.pendingCount > 0 ? "请核对审批卡。选择「批准并继续」后，我会根据执行结果接着处理。"
         : factCard.failedCount > 0 ? `刚才有 ${factCard.failedCount} 步工具执行失败了，你可以看下报错详情，或者告诉我怎么调整。`
         : "这几步操作已经跑完了。";
+      const untrustedTurn = Boolean(opts.toolGateway?.isUntrustedTurn(session.id, assistantMessage.id));
       assistantMessage = this.db.updateMessage(assistantMessage.id, {
         content: accumulated || toolSummary,
         status: "committed",
         metadata: {
           ...(exhaustedSteps ? { stepLimitReached: true } : {}),
           ...(truncated ? { truncated: true, finishReason: lastFinishReason } : {}),
+          ...(untrustedTurn ? { untrustedTurn: true } : {}),
           usage: aggregateUsage, responseId: lastResponseId, factCard: factCard ?? null,
           toolExecutionIds: executedTools.map((e) => e.id), inlineApprovals: turnApprovals,
           toolTrace: turnToolTrace.length ? turnToolTrace : undefined, reasoningSummary: reasoningSummary(), taskKind,
@@ -697,9 +701,9 @@ export class AssistantRuntime {
       });
 
       // LLM-driven Turn Learning Producer (Zero regex/keyword semantic gating!):
-      // Enqueues `turn_learning_extract` for BOTH the primary turn user message AND any eligible steered messages
-      // drained mid-turn (R05), storing ONLY source reference IDs (zero duplicated raw text!).
-      const untrustedTurn = Boolean(opts.toolGateway?.isUntrustedTurn(session.id, assistantMessage.id));
+      // UX6: The primary `userMessage` was authored BEFORE any untrusted tool ran, so it remains eligible
+      // as user-authored evidence while the assistant reply (`untrustedTurn: true`) and web outputs are
+      // strictly excluded from the learning packet! Mid-turn steers remain blocked on untrusted turns.
       const autoLearningEnabled = this.db.getState("auto_learning_enabled") !== "false";
       const isSideChat = session.channel === "web_sidechat";
       const turnVisibility = isSideChat
@@ -708,14 +712,14 @@ export class AssistantRuntime {
       const learningCandidates = [userMessage, ...drainedSteerMessages];
       for (let i = 0; i < learningCandidates.length; i += 1) {
         let candidateMsg = learningCandidates[i]!;
+        const blockedByUntrusted = untrustedTurn && i > 0;
         const eligible = session.kind === "bot"
-          && !untrustedTurn
+          && !blockedByUntrusted
           && autoLearningEnabled
           && candidateMsg.metadata.learningEligible !== false
           && isMessageStructurallyEligibleForLearning(candidateMsg);
-        if (session.kind === "bot" && untrustedTurn && candidateMsg.metadata.learningEligible !== false) {
+        if (session.kind === "bot" && blockedByUntrusted && candidateMsg.metadata.learningEligible !== false) {
           candidateMsg = this.db.updateMessage(candidateMsg.id, { metadata: { learningEligible: false } });
-          if (i === 0) userMessage = candidateMsg;
         }
         if (eligible) {
           this.db.enqueueLearningEvent({
@@ -730,6 +734,7 @@ export class AssistantRuntime {
               taskKind: session.taskKind ?? null,
               origin: "user",
               requiresModel: true,
+              ...(untrustedTurn ? { excludeUntrustedAssistantReply: true } : {}),
             },
             pinnedProvider: providerInfo.name,
             pinnedModel: providerInfo.model,

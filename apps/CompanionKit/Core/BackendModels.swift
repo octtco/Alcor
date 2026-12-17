@@ -364,6 +364,7 @@ public struct MessageDTO: Codable, Identifiable, Equatable, Sendable {
         return s.isEmpty ? nil : s
     }
     public var isSteered: Bool { metadata?["steered"]?.boolValue == true }
+    public var isTruncated: Bool { metadata?["truncated"]?.boolValue == true }
     public var isSystemError: Bool {
         status == "error" || metadata?["systemError"]?.boolValue == true || metadata?["errorCode"] != nil
             || metadata?["errorMessage"] != nil || content.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("[错误]")

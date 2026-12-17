@@ -524,15 +524,16 @@ export class VaultMemoryModule implements MemoryModule {
       {
         descriptor: {
           name: "memory_search",
-          description: "检索本地 1C MarkdownVault 长期记忆（事实、偏好、经验与假设）。",
+          description: "统一检索本地 1C MarkdownVault 长期记忆（涵盖自动学习生成的 Wiki 实体页、规则、手动笔记与标注状态的未确认候选；支持按关键词、领域 domain 或空查询浏览当前有效记忆目录）。",
           parameters: {
             type: "object",
             properties: {
-              query: { type: "string", minLength: 1, maxLength: 300 },
-              kind: { type: "string", enum: ["fact", "preference", "hypothesis", "task_lesson"] },
+              query: { type: "string", maxLength: 300 },
+              domain: { type: "string", maxLength: 80 },
+              kind: { type: "string", enum: ["fact", "preference", "hypothesis", "task_lesson", "wiki", "rule", "candidate"] },
+              includeCandidates: { type: "boolean" },
               limit: { type: "integer", minimum: 1, maximum: 20 },
             },
-            required: ["query"],
             additionalProperties: false,
           },
           defaultPermission: "auto_allow",
@@ -541,15 +542,116 @@ export class VaultMemoryModule implements MemoryModule {
           resultDataClass: "personal",
         },
         execute: async (args, ctx) => {
-          const kind = typeof args.kind === "string" ? (args.kind as MemoryKind) : undefined;
-          const results = this.search(String(args.query ?? ""), {
-            kinds: kind ? [kind] : undefined,
-            maxDataClass: "personal",
-            limit: typeof args.limit === "number" ? args.limit : 6,
+          const query = typeof args.query === "string" ? args.query.trim() : "";
+          const domain = typeof args.domain === "string" ? args.domain.trim() : "";
+          const rawKind = typeof args.kind === "string" ? args.kind : undefined;
+          const limit = typeof args.limit === "number" ? Math.min(Math.max(1, Math.floor(args.limit)), 20) : 8;
+          const includeCandidates = args.includeCandidates !== false;
+          const allowRestricted = ctx.contextDataClass === "restricted";
+          const session = this.db.getSession(ctx.sessionId);
+          const isSideChat = session?.channel === "web_sidechat";
+          const sideChatId = isSideChat ? ctx.sessionId : null;
+          const projectId = session?.projectId ?? null;
+
+          const legacyKind = rawKind && ["fact", "preference", "hypothesis", "task_lesson"].includes(rawKind)
+            ? (rawKind as MemoryKind)
+            : undefined;
+          const cogKindFilter = rawKind === "wiki"
+            ? (["episode"] as const)
+            : rawKind === "rule"
+              ? (["rule"] as const)
+              : rawKind === "candidate"
+                ? (["candidate"] as const)
+                : rawKind === "fact"
+                  ? (["episode", "note"] as const)
+                  : rawKind === "preference"
+                    ? (["rule", "candidate"] as const)
+                    : rawKind === "hypothesis"
+                      ? (["candidate"] as const)
+                      : undefined;
+
+          // 1. Search manual vault notes (`memory/notes/mem_*`)
+          const manualResults = (!rawKind || legacyKind)
+            ? this.search(query || domain, {
+                kinds: legacyKind ? [legacyKind] : undefined,
+                maxDataClass: allowRestricted ? "restricted" : "personal",
+                limit,
+                sessionId: ctx.sessionId,
+                projectId,
+                includeSideChats: false,
+              }).map((m) => ({
+                id: m.id,
+                source: "manual_note" as const,
+                kind: m.kind,
+                title: null as string | null,
+                domain: m.scope,
+                currentStatus: null as string | null,
+                status: m.status,
+                unconfirmedCandidate: m.kind === "hypothesis",
+                content: m.content,
+                scope: m.scope,
+                dataClass: m.dataClass,
+                sourceRefs: m.sourceRefs,
+                updatedAt: m.updatedAt,
+              }))
+            : [];
+
+          // 2. UX2: Search visible cognitive Wiki episodes, rules, notes & labeled candidates
+          const cogResults = this.cognitiveIndex.searchCognitiveItems({
+            query: query || undefined,
+            domain: domain || undefined,
             sessionId: ctx.sessionId,
-            includeSideChats: false,
-          });
-          return { output: { count: results.length, memories: results }, dataClass: "personal" };
+            projectId,
+            sideChatId,
+            kinds: cogKindFilter ? [...cogKindFilter] : undefined,
+            allowRestricted,
+            includeCandidates,
+            limit,
+          }).map((c) => ({
+            id: c.itemId,
+            source: c.kind === "episode" ? ("wiki" as const) : c.kind === "rule" ? ("rule" as const) : c.kind === "candidate" ? ("candidate" as const) : ("note" as const),
+            kind: c.kind === "episode" ? "wiki" : c.kind,
+            title: c.title || null,
+            domain: c.scope.domain ?? null,
+            currentStatus: c.currentStatus,
+            status: c.state,
+            unconfirmedCandidate: c.kind === "candidate",
+            content: c.body,
+            scope: Object.values(c.scope).filter(Boolean).join(" / ") || null,
+            dataClass: (c.classification === "restricted" ? "restricted" : "personal") as StoredDataClass,
+            sourceRefs: c.sourceRefs,
+            updatedAt: c.updatedAt,
+          }));
+
+          const seen = new Set<string>();
+          const combined = [...cogResults, ...manualResults]
+            .filter((item) => {
+              if (seen.has(item.id)) return false;
+              seen.add(item.id);
+              return true;
+            })
+            .slice(0, limit);
+
+          // If an exact query yielded 0 hits, include a strictly visibility/revocation-filtered directory
+          // of active confirmed Wiki entities so Companion can rewrite its query or read by domain.
+          const activeDirectory = combined.length === 0
+            ? this.cognitiveIndex.listVisibleActiveEpisodes({ projectId, sideChatId, allowRestricted, limit: 10 }).map((e) => ({
+                id: e.itemId,
+                title: e.title || e.itemId,
+                domain: e.scope.domain ?? null,
+                currentStatus: e.currentStatus,
+              }))
+            : undefined;
+
+          const dataClass = combined.some((m) => m.dataClass === "restricted") ? ("restricted" as const) : ("personal" as const);
+          return {
+            output: {
+              count: combined.length,
+              memories: combined,
+              ...(activeDirectory?.length ? { activeDirectory } : {}),
+            },
+            dataClass,
+          };
         },
       },
       {
