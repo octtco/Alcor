@@ -84,12 +84,23 @@ export class OpenAIChatCompletionsProvider implements ModelProvider {
     };
     const effort = request.reasoningEffort;
     if (effort && !request.omitReasoningParameters) {
-      if (openRouter) payload.reasoning = { effort: effort === "off" ? "none" : effort };
-      else if (deepSeek) {
+      const baseModel = this.model.includes("/") ? this.model.slice(this.model.lastIndexOf("/") + 1) : this.model;
+      if (openRouter) {
+        payload.reasoning = { effort: effort === "off" ? "none" : effort };
+      } else if (deepSeek) {
         payload.thinking = { type: effort === "off" ? "disabled" : "enabled" };
-        if (effort !== "off" && /deepseek-(?:v4|flash)/i.test(this.model)) payload.reasoning_effort = effort;
-      } else if (effort !== "off" || !/^o[134](?:[._-]|$)/i.test(this.model)) {
-        payload.reasoning_effort = effort === "off" ? "none" : effort;
+        if (effort !== "off" && /deepseek-(?:v4|flash)/i.test(baseModel)) {
+          const dsEffort = effort === "minimal" ? "low" : (effort === "xhigh" || effort === "max") ? "high" : effort;
+          payload.reasoning_effort = dsEffort;
+        }
+      } else if (effort === "off") {
+        const cannotDisable = /^(?:o[134]|gemini-[34]|gemini-2\.5-pro)(?:[._-]|$)/i.test(baseModel)
+          || (/^gpt-[56](?:[._-]|$)/i.test(baseModel) && /(?:^|[-_.])pro(?:$|[-_.])/i.test(baseModel));
+        if (!cannotDisable) {
+          payload.reasoning_effort = "none";
+        }
+      } else {
+        payload.reasoning_effort = effort;
       }
     }
     if (request.tools?.length) {

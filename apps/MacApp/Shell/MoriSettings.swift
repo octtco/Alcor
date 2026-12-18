@@ -390,11 +390,12 @@ struct MoriSettings: View {
     // MARK: - 1. 模型 (Mac 59 + v61 Star-Orbit Jump-Down Dial)
 
     private var models: some View {
-        let keys = ["off", "low", "medium", "high"]
+        let mainCap = store.reasoningCapability(forSlot: MoriModelRole.companion.id)
+        let workerCap = store.reasoningCapability(forSlot: MoriModelRole.worker.id)
         let mainEffort = pending[.companion] ?? store.companionReasoningEffort
         let workerEffort = pending[.worker] ?? store.workerReasoningEffort
-        let mainIndex = keys.firstIndex(of: mainEffort) ?? 0
-        let workerIndex = keys.firstIndex(of: workerEffort) ?? 0
+        let mainIndex = MoriEffortCatalog.index(for: mainEffort, in: mainCap)
+        let workerIndex = MoriEffortCatalog.index(for: workerEffort, in: workerCap)
         let utilityInfo = store.modelSlots[MoriModelRole.utility.id]
         let utilityFollows = utilityInfo?.inherited != false
         let utilityName = utilityInfo?.model ?? store.primaryModelName
@@ -402,11 +403,17 @@ struct MoriSettings: View {
         return VStack(alignment: .leading, spacing: 0) {
             MoriModelsDialStage(
                 store: store,
+                mainCapability: mainCap,
+                workerCapability: workerCap,
                 mainDepth: mainIndex,
                 workerDepth: workerIndex,
                 disabled: savingDepth || !store.connectionState.isConnected,
                 onEditRole: { editing = $0 },
-                onPickDepth: { role, idx in setDepth(keys[idx], for: role) }
+                onPickDepth: { role, idx in
+                    let cap = role == .worker ? workerCap : mainCap
+                    guard cap.isSupported else { return }
+                    setDepth(MoriEffortCatalog.key(for: idx, in: cap), for: role)
+                }
             )
 
             MoriStyle.line.frame(height: 0.5).padding(.top, 2)
@@ -1102,6 +1109,8 @@ struct MoriSettings: View {
 
 private struct MoriModelsDialStage: View {
     @ObservedObject var store: CompanionStore
+    let mainCapability: MoriReasoningCapability
+    let workerCapability: MoriReasoningCapability
     let mainDepth: Int
     let workerDepth: Int
     let disabled: Bool
@@ -1109,8 +1118,10 @@ private struct MoriModelsDialStage: View {
     let onPickDepth: (MoriModelRole, Int) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var sysReduce
+    @Environment(\.colorScheme) private var colorScheme
     @AppStorage("mori.reduceMotion") private var appReduce = false
     @AppStorage("mori.multi") private var multi = true
+    @AppStorage("mori.minimal") private var simple = false
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var open = false
@@ -1130,15 +1141,21 @@ private struct MoriModelsDialStage: View {
     @State private var wheelAt: Double = 0
     @FocusState private var rulerFocused: Bool
 
-    private static let count = 65
+    private static let count = 32
     private var still: Bool { sysReduce || appReduce }
+    private var isDark: Bool { colorScheme == .dark }
     private var zh: Bool { store.language == .zh }
-    private var labels: [String] { zh ? ["关闭", "轻量", "均衡", "深度"] : ["Off", "Low", "Medium", "High"] }
 
     private var mainInfo: ModelSlotInfoDTO? { store.modelSlots[MoriModelRole.companion.id] }
     private var workerInfo: ModelSlotInfoDTO? { store.modelSlots[MoriModelRole.worker.id] }
     private var mainModelName: String { mainInfo?.model ?? store.primaryModelName }
-    private var mainCanDepth: Bool { mainModelName.lowercased() != "mock" }
+    private var mainCanDepth: Bool { mainCapability.isSupported }
+    private var workerCanDepth: Bool { workerCapability.isSupported }
+    private var mainLabels: [String] { MoriEffortCatalog.labels(for: mainCapability, zh: zh, compact: mainCapability.supported.count >= 5) }
+    private var workerLabels: [String] { MoriEffortCatalog.labels(for: workerCapability, zh: zh, compact: workerCapability.supported.count >= 5) }
+    private var activeCapability: MoriReasoningCapability { role == 1 ? workerCapability : mainCapability }
+    private var activeLabels: [String] { role == 1 ? workerLabels : mainLabels }
+    private var activeStopCount: Int { max(1, activeLabels.count) }
     private var workerFollows: Bool { workerInfo?.inherited != false }
     private var workerSubtitle: String {
         workerFollows ? (zh ? "共用主模型" : "Shared model") : (workerInfo?.model ?? store.primaryModelName)
@@ -1161,23 +1178,34 @@ private struct MoriModelsDialStage: View {
     }
 
     private func depthOf(_ r: Int) -> Int { r == 0 ? mainDepth : workerDepth }
+    private func stopCount(for r: Int) -> Int { max(1, (r == 1 ? workerCapability : mainCapability).supported.count) }
+    private func label(for cap: MoriReasoningCapability, index: Int) -> String {
+        guard cap.isSupported else { return zh ? "无思考档位" : "Not supported" }
+        let key = MoriEffortCatalog.key(for: index, in: cap)
+        return MoriEffortCatalog.label(for: key, in: cap, zh: zh, compact: false)
+    }
 
-    // Math primitives identical to v61 createDial61()
+    // Math primitives generalized from v61 createDial61() for 2–7 stops
     private static func clamp(_ x: Double, _ a: Double, _ b: Double) -> Double { max(a, min(b, x)) }
     private static func unit(_ t: Double) -> Double { clamp(t, 0, 1) }
     private static func mix(_ a: Double, _ b: Double, _ t: Double) -> Double { a + (b - a) * t }
     private static func ease(_ t: Double) -> Double { t * t * (3 - 2 * t) }
     private static func soft(_ t: Double) -> Double { ease(unit(t)) }
     private static func pulse(_ t: Double) -> Double { let s = sin(.pi * unit(t)); return s * s }
-    private static func pos(_ i: Double) -> Double { (i + 0.5) / 4.0 }
-    private static func wing(_ v: Double, _ x: Double) -> Double { exp(-96 * pow(v - pos(x), 2)) }
-    private static func peak(_ v: Double, _ x: Double) -> Double {
-        let s1 = sin(56 * v + x)
-        let c1 = cos(17 * (v - pos(x)))
-        return 4 + 1.55 * s1 * s1 + (3 + x * 1.35) * c1 * c1 * exp(-2.1 * abs(v - pos(x))) + 16 * wing(v, x)
+    private static func pos(_ i: Double, stops: Int = 4) -> Double { (i + 0.5) / Double(max(1, stops)) }
+    private static func wing(_ v: Double, _ x: Double, stops: Int = 4) -> Double { exp(-96 * pow(v - pos(x, stops: stops), 2)) }
+    private static func peak(_ v: Double, _ x: Double, stops: Int = 4) -> Double {
+        let pCenter = pos(x, stops: stops)
+        let dPeak = abs(v - pCenter)
+        let dEdge = abs(v - 0.5) * 2.0
+        let peakNorm = min(1.4, dPeak / 0.56)
+        let env = max(0.0, 1.0 - pow(min(1.0, peakNorm), 1.6)) * (1.0 - pow(dEdge, 2.2) * 0.45)
+        let beat = sin(v * 11.0 + x * 1.1 + 1.9) * 0.135 + sin(v * 22.0 + x * 0.7) * 0.052
+        let amp = unit(0.11 + env * (0.54 + beat) + 0.36 * exp(-dPeak * 12.0))
+        return max(4.2, 27.0 * max(0.12, amp))
     }
-    private static func samples(_ x: Double) -> [Double] {
-        (0..<count).map { peak(Double($0) / Double(count - 1), x) }
+    private static func samples(_ x: Double, stops: Int = 4) -> [Double] {
+        (0..<count).map { peak(Double($0) / Double(count - 1), x, stops: stops) }
     }
 
     // Exact 8-lobe scalloped Mori contour from v61 face61()
@@ -1258,10 +1286,11 @@ private struct MoriModelsDialStage: View {
                         // Right Sky Summon Trigger
                         ZStack(alignment: .bottom) {
                             if mainCanDepth {
+                                let mainLabel = label(for: mainCapability, index: mainDepth)
                                 Button { toggleDial(0) } label: {
                                     HStack(spacing: 5) {
                                         Text(zh ? "思考深度" : "Depth").foregroundStyle(MoriStyle.quiet)
-                                        Text(labels[mainDepth]).fontWeight(.semibold).foregroundStyle(MoriStyle.ink)
+                                        Text(mainLabel).fontWeight(.semibold).foregroundStyle(MoriStyle.ink)
                                         Image(systemName: "chevron.down").font(.system(size: 9.5, weight: .medium)).foregroundStyle(MoriStyle.quiet)
                                     }
                                     .font(.system(size: 12))
@@ -1285,9 +1314,9 @@ private struct MoriModelsDialStage: View {
                                         returnHover()
                                     }
                                 }
-                                .accessibilityLabel((zh ? "主对话思考深度：" : "Main depth: ") + labels[mainDepth])
+                                .accessibilityLabel((zh ? "主对话思考深度：" : "Main depth: ") + mainLabel)
                             } else {
-                                Text(zh ? "思考深度由模型控制" : "Managed by model")
+                                Text(zh ? "无思考档位" : "Not supported")
                                     .font(.system(size: 12)).foregroundStyle(MoriStyle.quiet)
                                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                                     .padding(.bottom, 8)
@@ -1320,19 +1349,26 @@ private struct MoriModelsDialStage: View {
 
                         Spacer(minLength: 8)
 
-                        Button { toggleDial(1) } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "waveform").font(.system(size: 13, weight: .light)).foregroundStyle(MoriStyle.quiet)
-                                Text(labels[workerDepth]).font(.system(size: 12.5, weight: .medium)).foregroundStyle(MoriStyle.secondary)
-                                Image(systemName: "chevron.down").font(.system(size: 9.5, weight: .medium)).foregroundStyle(MoriStyle.quiet)
+                        if workerCanDepth {
+                            let workerLabel = label(for: workerCapability, index: workerDepth)
+                            Button { toggleDial(1) } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "waveform").font(.system(size: 13, weight: .light)).foregroundStyle(MoriStyle.quiet)
+                                    Text(workerLabel).font(.system(size: 12.5, weight: .medium)).foregroundStyle(MoriStyle.secondary)
+                                    Image(systemName: "chevron.down").font(.system(size: 9.5, weight: .medium)).foregroundStyle(MoriStyle.quiet)
+                                }
+                                .padding(.horizontal, 8).frame(height: 32).contentShape(Rectangle())
                             }
-                            .padding(.horizontal, 8).frame(height: 32).contentShape(Rectangle())
+                            .buttonStyle(MoriRowStyle())
+                            .opacity(role == 1 ? 1 - Self.soft(phase * 2) : 1)
+                            .allowsHitTesting(!(open && role == 1) && !disabled)
+                            .disabled(disabled)
+                            .accessibilityLabel((zh ? "后台任务思考深度：" : "Worker depth: ") + workerLabel)
+                        } else {
+                            Text(zh ? "无思考档位" : "Not supported")
+                                .font(.system(size: 12)).foregroundStyle(MoriStyle.quiet)
+                                .padding(.horizontal, 8)
                         }
-                        .buttonStyle(MoriRowStyle())
-                        .opacity(role == 1 ? 1 - Self.soft(phase * 2) : 1)
-                        .allowsHitTesting(!(open && role == 1) && !disabled)
-                        .disabled(disabled)
-                        .accessibilityLabel((zh ? "后台任务思考深度：" : "Worker depth: ") + labels[workerDepth])
                     }
                     .frame(height: 84)
                 }
@@ -1347,20 +1383,12 @@ private struct MoriModelsDialStage: View {
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
 
-                // Interactive 4-Level Ruler Overlay
-                if open || phase > 0.45 {
+                // Interactive Dynamic 2–7 Level Ruler Overlay (stop markers + single centered active readout)
+                if (open || phase > 0.45), !activeLabels.isEmpty {
                     let rulerOpacity = Self.soft((phase - 0.48) / 0.52)
-                    HStack(spacing: 0) {
-                        ForEach(0..<4, id: \.self) { idx in
-                            let selected = Int(poseX.rounded()) == idx
-                            Text(labels[idx])
-                                .font(.system(size: 12, weight: selected ? .semibold : .regular))
-                                .foregroundStyle(selected ? MoriStyle.ink : MoriStyle.quiet)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                                .padding(.bottom, 6)
-                        }
-                    }
-                    .frame(width: activeSlot.width, height: activeSlot.height)
+                    let stops = activeLabels.count
+                    let activeIdx = min(stops - 1, max(0, Int(poseX.rounded())))
+                    rulerOverlayView(labels: activeLabels, slotSize: activeSlot.size, activeIdx: activeIdx)
                     .contentShape(Rectangle())
                     .gesture(DragGesture(minimumDistance: 0)
                         .onChanged { g in
@@ -1372,15 +1400,17 @@ private struct MoriModelsDialStage: View {
                             dragging = true
                             animTask?.cancel(); animTask = nil
                             phase = 1
-                            poseX = Self.clamp(Double(g.location.x) / Double(max(1, activeSlot.width)) * 4 - 0.5, 0, 3)
+                            let maxIdx = Double(max(0, stops - 1))
+                            poseX = Self.clamp(Double(g.location.x) / Double(max(1, activeSlot.width)) * Double(stops) - 0.5, 0, maxIdx)
                             poseY = still ? 0 : 3; poseR = 0; poseS = 0
-                            bars = Self.samples(poseX)
+                            bars = Self.samples(poseX, stops: stops)
                         }
                         .onEnded { g in
                             guard open else { dragStartX = nil; dragging = false; return }
                             let wasDrag = dragging
                             dragStartX = nil; dragging = false
-                            let target = Int(Self.clamp(Double(g.location.x) / Double(max(1, activeSlot.width)) * 4 - 0.5, 0, 3).rounded())
+                            let maxIdx = Double(max(0, stops - 1))
+                            let target = Int(Self.clamp(Double(g.location.x) / Double(max(1, activeSlot.width)) * Double(stops) - 0.5, 0, maxIdx).rounded())
                             pickLevel(target, snap: wasDrag, keyboard: false)
                         }
                     )
@@ -1410,21 +1440,75 @@ private struct MoriModelsDialStage: View {
         }
         .frame(height: 224)
         .onAppear {
-            poseX = Double(mainDepth)
-            bars = Self.samples(poseX)
+            let stops = stopCount(for: 0)
+            poseX = Self.clamp(Double(mainDepth), 0, Double(max(0, stops - 1)))
+            bars = Self.samples(poseX, stops: stops)
         }
         .onChange(of: mainDepth) { _, next in
-            if !open && role == 0 { poseX = Double(next); bars = Self.samples(poseX) }
+            if !open && role == 0 {
+                let stops = stopCount(for: 0)
+                poseX = Self.clamp(Double(next), 0, Double(max(0, stops - 1)))
+                bars = Self.samples(poseX, stops: stops)
+            }
         }
         .onChange(of: workerDepth) { _, next in
-            if !open && role == 1 { poseX = Double(next); bars = Self.samples(poseX) }
+            if !open && role == 1 {
+                let stops = stopCount(for: 1)
+                poseX = Self.clamp(Double(next), 0, Double(max(0, stops - 1)))
+                bars = Self.samples(poseX, stops: stops)
+            }
+        }
+        .onChange(of: mainCapability) { _, cap in
+            if open && role == 0 && !cap.isSupported { foldHome(); return }
+            if role == 0 {
+                let stops = max(1, cap.supported.count)
+                poseX = Self.clamp(Double(mainDepth), 0, Double(max(0, stops - 1)))
+                bars = Self.samples(poseX, stops: stops)
+            }
+        }
+        .onChange(of: workerCapability) { _, cap in
+            if open && role == 1 && !cap.isSupported { foldHome(); return }
+            if role == 1 {
+                let stops = max(1, cap.supported.count)
+                poseX = Self.clamp(Double(workerDepth), 0, Double(max(0, stops - 1)))
+                bars = Self.samples(poseX, stops: stops)
+            }
         }
         .onDisappear {
             animTask?.cancel(); closeTask?.cancel()
         }
     }
 
-    // MARK: - Canvas Painting (1:1 v61 port)
+    // MARK: - Minimalist Top Readout & Stop Markers
+
+    private func rulerOverlayView(labels: [String], slotSize: CGSize, activeIdx: Int) -> some View {
+        ZStack(alignment: .topLeading) {
+            Text(labels[activeIdx])
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(MoriStyle.ink)
+                .lineLimit(1)
+                .contentTransition(.numericText())
+                .animation(still ? nil : .easeOut(duration: 0.16), value: activeIdx)
+                .frame(width: slotSize.width, height: 18, alignment: .center)
+                .offset(y: 4)
+
+            HStack(spacing: 0) {
+                ForEach(0..<labels.count, id: \.self) { idx in
+                    let current = idx == activeIdx
+                    Capsule()
+                        .fill(current ? MoriStyle.ink : MoriStyle.ink.opacity(0.20))
+                        .frame(width: current ? 11 : 3.5, height: 3.5)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 12)
+                }
+            }
+            .offset(y: 84)
+            .animation(still ? nil : .spring(response: 0.28, dampingFraction: 0.82), value: activeIdx)
+        }
+        .frame(width: slotSize.width, height: slotSize.height)
+    }
+
+    // MARK: - Canvas Painting (v61 orbit + paintRuler35 sky-wave stratified capsules)
 
     private func paletteColor(_ j: Int) -> Color {
         if !multi { return store.accent.color }
@@ -1437,7 +1521,11 @@ private struct MoriModelsDialStage: View {
         let s = m.slot(role)
         let accent = store.accent.color
         let a = 1 - p
-        let baseY = Double(s.minY) + 57.0
+        let baseY = Double(s.minY) + 77.0
+        let midPos = Self.pos(poseX, stops: activeStopCount)
+        let peakX = Double(s.minX) + Double(s.width) * midPos
+        let centerTime = MoriSkyWavePalette.centerTime(poseX: poseX, labels: activeLabels)
+        let mono = MoriSkyWavePalette.monoRamp(accent: accent, isDark: isDark)
 
         func target(_ i: Double) -> Double {
             Double(s.minX) + 5.0 + (Double(s.width) - 10.0) * i / Double(Self.count - 1)
@@ -1487,7 +1575,7 @@ private struct MoriModelsDialStage: View {
             for j in 0..<42 {
                 let u = (Double(j) + 0.1) / 42.0
                 let xy = trace(u)
-                let dx = Self.mix(xy.x, target(u * 64.0), p)
+                let dx = Self.mix(xy.x, target(u * Double(Self.count - 1)), p)
                 let dy = Self.mix(xy.y + sin(245 * u) * 9 * sin(u * .pi), baseY, p)
                 let rad = 0.52 + 0.35 * Double(j % 3)
                 let sVal = sin(Double(j) * 18.0)
@@ -1506,21 +1594,69 @@ private struct MoriModelsDialStage: View {
             }
         }
 
-        // 2. 65-bar morphing waveform
+        // 2. Morphing sky-wave stratified capsules (exact paintRuler35 when open)
+        let fullW = min(6.2, max(4.0, (Double(s.width) - 10.0) / Double(Self.count) * 0.62))
         for j in 0..<Self.count {
             let u = Double(j) / Double(Self.count - 1)
             let o = orbit(0.59 - u * 0.54)
             let t = Self.soft((p - 0.14 * abs(0.5 - u) * 2.0) / 0.86)
             let x = Self.mix(o.x, target(Double(j)), t)
             let y = Self.mix(o.y, baseY, t)
-            let high = max(2.0, j < bars.count ? bars[j] : 4.0)
-            let lw = Self.mix(1.1 + Double(j % 3) * 0.35, 2.45, t)
+            let high = max(3.5, j < bars.count ? bars[j] : 4.5)
+            let lw = Self.mix(1.1 + Double(j % 3) * 0.35, simple ? 2.8 : fullW, t)
             let sVal = sin(Double(j) * 8.61)
-            let alpha = Self.mix(0.23 + 0.42 * sVal * sVal, 0.1 + 0.86 * Self.unit((high - 4) / 22), t)
-            var bar = Path()
-            bar.move(to: CGPoint(x: x, y: y))
-            bar.addLine(to: CGPoint(x: x, y: y - 0.1 - high * t))
-            ctx.stroke(bar, with: .color(paletteColor(j).opacity(alpha)), style: StrokeStyle(lineWidth: lw, lineCap: .round))
+            let dEdge = abs(u - 0.5) * 2.0
+            let fade = min(1.0, max(0.14, (1.0 - dEdge) * 3.2 + 0.11))
+
+            if t < 0.995 {
+                let orbitAlpha = (0.23 + 0.42 * sVal * sVal) * (1 - t)
+                var seg = Path()
+                seg.move(to: CGPoint(x: x, y: y))
+                seg.addLine(to: CGPoint(x: x, y: y - 0.1 - high * t))
+                ctx.stroke(seg, with: .color(paletteColor(j).opacity(orbitAlpha)), style: StrokeStyle(lineWidth: lw, lineCap: .round))
+            }
+            if t > 0.005 {
+                let ht = max(lw, high * t)
+                let top = y - ht
+                let barTime = centerTime + (x - peakX) * 0.48
+                let upperColor = MoriSkyWavePalette.ink(time: barTime, u: u, multi: multi, mono: mono, isDark: isDark)
+                let barPath = Path(roundedRect: CGRect(x: x - lw / 2, y: top, width: lw, height: ht), cornerRadius: lw / 2)
+                ctx.fill(barPath, with: .color(upperColor.opacity(fade * t)))
+
+                if !simple {
+                    let altColor = MoriSkyWavePalette.ink(time: barTime + 94.0, u: min(1.0, u + 0.38), multi: multi, mono: mono, isDark: isDark)
+                    var clipped = ctx
+                    clipped.clip(to: barPath)
+                    let h1 = ht * (0.35 + 0.22 * cos(barTime * 0.037))
+                    clipped.fill(Path(CGRect(x: x - lw / 2, y: y - h1, width: lw, height: h1 + 1)), with: .color(altColor.opacity(fade * t)))
+                    let h2 = ht * (0.15 + 0.10 * cos(barTime * 0.064))
+                    clipped.fill(Path(CGRect(x: x - lw / 2, y: y - h2, width: lw, height: h2 + 1)), with: .color(altColor.opacity(fade * t * 0.58)))
+
+                    if t > 0.65 && dEdge < 0.90 && abs(x - peakX) > 22 {
+                        let dustFade = fade * Self.soft((t - 0.65) / 0.35)
+                        for k in 1...3 {
+                            let rVal = (sin(Double(j) * 27.11 + Double(k) * 91.5) + 1.0) * 0.5
+                            guard rVal >= 0.29 else { continue }
+                            let sq = (0.6 + rVal) * 1.15
+                            let py = top - Double(k) * (2.2 + rVal * 3.2)
+                            ctx.fill(Path(CGRect(x: x - sq / 2, y: py - sq / 2, width: sq, height: sq)), with: .color(upperColor.opacity(dustFade * (0.9 - 0.2 * Double(k)))))
+                        }
+                    }
+                }
+            }
+        }
+
+        // Open-ruler 4-point sky sparkle stars
+        if !simple && p > 0.55 {
+            let starAlpha = Self.soft((p - 0.55) / 0.45)
+            let skyTop = baseY - 36.0
+            for (fx, fy, rawR) in [(0.18, 0.44, 3.8), (0.34, 0.20, 2.9), (0.68, 0.24, 4.2), (0.84, 0.50, 2.8)] {
+                let sx = Double(s.minX) + Double(s.width) * fx
+                guard abs(sx - peakX) > 20 else { continue }
+                let sy = skyTop + fy * 27.0
+                let col = MoriSkyWavePalette.ink(time: centerTime + (sx - peakX) * 0.48, u: fx, multi: multi, mono: mono, isDark: isDark)
+                MoriSkyWavePalette.drawStar(&ctx, at: CGPoint(x: sx, y: sy), radius: rawR, color: col, opacity: starAlpha)
+            }
         }
 
         // 3. Front orbital anchor sparks
@@ -1533,12 +1669,11 @@ private struct MoriModelsDialStage: View {
 
         // 4. Mori Comet Character (winking in orbit → open eyes jumping onto waveform)
         let idleFloat = (p < 0.01 && !still && time > 0) ? 2.2 * sin(2 * .pi * time / MoriStyle.floatPeriod) : 0
-        let cx = Self.mix(m.restCX + hoverX, Double(s.minX) + Double(s.width) * Self.pos(poseX), p)
-        let cy = Self.mix(m.restCY + hoverY + idleFloat, baseY - 39.0, p) - poseY
-        let size = Self.mix(46.0, 18.5, p)
+        let cx = Self.mix(m.restCX + hoverX, Double(s.minX) + Double(s.width) * Self.pos(poseX, stops: activeStopCount), p)
+        let cy = Self.mix(m.restCY + hoverY + idleFloat, baseY - 36.0, p) - poseY
+        let size = Self.mix(46.0, 19.0, p)
         let scaleUnit = size / 100.0
-        let angle = Self.mix(13.0 + hoverX * 0.8, 0.0, p) + poseR
-        let colorBlend = Self.soft((p - 0.45) / 0.55)
+        let angle = Self.mix(13.0 + hoverX * 0.8, 6.0, p) + poseR
 
         var face = ctx
         face.translateBy(x: cx, y: cy)
@@ -1547,9 +1682,6 @@ private struct MoriModelsDialStage: View {
         face.translateBy(x: -50, y: -50)
 
         face.fill(Self.moriContour, with: .color(MoriStyle.ink))
-        if colorBlend > 0.005 {
-            face.fill(Self.moriContour, with: .color(accent.opacity(colorBlend)))
-        }
 
         let blinkPeriod = 5.8
         let blink = (time > 0 && !still && p < 0.01) ? min(1.0, abs(time.truncatingRemainder(dividingBy: blinkPeriod) - 4.18) * 14.0) : 1.0
@@ -1600,10 +1732,13 @@ private struct MoriModelsDialStage: View {
 
     private func toggleDial(_ targetRole: Int) {
         if open && role == targetRole { foldHome(); return }
+        guard (targetRole == 1 ? workerCanDepth : mainCanDepth) else { return }
         cancelAnim()
         open = true; role = targetRole; phase = 0
-        poseX = Double(depthOf(targetRole)); poseY = 0; poseS = 0; poseR = 0
-        bars = Self.samples(poseX)
+        let stops = stopCount(for: targetRole)
+        poseX = Self.clamp(Double(depthOf(targetRole)), 0, Double(max(0, stops - 1)))
+        poseY = 0; poseS = 0; poseR = 0
+        bars = Self.samples(poseX, stops: stops)
         fold(enter: true)
     }
 
@@ -1612,6 +1747,7 @@ private struct MoriModelsDialStage: View {
         let baseY = poseY, baseR = poseR
         let dur = role == 1 ? 565.0 : 490.0
         let arcHeight = role == 1 ? 35.0 : 24.0
+        let stops = activeStopCount
         play(ms: dur) { t in
             let u = Self.unit((t - 0.09) / 0.73)
             let takeoff = Self.pulse(t / 0.2)
@@ -1622,9 +1758,9 @@ private struct MoriModelsDialStage: View {
             poseY = baseY * (1 - u) + arcHeight * arc - 3 * takeoff - 3 * land + echo
             poseR = baseR * (1 - u) + (enter ? -13.0 : 14.0) * arc
             poseS = 0.105 * takeoff - 0.045 * arc + 0.115 * land - 0.045 * echo
-            let baseBars = Self.samples(poseX)
+            let baseBars = Self.samples(poseX, stops: stops)
             bars = baseBars.enumerated().map { j, n in
-                n + (2 * arc - 4 * land + echo) * Self.wing(Double(j) / 64.0, poseX)
+                n + (2 * arc - 4 * land + echo) * Self.wing(Double(j) / Double(Self.count - 1), poseX, stops: stops)
             }
         } done: {
             done?()
@@ -1661,7 +1797,8 @@ private struct MoriModelsDialStage: View {
     private func pickLevel(_ next: Int, snap: Bool, keyboard: Bool) {
         guard open else { return }
         phase = 1
-        let val = Int(Self.clamp(Double(next), 0, 3))
+        let stops = activeStopCount
+        let val = Int(Self.clamp(Double(next), 0, Double(max(0, stops - 1))))
         let fromX = poseX, fromY = poseY, fromR = poseR, fromS = poseS
         let initial = bars
         let d = Double(val) - fromX
@@ -1692,17 +1829,17 @@ private struct MoriModelsDialStage: View {
             let rise = Self.soft((u - 0.42) / 0.55)
             let ripple = Self.unit((land - 18.0) / 165.0)
             bars = (0..<Self.count).map { j in
-                let x = Double(j) / 64.0
-                if snap { return Self.peak(x, poseX) }
-                let val0 = j < initial.count ? initial[j] : 4.0
-                let delta = abs(x - Self.pos(Double(val)))
+                let x = Double(j) / Double(Self.count - 1)
+                if snap { return Self.peak(x, poseX, stops: stops) }
+                let val0 = j < initial.count ? initial[j] : 4.5
+                let delta = abs(x - Self.pos(Double(val), stops: stops))
                 let sFloor = sin(Double(j) * 0.8)
-                let floorVal = 3.6 + 1.5 * sFloor * sFloor
+                let floorVal = 4.2 + 1.5 * sFloor * sFloor
                 let echo = 3.7 * Self.pulse(ripple) * exp(-450 * pow(delta - 0.04 - ripple * 0.31, 2))
-                return floorVal + (val0 - floorVal) * release + (Self.peak(x, Double(val)) - floorVal) * rise - impact * Self.wing(x, Double(val)) + echo
+                return max(3.5, floorVal + (val0 - floorVal) * release + (Self.peak(x, Double(val), stops: stops) - floorVal) * rise - impact * Self.wing(x, Double(val), stops: stops) + echo)
             }
         } done: {
-            bars = Self.samples(Double(val))
+            bars = Self.samples(Double(val), stops: stops)
             if !keyboard { planClose() }
         }
     }
@@ -1866,6 +2003,8 @@ private struct MoriProviderEditor: View {
     @State private var revealKey = false
     @State private var scope = "full_trust"
     @State private var allowCrossRestricted = false
+    @State private var useCustomReasoning = false
+    @State private var customEfforts: Set<String> = []
     @State private var custom = false
     @State private var saving = false
     @State private var confirmClear = false
@@ -1967,6 +2106,7 @@ private struct MoriProviderEditor: View {
                             Toggle("", isOn: $allowCrossRestricted).labelsHidden().toggleStyle(.switch).controlSize(.small)
                         }.frame(height: 32)
                     }
+                    reasoningOverrideRow
                 }
                 if secret == "CUSTOM_RELAY_API_KEY" {
                     Text(zh ? "第三方接入共用一个密钥。保存新密钥会同时更新其他使用它的模型。" : "Third-party connections share a key. Replacing it affects all models using it.")
@@ -2024,6 +2164,69 @@ private struct MoriProviderEditor: View {
         }
     }
 
+    @ViewBuilder
+    private var reasoningOverrideRow: some View {
+        let cap = store.reasoningCapability(forSlot: role.id)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                Text(zh ? "思考档位" : "Thinking").font(.system(size: 12.5)).foregroundStyle(MoriStyle.secondary).frame(width: 84, alignment: .leading)
+                HStack(spacing: 4) {
+                    ForEach([(false, zh ? "自动识别" : "Auto"), (true, zh ? "自定义" : "Custom")], id: \.0) { isCustomOpt, title in
+                        let active = useCustomReasoning == isCustomOpt
+                        Button {
+                            useCustomReasoning = isCustomOpt
+                            if isCustomOpt && customEfforts.isEmpty && cap.isSupported {
+                                customEfforts = Set(cap.supported)
+                            }
+                        } label: {
+                            Text(title)
+                                .font(.system(size: 12, weight: active ? .medium : .regular))
+                                .foregroundStyle(active ? MoriStyle.ink : MoriStyle.secondary)
+                                .padding(.horizontal, 10).frame(height: 28)
+                                .background(active ? MoriStyle.elevated : .clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                .contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
+                }
+                .padding(3)
+                .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                Spacer()
+            }
+            if useCustomReasoning {
+                HStack(spacing: 6) {
+                    Spacer().frame(width: 90)
+                    HStack(spacing: 5) {
+                        ForEach(MoriEffortCatalog.allKeys, id: \.self) { effort in
+                            let selected = customEfforts.contains(effort)
+                            Button {
+                                if selected { customEfforts.remove(effort) } else { customEfforts.insert(effort) }
+                            } label: {
+                                Text(MoriEffortCatalog.label(for: effort, zh: zh, compact: true))
+                                    .font(.system(size: 11.5, weight: selected ? .medium : .regular))
+                                    .foregroundStyle(selected ? MoriStyle.canvas : MoriStyle.secondary)
+                                    .padding(.horizontal, 8).frame(height: 24)
+                                    .background(selected ? store.accent.color : MoriStyle.surface, in: Capsule())
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                }
+                HStack(spacing: 12) {
+                    Spacer().frame(width: 84)
+                    Text(customEfforts.isEmpty
+                         ? (zh ? "未勾选任何档位时将视为不支持思考的模型" : "Leave empty for non-reasoning models")
+                         : (zh ? "将按所选档位动态显示思考拨盘" : "Depth dial adapts to selected levels"))
+                        .font(.caption).foregroundStyle(MoriStyle.quiet)
+                }
+            } else {
+                HStack(spacing: 12) {
+                    Spacer().frame(width: 84)
+                    Text(MoriEffortCatalog.summary(for: cap, zh: zh))
+                        .font(.caption).foregroundStyle(MoriStyle.quiet)
+                }
+            }
+        }
+    }
+
     private func chooseProvider(_ id: String) {
         vendor = id; key = ""; model = ""; failure = nil
         dialect = id == "anthropic" ? "anthropic" : id == "openai" ? "openai_responses" : "chat_completions"
@@ -2033,6 +2236,16 @@ private struct MoriProviderEditor: View {
         inherit = role != .companion && (info?.inherited ?? true)
         scope = info?.channelDataScope ?? (role == .companion ? "full_trust" : role == .worker ? "work_only" : "public_only")
         allowCrossRestricted = info?.allowCrossProviderRestricted ?? false
+        if let customList = info?.reasoningSupportedEfforts {
+            useCustomReasoning = true
+            customEfforts = Set(MoriEffortCatalog.normalize(customList))
+        } else if info?.reasoningCapability?.source == "custom" {
+            useCustomReasoning = true
+            customEfforts = Set(info?.reasoningCapability?.supported ?? [])
+        } else {
+            useCustomReasoning = false
+            customEfforts = Set(store.reasoningCapability(forSlot: role.id).supported)
+        }
         guard let info, !inherit, info.protocolName != "mock", info.isMock != true || info.protocolName != nil else { return }
         address = info.baseUrl ?? ""; model = info.model ?? ""
         custom = !address.isEmpty || info.vendor == "custom_relay"
@@ -2043,11 +2256,14 @@ private struct MoriProviderEditor: View {
     private func save() {
         guard valid, !saving else { return }
         saving = true
+        let hadCustom = info?.reasoningSupportedEfforts != nil || info?.reasoningCapability?.source == "custom"
         Task {
             let ok = await store.saveModelSlotConfig(
                 slot: role.id, protocolName: dialect, vendor: dialect == "chat_completions" ? vendor : nil,
                 model: model, baseUrl: custom ? endpoint : "", secretName: secret, apiKey: key, inheritCompanion: inherit,
-                channelDataScope: scope, allowCrossProviderRestricted: role == .companion ? nil : allowCrossRestricted
+                channelDataScope: scope, allowCrossProviderRestricted: role == .companion ? nil : allowCrossRestricted,
+                reasoningSupportedEfforts: useCustomReasoning ? MoriEffortCatalog.normalize(Array(customEfforts)) : nil,
+                clearCustomReasoningEfforts: !useCustomReasoning && hadCustom
             )
             saving = false
             if ok { key = ""; dismiss() } else { failure = store.toastMessage ?? (zh ? "未能保存，请重试。" : "Unable to save. Try again.") }

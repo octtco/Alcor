@@ -6,10 +6,11 @@ import { classifyLocalSensitivity, type KernelToolGateway } from "../../kernel/t
 import type {
   ActiveTurnSnapshot, ApprovalRequestRecord, BudgetSummary, ChannelDataScope, DeviceContext, MessageImageAttachment,
   MessageRecord, ModelConversationItem, ModelStreamRequest, ModelToolCall, ModelUsage, PersistedToolTraceEntry,
-  RuntimeEvent, SessionRecord, StoredDataClass, StructuredFactCard, TelemetryTaskKind, ToolExecutionRecord,
+  ReasoningEffort, RuntimeEvent, SessionRecord, StoredDataClass, StructuredFactCard, TelemetryTaskKind, ToolExecutionRecord,
 } from "../../types.ts";
 import type { ContextContributor, LifecycleHooks } from "../extensions/types.ts";
 import { COMPANION_GROUNDING_PROTOCOL, type IdentityStore } from "../identity/identity_store.ts";
+import { stepDownReasoningEffort } from "../providers/reasoning_capability.ts";
 import {
   buildConversationItems, buildStaticInstructions, collectDynamicTurnContext, deriveSafeTitle,
   isImageInputRejectionError, prepareWireItems, PRIVATE_SCOPE_TOOLS, readWorkspaceImage, selectContextHistory, toolAllowedInSession,
@@ -139,7 +140,12 @@ const MAX_EVENT_BUFFER = 512;
 function isReasoningRejection(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
   const { status, body, message } = err as { status?: number; body?: string; message?: string };
-  return status === 400 && /reasoning|thinking|effort|unknown parameter/i.test([body, message].join("\n"));
+  if (status !== 400) return false;
+  const text = [body, message].join("\n");
+  return /reasoning|thinking|effort|output_config|budget_tokens|unknown parameter/i.test(text)
+    || /\blevels?\b.{0,40}\b(?:not supported|unsupported|invalid)\b/i.test(text)
+    || /\bvalid levels?\b/i.test(text)
+    || /\b(?:none|minimal|low|medium|high|xhigh|max)\b.{0,24}\b(?:not supported|unsupported|invalid)\b/i.test(text);
 }
 function isSystemSyntheticMessage(msg: Pick<MessageRecord, "content" | "metadata">): boolean {
   if (msg.metadata.systemContinuation === true) return true;
@@ -514,6 +520,8 @@ export class AssistantRuntime {
     const rwLock = new ToolRwLock();
     let accumulated = "", reasoningAccumulated = "", lastResponseId: string | null = null, lastFlushAt = Date.now();
     let imagesDisabled = false, reasoningDisabled = false, hasRestrictedSteers = false;
+    let reasoningEffortOverride: ReasoningEffort | undefined;
+    let reasoningStepDownCount = 0;
     let allowRestrictedModelEgress = initialRestrictedOptIn;
     let compaction: CompactionEvent | undefined;
     const restrictsOriginal = responseDataClass === "restricted" || items.some((i) => i.dataClass === "restricted");
@@ -593,9 +601,17 @@ export class AssistantRuntime {
           const turnStart = currentItem ? items.indexOf(currentItem) : -1;
           request.currentTurnItemStart = turnStart >= 0 ? turnStart : undefined;
           request.messages = modelMessagesFromItems(wireItems);
-          if (chat?.effort) { request.reasoningEffort = chat.effort; request.reasoningSummary = chat.effort !== "off"; }
+          const effectiveEffort = reasoningEffortOverride ?? chat?.effort;
+          if (effectiveEffort !== undefined) {
+            request.reasoningEffort = effectiveEffort;
+            request.reasoningSummary = effectiveEffort !== "off";
+          }
           if (chat?.slot) chatOptions(chat, session, this.gateway);
-          if (reasoningDisabled) { request.reasoningEffort = "off"; request.reasoningSummary = false; request.omitReasoningParameters = true; }
+          if (reasoningDisabled) {
+            request.reasoningEffort = "off";
+            request.reasoningSummary = false;
+            request.omitReasoningParameters = true;
+          }
           request.metadata = { ...request.metadata, compaction };
           try {
             for await (const chunk of this.gateway.streamModel(request)) {
@@ -633,9 +649,23 @@ export class AssistantRuntime {
               this.db.appendAuditEvent({ eventType: "runtime.images_stripped_fallback", sessionId: session.id, actor: "agent", dataClass: responseDataClass, payload: { messageId: assistantMessage.id, stepIndex: step + 1 } });
               continue;
             }
-            if (!reasoningDisabled && (chat?.effort ?? providerInfo.reasoningEffort) !== undefined && isReasoningRejection(error)) {
-              reasoningDisabled = true;
-              this.db.appendAuditEvent({ eventType: "runtime.reasoning_effort_fallback", sessionId: session.id, actor: "agent", dataClass: responseDataClass, payload: { messageId: assistantMessage.id, stepIndex: step + 1 } });
+            const currentEffort = reasoningEffortOverride ?? chat?.effort ?? providerInfo.reasoningEffort;
+            if (!reasoningDisabled && currentEffort !== undefined && isReasoningRejection(error)) {
+              const stepped = reasoningStepDownCount < 2 ? stepDownReasoningEffort(currentEffort) : "omit";
+              if (stepped === "omit") {
+                reasoningDisabled = true;
+                reasoningEffortOverride = undefined;
+              } else {
+                reasoningStepDownCount += 1;
+                reasoningEffortOverride = stepped;
+              }
+              this.db.appendAuditEvent({
+                eventType: "runtime.reasoning_effort_fallback",
+                sessionId: session.id,
+                actor: "agent",
+                dataClass: responseDataClass,
+                payload: { messageId: assistantMessage.id, stepIndex: step + 1, from: currentEffort, to: stepped },
+              });
               continue;
             }
             if (compactedOverflow || !isContextOverflowError(error) || !await compact(request, "overflow", Math.max(512, Math.floor(compactionKeepRecentTokens / 2)))) throw error;

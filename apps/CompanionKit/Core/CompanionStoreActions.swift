@@ -738,10 +738,12 @@ public extension CompanionStore {
     }
 
     func setReasoningEffort(_ effort: String, forSlot slot: String = "companion") async {
+        let cap = reasoningCapability(forSlot: slot)
+        let resolved = cap.isSupported ? MoriEffortCatalog.clampedEffort(effort, in: cap) : effort
         let prev = slot == "worker" ? workerReasoningEffort : companionReasoningEffort
-        if slot == "worker" { workerReasoningEffort = effort } else { companionReasoningEffort = effort }
+        if slot == "worker" { workerReasoningEffort = resolved } else { companionReasoningEffort = resolved }
         do {
-            let patch: [String: Any] = ["slotReasoning": [slot: ["reasoningEffort": effort, "reasoningSummary": effort != "off"] as [String: Any]] as [String: Any]]
+            let patch: [String: Any] = ["slotReasoning": [slot: ["reasoningEffort": resolved, "reasoningSummary": resolved != "off"] as [String: Any]] as [String: Any]]
             if let updated = try await api.updateModelSettings(baseURL: serverURL, patch: patch) { applyModelSettings(updated, fallbackStatus: status) }
         } catch {
             if slot == "worker" { workerReasoningEffort = prev } else { companionReasoningEffort = prev }
@@ -749,7 +751,20 @@ public extension CompanionStore {
         }
     }
 
-    func saveModelSlotConfig(slot: String, protocolName: String, vendor: String?, model: String, baseUrl: String, secretName: String, apiKey: String, inheritCompanion: Bool, channelDataScope: String? = nil, allowCrossProviderRestricted: Bool? = nil) async -> Bool {
+    func saveModelSlotConfig(
+        slot: String,
+        protocolName: String,
+        vendor: String?,
+        model: String,
+        baseUrl: String,
+        secretName: String,
+        apiKey: String,
+        inheritCompanion: Bool,
+        channelDataScope: String? = nil,
+        allowCrossProviderRestricted: Bool? = nil,
+        reasoningSupportedEfforts: [String]? = nil,
+        clearCustomReasoningEfforts: Bool = false
+    ) async -> Bool {
         do {
             let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
             if !inheritCompanion && protocolName != "mock" && !trimmedKey.isEmpty {
@@ -767,6 +782,13 @@ public extension CompanionStore {
                 if let s = existing?.reasoningSummary { cfg["reasoningSummary"] = s }
                 if let sc = channelDataScope ?? existing?.channelDataScope { cfg["channelDataScope"] = sc }
                 if let ac = allowCrossProviderRestricted ?? existing?.allowCrossProviderRestricted { cfg["allowCrossProviderRestricted"] = ac }
+                if clearCustomReasoningEfforts {
+                    cfg["reasoningSupportedEfforts"] = NSNull()
+                } else if let customEfforts = reasoningSupportedEfforts {
+                    cfg["reasoningSupportedEfforts"] = MoriEffortCatalog.normalize(customEfforts)
+                } else if let existingCustom = existing?.reasoningSupportedEfforts {
+                    cfg["reasoningSupportedEfforts"] = existingCustom
+                }
                 patch = [slot: cfg]
             }
             if let updated = try await api.updateModelSettings(baseURL: serverURL, patch: patch) { applyModelSettings(updated, fallbackStatus: status) }

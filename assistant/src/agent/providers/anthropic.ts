@@ -1,4 +1,4 @@
-import type { ModelProvider, ModelProviderRequest, ModelStreamChunk, ModelToolCall, ModelUsage, SupportedImageMime } from "../../types.ts";
+import type { ModelProvider, ModelProviderRequest, ModelStreamChunk, ModelToolCall, ModelUsage, ReasoningEffort, SupportedImageMime } from "../../types.ts";
 import { createToolCallIdMap, parseToolArguments } from "../core/rolling_context.ts";
 import { providerStreamError, readProviderHttpError, retryOptions, StreamInterruptedError, streamWithRetry, type ProviderRetryOptions } from "./http_retry.ts";
 import { parseSseStream } from "./openai.ts";
@@ -18,6 +18,15 @@ type Block = (
   | { type: "tool_use"; id: string; name: string; input: Record<string, unknown> }
   | { type: "tool_result"; tool_use_id: string; content: string }
 ) & { cache_control?: typeof EPHEMERAL };
+
+const ANTHROPIC_FIXED_BUDGETS: Record<Exclude<ReasoningEffort, "off">, number> = {
+  minimal: 1024,
+  low: 2048,
+  medium: 6144,
+  high: 12288,
+  xhigh: 20480,
+  max: 32768,
+};
 
 const sendable = (b: Block) => (b.type === "text" ? b.text.length > 0 : b.type === "thinking" ? Boolean(b.signature) : true);
 
@@ -72,15 +81,15 @@ export class AnthropicMessagesProvider implements ModelProvider {
     const payload: Record<string, unknown> = { model: this.model, messages, max_tokens: request.maxOutputTokens, stream: true };
     const effort = request.reasoningEffort;
     if (effort && !request.omitReasoningParameters) {
-      const fixedBudget = /^claude-(?:3|opus-4-[015]|sonnet-4-[05]|haiku-4-5)/i.test(this.model);
+      const fixedBudget = /^claude-(?:3|opus-4[-.][015]|sonnet-4[-.][05]|haiku-4[-.]5)/i.test(this.model);
       if (effort === "off") { if (!fixedBudget) payload.thinking = { type: "disabled" }; }
       else if (fixedBudget) {
-        const budget = { low: 2048, medium: 6144, high: 12288 }[effort];
+        const budget = ANTHROPIC_FIXED_BUDGETS[effort];
         payload.max_tokens = Math.max(request.maxOutputTokens, budget + 1024);
         payload.thinking = { type: "enabled", budget_tokens: budget };
       } else {
         payload.thinking = { type: "adaptive", ...(request.reasoningSummary !== false ? { display: "summarized" } : {}) };
-        payload.output_config = { effort };
+        payload.output_config = { effort: effort === "minimal" ? "low" : effort };
       }
     }
     if (request.instructions) payload.system = [{ type: "text", text: request.instructions, cache_control: EPHEMERAL }];

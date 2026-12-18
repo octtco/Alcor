@@ -27,12 +27,32 @@ struct HubSettingsView<CaptureSection: View>: View {
                     }
                 }
                 hairline
-                row(isZh ? "主对话思考深度" : "Companion Reasoning", subtitle: isZh ? "关闭可降低延迟，中/高档开启深度推理" : "Reasoning effort for main chat") {
-                    effortPicker(selection: store.companionReasoningEffort) { next in Task { await store.setReasoningEffort(next, forSlot: "companion") } }
+                let compCap = store.reasoningCapability(forSlot: "companion")
+                let workerCap = store.reasoningCapability(forSlot: "worker")
+                row(
+                    isZh ? "主对话思考深度" : "Companion Reasoning",
+                    subtitle: !compCap.isSupported
+                        ? (isZh ? "当前模型不支持思考深度调节" : "Not supported by the active model")
+                        : (!compCap.supportsOff
+                            ? (isZh ? "当前模型不支持关闭思考" : "This model always uses thinking")
+                            : (isZh ? "关闭可降低延迟，中/高档开启深度推理" : "Reasoning effort for main chat"))
+                ) {
+                    effortPicker(selection: store.companionReasoningEffort, capability: compCap) { next in
+                        Task { await store.setReasoningEffort(next, forSlot: "companion") }
+                    }
                 }
                 hairline
-                row(isZh ? "后台 Worker 思考深度" : "Worker Reasoning", subtitle: isZh ? "用于多步骤后台任务推理" : "Reasoning effort for background workers") {
-                    effortPicker(selection: store.workerReasoningEffort) { next in Task { await store.setReasoningEffort(next, forSlot: "worker") } }
+                row(
+                    isZh ? "后台 Worker 思考深度" : "Worker Reasoning",
+                    subtitle: !workerCap.isSupported
+                        ? (isZh ? "当前模型不支持思考深度调节" : "Not supported by the worker model")
+                        : (!workerCap.supportsOff
+                            ? (isZh ? "当前模型不支持关闭思考" : "This model always uses thinking")
+                            : (isZh ? "用于多步骤后台任务推理" : "Reasoning effort for background workers"))
+                ) {
+                    effortPicker(selection: store.workerReasoningEffort, capability: workerCap) { next in
+                        Task { await store.setReasoningEffort(next, forSlot: "worker") }
+                    }
                 }
                 hairline
                 fieldRow(isZh ? "服务地址" : "Backend URL", subtitle: connectionSubtitle) {
@@ -264,8 +284,23 @@ struct HubSettingsView<CaptureSection: View>: View {
 
     private var hairline: some View { Rectangle().fill(ChromaticPalette.hairline).frame(height: 1) }
 
-    private func effortPicker(selection: String, onSelect: @escaping (String) -> Void) -> some View {
-        segmented(selection, [("off", isZh ? "关" : "Off"), ("low", isZh ? "低" : "Low"), ("medium", isZh ? "中" : "Med"), ("high", isZh ? "高" : "High")], onSelect: onSelect)
+    @ViewBuilder
+    private func effortPicker(
+        selection: String,
+        capability: MoriReasoningCapability,
+        onSelect: @escaping (String) -> Void
+    ) -> some View {
+        if capability.isSupported {
+            let compact = capability.supported.count >= 5
+            let labels = MoriEffortCatalog.labels(for: capability, zh: isZh, compact: compact)
+            let options = Array(zip(capability.supported, labels))
+            let clamped = MoriEffortCatalog.clampedEffort(selection, in: capability)
+            segmented(clamped, options, onSelect: onSelect)
+        } else {
+            Text(isZh ? "无思考档位" : "Not supported")
+                .font(.system(size: 11.5))
+                .foregroundStyle(ChromaticPalette.fgMuted)
+        }
     }
 
     private func segmented(_ selection: String, _ options: [(String, String)], onSelect: @escaping (String) -> Void) -> some View {

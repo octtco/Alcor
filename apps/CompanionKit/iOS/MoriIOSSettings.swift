@@ -57,27 +57,7 @@ private struct MoriSwipeBackEnabler: UIViewControllerRepresentable {
     }
 }
 
-// MARK: - Shared Effort Utilities (Wired to Real V1.3 Slots)
-
-enum MoriEffortCatalog {
-    static let keys = ["off", "low", "medium", "high"]
-
-    static func labels(_ zh: Bool) -> [String] {
-        zh ? ["关闭", "轻量", "均衡", "深度"] : ["Off", "Low", "Medium", "High"]
-    }
-
-    static func index(for key: String) -> Int {
-        keys.firstIndex(of: key.lowercased()) ?? 0
-    }
-
-    static func label(for key: String, zh: Bool) -> String {
-        labels(zh)[index(for: key)]
-    }
-
-    static func key(for index: Int) -> String {
-        keys[max(0, min(keys.count - 1, index))]
-    }
-}
+// MARK: - Mascot Mood Catalog
 
 enum MoriMascotMoodCatalog {
     struct Option: Identifiable {
@@ -229,6 +209,7 @@ struct MoriIOSToggleStyle: ToggleStyle {
 
 struct MoriMiniDepthWave: View {
     let depthIndex: Int
+    var totalLevels: Int = 4
     let accent: Color
     var compact: Bool = false
 
@@ -237,7 +218,10 @@ struct MoriMiniDepthWave: View {
     private var still: Bool { sysReduce || appReduce }
 
     private func barHeight(_ i: Int) -> CGFloat {
-        let d = Double(i) - Double(depthIndex) * 5.0 - 4.0
+        let clampedIdx = max(0, min(max(0, totalLevels - 1), depthIndex))
+        let progress = totalLevels <= 1 ? 0.5 : Double(clampedIdx) / Double(totalLevels - 1)
+        let centerBar = 4.0 + progress * 15.0
+        let d = Double(i) - centerBar
         let raw = 2.0 + abs(3.0 * sin(Double(i) * 0.65)) + 17.0 * exp(-pow(d / 3.3, 2))
         return CGFloat(raw.rounded())
     }
@@ -252,6 +236,7 @@ struct MoriMiniDepthWave: View {
         }
         .frame(height: 26)
         .animation(still ? nil : .easeOut(duration: 0.24), value: depthIndex)
+        .animation(still ? nil : .easeOut(duration: 0.24), value: totalLevels)
         .accessibilityHidden(true)
     }
 }
@@ -751,20 +736,28 @@ struct MoriSettingsDepthSheet: View {
         self.store = store
         self.slot = slot
         self.title = title
+        let cap = store.reasoningCapability(forSlot: slot)
         let initialEffort = slot == "worker" ? store.workerReasoningEffort : store.companionReasoningEffort
-        _selectedIndex = State(initialValue: MoriEffortCatalog.index(for: initialEffort))
+        _selectedIndex = State(initialValue: MoriEffortCatalog.index(for: initialEffort, in: cap))
     }
 
     private var zh: Bool { store.language == .zh }
     private var preferredScheme: ColorScheme? {
         appearance == "dark" ? .dark : appearance == "light" ? .light : nil
     }
+    private var capability: MoriReasoningCapability {
+        store.reasoningCapability(forSlot: slot)
+    }
     private var currentBackendEffort: String {
         slot == "worker" ? store.workerReasoningEffort : store.companionReasoningEffort
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        let cap = capability
+        let compactLabels = cap.supported.count >= 5
+        let labels = MoriEffortCatalog.labels(for: cap, zh: zh, compact: compactLabels)
+
+        return VStack(spacing: 0) {
             MoriSettingsSheetHeader(
                 title: title,
                 doneLabel: zh ? "完成" : "Done",
@@ -774,21 +767,35 @@ struct MoriSettingsDepthSheet: View {
             }
 
             VStack(spacing: 10) {
-                MoriDepthWave(
-                    labels: MoriEffortCatalog.labels(zh),
-                    accent: store.accent.color,
-                    selected: Binding(
-                        get: { selectedIndex },
-                        set: { next in
-                            selectedIndex = next
-                            commitEffort(MoriEffortCatalog.key(for: next))
-                        }
-                    ),
-                    zh: zh,
-                    labelColor: store.accent.textColor
-                )
-                .disabled(!store.connectionState.isConnected)
-                .opacity(store.connectionState.isConnected ? 1 : 0.5)
+                if cap.isSupported {
+                    MoriDepthWave(
+                        labels: labels,
+                        accent: store.accent.color,
+                        selected: Binding(
+                            get: { min(max(0, selectedIndex), max(0, labels.count - 1)) },
+                            set: { next in
+                                selectedIndex = next
+                                commitEffort(MoriEffortCatalog.key(for: next, in: cap))
+                            }
+                        ),
+                        zh: zh,
+                        labelColor: store.accent.textColor
+                    )
+                    .disabled(!store.connectionState.isConnected)
+                    .opacity(store.connectionState.isConnected ? 1 : 0.5)
+
+                    if !cap.supportsOff {
+                        Text(zh ? "当前模型不支持关闭思考" : "This model always uses thinking")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(MoriStyle.quiet)
+                    }
+                } else {
+                    Text(zh ? "当前模型不支持思考深度调节。" : "This model does not support thinking depth.")
+                        .font(.system(size: 14))
+                        .foregroundStyle(MoriStyle.quiet)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 36)
+                }
 
                 if !store.connectionState.isConnected {
                     Text(zh ? "当前离线，连接后端后可修改默认思考深度。" : "Offline. Connect to change default depth.")
@@ -807,7 +814,12 @@ struct MoriSettingsDepthSheet: View {
         .preferredColorScheme(preferredScheme)
         .onChange(of: currentBackendEffort) { _, next in
             if pendingKey == nil {
-                selectedIndex = MoriEffortCatalog.index(for: next)
+                selectedIndex = MoriEffortCatalog.index(for: next, in: capability)
+            }
+        }
+        .onChange(of: capability) { _, nextCap in
+            if pendingKey == nil {
+                selectedIndex = MoriEffortCatalog.index(for: currentBackendEffort, in: nextCap)
             }
         }
     }
@@ -970,8 +982,9 @@ struct MoriIOSSettingsRoot<CaptureSection: View>: View {
     // MARK: - Airy Settings Home (iPhone 05 Screen 3)
 
     private func airySettingsHome(narrow: Bool, inset: CGFloat) -> some View {
-        let depthIndex = MoriEffortCatalog.index(for: store.companionReasoningEffort)
-        let depthLabel = MoriEffortCatalog.label(for: store.companionReasoningEffort, zh: zh)
+        let companionCap = store.reasoningCapability(forSlot: "companion")
+        let depthIndex = MoriEffortCatalog.index(for: store.companionReasoningEffort, in: companionCap)
+        let depthLabel = MoriEffortCatalog.label(for: store.companionReasoningEffort, in: companionCap, zh: zh)
         let resolvedMood = MoriMoodResolver.resolve(
             store: store,
             followMood: followMood,
@@ -1044,26 +1057,39 @@ struct MoriIOSSettingsRoot<CaptureSection: View>: View {
                         }
                         .buttonStyle(MoriSettingsPressStyle())
 
-                        Button {
-                            ChromaticHaptics.soft()
-                            showingHomeDepthSheet = true
-                        } label: {
-                            HStack(spacing: narrow ? 5 : 8) {
-                                MoriMiniDepthWave(
-                                    depthIndex: depthIndex,
-                                    accent: store.accent.color,
-                                    compact: narrow
-                                )
-                                Text(depthLabel)
-                                    .font(.system(size: 12, weight: .regular))
-                                    .foregroundStyle(store.accent.textColor)
-                                    .fixedSize()
+                        if companionCap.isSupported {
+                            Button {
+                                ChromaticHaptics.soft()
+                                showingHomeDepthSheet = true
+                            } label: {
+                                HStack(spacing: narrow ? 5 : 8) {
+                                    MoriMiniDepthWave(
+                                        depthIndex: depthIndex,
+                                        totalLevels: companionCap.supported.count,
+                                        accent: store.accent.color,
+                                        compact: narrow
+                                    )
+                                    Text(depthLabel)
+                                        .font(.system(size: 12, weight: .regular))
+                                        .foregroundStyle(store.accent.textColor)
+                                        .fixedSize()
+                                }
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
                             }
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
+                            .buttonStyle(MoriSettingsPressStyle())
+                            .accessibilityLabel(zh ? "思考深度：\(depthLabel)" : "Thinking depth: \(depthLabel)")
+                        } else {
+                            HStack(spacing: 6) {
+                                Text(zh ? "无思考档位" : "Not supported")
+                                    .font(.system(size: 12, weight: .regular))
+                                    .foregroundStyle(MoriStyle.quiet)
+                                    .fixedSize()
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 12, weight: .regular))
+                                    .foregroundStyle(MoriStyle.dim)
+                            }
                         }
-                        .buttonStyle(MoriSettingsPressStyle())
-                        .accessibilityLabel(zh ? "思考深度：\(depthLabel)" : "Thinking depth: \(depthLabel)")
                     }
                     .frame(minHeight: 79)
 

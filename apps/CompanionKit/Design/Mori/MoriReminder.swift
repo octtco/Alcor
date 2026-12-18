@@ -537,6 +537,7 @@ struct MoriRuler: View {
     @AppStorage("mori.minimal") private var simple = false
     @AppStorage("mori.reduceMotion") private var appReduce = false
     @Environment(\.accessibilityReduceMotion) private var sysReduce
+    @Environment(\.colorScheme) private var colorScheme
     @State private var p = 0.0
     @State private var origin: Double?
     @State private var initialMinute: Double?
@@ -554,6 +555,7 @@ struct MoriRuler: View {
     @FocusState private var focus: Bool
     #endif
     private var still: Bool { sysReduce || appReduce }
+    private var isDark: Bool { colorScheme == .dark }
     private var minute: Double { (date.timeIntervalSince1970 / 60).rounded(.down) }
 
     #if os(macOS)
@@ -568,8 +570,8 @@ struct MoriRuler: View {
             ZStack(alignment: .top) {
                 Canvas { ctx, size in paint(&ctx, size: size, span: span) }
                     .allowsHitTesting(false)
-                MoriMark(accent: accent).frame(width: 22, height: 22)
-                    .rotationEffect(.degrees(faceLean), anchor: .init(x: 0.5, y: 0.8))
+                MoriMark().frame(width: 22, height: 22)
+                    .rotationEffect(.degrees(6.0 + faceLean), anchor: .init(x: 0.5, y: 0.8))
                     .scaleEffect(x: squashX, y: squashY, anchor: .bottom)
                     .rotationEffect(.degrees(lean), anchor: .init(x: 0.5, y: 0.86))
                     .offset(y: -touchLift)
@@ -756,39 +758,105 @@ struct MoriRuler: View {
         let base = size.height - 23
         let maxH = base - 29
         #endif
+        let mid = w / 2.0
+        let unitPx = w / span
         let step = w > 500 || span == 180 ? 5 : 10
+        let fullWidth = min(7.5, max(2.0, unitPx * Double(step) * 0.64))
+        let ww = simple ? min(3.0, fullWidth) : fullWidth
         let first = Int(floor((p - span / 2) / Double(step))) * step
         let earliest = MoriTime.earliest
-        let colors: [Color] = [accent, Color(hex: 0x8774FA), Color(hex: 0x529BFF), Color(hex: 0xE674A8), Color(hex: 0xF69962)]
+        let mono = MoriSkyWavePalette.monoRamp(accent: accent, isDark: isDark)
+        let tzOffsetMin = Double(TimeZone.current.secondsFromGMT(for: MoriTime.date(p)) / 60)
+        let localCenter = p + tzOffsetMin
+
         for n in stride(from: first, through: first + Int(span) + step, by: step) {
-            let a = Double(n), x = w / 2 + (a - p) * w / span
-            guard a >= earliest, a <= MoriTime.latest, x > 0, x < w else { continue }
-            let d = abs(x - w / 2) / (w / 2), fade = min(1, (1 - d) * 3.2 + 0.11)
-            let beat = sin(a * 0.034 + 1.9) * 0.135 + sin(a * 0.068) * 0.052
-            let amp = simple ? 0.22 + 0.35 * exp(-d * 7) + (n % 30 == 0 ? 0.18 : 0) : 0.105 + (1 - pow(d, 1.6)) * (0.55 + beat) + 0.34 * exp(-d * 7)
-            let h = max(2, maxH * min(1, max(0.06, amp)))
-            let bw = simple ? 3 : min(7.5, max(2, w / span * Double(step) * 0.64))
-            let tone = multi ? colors[abs(n / 45) % colors.count] : accent
-            let bar = Path(roundedRect: CGRect(x: x - bw / 2, y: base - h, width: bw, height: h), cornerRadius: bw / 2)
-            ctx.fill(bar, with: .linearGradient(Gradient(colors: [tone.opacity(fade), accent.opacity(0.38 * fade)]), startPoint: CGPoint(x: x, y: base - h), endPoint: CGPoint(x: x, y: base)))
-            if !simple && !still && d < 0.86 && abs(x - w / 2) > 23 {
-                for j in 1...3 {
-                    let f = (sin(a * 27.11 + Double(j) * 91.5) + 1) / 2
-                    if f > 0.29 {
-                        let r = 0.9 + 1.5 * f
-                        ctx.fill(Path(ellipseIn: CGRect(x: x + sin(a) * 2, y: base - h - f * 20, width: r, height: r)), with: .color(tone.opacity(fade * f)))
+            let a = Double(n)
+            let x = mid + (a - p) * unitPx
+            guard a >= earliest, a <= MoriTime.latest, x > 1, x < w - 1 else { continue }
+            let u = x / w
+            let d = abs(x - mid) / max(1.0, mid)
+            let fade = min(1.0, max(0.08, (1.0 - d) * 3.2 + 0.11))
+            let localA = a + tzOffsetMin
+            let beat = sin(localA * 0.034 + 1.9) * 0.135 + sin(localA * 0.068) * 0.052
+            let amp = simple
+                ? 0.22 + 0.35 * exp(-d * 7) + (n % 30 == 0 ? 0.18 : 0)
+                : min(1.0, max(0.06, 0.105 + (1.0 - pow(d, 1.6)) * (0.55 + beat) + 0.34 * exp(-d * 7)))
+            let ht = max(2.0, maxH * amp)
+            let top = base - ht
+            let upperColor = MoriSkyWavePalette.ink(time: localA, u: u, multi: multi, mono: mono, isDark: isDark)
+            let barPath = Path(roundedRect: CGRect(x: x - ww / 2, y: top, width: ww, height: ht), cornerRadius: ww / 2)
+
+            if simple {
+                let quietTick = Color(hex: isDark ? 0x57565E : 0xDBDBE2)
+                ctx.fill(barPath, with: .color((a <= p ? upperColor : quietTick).opacity(fade)))
+            } else {
+                ctx.fill(barPath, with: .color(upperColor.opacity(fade)))
+                let altColor = MoriSkyWavePalette.ink(
+                    time: localA + 94.0,
+                    u: min(1.0, u + 150.0 / max(1.0, w)),
+                    multi: multi,
+                    mono: mono,
+                    isDark: isDark
+                )
+                var clipped = ctx
+                clipped.clip(to: barPath)
+                let h1 = ht * (0.35 + 0.22 * cos(localA * 0.037))
+                clipped.fill(
+                    Path(CGRect(x: x - ww / 2, y: base - h1, width: ww, height: h1 + 1)),
+                    with: .color(altColor.opacity(fade))
+                )
+                let h2 = ht * (0.15 + 0.10 * cos(localA * 0.064))
+                clipped.fill(
+                    Path(CGRect(x: x - ww / 2, y: base - h2, width: ww, height: h2 + 1)),
+                    with: .color(altColor.opacity(fade * 0.58))
+                )
+
+                // Exact ruler.js micro-square dust above flanking capsules
+                if d < 0.88 && abs(x - mid) > 25 {
+                    for k in 1...3 {
+                        let rVal = (sin(localA * 27.11 + Double(k) * 91.5) + 1.0) * 0.5
+                        guard rVal >= 0.29 else { continue }
+                        let sq = (0.6 + rVal) * 1.23
+                        let py = top - Double(k) * (2.5 + rVal * 4.2)
+                        ctx.fill(
+                            Path(CGRect(x: x - sq / 2, y: py - sq / 2, width: sq, height: sq)),
+                            with: .color(upperColor.opacity(fade * (0.9 - 0.2 * Double(k))))
+                        )
                     }
                 }
             }
-            let local = n + TimeZone.current.secondsFromGMT(for: MoriTime.date(a)) / 60
-            if local % 60 == 0 && x > 15 && x < w - 15 {
+
+            let local = n + Int(tzOffsetMin)
+            if local % 60 == 0 && x > 14 && x < w - 14 {
                 #if os(iOS)
                 let time = String(format: "%02d", ((local / 60) % 24 + 24) % 24)
-                ctx.draw(Text(time).font(.system(size: 11, weight: .medium)).foregroundColor(MoriStyle.quiet), at: CGPoint(x: x, y: size.height - 6))
+                ctx.draw(Text(time).font(.system(size: 11, weight: .medium)).foregroundColor(MoriStyle.quiet.opacity(min(1.0, 0.38 + fade))), at: CGPoint(x: x, y: size.height - 6))
                 #else
                 let time = String(format: "%02d:00", ((local / 60) % 24 + 24) % 24)
-                ctx.draw(Text(time).font(.system(size: 10.5)).foregroundColor(MoriStyle.quiet), at: CGPoint(x: x, y: base + 14))
+                ctx.draw(Text(time).font(.system(size: 10.5)).foregroundColor(MoriStyle.quiet.opacity(min(1.0, 0.38 + fade))), at: CGPoint(x: x, y: base + 14))
                 #endif
+            }
+        }
+
+        // Exact ruler.js 4 concave four-point sparkle stars
+        if !simple {
+            let stars: [(Double, Double, Double)] = [
+                (0.22, 0.43, 6.0),
+                (0.34, 0.18, 4.0),
+                (0.67, 0.23, 7.0),
+                (0.84, 0.55, 4.0),
+            ]
+            for (fx, fy, sz) in stars {
+                let sx = w * fx
+                let sy = 9.0 + fy * maxH
+                let col = MoriSkyWavePalette.ink(
+                    time: localCenter + (fx - 0.5) * span,
+                    u: fx,
+                    multi: multi,
+                    mono: mono,
+                    isDark: isDark
+                )
+                MoriSkyWavePalette.drawStar(&ctx, at: CGPoint(x: sx, y: sy), radius: sz * 0.78, color: col)
             }
         }
     }

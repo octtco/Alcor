@@ -79,6 +79,53 @@ const FIXED_TEST_PUSH = {
   level: "active" as const,
 };
 
+const BARK_APNS_HEX_TOKEN_RE = /^[0-9a-f]{64}$/i;
+const MAX_BARK_ERROR_DETAIL_CHARS = 240;
+
+export function normalizeBarkDeviceKey(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  let candidate = trimmed;
+  if (/^https?:\/\//i.test(trimmed)) {
+    const parsed = URL.canParse(trimmed) ? new URL(trimmed) : null;
+    if (!parsed) throw new Error("Bark Device Key 链接无效，请填写 Bark 首页推送链接或短 Device Key。");
+    const firstSegment = parsed.pathname.split("/").map((s) => s.trim()).filter(Boolean)[0] ?? "";
+    let decoded = firstSegment;
+    try { decoded = decodeURIComponent(firstSegment).trim(); } catch { /* keep raw segment */ }
+    if (!decoded || decoded.toLowerCase() === "push") {
+      throw new Error("Bark 链接中未包含有效的 Device Key，请粘贴 Bark 首页的推送链接或直接填写短 Device Key。");
+    }
+    candidate = decoded;
+  }
+  if (BARK_APNS_HEX_TOKEN_RE.test(candidate)) {
+    throw new Error("检测到 64 位十六进制 APNs Device Token，请填写 Bark 首页推送链接里的短 Device Key（约 22 位字母数字），而非设置里的 Device Token。");
+  }
+  return candidate;
+}
+
+function redactBarkDetail(text: string, deviceKey: string): string {
+  let cleaned = text.replace(/\s+/g, " ").trim();
+  if (deviceKey && deviceKey.length >= 4) {
+    cleaned = cleaned.split(deviceKey).join("[REDACTED]");
+    const encoded = encodeURIComponent(deviceKey);
+    if (encoded !== deviceKey) cleaned = cleaned.split(encoded).join("[REDACTED]");
+  }
+  return cleaned.slice(0, MAX_BARK_ERROR_DETAIL_CHARS).trim();
+}
+
+async function readBarkErrorDetail(response: Response, deviceKey: string): Promise<string | null> {
+  let raw = "";
+  try { raw = (await response.text()).trim(); } catch { return null; }
+  if (!raw) return null;
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { return null; }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const msg = (parsed as { message?: unknown }).message;
+  if (typeof msg !== "string" || !msg.trim()) return null;
+  const redacted = redactBarkDetail(msg, deviceKey);
+  return redacted || null;
+}
+
 function quietTime(value: string | null): string | null {
   if (value === null || value === "") return null;
   if (typeof value !== "string" || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value)) throw new Error("免打扰时间须为 HH:MM。");
@@ -138,9 +185,12 @@ export class NotificationManager {
     const next = settingsFrom(patch, this.settings());
     if (patch.clearDeviceKey !== undefined && typeof patch.clearDeviceKey !== "boolean") throw new Error("无效的密钥清除选项。");
     if (patch.deviceKey !== undefined && typeof patch.deviceKey !== "string") throw new Error("Device Key 无效。");
+    const normalizedKey = patch.clearDeviceKey !== true && patch.deviceKey !== undefined
+      ? normalizeBarkDeviceKey(patch.deviceKey)
+      : "";
     try {
       if (patch.clearDeviceKey === true) this.deps.credBroker.deleteManagedSecret("BARK_DEVICE_KEY");
-      else if (patch.deviceKey?.trim()) this.deps.credBroker.setManagedSecret("BARK_DEVICE_KEY", patch.deviceKey);
+      else if (normalizedKey) this.deps.credBroker.setManagedSecret("BARK_DEVICE_KEY", normalizedKey);
     } catch { throw new Error("无法更新 Bark Device Key。"); }
     this.deps.db.setState(STATE_KEY, JSON.stringify(next));
     return this.getSnapshot();
@@ -227,7 +277,15 @@ export class NotificationManager {
       throw new Error("Bark 推送失败，请检查网络和服务地址。");
     }
     if (!response.ok) {
-      this.audit("failed", kind, `HTTP ${response.status}`);
+      const detail = await readBarkErrorDetail(response, deviceKey);
+      const reason = detail ? `HTTP ${response.status}: ${detail}` : `HTTP ${response.status}`;
+      this.audit("failed", kind, reason);
+      if (detail && /failed to get device token/i.test(detail)) {
+        throw new Error(`Bark 推送失败 (HTTP ${response.status})：未找到对应设备密钥，请确认填写的是 Bark 首页的 Device Key 而非 Device Token。`);
+      }
+      if (detail) {
+        throw new Error(`Bark 推送失败 (HTTP ${response.status})：${detail}`);
+      }
       throw new Error(`Bark 推送失败 (HTTP ${response.status})。`);
     }
     this.audit("sent", kind);

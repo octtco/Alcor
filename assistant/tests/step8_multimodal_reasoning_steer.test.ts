@@ -198,8 +198,10 @@ describe("Stage 2 reasoning", () => {
     ]);
     expect(chunks.filter((c): c is Extract<ModelStreamChunk, { type: "reasoning_delta" }> => c.type === "reasoning_delta").map(({ text }) => text)).toEqual(["Inspecting", "\n", "Finished\n"]);
     await collect(provider.stream({ ...baseRequest, reasoningEffort: "off", messages: [{ ...message, content: "" }] }));
-    expect(http.payloads[1]?.reasoning).toBeUndefined();
+    expect(http.payloads[1]?.reasoning).toEqual({ effort: "none" });
     expect(http.payloads[1]?.input[0].content).toEqual([{ type: "input_image", image_url: dataUrl }]);
+    await collect(provider.stream({ ...baseRequest, reasoningEffort: "off", omitReasoningParameters: true, messages: [{ ...message, content: "" }] }));
+    expect(http.payloads[2]?.reasoning).toBeUndefined();
   });
 
   test("Anthropic emits base64 image blocks and fixed-budget or adaptive thinking", async () => {

@@ -418,16 +418,49 @@ public final class CompanionStore: ObservableObject {
         if let model = st.provider?.model, !model.isEmpty { primaryModelName = model }
     }
 
+    func reasoningCapability(forSlot slot: String) -> MoriReasoningCapability {
+        if let info = modelSlots[slot] {
+            return MoriEffortCatalog.capability(for: info)
+        }
+        if slot != "companion", let comp = modelSlots["companion"] {
+            return MoriEffortCatalog.capability(for: comp)
+        }
+        if primaryModelName.lowercased() == "mock" {
+            return .none
+        }
+        return .defaultFour
+    }
+
     func applyModelSettings(_ models: ModelSettingsInnerDTO, fallbackStatus: StatusResponseDTO? = nil) {
         modelSlots = models.slots ?? [:]
         if let sec = models.secrets { providerSecrets = sec }
         if let comp = models.slots?["companion"] {
             primaryModelName = comp.model ?? comp.name ?? (fallbackStatus?.provider?.model ?? "local")
-            companionReasoningEffort = comp.reasoningEffort ?? "off"
+            let compCap = MoriEffortCatalog.capability(for: comp)
+            let rawComp = comp.reasoningEffort ?? compCap.defaultEffort
+            companionReasoningEffort = compCap.isSupported ? MoriEffortCatalog.clampedEffort(rawComp, in: compCap) : "off"
         } else if let st = fallbackStatus {
             primaryModelName = st.provider?.model ?? st.provider?.name ?? "mock"
         }
-        if let worker = models.slots?["worker"] { workerReasoningEffort = worker.reasoningEffort ?? "off" }
+        if let worker = models.slots?["worker"] {
+            let workerCap = MoriEffortCatalog.capability(for: worker)
+            let rawWorker = worker.reasoningEffort ?? workerCap.defaultEffort
+            workerReasoningEffort = workerCap.isSupported ? MoriEffortCatalog.clampedEffort(rawWorker, in: workerCap) : "off"
+        }
+        for (sid, opts) in conversationOptions {
+            guard let effort = opts["effort"] else { continue }
+            let slot = opts["slot"] ?? "companion"
+            let cap = reasoningCapability(forSlot: slot)
+            let slotDefault = slot == "worker" ? workerReasoningEffort : companionReasoningEffort
+            var updated = opts
+            if !cap.isSupported {
+                updated["effort"] = nil
+            } else {
+                let clamped = MoriEffortCatalog.clampedEffort(effort, in: cap)
+                updated["effort"] = clamped == slotDefault ? nil : clamped
+            }
+            conversationOptions[sid] = updated.isEmpty ? nil : updated
+        }
         if let budget = models.researchDailyBudgetUsd { researchDailyBudgetUsd = budget }
         if let outreach = models.proactiveOutreachEnabled { proactiveOutreachEnabled = outreach }
         if let cap = models.proactiveDailyCap { proactiveDailyCap = cap }

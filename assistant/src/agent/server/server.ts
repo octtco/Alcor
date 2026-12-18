@@ -49,6 +49,7 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
   const server = Bun.serve<WsClientData>({
     hostname: options.host,
     port: options.port,
+    idleTimeout: 120,
     async fetch(req, bunServer) {
       const url = new URL(req.url);
       if (url.pathname === "/ws") {

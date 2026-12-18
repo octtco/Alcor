@@ -1,6 +1,7 @@
 import type { KernelGateway } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity, computeApprovalBindingHash, type KernelToolGateway } from "../../kernel/tool_gateway.ts";
 import type { ApprovalRequestRecord, ReasoningEffort, SessionRecord, StoredDataClass } from "../../types.ts";
+import { isValidReasoningEffort } from "../providers/reasoning_capability.ts";
 import { AGENT_INBOX_LIST_NAME } from "../tools/macos_pim.ts";
 
 export interface ChatOptions {
@@ -15,7 +16,7 @@ export function chatOptions(value: unknown, session: SessionRecord, gateway: Ker
   if (value === undefined) return;
   if (!value || typeof value !== "object" || Array.isArray(value) || session.kind !== "bot") throw new Error("Invalid chat options.");
   const { effort, slot, provider, model } = value as ChatOptions;
-  if (effort !== undefined && !["off", "low", "medium", "high"].includes(effort)) throw new Error("Invalid reasoning effort.");
+  if (effort !== undefined && !isValidReasoningEffort(effort)) throw new Error("Invalid reasoning effort.");
   if (slot === undefined) return { effort };
   if (slot !== "worker" && slot !== "utility") throw new Error("Invalid chat model slot.");
   const base = gateway.getSlotInfo("companion"), target = gateway.getSlotInfo(slot);

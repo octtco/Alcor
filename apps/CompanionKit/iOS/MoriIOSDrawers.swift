@@ -33,6 +33,7 @@ final class MoriIOSModalState: ObservableObject {
     @Published var isMoodSheetPresented: Bool = false
     #if DEBUG
     @Published var debugThinkingPreviewStyle: Int? = nil
+    @Published var showDebugDepthModes: Bool = false
     #endif
 }
 

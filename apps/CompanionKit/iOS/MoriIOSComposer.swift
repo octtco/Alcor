@@ -51,8 +51,6 @@ struct MoriIOSChatControlsHelper {
     let sessionID: String
 
     var zh: Bool { store.language == .zh }
-    var keys: [String] { ["off", "low", "medium", "high"] }
-    var labels: [String] { zh ? ["关闭", "轻量", "均衡", "深度"] : ["Off", "Low", "Medium", "High"] }
     var options: [String: String] { store.conversationOptions[sessionID] ?? [:] }
     var ready: Bool { store.status?.chatControls == true && store.connectionState.isConnected }
 
@@ -69,25 +67,39 @@ struct MoriIOSChatControlsHelper {
         return availableSlots.contains(raw) ? raw : "companion"
     }
 
+    var capability: MoriReasoningCapability {
+        store.reasoningCapability(forSlot: activeSlot)
+    }
+
+    var keys: [String] { capability.supported }
+
+    func labels(compact: Bool = false) -> [String] {
+        MoriEffortCatalog.labels(for: capability, zh: zh, compact: compact)
+    }
+
+    var labels: [String] { labels(compact: false) }
+
     var defaultEffort: String {
-        store.modelSlots[activeSlot]?.reasoningEffort ?? store.companionReasoningEffort
+        let raw = store.modelSlots[activeSlot]?.reasoningEffort ?? store.companionReasoningEffort
+        return MoriEffortCatalog.clampedEffort(raw, in: capability)
     }
 
     var activeEffort: String {
-        options["effort"] ?? defaultEffort
+        let raw = options["effort"] ?? defaultEffort
+        return MoriEffortCatalog.clampedEffort(raw, in: capability)
     }
 
     var activeEffortIndex: Int {
-        keys.firstIndex(of: activeEffort) ?? 0
+        MoriEffortCatalog.index(for: activeEffort, in: capability)
     }
 
     var activeEffortLabel: String {
-        labels[activeEffortIndex]
+        MoriEffortCatalog.label(for: activeEffort, in: capability, zh: zh, compact: false)
     }
 
     var hasEffortOverride: Bool {
-        if let custom = options["effort"] { return custom != defaultEffort }
-        return false
+        guard capability.isSupported, let custom = options["effort"] else { return false }
+        return MoriEffortCatalog.clampedEffort(custom, in: capability) != defaultEffort
     }
 
     var hasAnyOverride: Bool { !options.isEmpty }
@@ -98,22 +110,35 @@ struct MoriIOSChatControlsHelper {
     }
 
     var supportsDepth: Bool {
-        activeModelName.lowercased() != "mock"
+        capability.isSupported
     }
 
     func selectSlot(_ key: String) {
         let info = store.modelSlots[key]
+        let targetCap = store.reasoningCapability(forSlot: key)
+        let targetDefault = MoriEffortCatalog.clampedEffort(
+            info?.reasoningEffort ?? store.companionReasoningEffort,
+            in: targetCap
+        )
         var next = options
         next["slot"] = key == "companion" ? nil : key
         next["model"] = key == "companion" ? nil : info?.model
         next["provider"] = key == "companion" ? nil : info?.name
+        if let existingEffort = next["effort"] {
+            if !targetCap.isSupported {
+                next["effort"] = nil
+            } else {
+                let clamped = MoriEffortCatalog.clampedEffort(existingEffort, in: targetCap)
+                next["effort"] = clamped == targetDefault ? nil : clamped
+            }
+        }
         // Never clears quote or draft when switching model
         store.conversationOptions[sessionID] = next.isEmpty ? nil : next
     }
 
     func selectEffort(index: Int) {
-        guard keys.indices.contains(index) else { return }
-        let chosen = keys[index]
+        guard capability.isSupported, keys.indices.contains(index) else { return }
+        let chosen = MoriEffortCatalog.key(for: index, in: capability)
         var next = options
         next["effort"] = chosen == defaultEffort ? nil : chosen
         store.conversationOptions[sessionID] = next.isEmpty ? nil : next

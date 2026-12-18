@@ -185,7 +185,7 @@ describe("Phase 3 Bark", () => {
     message("network");
     setStatus(500);
     message("server");
-    await Promise.resolve();
+    await new Promise((r) => setTimeout(r, 0));
     expect(received).toEqual(["message.created", "message.created"]);
     expect(audits("notification.bark_failed")).toEqual([
       { kind: "clarification", reason: "HTTP 500" }, { kind: "clarification", reason: "network" },
@@ -214,6 +214,75 @@ describe("Phase 3 Bark", () => {
     expect(audits("notification.bark_failed")).toHaveLength(2);
     expect(JSON.stringify(db.listAuditEvents())).not.toContain(KEY);
     expect(notifications.updateSettings({ clearDeviceKey: true }).deviceKeyPresent).toBe(false);
+  });
+
+  test("extracts deviceKey from full Bark URLs, rejects 64-hex APNs tokens, and surfaces redacted HTTP 400 Bark errors", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "phase3-bark-ux-"));
+    let nextResponse: () => Response = () => new Response("{}", { status: 200 });
+    const fetchImpl = (async () => nextResponse()) as unknown as typeof fetch;
+    const app = bootstrapAssistant({ ...loadConfig([], {}), dataDir, providerMode: "mock" }, {
+      disableHttpServer: true, disableBackgroundTimers: true, env: { ASSISTANT_PIM_BACKEND: "memory" },
+      secretStore: new LocalFileSecretStore(dataDir), fetchImpl,
+    });
+    cleanup.push(async () => {
+      await app.workSessions.quiesce();
+      app.shutdown();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    });
+
+    const { notifications, credBroker, db } = app;
+    const shortKey = "AbCdEf1234567890GhIjKl";
+    const apnsHexToken = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    // 1. Rejects 64-char hex APNs Device Token (both raw and inside a URL)
+    expect(() => notifications.updateSettings({ deviceKey: apnsHexToken }))
+      .toThrow("检测到 64 位十六进制 APNs Device Token，请填写 Bark 首页推送链接里的短 Device Key（约 22 位字母数字），而非设置里的 Device Token。");
+    expect(() => notifications.updateSettings({ deviceKey: `https://api.day.app/${apnsHexToken}/test` }))
+      .toThrow("检测到 64 位十六进制 APNs Device Token");
+    expect(notifications.getSnapshot().deviceKeyPresent).toBe(false);
+
+    // 2. Rejects Bark URLs missing a key or pointing to /push
+    expect(() => notifications.updateSettings({ deviceKey: "https://api.day.app/push" })).toThrow("Device Key");
+    expect(() => notifications.updateSettings({ deviceKey: "https://api.day.app/" })).toThrow("Device Key");
+
+    // 3. Auto-extracts clean <key> from official and self-hosted Bark URLs
+    const snap1 = notifications.updateSettings({ deviceKey: `https://api.day.app/${shortKey}/这里改成你自己的推送内容` });
+    expect(snap1.deviceKeyPresent).toBe(true);
+    expect(credBroker.getManagedSecret("BARK_DEVICE_KEY")).toBe(shortKey);
+
+    const selfHostedKey = "MySelfHostedKey9876543";
+    notifications.updateSettings({ deviceKey: `https://my-bark.example.com/${selfHostedKey}` });
+    expect(credBroker.getManagedSecret("BARK_DEVICE_KEY")).toBe(selfHostedKey);
+    notifications.updateSettings({ deviceKey: shortKey });
+
+    // 4. HTTP 400 with "failed to get device token" surfaces helpful Chinese hint and redacts deviceKey in audits
+    nextResponse = () => new Response(
+      JSON.stringify({ code: 400, message: `failed to get device token: ${shortKey}` }),
+      { status: 400, headers: { "Content-Type": "application/json" } },
+    );
+    await expect(notifications.sendTestPush()).rejects.toThrow(
+      "Bark 推送失败 (HTTP 400)：未找到对应设备密钥，请确认填写的是 Bark 首页的 Device Key 而非 Device Token。",
+    );
+
+    // 5. Generic HTTP 400 JSON message is surfaced, bounded <= 240 chars, and redacts deviceKey
+    nextResponse = () => new Response(
+      JSON.stringify({ code: 400, message: `invalid key ${shortKey} ${"z".repeat(300)}` }),
+      { status: 400, headers: { "Content-Type": "application/json" } },
+    );
+    let errMsg = "";
+    try {
+      await notifications.sendTestPush();
+    } catch (err) {
+      errMsg = err instanceof Error ? err.message : String(err);
+    }
+    expect(errMsg).toContain("Bark 推送失败 (HTTP 400)：invalid key [REDACTED]");
+    expect(errMsg).not.toContain(shortKey);
+    expect(errMsg.length).toBeLessThanOrEqual(270);
+
+    const failedAudits = db.listAuditEvents(20).filter((e) => e.eventType === "notification.bark_failed");
+    expect(failedAudits).toHaveLength(2);
+    expect(JSON.stringify(failedAudits)).not.toContain(shortKey);
+    expect(failedAudits.some((e) => e.payload.reason === "HTTP 400: failed to get device token: [REDACTED]")).toBe(true);
   });
 });
 

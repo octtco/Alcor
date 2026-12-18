@@ -1,5 +1,162 @@
 import SwiftUI
 
+// MARK: - Dynamic Reasoning Capability & Unified Effort Catalog
+
+public struct MoriReasoningCapability: Equatable, Hashable, Sendable {
+    public let mode: String
+    public let supported: [String]
+    public let defaultEffort: String
+    public let source: String
+
+    public init(mode: String, supported: [String], defaultEffort: String, source: String) {
+        self.mode = mode
+        self.supported = supported
+        self.defaultEffort = defaultEffort
+        self.source = source
+    }
+
+    public var isSupported: Bool { mode != "none" && !supported.isEmpty }
+    public var isToggle: Bool { mode == "toggle" || (supported.count == 2 && supported.first == "off") }
+    public var supportsOff: Bool { supported.contains("off") }
+    public var isCustom: Bool { source == "custom" }
+
+    public static let none = MoriReasoningCapability(mode: "none", supported: [], defaultEffort: "off", source: "inferred")
+    public static let defaultFour = MoriReasoningCapability(
+        mode: "levels",
+        supported: ["off", "low", "medium", "high"],
+        defaultEffort: "off",
+        source: "inferred"
+    )
+}
+
+public enum MoriEffortCatalog {
+    public static let allKeys: [String] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+    public static let legacyKeys: [String] = ["off", "low", "medium", "high"]
+
+    public static func normalize(_ efforts: [String]) -> [String] {
+        let lower = Set(efforts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        return allKeys.filter { lower.contains($0) }
+    }
+
+    public static func capability(for slot: ModelSlotInfoDTO?) -> MoriReasoningCapability {
+        if let dto = slot?.reasoningCapability {
+            let normalized = normalize(dto.supported)
+            let resolvedMode: String
+            if normalized.isEmpty || dto.mode == "none" {
+                resolvedMode = "none"
+            } else if dto.mode == "toggle" || (normalized.count == 2 && normalized.first == "off") {
+                resolvedMode = "toggle"
+            } else {
+                resolvedMode = "levels"
+            }
+            let rawDefault = dto.defaultEffort?.lowercased()
+            let resolvedDefault = (rawDefault.flatMap { normalized.contains($0) ? $0 : nil }) ?? normalized.first ?? "off"
+            return MoriReasoningCapability(
+                mode: resolvedMode,
+                supported: resolvedMode == "none" ? [] : normalized,
+                defaultEffort: resolvedDefault,
+                source: dto.source ?? "inferred"
+            )
+        }
+        if let custom = slot?.reasoningSupportedEfforts {
+            let normalized = normalize(custom)
+            if normalized.isEmpty {
+                return MoriReasoningCapability(mode: "none", supported: [], defaultEffort: "off", source: "custom")
+            }
+            let mode = (normalized.count == 2 && normalized.first == "off") ? "toggle" : "levels"
+            return MoriReasoningCapability(
+                mode: mode,
+                supported: normalized,
+                defaultEffort: normalized.first ?? "off",
+                source: "custom"
+            )
+        }
+        if slot?.isMock == true
+            || slot?.protocolName?.lowercased() == "mock"
+            || slot?.model?.lowercased() == "mock" {
+            return .none
+        }
+        return .defaultFour
+    }
+
+    public static func clampedEffort(_ effort: String, in capability: MoriReasoningCapability) -> String {
+        guard !capability.supported.isEmpty else { return "off" }
+        let raw = effort.lowercased()
+        if capability.supported.contains(raw) { return raw }
+        if let rawIdx = allKeys.firstIndex(of: raw) {
+            var best = capability.supported[0]
+            var bestDist = Int.max
+            var bestCanonIdx = Int.max
+            for candidate in capability.supported {
+                guard let cIdx = allKeys.firstIndex(of: candidate) else { continue }
+                let dist = abs(cIdx - rawIdx)
+                if dist < bestDist || (dist == bestDist && cIdx < bestCanonIdx) {
+                    bestDist = dist
+                    bestCanonIdx = cIdx
+                    best = candidate
+                }
+            }
+            return best
+        }
+        return capability.supported.contains(capability.defaultEffort) ? capability.defaultEffort : capability.supported[0]
+    }
+
+    public static func index(for effort: String, in capability: MoriReasoningCapability) -> Int {
+        guard !capability.supported.isEmpty else { return 0 }
+        let clamped = clampedEffort(effort, in: capability)
+        return capability.supported.firstIndex(of: clamped) ?? 0
+    }
+
+    public static func key(for index: Int, in capability: MoriReasoningCapability) -> String {
+        guard !capability.supported.isEmpty else { return "off" }
+        return capability.supported[max(0, min(capability.supported.count - 1, index))]
+    }
+
+    public static func label(for effort: String, zh: Bool, compact: Bool = false) -> String {
+        switch effort.lowercased() {
+        case "off": return "off"
+        case "minimal": return "minimal"
+        case "low": return "low"
+        case "medium": return "medium"
+        case "high": return "high"
+        case "xhigh": return "xhigh"
+        case "max": return "max"
+        default: return effort.lowercased()
+        }
+    }
+
+    public static func label(
+        for effort: String,
+        in capability: MoriReasoningCapability,
+        zh: Bool,
+        compact: Bool = false
+    ) -> String {
+        guard capability.isSupported else { return zh ? "无思考档位" : "Not supported" }
+        let clamped = clampedEffort(effort, in: capability)
+        if capability.isToggle {
+            return clamped == "off" ? "off" : "on"
+        }
+        return label(for: clamped, zh: zh, compact: compact)
+    }
+
+    public static func labels(
+        for capability: MoriReasoningCapability,
+        zh: Bool,
+        compact: Bool = false
+    ) -> [String] {
+        guard capability.isSupported else { return [] }
+        if capability.isToggle {
+            return ["off", "on"]
+        }
+        return capability.supported.map { label(for: $0, zh: zh, compact: compact) }
+    }
+
+    public static func summary(for capability: MoriReasoningCapability, zh: Bool) -> String {
+        guard capability.isSupported else { return zh ? "无思考档位" : "No thinking levels" }
+        return labels(for: capability, zh: zh, compact: false).joined(separator: " / ")
+    }
+}
+
 // MARK: - Single Source of Truth for Mori Mascot Mood
 
 @MainActor

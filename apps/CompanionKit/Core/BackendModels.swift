@@ -888,6 +888,20 @@ public struct AuditEventsResponseDTO: Codable, Sendable {
     public let events: [AuditEventDTO]
 }
 
+public struct ReasoningCapabilityDTO: Codable, Equatable, Sendable {
+    public let mode: String
+    public let supported: [String]
+    public let defaultEffort: String?
+    public let source: String?
+
+    public init(mode: String, supported: [String], defaultEffort: String? = nil, source: String? = nil) {
+        self.mode = mode
+        self.supported = supported
+        self.defaultEffort = defaultEffort
+        self.source = source
+    }
+}
+
 public struct ModelSlotInfoDTO: Codable, Equatable, Sendable {
     public let protocolName: String?
     public let model: String?
@@ -902,11 +916,14 @@ public struct ModelSlotInfoDTO: Codable, Equatable, Sendable {
     public let channelDataScope: String?
     public let reasoningEffort: String?
     public let reasoningSummary: Bool?
+    public let reasoningCapability: ReasoningCapabilityDTO?
+    public let reasoningSupportedEfforts: [String]?
 
     enum CodingKeys: String, CodingKey {
         case protocolName = "protocol"
         case model, name, isMock, inherited, secretPresent, baseUrl, vendor, secretName
         case allowCrossProviderRestricted, channelDataScope, reasoningEffort, reasoningSummary
+        case reasoningCapability, reasoningSupportedEfforts
     }
 }
 

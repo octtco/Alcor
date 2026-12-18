@@ -1,11 +1,17 @@
 import { CredentialBroker, type ProviderSecretName } from "../../kernel/cred_broker.ts";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import type { BudgetLedger, KernelGateway, SlotConfig } from "../../kernel/gateway.ts";
-import type { ChannelDataScope, ModelProvider, ModelRoleSlot, ReasoningEffort } from "../../types.ts";
+import type { ChannelDataScope, ModelProvider, ModelRoleSlot, ReasoningCapability, ReasoningEffort } from "../../types.ts";
 import { AnthropicMessagesProvider } from "./anthropic.ts";
 import { OpenAIChatCompletionsProvider } from "./chat_completions.ts";
 import { MockModelProvider } from "./mock.ts";
 import { OpenAIResponsesProvider } from "./openai.ts";
+import {
+  clampReasoningEffort,
+  isValidReasoningEffort,
+  normalizeSupportedEfforts,
+  resolveReasoningCapability,
+} from "./reasoning_capability.ts";
 
 export interface ModelSlotSetting {
   protocol: "mock" | "openai_responses" | "chat_completions" | "anthropic";
@@ -13,6 +19,7 @@ export interface ModelSlotSetting {
   vendor?: "openai" | "gemini" | "deepseek" | "openrouter" | "custom_relay";
   allowCrossProviderRestricted?: boolean; channelDataScope?: ChannelDataScope;
   reasoningEffort?: ReasoningEffort; reasoningSummary?: boolean;
+  reasoningSupportedEfforts?: ReasoningEffort[] | null;
 }
 export interface ModelSettings {
   companion?: ModelSlotSetting | null; worker?: ModelSlotSetting | null; utility?: ModelSlotSetting | null;
@@ -25,7 +32,6 @@ export interface ModelSettings {
 const SLOTS: ModelRoleSlot[] = ["companion", "worker", "utility"];
 const SECRETS: ProviderSecretName[] = ["OPENAI_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "CUSTOM_RELAY_API_KEY"];
 const VALID_SCOPES = ["full_trust", "work_only", "public_only"];
-const VALID_EFFORTS = ["off", "low", "medium", "high"];
 export const defaultChannelScope = (slot: ModelRoleSlot): ChannelDataScope =>
   slot === "companion" ? "full_trust" : slot === "worker" ? "work_only" : "public_only";
 
@@ -57,14 +63,51 @@ export class ModelSettingsManager {
     throw new Error("Unknown model protocol.");
   }
 
+  private resolveSlotCapability(
+    saved: ModelSettings,
+    slot: ModelRoleSlot,
+  ): { capability: ReasoningCapability; customEfforts?: ReasoningEffort[] } {
+    const own = saved[slot] ?? null;
+    const effective = own ?? (slot !== "companion" ? (saved.companion ?? null) : null);
+    if (effective) {
+      const customEfforts = Array.isArray(effective.reasoningSupportedEfforts)
+        ? normalizeSupportedEfforts(effective.reasoningSupportedEfforts)
+        : undefined;
+      return {
+        capability: resolveReasoningCapability({
+          protocol: effective.protocol,
+          vendor: effective.vendor,
+          model: effective.model,
+          isMock: effective.protocol === "mock",
+          reasoningSupportedEfforts: customEfforts,
+        }),
+        customEfforts,
+      };
+    }
+    const info = this.gateway.getSlotInfo(slot);
+    return {
+      capability: resolveReasoningCapability({
+        protocol: info.isMock ? "mock" : undefined,
+        vendor: info.name,
+        model: info.model,
+        isMock: info.isMock,
+      }),
+    };
+  }
+
   public getSettings() {
     const raw = this.db.getState("model_slots_v02");
     const saved = raw ? (JSON.parse(raw) as ModelSettings) : {};
     return {
-      slots: Object.fromEntries(SLOTS.map((slot) => [slot, {
-        ...saved[slot], ...this.gateway.getSlotInfo(slot), channelDataScope: this.gateway.getChannelDataScope(slot),
-        secretPresent: saved[slot]?.secretName ? this.broker.getProviderSecretStatus(saved[slot]!.secretName!).present : undefined,
-      }])),
+      slots: Object.fromEntries(SLOTS.map((slot) => {
+        const { capability, customEfforts } = this.resolveSlotCapability(saved, slot);
+        return [slot, {
+          ...saved[slot], ...this.gateway.getSlotInfo(slot), channelDataScope: this.gateway.getChannelDataScope(slot),
+          secretPresent: saved[slot]?.secretName ? this.broker.getProviderSecretStatus(saved[slot]!.secretName!).present : undefined,
+          reasoningCapability: capability,
+          ...(customEfforts !== undefined ? { reasoningSupportedEfforts: customEfforts } : {}),
+        }];
+      })),
       secrets: Object.fromEntries(SECRETS.map((key) => [key, this.broker.getProviderSecretStatus(key)])),
       researchDailyBudgetUsd: saved.researchDailyBudgetUsd ?? this.budget.getSummary().researchPool.dailyLimitUsd,
       proactiveOutreachEnabled: this.db.getState("proactive_outreach_enabled") === "true",
@@ -82,7 +125,7 @@ export class ModelSettingsManager {
     for (const sc of Object.values(scopes)) if (sc && !VALID_SCOPES.includes(sc)) throw new Error("Invalid channel data scope.");
     const reasoningMap = { ...saved.slotReasoning, ...patch.slotReasoning };
     for (const e of Object.values(reasoningMap)) {
-      if (e?.reasoningEffort !== undefined && !VALID_EFFORTS.includes(e.reasoningEffort)) throw new Error("Invalid reasoning effort.");
+      if (e?.reasoningEffort !== undefined && !isValidReasoningEffort(e.reasoningEffort)) throw new Error("Invalid reasoning effort.");
       if (e?.reasoningSummary !== undefined && typeof e.reasoningSummary !== "boolean") throw new Error("Invalid reasoning summary flag.");
     }
 
@@ -91,20 +134,71 @@ export class ModelSettingsManager {
       const s = patch[slot];
       if (s?.channelDataScope && !VALID_SCOPES.includes(s.channelDataScope)) throw new Error("Invalid channel data scope.");
       if (s?.channelDataScope) scopes[slot] = s.channelDataScope;
-      if (s?.reasoningEffort !== undefined && !VALID_EFFORTS.includes(s.reasoningEffort)) throw new Error("Invalid reasoning effort.");
+      if (s?.reasoningEffort !== undefined && !isValidReasoningEffort(s.reasoningEffort)) throw new Error("Invalid reasoning effort.");
       if (s?.reasoningSummary !== undefined && typeof s.reasoningSummary !== "boolean") throw new Error("Invalid reasoning summary flag.");
+      let customSupportedEfforts: ReasoningEffort[] | undefined;
+      if (s) {
+        if (s.reasoningSupportedEfforts === null) {
+          customSupportedEfforts = undefined;
+        } else if (s.reasoningSupportedEfforts !== undefined) {
+          if (!Array.isArray(s.reasoningSupportedEfforts) || !s.reasoningSupportedEfforts.every((x) => isValidReasoningEffort(x))) {
+            throw new Error("Invalid reasoning supported efforts.");
+          }
+          customSupportedEfforts = normalizeSupportedEfforts(s.reasoningSupportedEfforts);
+        } else {
+          const prev = saved[slot];
+          const sameModel = Boolean(prev && prev.protocol === s.protocol && prev.model === s.model && prev.vendor === s.vendor);
+          if (sameModel && Array.isArray(prev?.reasoningSupportedEfforts)) {
+            customSupportedEfforts = normalizeSupportedEfforts(prev.reasoningSupportedEfforts);
+          }
+        }
+      }
       if (s && (s.reasoningEffort !== undefined || s.reasoningSummary !== undefined)) {
         reasoningMap[slot] = { reasoningEffort: s.reasoningEffort, reasoningSummary: s.reasoningSummary };
       }
       const effort = s?.reasoningEffort ?? reasoningMap[slot]?.reasoningEffort;
       const summary = s?.reasoningSummary ?? reasoningMap[slot]?.reasoningSummary;
       const scope = scopes[slot] ?? defaultChannelScope(slot);
-      next[slot] = s ? { protocol: s.protocol, model: s.model, baseUrl: s.baseUrl, vendor: s.vendor, secretName: s.secretName,
-        reasoningEffort: effort, reasoningSummary: summary, allowCrossProviderRestricted: s.allowCrossProviderRestricted === true, channelDataScope: scope } : null;
+      next[slot] = s ? {
+        protocol: s.protocol, model: s.model, baseUrl: s.baseUrl, vendor: s.vendor, secretName: s.secretName,
+        reasoningEffort: effort, reasoningSummary: summary,
+        ...(customSupportedEfforts !== undefined ? { reasoningSupportedEfforts: customSupportedEfforts } : {}),
+        allowCrossProviderRestricted: s.allowCrossProviderRestricted === true, channelDataScope: scope,
+      } : null;
       providers.set(slot, s ? { provider: this.createProvider(s), reasoningEffort: effort, reasoningSummary: summary,
         allowCrossProviderRestricted: s.allowCrossProviderRestricted === true, channelDataScope: scope } : null);
     }
     for (const slot of SLOTS) if (patch.slotReasoning?.[slot] && next[slot]) next[slot] = { ...next[slot]!, ...patch.slotReasoning[slot] };
+
+    // Auto-clamp each slot's reasoningEffort into its resolved capability when supported list is non-empty.
+    for (const slot of SLOTS) {
+      const { capability } = this.resolveSlotCapability(next, slot);
+      if (capability.supported.length === 0) continue;
+      const currentEffort = next[slot]?.reasoningEffort ?? reasoningMap[slot]?.reasoningEffort;
+      if (currentEffort !== undefined) {
+        const clamped = clampReasoningEffort(currentEffort, capability);
+        if (clamped !== currentEffort) {
+          const prevSummary = next[slot]?.reasoningSummary ?? reasoningMap[slot]?.reasoningSummary;
+          const nextSummary = currentEffort === "off" && prevSummary === false ? true : prevSummary;
+          if (next[slot]) {
+            next[slot] = { ...next[slot]!, reasoningEffort: clamped, ...(nextSummary !== undefined ? { reasoningSummary: nextSummary } : {}) };
+          }
+          reasoningMap[slot] = { ...reasoningMap[slot], reasoningEffort: clamped, ...(nextSummary !== undefined ? { reasoningSummary: nextSummary } : {}) };
+          const provCfg = providers.get(slot);
+          if (provCfg) {
+            provCfg.reasoningEffort = clamped;
+            if (nextSummary !== undefined) provCfg.reasoningSummary = nextSummary;
+          }
+        }
+      } else if (slot !== "companion" && !capability.supported.includes("off")) {
+        const clamped = clampReasoningEffort("off", capability);
+        if (next[slot]) next[slot] = { ...next[slot]!, reasoningEffort: clamped };
+        reasoningMap[slot] = { ...reasoningMap[slot], reasoningEffort: clamped };
+        const provCfg = providers.get(slot);
+        if (provCfg) provCfg.reasoningEffort = clamped;
+      }
+    }
+
     next.slotScopes = scopes;
     next.slotReasoning = reasoningMap;
     if (patch.proactiveDailyCap !== undefined && (!Number.isInteger(patch.proactiveDailyCap) || patch.proactiveDailyCap < 0 || patch.proactiveDailyCap > 20)) {

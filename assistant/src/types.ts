@@ -15,7 +15,13 @@ export type ChannelDataScope = "full_trust" | "work_only" | "public_only";
 export type BudgetPool = "foreground" | "background_research";
 export type TurnOutcomeSignal = "normal" | "retried" | "aborted" | "user_corrected" | "tool_failed" | "error";
 export type SupportedImageMime = "image/png" | "image/jpeg" | "image/gif" | "image/webp";
-export type ReasoningEffort = "off" | "low" | "medium" | "high";
+export type ReasoningEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export interface ReasoningCapability {
+  mode: "none" | "toggle" | "levels";
+  supported: ReasoningEffort[];
+  defaultEffort?: ReasoningEffort;
+  source: "inferred" | "custom";
+}
 export type PermissionMode = "auto_allow" | "scoped" | "single_approval" | "deny";
 export type ToolExecutionStatus = "planned" | "awaiting_approval" | "approved" | "pending" | "completed" | "failed" | "unknown" | "rejected";
 export type ApprovalState = "not_required" | "waiting" | "approved" | "rejected" | "expired" | "revoked";

@@ -18,31 +18,40 @@ struct MoriModelControls: View {
     @State private var depth = false
     @Environment(\.openSettings) private var openSettings
     private var zh: Bool { store.language == .zh }
-    private var keys: [String] { ["off", "low", "medium", "high"] }
-    private var labels: [String] { zh ? ["关闭", "轻量", "均衡", "深度"] : ["Off", "Low", "Medium", "High"] }
     private var options: [String: String] { store.conversationOptions[sessionID] ?? [:] }
     private var slot: String {
         let raw = options["slot"] ?? "companion"
         return available.contains(raw) ? raw : "companion"
     }
     private var ready: Bool { store.status?.chatControls == true && store.connectionState.isConnected }
+    private var capability: MoriReasoningCapability { store.reasoningCapability(forSlot: slot) }
+    private var keys: [String] { capability.supported }
+    private var labels: [String] {
+        MoriEffortCatalog.labels(for: capability, zh: zh, compact: keys.count >= 5)
+    }
     private var defaultEffort: String {
-        store.modelSlots[slot]?.reasoningEffort ?? store.companionReasoningEffort
+        let raw = store.modelSlots[slot]?.reasoningEffort ?? (slot == "worker" ? store.workerReasoningEffort : store.companionReasoningEffort)
+        return MoriEffortCatalog.clampedEffort(raw, in: capability)
+    }
+    private var activeEffort: String {
+        let raw = options["effort"] ?? defaultEffort
+        return MoriEffortCatalog.clampedEffort(raw, in: capability)
     }
     private var hasEffortOverride: Bool {
-        if let custom = options["effort"] { return custom != defaultEffort }
+        if let custom = options["effort"], capability.isSupported {
+            return MoriEffortCatalog.clampedEffort(custom, in: capability) != defaultEffort
+        }
         return false
     }
     private var index: Int {
-        let effort = options["effort"] ?? defaultEffort
-        return keys.firstIndex(of: effort) ?? 0
+        MoriEffortCatalog.index(for: activeEffort, in: capability)
     }
     private var activeModelName: String {
         if slot != "companion", let m = options["model"], !m.isEmpty { return m }
         return store.modelSlots[slot]?.model ?? store.primaryModelName
     }
     private var supportsDepth: Bool {
-        activeModelName.lowercased() != "mock"
+        capability.isSupported
     }
     private var available: [String] {
         guard let base = store.modelSlots["companion"], base.channelDataScope == "full_trust" else { return ["companion"] }
@@ -59,24 +68,31 @@ struct MoriModelControls: View {
                     Image(systemName: "chevron.down").font(.system(size: 9)).rotationEffect(.degrees(open ? 180 : 0))
                 }.frame(height: 27).contentShape(Rectangle())
             }.accessibilityHint(zh ? "当前对话的模型" : "Model for this conversation")
-            if supportsDepth {
+            if supportsDepth, !labels.isEmpty {
                 Button { depth.toggle() } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "waveform").font(.system(size: 13, weight: .light))
-                        Text(labels[index]).fixedSize()
+                        Text(MoriEffortCatalog.label(for: activeEffort, in: capability, zh: zh, compact: false)).fixedSize()
                     }.frame(height: 27).contentShape(Rectangle())
                 }.foregroundStyle(depth || hasEffortOverride ? store.accent.textColor : MoriStyle.secondary)
                 .popover(isPresented: $depth, arrowEdge: .top) {
                     if ready {
                         VStack(spacing: 6) {
                             MoriDepthWave(labels: labels, accent: store.accent.color, selected: Binding(get: { index }, set: { i in
-                                let chosen = keys[i]
+                                let chosen = MoriEffortCatalog.key(for: i, in: capability)
                                 var next = options
                                 next["effort"] = chosen == defaultEffort ? nil : chosen
                                 store.conversationOptions[sessionID] = next.isEmpty ? nil : next
                             }), zh: zh).padding(.horizontal, 10)
+                            if !capability.supportsOff {
+                                Text(zh ? "当前模型不支持关闭思考" : "This model always uses thinking")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(MoriStyle.quiet)
+                                    .padding(.bottom, hasEffortOverride ? 2 : 4)
+                            }
                             if hasEffortOverride {
-                                Button(zh ? "恢复默认（\(labels[keys.firstIndex(of: defaultEffort) ?? 0])）" : "Reset to default") {
+                                let defaultLabel = MoriEffortCatalog.label(for: defaultEffort, in: capability, zh: zh, compact: false)
+                                Button(zh ? "恢复默认（\(defaultLabel)）" : "Reset to default (\(defaultLabel))") {
                                     var next = options
                                     next["effort"] = nil
                                     store.conversationOptions[sessionID] = next.isEmpty ? nil : next
@@ -88,7 +104,7 @@ struct MoriModelControls: View {
                             }
                         }
                         .padding(.top, 8).padding(.bottom, hasEffortOverride ? 4 : 8)
-                        .frame(width: 266)
+                        .frame(width: keys.count >= 5 ? 316 : 266)
                         .background(MoriStyle.elevated)
                     } else { unavailable }
                 }
@@ -99,6 +115,15 @@ struct MoriModelControls: View {
                 if let chosen = options["slot"], !valid.contains(chosen) {
                     var next = options
                     next["slot"] = nil; next["model"] = nil; next["provider"] = nil
+                    let compCap = store.reasoningCapability(forSlot: "companion")
+                    if let eff = next["effort"] {
+                        if !compCap.isSupported {
+                            next["effort"] = nil
+                        } else {
+                            let clamped = MoriEffortCatalog.clampedEffort(eff, in: compCap)
+                            next["effort"] = clamped == store.companionReasoningEffort ? nil : clamped
+                        }
+                    }
                     store.conversationOptions[sessionID] = next.isEmpty ? nil : next
                 }
             }
@@ -115,6 +140,19 @@ struct MoriModelControls: View {
                 next["slot"] = key == "companion" ? nil : key
                 next["model"] = key == "companion" ? nil : info?.model
                 next["provider"] = key == "companion" ? nil : info?.name
+                let nextCap = store.reasoningCapability(forSlot: key)
+                let nextDefault = MoriEffortCatalog.clampedEffort(
+                    store.modelSlots[key]?.reasoningEffort ?? (key == "worker" ? store.workerReasoningEffort : store.companionReasoningEffort),
+                    in: nextCap
+                )
+                if let eff = next["effort"] {
+                    if !nextCap.isSupported {
+                        next["effort"] = nil
+                    } else {
+                        let clamped = MoriEffortCatalog.clampedEffort(eff, in: nextCap)
+                        next["effort"] = clamped == nextDefault ? nil : clamped
+                    }
+                }
                 store.conversationOptions[sessionID] = next.isEmpty ? nil : next
             }
         }

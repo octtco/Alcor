@@ -65,6 +65,7 @@ struct MoriIOSShell<CaptureSection: View>: View {
                     recentStore: recentStore,
                     celebrationState: celebrationState,
                     modalState: modalState,
+                    containerWidth: width,
                     containerHeight: height,
                     safeBottom: safeInsets.bottom,
                     still: still,
@@ -315,6 +316,7 @@ private struct MoriIOSModalLayer<CaptureSection: View>: View {
     let recentStore: MoriIOSRecentStore
     let celebrationState: MoriIOSCelebrationState
     let modalState: MoriIOSModalState
+    let containerWidth: CGFloat
     let containerHeight: CGFloat
     let safeBottom: CGFloat
     let still: Bool
@@ -335,6 +337,7 @@ private struct MoriIOSModalLayer<CaptureSection: View>: View {
                 store: store,
                 router: router,
                 composerSheetHub: composerSheetHub,
+                containerWidth: containerWidth,
                 containerHeight: containerHeight,
                 safeBottom: safeBottom,
                 still: still
@@ -373,6 +376,12 @@ private struct MoriIOSModalLayer<CaptureSection: View>: View {
                 modalState: modalState
             )
             .zIndex(40)
+
+            MoriIOSDebugDepthModesHost(
+                store: store,
+                modalState: modalState
+            )
+            .zIndex(41)
             #endif
         }
     }
@@ -418,6 +427,116 @@ private struct MoriIOSDebugThinkingPreviewHost: View {
                 .padding(.horizontal, 24)
             }
             .environment(\.moriSurfaceVisible, true)
+        }
+    }
+}
+
+private struct MoriIOSDebugDepthModesHost: View {
+    @ObservedObject var store: CompanionStore
+    @ObservedObject var modalState: MoriIOSModalState
+
+    @State private var minimalSelection = 1
+    @State private var noOffLowSelection = 0
+    @State private var xhighSelection = 5
+
+    private var zh: Bool { store.language == .zh }
+
+    var body: some View {
+        if modalState.showDebugDepthModes {
+            let noOffCap = MoriReasoningCapability(
+                mode: "levels",
+                supported: ["low", "medium", "high"],
+                defaultEffort: "medium",
+                source: "inferred"
+            )
+            let sixStopCap = MoriReasoningCapability(
+                mode: "levels",
+                supported: ["off", "minimal", "low", "medium", "high", "xhigh"],
+                defaultEffort: "medium",
+                source: "inferred"
+            )
+
+            ZStack {
+                MoriStyle.canvas.ignoresSafeArea()
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 20) {
+                        Text(zh ? "思考深度 · 多档位预览" : "Thinking Depth · Multi-Stop Modes")
+                            .font(.system(size: 20, weight: .semibold))
+                            .tracking(-0.5)
+                            .foregroundStyle(MoriStyle.ink)
+                            .padding(.top, 8)
+
+                        previewBlock(
+                            title: zh ? "6 档 · minimal" : "6-Stop · minimal",
+                            subtitle: nil
+                        ) {
+                            MoriDepthWave(
+                                labels: MoriEffortCatalog.labels(for: sixStopCap, zh: zh),
+                                accent: store.accent.color,
+                                selected: $minimalSelection,
+                                zh: zh,
+                                labelColor: store.accent.textColor
+                            )
+                        }
+
+                        previewBlock(
+                            title: zh ? "3 档无关闭 · low" : "3-Stop Always-On · low",
+                            subtitle: zh ? "当前模型不支持关闭思考" : "This model always uses thinking"
+                        ) {
+                            MoriDepthWave(
+                                labels: MoriEffortCatalog.labels(for: noOffCap, zh: zh),
+                                accent: store.accent.color,
+                                selected: $noOffLowSelection,
+                                zh: zh,
+                                labelColor: store.accent.textColor
+                            )
+                        }
+
+                        previewBlock(
+                            title: zh ? "6 档 · xhigh" : "6-Stop · xhigh",
+                            subtitle: nil
+                        ) {
+                            MoriDepthWave(
+                                labels: MoriEffortCatalog.labels(for: sixStopCap, zh: zh),
+                                accent: store.accent.color,
+                                selected: $xhighSelection,
+                                zh: zh,
+                                labelColor: store.accent.textColor
+                            )
+                        }
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 24)
+                }
+                .scrollIndicators(.hidden)
+            }
+            .environment(\.moriSurfaceVisible, true)
+        }
+    }
+
+    private func previewBlock<Content: View>(
+        title: String,
+        subtitle: String?,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(MoriStyle.secondary)
+                .padding(.horizontal, 4)
+
+            VStack(spacing: 8) {
+                content()
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.system(size: 12))
+                        .foregroundStyle(MoriStyle.quiet)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 14)
+            .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         }
     }
 }
@@ -467,6 +586,7 @@ private struct MoriIOSActiveSheetHost: View {
     @ObservedObject var store: CompanionStore
     @ObservedObject var router: MoriIOSRouter
     @ObservedObject var composerSheetHub: MoriIOSComposerSheetHub
+    let containerWidth: CGFloat
     let containerHeight: CGFloat
     let safeBottom: CGFloat
     let still: Bool
@@ -666,10 +786,13 @@ private struct MoriIOSActiveSheetHost: View {
 
     private var depthPickerSheetContent: some View {
         let controls = MoriIOSChatControlsHelper(store: store, sessionID: activePickerSessionID)
+        let cap = controls.capability
+        let isNarrow = containerWidth < 375
+        let compactLabels = controls.keys.count >= 6 || (controls.keys.count >= 5 && isNarrow)
         return VStack(spacing: 10) {
-            if controls.ready {
+            if controls.ready && cap.isSupported {
                 MoriDepthWave(
-                    labels: controls.labels,
+                    labels: controls.labels(compact: compactLabels),
                     accent: store.accent.color,
                     selected: Binding(
                         get: { controls.activeEffortIndex },
@@ -680,6 +803,19 @@ private struct MoriIOSActiveSheetHost: View {
                 )
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
+
+                if !cap.supportsOff {
+                    Text(zh ? "当前模型不支持关闭思考" : "This model always uses thinking")
+                        .font(.system(size: 12))
+                        .foregroundStyle(MoriStyle.quiet)
+                        .padding(.horizontal, 20)
+                }
+            } else if controls.ready {
+                Text(zh ? "当前模型不支持调节思考深度。" : "This model does not support adjustable thinking depth.")
+                    .font(.system(size: 14))
+                    .foregroundStyle(MoriStyle.secondary)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 24)
             } else {
                 Text(zh ? "请连接支持对话选项的服务以调节思考深度。" : "Connect to an updated server to adjust thinking depth.")
                     .font(.system(size: 14))
@@ -1229,6 +1365,8 @@ private struct MoriIOSShellStoreBridge: ViewModifier {
                     modalState.debugThinkingPreviewStyle = 1
                 case "thinkingResonate":
                     modalState.debugThinkingPreviewStyle = 2
+                case "depthModes":
+                    modalState.showDebugDepthModes = true
                 case "taskDetail":
                     let fmt = ISO8601DateFormatter()
                     let t0 = fmt.string(from: Date().addingTimeInterval(-140))

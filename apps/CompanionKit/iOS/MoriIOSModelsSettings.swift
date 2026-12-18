@@ -244,10 +244,12 @@ struct MoriIOSModelsSettingsView: View {
     // MARK: - Group 1: 对话默认值
 
     private var defaultsGroup: some View {
-        let companionDepthIdx = MoriEffortCatalog.index(for: store.companionReasoningEffort)
-        let companionDepthLabel = MoriEffortCatalog.label(for: store.companionReasoningEffort, zh: zh)
-        let workerDepthIdx = MoriEffortCatalog.index(for: store.workerReasoningEffort)
-        let workerDepthLabel = MoriEffortCatalog.label(for: store.workerReasoningEffort, zh: zh)
+        let companionCap = store.reasoningCapability(forSlot: "companion")
+        let companionDepthIdx = MoriEffortCatalog.index(for: store.companionReasoningEffort, in: companionCap)
+        let companionDepthLabel = MoriEffortCatalog.label(for: store.companionReasoningEffort, in: companionCap, zh: zh)
+        let workerCap = store.reasoningCapability(forSlot: "worker")
+        let workerDepthIdx = MoriEffortCatalog.index(for: store.workerReasoningEffort, in: workerCap)
+        let workerDepthLabel = MoriEffortCatalog.label(for: store.workerReasoningEffort, in: workerCap, zh: zh)
         let workerFollows = workerInfo?.inherited != false
         let workerModelTitle = workerFollows ? (zh ? "与主对话共用" : "Shared") : (workerInfo?.model ?? store.primaryModelName)
         let utilityFollows = utilityInfo?.inherited != false
@@ -265,13 +267,26 @@ struct MoriIOSModelsSettingsView: View {
                 editingSlot = .companion
             }
 
-            MoriSettingsNavRow(
-                title: zh ? "主对话思考深度" : "Main chat depth",
-                value: companionDepthLabel
-            ) {
-                depthSheetSlot = DepthSlotTarget(slot: "companion", title: zh ? "思考深度" : "Thinking depth")
-            } accessory: {
-                MoriMiniDepthWave(depthIndex: companionDepthIdx, accent: store.accent.color, compact: narrow)
+            if companionCap.isSupported {
+                MoriSettingsNavRow(
+                    title: zh ? "主对话思考深度" : "Main chat depth",
+                    subtitle: companionCap.supportsOff ? nil : (zh ? "当前模型不支持关闭思考" : "Always uses thinking"),
+                    value: companionDepthLabel
+                ) {
+                    depthSheetSlot = DepthSlotTarget(slot: "companion", title: zh ? "思考深度" : "Thinking depth")
+                } accessory: {
+                    MoriMiniDepthWave(
+                        depthIndex: companionDepthIdx,
+                        totalLevels: companionCap.supported.count,
+                        accent: store.accent.color,
+                        compact: narrow
+                    )
+                }
+            } else {
+                MoriSettingsInfoRow(
+                    title: zh ? "主对话思考深度" : "Main chat depth",
+                    value: zh ? "不支持" : "Not supported"
+                )
             }
 
             MoriSettingsNavRow(
@@ -282,13 +297,26 @@ struct MoriIOSModelsSettingsView: View {
                 editingSlot = .worker
             }
 
-            MoriSettingsNavRow(
-                title: zh ? "后台任务思考深度" : "Background worker depth",
-                value: workerDepthLabel
-            ) {
-                depthSheetSlot = DepthSlotTarget(slot: "worker", title: zh ? "后台任务思考深度" : "Worker thinking depth")
-            } accessory: {
-                MoriMiniDepthWave(depthIndex: workerDepthIdx, accent: store.accent.color, compact: narrow)
+            if workerCap.isSupported {
+                MoriSettingsNavRow(
+                    title: zh ? "后台任务思考深度" : "Background worker depth",
+                    subtitle: workerCap.supportsOff ? nil : (zh ? "当前模型不支持关闭思考" : "Always uses thinking"),
+                    value: workerDepthLabel
+                ) {
+                    depthSheetSlot = DepthSlotTarget(slot: "worker", title: zh ? "后台任务思考深度" : "Worker thinking depth")
+                } accessory: {
+                    MoriMiniDepthWave(
+                        depthIndex: workerDepthIdx,
+                        totalLevels: workerCap.supported.count,
+                        accent: store.accent.color,
+                        compact: narrow
+                    )
+                }
+            } else {
+                MoriSettingsInfoRow(
+                    title: zh ? "后台任务思考深度" : "Background worker depth",
+                    value: zh ? "不支持" : "Not supported"
+                )
             }
 
             MoriSettingsNavRow(
@@ -811,6 +839,8 @@ private struct MoriIOSModelSlotSheet: View {
     @State private var revealKey = false
     @State private var dataScope = "full_trust"
     @State private var allowCrossRestricted = false
+    @State private var customReasoningMode = false
+    @State private var customReasoningEfforts: Set<String> = []
     @State private var saving = false
     @State private var confirmClear = false
     @State private var failure: String?
@@ -930,6 +960,8 @@ private struct MoriIOSModelSlotSheet: View {
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                         }
+
+                        reasoningLevelsSection
 
                         MoriSettingsField(
                             label: secretName == "CUSTOM_RELAY_API_KEY"
@@ -1125,10 +1157,127 @@ private struct MoriIOSModelSlotSheet: View {
         dialect = id == "anthropic" ? "anthropic" : id == "openai" ? "openai_responses" : "chat_completions"
     }
 
+    private var reasoningLevelsSection: some View {
+        let orderedCustom = MoriEffortCatalog.normalize(Array(customReasoningEfforts))
+        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matchesSavedModel = !trimmedModel.isEmpty && trimmedModel == (info?.model ?? "")
+        let inferredSummary: String = {
+            if matchesSavedModel, let info, info.reasoningCapability?.source != "custom" {
+                let cap = MoriEffortCatalog.capability(for: info)
+                return cap.isSupported
+                    ? (zh ? "当前识别：\(MoriEffortCatalog.summary(for: cap, zh: zh))" : "Inferred: \(MoriEffortCatalog.summary(for: cap, zh: zh))")
+                    : (zh ? "当前识别：不支持思考深度调节" : "Inferred: thinking depth not supported")
+            }
+            return zh ? "保存后按模型 ID 自动识别可用思考档位" : "Supported levels will be inferred from model ID on save"
+        }()
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center) {
+                Text(zh ? "思考档位" : "Thinking levels")
+                    .font(.system(size: 13))
+                    .foregroundStyle(MoriStyle.quiet)
+                Spacer()
+                HStack(spacing: 4) {
+                    reasoningModePill(zh ? "自动识别" : "Auto", selected: !customReasoningMode) {
+                        customReasoningMode = false
+                    }
+                    reasoningModePill(zh ? "自定义" : "Custom", selected: customReasoningMode) {
+                        if !customReasoningMode && customReasoningEfforts.isEmpty {
+                            let seed = MoriEffortCatalog.capability(for: info).supported
+                            customReasoningEfforts = Set(seed)
+                        }
+                        customReasoningMode = true
+                    }
+                }
+            }
+
+            if !customReasoningMode {
+                Text(inferredSummary)
+                    .font(.system(size: 12.5))
+                    .lineSpacing(3)
+                    .foregroundStyle(MoriStyle.quiet)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 68), spacing: 8)],
+                    alignment: .leading,
+                    spacing: 8
+                ) {
+                    ForEach(MoriEffortCatalog.allKeys, id: \.self) { key in
+                        let selected = customReasoningEfforts.contains(key)
+                        Button {
+                            ChromaticHaptics.soft()
+                            if selected {
+                                customReasoningEfforts.remove(key)
+                            } else {
+                                customReasoningEfforts.insert(key)
+                            }
+                        } label: {
+                            Text(MoriEffortCatalog.label(for: key, zh: zh))
+                                .font(.system(size: 13.5, weight: selected ? .semibold : .regular))
+                                .foregroundStyle(selected ? store.accent.textColor : MoriStyle.secondary)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, minHeight: 36)
+                                .padding(.horizontal, 8)
+                                .background(
+                                    Capsule()
+                                        .fill(selected ? store.accent.soft : MoriStyle.surface)
+                                )
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(selected ? store.accent.color.opacity(0.35) : Color.clear, lineWidth: 1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+
+                Text(
+                    orderedCustom.isEmpty
+                        ? (zh ? "未勾选任何档位：将作为非思考模型隐藏深度切换器。" : "None selected: hides thinking depth for non-reasoning models.")
+                        : (zh
+                           ? "已选 \(orderedCustom.count) 档：\(orderedCustom.map { MoriEffortCatalog.label(for: $0, zh: true) }.joined(separator: " / "))"
+                           : "\(orderedCustom.count) selected: \(orderedCustom.map { MoriEffortCatalog.label(for: $0, zh: false) }.joined(separator: " / "))")
+                )
+                .font(.system(size: 12))
+                .lineSpacing(3)
+                .foregroundStyle(MoriStyle.quiet)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.vertical, 6)
+    }
+
+    private func reasoningModePill(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button {
+            ChromaticHaptics.soft()
+            action()
+        } label: {
+            Text(title)
+                .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                .foregroundStyle(selected ? store.accent.textColor : MoriStyle.secondary)
+                .padding(.horizontal, 12)
+                .frame(height: 30)
+                .background(
+                    Capsule().fill(selected ? store.accent.soft : MoriStyle.surface)
+                )
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
     private func load() {
         inherit = role != .companion && (info?.inherited ?? true)
         dataScope = info?.channelDataScope ?? role.defaultDataScope
         allowCrossRestricted = info?.allowCrossProviderRestricted ?? false
+        if let savedCustom = info?.reasoningSupportedEfforts {
+            customReasoningMode = true
+            customReasoningEfforts = Set(MoriEffortCatalog.normalize(savedCustom))
+        } else {
+            customReasoningMode = false
+            customReasoningEfforts = Set(MoriEffortCatalog.capability(for: info).supported)
+        }
         guard let info, !inherit, info.protocolName != "mock", info.isMock != true || info.protocolName != nil else { return }
         address = info.baseUrl ?? ""
         model = info.model ?? ""
@@ -1142,6 +1291,11 @@ private struct MoriIOSModelSlotSheet: View {
         NativeKeyboard.dismiss()
         saving = true
         failure = nil
+        let customEffortsToSave: [String]? = (!inherit && customReasoningMode)
+            ? MoriEffortCatalog.normalize(Array(customReasoningEfforts))
+            : nil
+        let clearCustomEfforts = !inherit && !customReasoningMode
+            && (info?.reasoningSupportedEfforts != nil || info?.reasoningCapability?.source == "custom")
         Task {
             let ok = await store.saveModelSlotConfig(
                 slot: role.id,
@@ -1153,7 +1307,9 @@ private struct MoriIOSModelSlotSheet: View {
                 apiKey: apiKey,
                 inheritCompanion: inherit,
                 channelDataScope: dataScope,
-                allowCrossProviderRestricted: role == .companion ? nil : allowCrossRestricted
+                allowCrossProviderRestricted: role == .companion ? nil : allowCrossRestricted,
+                reasoningSupportedEfforts: customEffortsToSave,
+                clearCustomReasoningEfforts: clearCustomEfforts
             )
             saving = false
             if ok {

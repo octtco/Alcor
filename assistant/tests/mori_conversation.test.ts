@@ -46,7 +46,7 @@ test("depth is per turn and cannot upgrade a work-only slot", async () => {
   expect((await send("two")).ok).toBe(true);
   expect(requests.at(-1)?.reasoningEffort).toBe("low");
   const n = db.listMessages(sessionId).length;
-  expect((await send("invalid", { effort: "xhigh" })).status).toBe(400);
+  expect((await send("invalid", { effort: "ultra" })).status).toBe(400);
   expect((await send("invalid", { slot: "worker", model: "abc", provider: "mock" })).status).toBe(400);
   expect(db.listMessages(sessionId).length).toBe(n);
 });

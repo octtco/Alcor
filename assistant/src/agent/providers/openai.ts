@@ -105,9 +105,17 @@ export class OpenAIResponsesProvider implements ModelProvider {
       store: false, parallel_tool_calls: request.parallelToolCalls ?? true, stream: true,
       ...(cacheKey ? { prompt_cache_key: cacheKey } : {}),
     };
-    if (request.reasoningEffort && request.reasoningEffort !== "off" && !request.omitReasoningParameters) {
-      payload.reasoning = { effort: request.reasoningEffort, ...(request.reasoningSummary !== false ? { summary: "auto" } : {}) };
-      if (request.tools?.length) payload.include = ["reasoning.encrypted_content"];
+    if (request.reasoningEffort && !request.omitReasoningParameters) {
+      if (request.reasoningEffort === "off") {
+        const isGpt56NonPro = /^gpt-[56](?:[._-]|$)/i.test(this.model) && !/(?:^|[-_.])pro(?:$|[-_.])/i.test(this.model);
+        if (isGpt56NonPro) {
+          payload.reasoning = { effort: "none" };
+        }
+      } else {
+        const effort = request.reasoningEffort === "max" ? "xhigh" : request.reasoningEffort;
+        payload.reasoning = { effort, ...(request.reasoningSummary !== false ? { summary: "auto" } : {}) };
+        if (request.tools?.length) payload.include = ["reasoning.encrypted_content"];
+      }
     }
     if (request.tools?.length) {
       payload.tools = request.tools.map((t) => ({ type: "function", name: t.name, description: t.description, parameters: t.parameters, strict: false }));
