@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { CompanionOrchestrator } from "./agent/orchestration/companion_orchestrator.ts";
 import { AcpExecutor, type AcpExecutorConfig } from "./agent/orchestration/executors/acp_executor.ts";
@@ -29,6 +30,10 @@ import { createBrowserTools, EgoLiteBrowserAdapter } from "./agent/tools/browser
 import { createConversationHistoryTools } from "./agent/tools/conversation_history.ts";
 import { createPimTools, InMemoryPimBackend, MacOSPimBackend, type PimBackend } from "./agent/tools/macos_pim.ts";
 import { createRuntimeInspectTools } from "./agent/tools/runtime_inspect.ts";
+import { recoverOrphanedAcpRuns } from "./agent/observability/acp_frame_recorder.ts";
+import { getCurrentTraceContext } from "./agent/observability/trace_context.ts";
+import { TraceQueryService } from "./agent/observability/trace_queries.ts";
+import { TraceStore, type DebugWireCaptureMode } from "./agent/observability/trace_store.ts";
 import { createSpillReadTool } from "./agent/tools/spill_read.ts";
 import { createWebTools } from "./agent/tools/web_tools.ts";
 import { createWorkspaceTools, ReversibleWorkspace } from "./agent/tools/workspace.ts";
@@ -97,7 +102,8 @@ export interface BootstrappedAssistant<Server = RunningAssistantServer> {
   multiDeviceSync: MultiDeviceSyncService; objectRegistry: ObjectRegistryService;
   acpExecutor: AcpExecutor; executorRouter: WorkExecutorRouter; legacyMemoryMigration: LegacyFileMemoryMigrationReport | null; server: Server;
   notifications: NotificationManager; routines: RoutineManager;
-  recoveryReport: RecoveryReport; shutdown: () => void;
+  traceStore: TraceStore; traceQueries: TraceQueryService;
+  recoveryReport: RecoveryReport; shutdown: () => void; shutdownGracefully: (timeoutMs?: number) => Promise<void>;
 }
 
 export interface BootstrapOverrides {
@@ -119,6 +125,7 @@ export interface BootstrapOverrides {
   learningProposalExtractor?: LearningProposalExtractor;
   fetchImpl?: typeof fetch;
   disableBackgroundTimers?: boolean; disableHttpServer?: boolean;
+  debugWireCapture?: DebugWireCaptureMode;
 }
 
 function buildProvider(config: AssistantConfig, db: KernelDatabase, credBroker: CredentialBroker, override?: ModelProvider): ModelProvider {
@@ -138,7 +145,12 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const startedAt = new Date().toISOString();
   const env = overrides.env ?? process.env;
 
-  const db = new KernelDatabase({ dataDir: config.dataDir, migrationsDir: config.migrationsDir, maxBackups: config.maxBackups });
+  const db = new KernelDatabase({
+    dataDir: config.dataDir,
+    migrationsDir: config.migrationsDir,
+    maxBackups: config.maxBackups,
+    getTraceContext: () => getCurrentTraceContext(),
+  });
   db.ensureLocalDeviceIdentity({
     deviceId: overrides.deviceIdentity?.deviceId ?? env.ASSISTANT_DEVICE_ID?.trim(),
     label: overrides.deviceIdentity?.label ?? env.ASSISTANT_DEVICE_NAME?.trim(),
@@ -147,13 +159,75 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const backupService = new BackupService(db, config.maxBackups);
   const recoveryReport = runStartupRecovery(db);
   const credBroker = new CredentialBroker(env, { store: overrides.secretStore, dataDir: config.dataDir });
+
+  let gatewayRef: KernelGateway | null = null;
+  let executorRouterRef: WorkExecutorRouter | null = null;
+  const rawDebugWire = overrides.debugWireCapture ?? (env.MORI_TRACE_CAPTURE_WIRE === "off" || env.MORI_TRACE_CAPTURE_WIRE === "24h" ? env.MORI_TRACE_CAPTURE_WIRE : "errors_only");
+  const traceStore = new TraceStore({
+    dataDir: config.dataDir,
+    debugWireCapture: rawDebugWire,
+    getDynamicSecrets: () => {
+      const vals: string[] = [];
+      for (const name of ["OPENAI_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "CUSTOM_RELAY_API_KEY", "BARK_DEVICE_KEY"] as const) {
+        const v = credBroker.getManagedSecret(name);
+        if (v) vals.push(v);
+      }
+      if (env.ASSISTANT_API_TOKEN?.trim()) vals.push(env.ASSISTANT_API_TOKEN.trim());
+      return vals;
+    },
+    fingerprintProvider: () => {
+      const migrations = db.getAppliedMigrations().map((m) => String(m.version)).join(",") || "0";
+      const slots: Record<string, { provider: string; model: string; scope: string; reasoningEffort?: string; inherited?: boolean }> = {};
+      if (gatewayRef) {
+        for (const slot of ["companion", "worker", "utility"] as const) {
+          const info = gatewayRef.getSlotInfo(slot);
+          slots[slot] = {
+            provider: info.name,
+            model: info.model,
+            scope: info.channelDataScope,
+            reasoningEffort: info.reasoningEffort,
+            inherited: info.inherited,
+          };
+        }
+      }
+      const acpAgents: Record<string, { codingExecutor?: string; agentId: string; mode?: string; sandbox?: boolean; worktreeIsolation?: boolean; version?: string | null; protocol?: string | null }> = {};
+      if (executorRouterRef) {
+        const execCfg = executorRouterRef.getSettings();
+        acpAgents[execCfg.acpAgentId] = {
+          codingExecutor: execCfg.codingExecutor,
+          agentId: execCfg.acpAgentId,
+          mode: execCfg.acpMode,
+          sandbox: execCfg.acpSandbox,
+          worktreeIsolation: execCfg.acpWorktreeIsolation,
+        };
+      }
+      return {
+        schemaVersion: migrations,
+        modelSlots: slots,
+        acpAgents,
+        featureFlags: {
+          autoLearningEnabled: db.getState("auto_learning_enabled") !== "false",
+          proactiveOutreachEnabled: db.getState("proactive_outreach_enabled") !== "false",
+          webUtilityDistillation: db.getState("web_utility_distillation") === "true",
+          debugWireCapture: rawDebugWire,
+        },
+      };
+    },
+  });
+  const traceQueries = new TraceQueryService(traceStore, (lim) => db.listAuditEvents(lim));
+
   const budgetLedger = new BudgetLedger(db, { dailyLimitUsd: config.dailyBudgetUsd, turnLimitUsd: config.turnBudgetUsd, researchDailyLimitUsd: config.researchDailyBudgetUsd });
-  const gateway = new KernelGateway({ db, budget: budgetLedger, provider: buildProvider(config, db, credBroker, overrides.provider), maxOutputTokensCap: config.maxOutputTokens });
+  const gateway = new KernelGateway({
+    db, budget: budgetLedger, provider: buildProvider(config, db, credBroker, overrides.provider),
+    maxOutputTokensCap: config.maxOutputTokens, traceSink: traceStore.createKernelTraceSink(),
+  });
+  gatewayRef = gateway;
   const modelSettings = new ModelSettingsManager(db, gateway, credBroker, budgetLedger);
   if (!overrides.provider) modelSettings.reload();
 
   const sideEffectLedger = new SideEffectLedger(db);
   const toolGateway = new KernelToolGateway(db, new PermissionPolicyStore(db), sideEffectLedger);
+  toolGateway.setTraceSink(traceStore.createKernelToolTraceSink());
 
   const workspace = new ReversibleWorkspace({ workspaceDir: path.join(config.dataDir, "workspace"), snapshotsDir: path.join(config.dataDir, "workspace_snapshots") });
   for (const t of createWorkspaceTools(workspace)) toolGateway.registerTool(t);
@@ -167,7 +241,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
 
   const pimBackend: PimBackend = overrides.pimBackend ?? (process.platform === "darwin" && env.ASSISTANT_PIM_BACKEND !== "memory" ? new MacOSPimBackend() : new InMemoryPimBackend());
   for (const t of createPimTools(pimBackend)) toolGateway.registerTool(t);
-  for (const t of createRuntimeInspectTools({ db, sideEffectLedger })) toolGateway.registerTool(t);
+  for (const t of createRuntimeInspectTools({ db, sideEffectLedger, traceQueries })) toolGateway.registerTool(t);
 
   for (const t of createWebTools({
     distillWithUtility: async (text, url) => {
@@ -194,6 +268,34 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const markdownVault = new MarkdownVault(config.dataDir, {
     localDeviceId: () => db.getLocalDeviceIdentity().deviceId,
     nextSyncClock: () => db.tickSyncClock(),
+    onDocumentMutated: (ev) => {
+      const active = getCurrentTraceContext();
+      if (!active?.traceId) return;
+      const now = new Date().toISOString();
+      const sp = traceStore.startSpan({
+        traceId: active.traceId,
+        parentSpanId: active.spanId,
+        kind: "vault_mutation",
+        name: `vault.${ev.action}`,
+        status: "ok",
+        startedAt: now,
+        endedAt: now,
+        summary: {
+          action: ev.action,
+          docId: ev.docId,
+          kind: ev.kind ?? null,
+          version: ev.version ?? null,
+          state: ev.state ?? null,
+          contentHash: ev.contentHash ?? null,
+          unchanged: ev.unchanged ?? false,
+          reason: ev.reason ?? null,
+        },
+        priority: "low",
+      });
+      if (ev.docId && !ev.docId.startsWith("source:")) {
+        traceStore.addRef(active.traceId, sp, "cognitive_doc", ev.docId);
+      }
+    },
   });
   const cognitiveIndex = new CognitiveIndex(db, markdownVault);
   cognitiveIndex.syncFromVault();
@@ -218,7 +320,12 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
 
   const memoryContributor: ContextContributor = {
     name: memoryStore.name,
-    contribute: ({ session, userQuery, scope, allowRestricted }) => memoryStore.recall({ session, userQuery, scope, allowRestricted }),
+    contribute: ({ session, userQuery, scope, allowRestricted }) => {
+      if (memoryStore instanceof VaultMemoryModule) {
+        return memoryStore.recallWithDiagnostics({ session, userQuery, scope, allowRestricted });
+      }
+      return memoryStore.recall({ session, userQuery, scope, allowRestricted });
+    },
   };
   const constraintContributor: ContextContributor = {
     name: "cognitive_constraints",
@@ -233,7 +340,41 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
         taskRevision: session.taskRevision ?? 1,
       }, isSideChat ? "side_chat" : "companion");
       const text = formatConstraintsForPrompt(resolution);
-      return text ? { text, dataClass: "personal" } : null;
+      const toDc = (c: string | null | undefined) => (c === "public" || c === "restricted" ? c : "personal") as "public" | "personal" | "restricted";
+      const ruleDiags = [
+        ...resolution.applied.map((r) => ({
+          id: r.itemId, ruleKey: r.ruleKey, version: r.version, contentHash: r.contentHash,
+          decision: "applied" as const, reason: "matched_scope_and_visibility", byRuleId: null, dataClass: toDc(r.classification),
+        })),
+        ...resolution.candidates.map((r) => ({
+          id: r.itemId, ruleKey: r.ruleKey, version: r.version, contentHash: r.contentHash,
+          decision: "candidate" as const, reason: "foreground_project_candidate", byRuleId: null, dataClass: toDc(r.classification),
+        })),
+        ...resolution.suppressed.map((s) => ({
+          id: s.rule.itemId, ruleKey: s.rule.ruleKey, version: s.rule.version, contentHash: s.rule.contentHash,
+          decision: "suppressed" as const, reason: s.reason, byRuleId: s.byRuleId ?? null, dataClass: toDc(s.rule.classification),
+        })),
+        ...resolution.excluded.map((e) => ({
+          id: e.rule.itemId, ruleKey: e.rule.ruleKey, version: e.rule.version, contentHash: e.rule.contentHash,
+          decision: "excluded" as const, reason: e.reason, byRuleId: null, dataClass: toDc(e.rule.classification),
+        })),
+        ...resolution.conflicts.flatMap((c) => c.competingRules.map((r) => ({
+          id: r.itemId, ruleKey: r.ruleKey, version: r.version, contentHash: r.contentHash,
+          decision: "conflict" as const, reason: `intersecting_scope_conflict:${c.ruleKey}`, byRuleId: null, dataClass: toDc(r.classification),
+        }))),
+      ];
+      const sourceRefs = [...resolution.applied, ...resolution.candidates].map((r) => ({
+        sourceKind: "cognitive_doc",
+        sourceId: r.itemId,
+        sourceVersion: String(r.version),
+        sensitive: true,
+      }));
+      if (!text && ruleDiags.length === 0) return null;
+      return {
+        text,
+        dataClass: text ? "personal" : "public",
+        diagnostics: { rules: ruleDiags, sourceRefs },
+      };
     },
   };
 
@@ -250,7 +391,20 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
         allowRestricted: scope === "full_trust" && allowRestricted === true,
         topicBoost: overrides.topicBoost,
       });
-      return recalled.formattedText ? { text: recalled.formattedText, dataClass: "personal" } : null;
+      const includedIds = [...recalled.episodes, ...recalled.candidates, ...recalled.notes].map((i) => i.itemId);
+      const sourceRefs = [...recalled.episodes, ...recalled.candidates, ...recalled.notes].map((i) => ({
+        sourceKind: "cognitive_doc",
+        sourceId: i.itemId,
+        sourceVersion: String(i.version),
+        sensitive: true,
+      }));
+      if (!recalled.formattedText && recalled.diagnostics.length === 0) return null;
+      return {
+        text: recalled.formattedText,
+        dataClass: recalled.formattedText ? "personal" : "public",
+        recalledMemoryIds: includedIds,
+        diagnostics: { memoryCandidates: recalled.diagnostics, sourceRefs },
+      };
     },
   };
 
@@ -266,7 +420,24 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       });
       if (!recalled.formattedText) return null;
       const hasRestricted = [...recalled.matched, ...recalled.recentDrafts].some((m) => m.dataClass === "restricted");
-      return { text: recalled.formattedText, dataClass: hasRestricted ? "restricted" : "personal" };
+      const allRetired = [...recalled.matched, ...recalled.recentDrafts];
+      const memoryCandidates = allRetired.map((m, idx) => ({
+        id: m.id,
+        source: "retired_history" as const,
+        kind: m.role,
+        contentHash: createHash("sha256").update(m.content, "utf8").digest("hex").slice(0, 16),
+        score: null,
+        rank: idx + 1,
+        decision: "included" as const,
+        reason: idx < recalled.matched.length ? "retired_lexical_match" : "retired_recent_draft",
+        dataClass: m.dataClass,
+      }));
+      const sourceRefs = allRetired.map((m) => ({ sourceKind: "message", sourceId: m.id, sensitive: true }));
+      return {
+        text: recalled.formattedText,
+        dataClass: hasRestricted ? "restricted" : "personal",
+        diagnostics: { memoryCandidates, sourceRefs },
+      };
     },
   };
 
@@ -298,7 +469,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   };
 
   const runtime = new AssistantRuntime({
-    db, gateway, workspaceDir: workspace.workspaceDir, identityStore: identity, toolGateway,
+    db, gateway, workspaceDir: workspace.workspaceDir, identityStore: identity, toolGateway, traceStore,
     buildLiveWorkMap: (session, scope, allowRestricted) => workSessions.buildLiveWorkMap(session.id, scope, allowRestricted),
     onBeforeBotTurn: (session, userContent) => {
       const matched = workSessions?.matchClarificationReference(session.id, userContent);
@@ -337,19 +508,24 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       ledger: sideEffectLedger,
       onInboxUpdated: (approvalId) => runtime.emit({ type: "inbox.updated", approvalId }),
     },
+    traceStore,
   );
   const executorRouter = new WorkExecutorRouter(db, new RuntimeTaskExecutor(runtime), acpExecutor, {
     defaultCodingExecutor: env.ASSISTANT_CODING_EXECUTOR === "acp" || env.ASSISTANT_CODING_EXECUTOR === "agy_cli" ? "acp" : "internal",
   });
+  executorRouterRef = executorRouter;
+  traceStore.refreshFingerprint();
+  traceStore.reconcileCarriers(db);
+  recoverOrphanedAcpRuns(traceStore);
   const workSessions = new WorkSessionManager(
-    db, sideEffectLedger, runtime, gateway, identity, overrides.taskExecutor ?? executorRouter, cognitiveIndex, feedbackLedger,
+    db, sideEffectLedger, runtime, gateway, identity, overrides.taskExecutor ?? executorRouter, cognitiveIndex, feedbackLedger, traceStore,
   );
   const orchestrator = new CompanionOrchestrator(
     db, toolGateway, runtime, workSessions,
     (approvalId) => { acpExecutor.resolvePermission(approvalId, "cancelled"); },
   );
   const learningWorker = new LearningWorker(
-    db, cognitiveIndex, feedbackLedger, gateway, overrides.checkPinnedModel, overrides.learningProposalExtractor,
+    db, cognitiveIndex, feedbackLedger, gateway, overrides.checkPinnedModel, overrides.learningProposalExtractor, traceStore,
   );
   learningWorkerRef = learningWorker;
   const recoveryWatchdog = new RecoveryWatchdog(
@@ -359,6 +535,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       acpExecutor.resolvePermission(approvalId, "cancelled");
       runtime.emit({ type: "inbox.updated", approvalId });
     },
+    traceStore,
   );
   let routinesRef: RoutineManager | null = null;
   const forgetAndBackup = new ForgetAndBackupService(db, cognitiveIndex, () => {
@@ -366,7 +543,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     identity.reloadFromDisk();
     modelSettings.reload();
     routinesRef?.reloadFromDisk();
-  });
+  }, traceStore);
   forgetAndBackupRef = forgetAndBackup;
   const multiDeviceSync = new MultiDeviceSyncService(db, cognitiveIndex, overrides.syncAdapter);
   const objectRegistry = new ObjectRegistryService(db);
@@ -415,15 +592,16 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
 
   let serverRef: RunningAssistantServer | null = null;
   const notifications = new NotificationManager({
-    db, credBroker, runtime, fetchImpl: overrides.fetchImpl,
+    db, credBroker, runtime, fetchImpl: overrides.fetchImpl, traceStore,
     isAnyDeviceFocused: overrides.suppressPushWhenDeviceFocused ? () => serverRef?.hasFocusedDevice() ?? false : undefined,
   });
-  const routines = new RoutineManager({ dataDir: config.dataDir, db, workSessions, runtime });
+  const routines = new RoutineManager({ dataDir: config.dataDir, db, workSessions, runtime, traceStore });
   routinesRef = routines;
   const apiDeps: ApiRouterDeps = {
     notifications, routines, browserAdapter,
     db, backupService, credBroker, gateway, toolGateway, workspace, runtime, workSessions, orchestrator, memoryStore,
     cognitiveIndex, feedbackLedger, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, executorRouter,
+    traceStore, traceQueries,
     getConnectedDevices: () => serverRef?.getConnectedDevices() ?? [],
     identity, modelSettings, sideChats, getConnectionSettings, updateConnectionSettings, clearConnectionSecret,
     recoveryReport, startedAt,
@@ -462,22 +640,46 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     for (const ex of sideEffectLedger.listUnknownExecutions()) void toolGateway.verifyUnknownExecution(ex.id).catch(() => undefined);
   }
 
+  let shutdownComplete = false;
+  const clearBackgroundTimers = () => {
+    shuttingDown = true;
+    if (learningDrainTimer) { clearTimeout(learningDrainTimer); learningDrainTimer = null; }
+    if (routineTimer) clearInterval(routineTimer);
+    if (watchdogTimer) clearInterval(watchdogTimer);
+    if (learningTimer) clearInterval(learningTimer);
+  };
+  const shutdown = () => {
+    if (shutdownComplete) return;
+    shutdownComplete = true;
+    clearBackgroundTimers();
+    void workSessions.quiesce(500);
+    void executorRouter.dispose();
+    notifications.dispose();
+    void browserAdapter.dispose?.();
+    runtime.abortAll(); server?.stop(); traceStore.close(); db.close();
+  };
+  const shutdownGracefully = async (timeoutMs = 2000) => {
+    if (shutdownComplete) return;
+    clearBackgroundTimers();
+    runtime.abortAll();
+    const waitMs = Math.max(100, timeoutMs);
+    await Promise.race([
+      Promise.allSettled([
+        workSessions.quiesce(waitMs),
+        executorRouter.dispose(),
+        Promise.resolve(browserAdapter.dispose?.()),
+      ]),
+      new Promise<void>((resolve) => setTimeout(resolve, waitMs + 250)),
+    ]);
+    shutdown();
+  };
+
   return {
     config, db, backupService, credBroker, budgetLedger, gateway, toolGateway, workspace, pimBackend,
     memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, runtime, workSessions, orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, acpExecutor, executorRouter, legacyMemoryMigration, server, recoveryReport,
-    notifications, routines, browserAdapter,
-    shutdown: () => {
-      shuttingDown = true;
-      if (learningDrainTimer) { clearTimeout(learningDrainTimer); learningDrainTimer = null; }
-      if (routineTimer) clearInterval(routineTimer);
-      if (watchdogTimer) clearInterval(watchdogTimer);
-      if (learningTimer) clearInterval(learningTimer);
-      void workSessions.quiesce(500);
-      void executorRouter.dispose();
-      notifications.dispose();
-      void browserAdapter.dispose?.();
-      runtime.abortAll(); server?.stop(); db.close();
-    },
+    notifications, routines, browserAdapter, traceStore, traceQueries,
+    shutdown,
+    shutdownGracefully,
   };
 }
 
@@ -491,7 +693,13 @@ if (import.meta.main) {
   }
   const app = bootstrapAssistant(config);
   console.log(`[personal-agent] Listening at ${app.server.url} (provider=${app.gateway.getProviderInfo().name}/${app.gateway.getProviderInfo().model})`);
-  const onSignal = () => { console.log("\n[personal-agent] Shutting down cleanly..."); app.shutdown(); process.exit(0); };
+  let exiting = false;
+  const onSignal = () => {
+    if (exiting) return;
+    exiting = true;
+    console.log("\n[personal-agent] Shutting down cleanly...");
+    void app.shutdownGracefully(2000).finally(() => process.exit(0));
+  };
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
 }

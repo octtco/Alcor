@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Server, ServerWebSocket } from "bun";
 import type { ConnectedDeviceSnapshot, DeviceContext } from "../../types.ts";
+import { newSpanId, newTraceId } from "../observability/trace_context.ts";
 import { type ApiRouterDeps, extractDeviceContext, handleApiRequest } from "./routes.ts";
 
 export interface AssistantServerOptions { host: string; port: number; deps: ApiRouterDeps; apiToken?: string; }
@@ -98,8 +99,10 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
             provider: options.deps.gateway.getProviderInfo(),
           },
         }));
+        let gapDetected = false;
         if (ws.data.afterEventSeq !== undefined) {
           const replay = options.deps.runtime.getEventsSince(ws.data.afterEventSeq);
+          gapDetected = replay.gapDetected;
           if (replay.gapDetected) {
             ws.send(JSON.stringify({
               type: "sync.resync_required",
@@ -114,6 +117,32 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
               try { ws.send(JSON.stringify(ev)); } catch { break; }
             }
           }
+        }
+        if (options.deps.traceStore) {
+          const wsTraceId = newTraceId();
+          const wsSpanId = newSpanId();
+          const at = new Date().toISOString();
+          options.deps.traceStore.startRun({ traceId: wsTraceId, rootKind: "ws_connect", startedAt: at });
+          options.deps.traceStore.startSpan({
+            spanId: wsSpanId,
+            traceId: wsTraceId,
+            kind: "ws_connect",
+            name: "ws.open",
+            status: gapDetected ? "error" : "ok",
+            startedAt: at,
+            endedAt: at,
+            errorCode: gapDetected ? "ws.cursor_evicted" : null,
+            summary: {
+              connectionId: ws.data.connectionId,
+              deviceId: ws.data.device.deviceId,
+              platform: ws.data.device.platform,
+              clientVersion: ws.data.device.clientVersion ?? null,
+              afterEventSeq: ws.data.afterEventSeq ?? null,
+              latestEventSeq,
+              gapDetected,
+            },
+          });
+          options.deps.traceStore.finishRun(wsTraceId, gapDetected ? "error" : "ok");
         }
       },
       message(ws, msg) {

@@ -5,7 +5,7 @@ import { detectInlineSecretPattern } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity } from "../../kernel/tool_gateway.ts";
 import type {
   CognitiveAuthority, CognitiveEvidenceEntry, CognitiveKind, CognitiveScope, CognitiveState, CognitiveVisibility,
-  SensitivityClassificationReserved, SyncMarkdownDocumentPayload,
+  SensitivityClassificationReserved, SyncMarkdownDocumentPayload, VaultMutationEvent,
 } from "../../types.ts";
 
 const MAX_SNAPSHOTS_PER_ITEM = 5;
@@ -147,6 +147,7 @@ export interface RevocationTombstone {
 export interface MarkdownVaultSyncOptions {
   localDeviceId?: () => string;
   nextSyncClock?: () => string;
+  onDocumentMutated?: (event: VaultMutationEvent) => void;
 }
 
 export type RemoteMergeOutcome =
@@ -418,6 +419,10 @@ export class MarkdownVault {
     this.ensureDirectories();
   }
 
+  private emitMutation(event: VaultMutationEvent): void {
+    try { this.syncOptions.onDocumentMutated?.(event); } catch { /* fail-open */ }
+  }
+
   private stampSyncMeta<T extends Omit<VaultDocument, "filePath" | "contentHash" | "diagnostic">>(
     doc: T,
     baseHash: string | null,
@@ -657,9 +662,11 @@ export class MarkdownVault {
       }, diskHash || existing.contentHash);
       const serialized = serializeVaultMarkdown(nextDoc);
       atomicWriteFile(existing.filePath, serialized);
+      const writtenDoc: VaultDocument = { ...nextDoc, filePath: existing.filePath, contentHash: sha256(serialized), diagnostic: null };
+      this.emitMutation({ action: "upsert", docId: writtenDoc.id, kind: writtenDoc.kind, version: writtenDoc.version, state: writtenDoc.state, contentHash: writtenDoc.contentHash, unchanged: false, sourceRefs: writtenDoc.sourceRefs });
       return {
         ok: true,
-        document: { ...nextDoc, filePath: existing.filePath, contentHash: sha256(serialized), diagnostic: null },
+        document: writtenDoc,
         created: false, unchanged: false, previousVersion: existing.version,
       };
     }
@@ -676,9 +683,11 @@ export class MarkdownVault {
     }, null);
     const serialized = serializeVaultMarkdown(createdDoc);
     atomicWriteFile(filePath, serialized);
+    const writtenCreated: VaultDocument = { ...createdDoc, filePath, contentHash: sha256(serialized), diagnostic: null };
+    this.emitMutation({ action: "upsert", docId: writtenCreated.id, kind: writtenCreated.kind, version: writtenCreated.version, state: writtenCreated.state, contentHash: writtenCreated.contentHash, unchanged: false, sourceRefs: writtenCreated.sourceRefs });
     return {
       ok: true,
-      document: { ...createdDoc, filePath, contentHash: sha256(serialized), diagnostic: null },
+      document: writtenCreated,
       created: true, unchanged: false, previousVersion: null,
     };
   }
@@ -777,9 +786,11 @@ export class MarkdownVault {
     const stamped = this.stampSyncMeta(doc, baseHash);
     const serialized = serializeVaultMarkdown(stamped);
     atomicWriteFile(filePath, serialized);
+    const written: VaultDocument = { ...stamped, filePath, contentHash: sha256(serialized), diagnostic: null };
+    this.emitMutation({ action: "upsert", docId: written.id, kind: written.kind, version: written.version, state: written.state, contentHash: written.contentHash, unchanged: false, sourceRefs: written.sourceRefs });
     return {
       ok: true,
-      document: { ...stamped, filePath, contentHash: sha256(serialized), diagnostic: null },
+      document: written,
       created: !existing,
       unchanged: false,
       previousVersion: existing ? existing.version : null,
@@ -1115,6 +1126,7 @@ export class MarkdownVault {
     try { if (fs.existsSync(existing.filePath)) fs.unlinkSync(existing.filePath); } catch { /* already gone */ }
     const snapDir = path.join(this.historyDir, sanitizeSegment(existing.id));
     if (fs.existsSync(snapDir)) fs.rmSync(snapDir, { recursive: true, force: true });
+    this.emitMutation({ action: "revoke", docId: existing.id, kind: existing.kind, version: existing.version, contentHash: existing.contentHash, sourceRefs: existing.sourceRefs, reason });
     return { revoked: true, tombstone };
   }
 
@@ -1235,6 +1247,7 @@ export class MarkdownVault {
       else if (res.action === "rewritten") rewrittenIds.push(doc.id);
     }
 
+    this.emitMutation({ action: "purge_source", docId: `source:${ref}`, sourceRefs: [ref], reason });
     return { tombstone, deletedIds, rewrittenIds, purgedSnapshots };
   }
 

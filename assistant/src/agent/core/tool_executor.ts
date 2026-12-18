@@ -1,5 +1,5 @@
 import { proposeReminder } from "./chat_controls.ts";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
@@ -9,6 +9,8 @@ import type {
   ApprovalRequestRecord, BudgetSummary, ChannelDataScope, ModelConversationItem, ModelToolCall, ModelUsage,
   PersistedToolTraceEntry, RuntimeEvent, SessionRecord, StoredDataClass, StructuredFactCard, ToolDescriptor, ToolExecutionRecord,
 } from "../../types.ts";
+import { buildTraceCarrier, getCurrentTraceContext, newSpanId, runWithTraceContext } from "../observability/trace_context.ts";
+import type { TraceStore } from "../observability/trace_store.ts";
 import { PRIVATE_SCOPE_TOOLS, toolAllowedInSession, traceArguments } from "./context_builder.ts";
 import { parseToolArguments, reserveToolCallId } from "./rolling_context.ts";
 
@@ -83,14 +85,16 @@ export function summarizeToolStart(toolName: string, args: Record<string, unknow
 
 const toolTracePreview = (text: string, limit: number) => (detectInlineSecretPattern([text]) ? "[redacted secret]" : text.slice(0, limit));
 
-export function spillLargeToolOutput(
+export function spillLargeToolOutputWithMeta(
   dataDir: string,
   _callId: string,
   toolName: string,
   rawOutput: string,
   acl?: { sessionId: string; visibilityKind?: "global" | "project" | "side_chat"; visibilityId?: string },
-): string {
-  if (rawOutput.length <= TOOL_OUTPUT_SPILL_THRESHOLD_CHARS || toolName === "sandbox_bash" || toolName === "spill_read" || detectInlineSecretPattern([rawOutput])) return rawOutput;
+): { text: string; spillId: string | null } {
+  if (rawOutput.length <= TOOL_OUTPUT_SPILL_THRESHOLD_CHARS || toolName === "sandbox_bash" || toolName === "spill_read" || detectInlineSecretPattern([rawOutput])) {
+    return { text: rawOutput, spillId: null };
+  }
   try {
     const dir = path.join(dataDir, "tool_spills");
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -110,10 +114,23 @@ export function spillLargeToolOutput(
       createdAt: new Date().toISOString(),
     }), { encoding: "utf8", mode: 0o600 });
     // U01: NEVER expose host absolute paths; emit head+tail preview + opaque spillId handle!
-    return `${rawOutput.slice(0, 4_000)}\n\n[... 已省略中间 ${rawOutput.length - 5_200} 字符；完整输出（共 ${rawOutput.length} 字符，${totalLines} 行）已无损落盘至句柄 spillId="${spillId}"，请按需调用 spill_read(spillId="${spillId}", offset=4000, maxChars=4000) 分段查看 ...]\n\n${rawOutput.slice(-1_200)}`;
+    return {
+      spillId,
+      text: `${rawOutput.slice(0, 4_000)}\n\n[... 已省略中间 ${rawOutput.length - 5_200} 字符；完整输出（共 ${rawOutput.length} 字符，${totalLines} 行）已无损落盘至句柄 spillId="${spillId}"，请按需调用 spill_read(spillId="${spillId}", offset=4000, maxChars=4000) 分段查看 ...]\n\n${rawOutput.slice(-1_200)}`,
+    };
   } catch {
-    return rawOutput;
+    return { text: rawOutput, spillId: null };
   }
+}
+
+export function spillLargeToolOutput(
+  dataDir: string,
+  callId: string,
+  toolName: string,
+  rawOutput: string,
+  acl?: { sessionId: string; visibilityKind?: "global" | "project" | "side_chat"; visibilityId?: string },
+): string {
+  return spillLargeToolOutputWithMeta(dataDir, callId, toolName, rawOutput, acl).text;
 }
 
 export function buildToolFactCard(executions: readonly ToolExecutionRecord[]): StructuredFactCard | undefined {
@@ -154,8 +171,12 @@ export async function executeToolBatch(params: {
   aggregateUsage: ModelUsage; getBudgetSummary?: () => BudgetSummary; signal: AbortSignal;
   emit: (event: RuntimeEvent) => void; items: ModelConversationItem[];
   executedTools: ToolExecutionRecord[]; turnApprovals: ApprovalRequestRecord[]; turnToolTrace: PersistedToolTraceEntry[];
+  traceStore?: TraceStore; traceId?: string; parentSpanId?: string;
 }): Promise<void> {
-  const { db, toolGateway, rwLock, session, assistantMessageId, scope, responseDataClass, signal, emit } = params;
+  const { db, toolGateway, rwLock, session, assistantMessageId, scope, responseDataClass, signal, emit, traceStore } = params;
+  const activeTrace = getCurrentTraceContext();
+  const traceId = params.traceId ?? activeTrace?.traceId ?? null;
+  const parentSpanId = params.parentSpanId ?? activeTrace?.spanId ?? null;
   const initialCount = params.executedTools.length;
   const batchFailure: { error?: unknown; failed: boolean } = { failed: false };
 
@@ -174,81 +195,176 @@ export async function executeToolBatch(params: {
     if (signal.aborted || batchFailure.failed) return null;
     const parsedArgs = parseToolArguments(call.argumentsJson) ?? {};
     const argumentsJson = JSON.stringify(parsedArgs);
+    const argsHash = createHash("sha256").update(argumentsJson, "utf8").digest("hex").slice(0, 16);
     const traceVendorExtra = call.vendorExtra && !detectInlineSecretPattern([JSON.stringify(call.vendorExtra)]) ? call.vendorExtra : undefined;
     const callItem: ToolCallItem = { ...call, type: "function_call", callId, argumentsJson, dataClass: responseDataClass };
     const res: ToolBatchResult = { call: callItem, admission };
     const activity = { sessionId: session.id, messageId: assistantMessageId, callId: call.callId, toolName: call.name };
     const traceCall = { callId: call.callId, toolName: call.name, argsPreview: toolTracePreview(argumentsJson, 240), argumentsJson: traceArguments(argumentsJson), vendorExtra: traceVendorExtra, admission };
     const setOutput = (output: string) => { res.output = { type: "function_call_output", callId, output, dataClass: callItem.dataClass }; };
-
-    try {
-      // C01: Once any earlier call in the batch triggers approval, handoff, or unknown, close remaining permissions & return paired skipped output!
-      if (batchHaltedReason) {
-        res.trace = { ...traceCall, status: "skipped", dataClass: responseDataClass, outputPreview: batchHaltedReason };
-        setOutput(JSON.stringify({ skipped: true, reason: batchHaltedReason }));
-        return res;
-      }
-      const scopeBlocked = scope === "public_only" && (PRIVATE_SCOPE_TOOLS.has(call.name) || PRIVATE_SCOPE_TOOLS.has(resolvedName));
-      if (scopeBlocked || !toolAllowedInSession(resolvedName, session.kind)) {
-        setOutput(scopeBlocked ? "Tool unavailable in public-only scope." : "Tool unavailable in this session.");
-        return res;
-      }
-      emit({ type: "tool.started", ...activity, summary: summarizeToolStart(call.name, parsedArgs) });
-      if (params.interactive && resolvedName === "reminder_agent_inbox" && parsedArgs.action === "add") {
-        const approval = proposeReminder(toolGateway, session, parsedArgs, responseDataClass, assistantMessageId);
-        const status = "awaiting_approval";
-        res.approval = approval;
-        res.trace = { ...traceCall, status, approvalId: approval.id, dataClass: responseDataClass };
-        setOutput(JSON.stringify({ status, approvalId: approval.id }));
-        emit({ type: "tool.completed", ...activity, status, approval });
-        batchHaltedReason = "前置操作等待用户确认，本批后续工具未执行。";
-        return res;
-      }
-      const outcome = await toolGateway.invoke(call.name, parsedArgs, {
-        sessionId: session.id, messageId: assistantMessageId, channel: session.channel,
-        contextDataClasses: [params.userDataClass, ...params.contextDataClasses], channelDataScope: scope,
-      });
-      const ex = outcome.execution;
-      res.execution = ex;
-      res.approval = outcome.approval;
-      const browser = resolvedName === "browser_read" || resolvedName === "browser_act";
-      const handedOff = browser && Boolean((ex.result as { handedOff?: boolean } | null)?.handedOff);
-      if (outcome.approval || ex.status === "awaiting_approval" || ex.status === "unknown" || handedOff) {
-        batchHaltedReason = handedOff
-          ? "浏览器操作已交由用户接管，本批后续工具未执行。"
-          : ex.status === "unknown"
-            ? "前置外部操作结果未核实（unknown），本批后续工具已截停。"
-            : "前置工具等待用户审批，本批后续工具未执行。";
-      }
-      // Historical replay uses a 1500-character preview. Do not store half a JSON document.
-      const preview = browser && outcome.outputText.length > 1500
-        ? JSON.stringify({ _untrusted_data: true, status: ex.status, action: parsedArgs.action, previewOmitted: true,
-          pageLabel: (ex.result as { pageLabel?: string } | null)?.pageLabel, hint: "按需重新 extract 或 snapshot。" })
-        : outcome.outputText;
-      const traceClass = resolveEffectiveDataClass([responseDataClass, ex.dataClass]) as StoredDataClass;
-      res.trace = {
-        ...traceCall, status: ex.status, dataClass: traceClass,
-        ...(resolvedName === "workspace_write" && ex.status === "completed" && parsedArgs.action !== "delete" && typeof parsedArgs.path === "string"
-          ? { workspacePath: toolTracePreview(parsedArgs.path, 1024) } : {}), outputPreview: toolTracePreview(preview, 1_500),
-        errorText: ex.errorText ? toolTracePreview(ex.errorText, 400) : undefined, approvalId: outcome.approval?.id,
-      };
-      emit({ type: "tool.completed", ...activity, status: ex.status, detail: ex.errorText ?? outcome.approval?.title, approval: outcome.approval });
-      const hide = scope === "public_only" && traceClass !== "public";
-      if (!hide) callItem.dataClass = traceClass;
-      const spillAcl = {
+    const toolStartedMs = Date.now();
+    const toolSpanId = traceStore && traceId ? newSpanId() : null;
+    if (traceStore && traceId && toolSpanId) {
+      traceStore.startSpan({
+        spanId: toolSpanId,
+        traceId,
+        parentSpanId,
+        kind: "tool",
+        name: `tool.${resolvedName}`,
+        status: "running",
         sessionId: session.id,
-        visibilityKind: (session.channel === "web_sidechat" ? "side_chat" : session.projectId ? "project" : "global") as "global" | "project" | "side_chat",
-        visibilityId: session.channel === "web_sidechat" ? session.id : (session.projectId ?? ""),
-      };
-      setOutput(hide ? "Tool result unavailable in public-only scope." : spillLargeToolOutput(db.dataDir, callId, resolvedName, outcome.outputText, spillAcl));
-      return res;
-    } catch (error) {
-      if (!batchFailure.failed) Object.assign(batchFailure, { error, failed: true });
-      const detail = formatHonestError(error);
-      res.trace = { ...traceCall, status: "failed", dataClass: responseDataClass, errorText: toolTracePreview(detail, 400) };
-      emit({ type: "tool.completed", ...activity, status: "failed", detail });
-      return res;
+        messageId: assistantMessageId,
+        taskId: session.kind === "work" ? session.id : null,
+        taskRevision: session.kind === "work" ? (session.taskRevision ?? 1) : null,
+        summary: {
+          toolName: call.name,
+          resolvedName,
+          callId: call.callId,
+          stepIndex: params.stepIndex,
+          admission,
+          argsHash,
+          argsSummary: toolTracePreview(argumentsJson, 240),
+        },
+      });
     }
+    const finishToolSpan = (
+      status: "ok" | "error" | "skipped",
+      patch: Record<string, unknown>,
+      errorCode?: string | null,
+      errorClass?: string | null,
+    ) => {
+      if (!traceStore || !traceId || !toolSpanId) return;
+      traceStore.finishSpan({
+        spanId: toolSpanId,
+        traceId,
+        status,
+        errorCode: errorCode ?? null,
+        errorClass: errorClass ?? null,
+        summaryPatch: { ...patch, durationMs: Math.max(0, Date.now() - toolStartedMs) },
+      });
+    };
+
+    const runBody = async (): Promise<ToolBatchResult | null> => {
+      try {
+        // C01: Once any earlier call in the batch triggers approval, handoff, or unknown, close remaining permissions & return paired skipped output!
+        if (batchHaltedReason) {
+          res.trace = { ...traceCall, status: "skipped", dataClass: responseDataClass, outputPreview: batchHaltedReason };
+          setOutput(JSON.stringify({ skipped: true, reason: batchHaltedReason }));
+          finishToolSpan("skipped", { status: "skipped", reason: batchHaltedReason });
+          return res;
+        }
+        const scopeBlocked = scope === "public_only" && (PRIVATE_SCOPE_TOOLS.has(call.name) || PRIVATE_SCOPE_TOOLS.has(resolvedName));
+        if (scopeBlocked || !toolAllowedInSession(resolvedName, session.kind)) {
+          const reason = scopeBlocked ? "Tool unavailable in public-only scope." : "Tool unavailable in this session.";
+          setOutput(reason);
+          finishToolSpan("skipped", { status: "blocked", reason, permissionSource: scopeBlocked ? "public_only_scope" : "session_kind" });
+          return res;
+        }
+        emit({ type: "tool.started", ...activity, summary: summarizeToolStart(call.name, parsedArgs) });
+        if (params.interactive && resolvedName === "reminder_agent_inbox" && parsedArgs.action === "add") {
+          const approval = proposeReminder(toolGateway, session, parsedArgs, responseDataClass, assistantMessageId);
+          if (traceId && toolSpanId) {
+            const carrier = buildTraceCarrier({ traceId, originSpanId: toolSpanId, rootKind: activeTrace?.rootKind ?? "user_turn" });
+            toolGateway.ledger.updateApprovalDetails(approval.id, { ...approval.details, _trace: carrier });
+            traceStore?.addRef(traceId, toolSpanId, "approval", approval.id);
+          }
+          const status = "awaiting_approval";
+          res.approval = approval;
+          res.trace = { ...traceCall, status, approvalId: approval.id, dataClass: responseDataClass };
+          setOutput(JSON.stringify({ status, approvalId: approval.id }));
+          emit({ type: "tool.completed", ...activity, status, approval });
+          finishToolSpan("ok", { status, approvalId: approval.id, permissionSource: "reminder_confirmation" });
+          batchHaltedReason = "前置操作等待用户确认，本批后续工具未执行。";
+          return res;
+        }
+        const outcome = await toolGateway.invoke(call.name, parsedArgs, {
+          sessionId: session.id, messageId: assistantMessageId, channel: session.channel,
+          contextDataClasses: [params.userDataClass, ...params.contextDataClasses], channelDataScope: scope,
+        });
+        const ex = outcome.execution;
+        res.execution = ex;
+        res.approval = outcome.approval;
+        if (traceStore && traceId && toolSpanId) {
+          if (ex.operationId) traceStore.addRef(traceId, toolSpanId, "operation", ex.operationId);
+          if (outcome.approval) {
+            const carrier = buildTraceCarrier({ traceId, originSpanId: toolSpanId, rootKind: activeTrace?.rootKind ?? "user_turn" });
+            toolGateway.ledger.updateApprovalDetails(outcome.approval.id, { ...outcome.approval.details, _trace: carrier });
+            traceStore.addRef(traceId, toolSpanId, "approval", outcome.approval.id);
+          }
+        }
+        const browser = resolvedName === "browser_read" || resolvedName === "browser_act";
+        const handedOff = browser && Boolean((ex.result as { handedOff?: boolean } | null)?.handedOff);
+        if (outcome.approval || ex.status === "awaiting_approval" || ex.status === "unknown" || handedOff) {
+          batchHaltedReason = handedOff
+            ? "浏览器操作已交由用户接管，本批后续工具未执行。"
+            : ex.status === "unknown"
+              ? "前置外部操作结果未核实（unknown），本批后续工具已截停。"
+              : "前置工具等待用户审批，本批后续工具未执行。";
+        }
+        // Historical replay uses a 1500-character preview. Do not store half a JSON document.
+        const preview = browser && outcome.outputText.length > 1500
+          ? JSON.stringify({ _untrusted_data: true, status: ex.status, action: parsedArgs.action, previewOmitted: true,
+            pageLabel: (ex.result as { pageLabel?: string } | null)?.pageLabel, hint: "按需重新 extract 或 snapshot。" })
+          : outcome.outputText;
+        const traceClass = resolveEffectiveDataClass([responseDataClass, ex.dataClass]) as StoredDataClass;
+        res.trace = {
+          ...traceCall, status: ex.status, dataClass: traceClass,
+          ...(resolvedName === "workspace_write" && ex.status === "completed" && parsedArgs.action !== "delete" && typeof parsedArgs.path === "string"
+            ? { workspacePath: toolTracePreview(parsedArgs.path, 1024) } : {}), outputPreview: toolTracePreview(preview, 1_500),
+          errorText: ex.errorText ? toolTracePreview(ex.errorText, 400) : undefined, approvalId: outcome.approval?.id,
+        };
+        emit({ type: "tool.completed", ...activity, status: ex.status, detail: ex.errorText ?? outcome.approval?.title, approval: outcome.approval });
+        const hide = scope === "public_only" && traceClass !== "public";
+        if (!hide) callItem.dataClass = traceClass;
+        const spillAcl = {
+          sessionId: session.id,
+          visibilityKind: (session.channel === "web_sidechat" ? "side_chat" : session.projectId ? "project" : "global") as "global" | "project" | "side_chat",
+          visibilityId: session.channel === "web_sidechat" ? session.id : (session.projectId ?? ""),
+        };
+        const spilled = hide
+          ? { text: "Tool result unavailable in public-only scope.", spillId: null }
+          : spillLargeToolOutputWithMeta(db.dataDir, callId, resolvedName, outcome.outputText, spillAcl);
+        if (spilled.spillId && traceStore && traceId && toolSpanId) {
+          traceStore.addRef(traceId, toolSpanId, "tool_spill", spilled.spillId);
+        }
+        setOutput(spilled.text);
+        const spanStatus = ex.status === "failed" || ex.status === "rejected" || ex.status === "unknown" ? "error" : "ok";
+        finishToolSpan(
+          spanStatus,
+          {
+            executionId: ex.id,
+            operationId: ex.operationId ?? ex.idempotencyKey ?? null,
+            approvalId: outcome.approval?.id ?? null,
+            status: ex.status,
+            executionState: ex.executionState ?? null,
+            approvalState: ex.approvalState ?? null,
+            permissionMode: outcome.effectiveMode ?? ex.permissionMode,
+            permissionSource: outcome.permissionSource ?? null,
+            sideEffect: ex.sideEffect,
+            untrustedOutput: outcome.untrustedOutput,
+            dataClass: traceClass,
+            spillId: spilled.spillId,
+            outputChars: outcome.outputText.length,
+            errorText: ex.errorText ? toolTracePreview(ex.errorText, 300) : null,
+          },
+          spanStatus === "error" ? `tool.${ex.status}` : null,
+          spanStatus === "error" ? "ToolExecutionStatus" : null,
+        );
+        return res;
+      } catch (error) {
+        if (!batchFailure.failed) Object.assign(batchFailure, { error, failed: true });
+        const detail = formatHonestError(error);
+        res.trace = { ...traceCall, status: "failed", dataClass: responseDataClass, errorText: toolTracePreview(detail, 400) };
+        emit({ type: "tool.completed", ...activity, status: "failed", detail });
+        finishToolSpan("error", { status: "failed", errorText: toolTracePreview(detail, 300) }, "tool.exception", error instanceof Error ? error.name : "Error");
+        return res;
+      }
+    };
+
+    if (traceId && toolSpanId) {
+      return runWithTraceContext({ traceId, spanId: toolSpanId, rootKind: activeTrace?.rootKind ?? "user_turn", clientRequestId: activeTrace?.clientRequestId }, runBody);
+    }
+    return runBody();
   };
 
   // Consecutive pure read-only calls overlap in parallel (FIFO reader-writer lock), while exclusive / approval / side-effect

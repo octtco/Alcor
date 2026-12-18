@@ -1,11 +1,35 @@
-import type { ModelProviderRequest, ModelStreamChunk } from "../../types.ts";
+import type { ModelProviderRequest, ModelStreamChunk, ProviderRetryDetail } from "../../types.ts";
 
 export interface ProviderRetryOptions { maxRetries?: number; retryBaseDelayMs?: number; streamIdleTimeoutMs?: number; }
+
+const SAFE_DIAGNOSTIC_HEADERS = [
+  "x-request-id",
+  "request-id",
+  "anthropic-request-id",
+  "retry-after",
+  "openai-processing-ms",
+  "x-ratelimit-remaining-requests",
+  "x-ratelimit-remaining-tokens",
+  "x-ratelimit-reset-requests",
+  "x-ratelimit-reset-tokens",
+] as const;
+
+export function extractProviderDiagnosticHeaders(headers: Headers): { providerRequestId: string | null; responseHeaders: Record<string, string> } {
+  const responseHeaders: Record<string, string> = {};
+  for (const name of SAFE_DIAGNOSTIC_HEADERS) {
+    const val = headers.get(name)?.trim();
+    if (val) responseHeaders[name] = val.slice(0, 200);
+  }
+  const providerRequestId = responseHeaders["x-request-id"] ?? responseHeaders["request-id"] ?? responseHeaders["anthropic-request-id"] ?? null;
+  return { providerRequestId, responseHeaders };
+}
 
 export class ProviderHttpError extends Error {
   constructor(
     public readonly provider: string, public readonly status: number, public readonly code: string | null,
     public readonly body: string, public readonly retryAfterMs: number | null = null,
+    public readonly providerRequestId: string | null = null,
+    public readonly responseHeaders: Record<string, string> = {},
   ) {
     super(`${provider} HTTP ${status}${code && /^[a-z0-9_]{1,80}$/i.test(code) ? ` (${code})` : ""}`);
     this.name = "ProviderHttpError";
@@ -48,14 +72,30 @@ export function parseRetryAfterMs(headers: Headers): number | null {
 
 export async function readProviderHttpError(provider: string, response: Response): Promise<ProviderHttpError> {
   const body = await response.text().catch(() => "");
-  return new ProviderHttpError(provider, response.status, parseProviderErrorCode(body), body.slice(0, 4096), parseRetryAfterMs(response.headers));
+  const { providerRequestId, responseHeaders } = extractProviderDiagnosticHeaders(response.headers);
+  return new ProviderHttpError(
+    provider, response.status, parseProviderErrorCode(body), body.slice(0, 4096),
+    parseRetryAfterMs(response.headers), providerRequestId, responseHeaders,
+  );
 }
 
-export function providerStreamError(provider: string, error: unknown): Error {
+export function providerStreamError(
+  provider: string,
+  error: unknown,
+  meta?: { providerRequestId?: string | null; responseHeaders?: Record<string, string>; retryAfterMs?: number | null },
+): Error {
   const body = JSON.stringify({ error }), code = parseProviderErrorCode(body);
   const status = code === "overloaded_error" || code === "server_error" || code === "api_error" ? 503
     : code === "rate_limit_error" || code === "rate_limit_exceeded" ? 429 : 400;
-  return new ProviderHttpError(provider, status, code, body.slice(0, 4096));
+  return new ProviderHttpError(
+    provider,
+    status,
+    code,
+    body.slice(0, 4096),
+    meta?.retryAfterMs ?? null,
+    meta?.providerRequestId ?? null,
+    meta?.responseHeaders ?? {},
+  );
 }
 
 export function isContextOverflowError(err: unknown): boolean {
@@ -93,7 +133,7 @@ function waitForRetry(ms: number, signal?: AbortSignal): Promise<void> {
 
 export async function* streamWithRetry<T>(
   runAttempt: (attempt: number) => AsyncIterable<T>,
-  options: { maxRetries?: number; baseDelayMs?: number; signal?: AbortSignal; isOutputChunk?: (chunk: T) => boolean; onRetry?: () => void } = {},
+  options: { maxRetries?: number; baseDelayMs?: number; signal?: AbortSignal; isOutputChunk?: (chunk: T) => boolean; onRetry?: (detail?: ProviderRetryDetail) => void } = {},
 ): AsyncGenerator<T, void, unknown> {
   const { maxRetries = 3, baseDelayMs = 300, signal, isOutputChunk = () => true, onRetry } = options;
   const retryLimit = Number.isFinite(maxRetries) ? Math.max(0, Math.floor(maxRetries)) : 3;
@@ -110,9 +150,18 @@ export async function* streamWithRetry<T>(
     } catch (error) {
       signal?.throwIfAborted();
       if (emitted || attempt >= retryLimit || !isRetryableProviderError(error)) throw error;
-      await waitForRetry(computeRetryDelayMs(attempt, error instanceof ProviderHttpError ? error.retryAfterMs : null, baseDelayMs), signal);
+      const delayMs = computeRetryDelayMs(attempt, error instanceof ProviderHttpError ? error.retryAfterMs : null, baseDelayMs);
+      await waitForRetry(delayMs, signal);
       signal?.throwIfAborted();
-      onRetry?.();
+      onRetry?.({
+        attempt: attempt + 1,
+        delayMs,
+        status: error instanceof ProviderHttpError ? error.status : undefined,
+        code: error instanceof ProviderHttpError ? error.code : null,
+        errorName: error instanceof Error ? error.name : "UnknownError",
+        providerRequestId: error instanceof ProviderHttpError ? error.providerRequestId : null,
+        retryAfterMs: error instanceof ProviderHttpError ? error.retryAfterMs : null,
+      });
     }
   }
 }

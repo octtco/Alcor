@@ -12,6 +12,8 @@ import { isTruncatedFinishReason } from "../core/rolling_context.ts";
 import { COMPANION_PROTOCOL_PREFIX, type AssistantRuntime } from "../core/turn_loop.ts";
 import type { TaskExecutionRequest, TaskExecutionResult, TaskExecutor } from "../extensions/types.ts";
 import type { IdentityStore } from "../identity/identity_store.ts";
+import { buildTraceCarrier, getCurrentTraceContext, newSpanId, newTraceId, parseTraceCarrier, runWithTraceContext } from "../observability/trace_context.ts";
+import type { TraceStore } from "../observability/trace_store.ts";
 
 export interface ArtifactRecord {
   id: string; sessionId: string; title: string; kind: "markdown" | "text" | "json" | "file_ref";
@@ -151,6 +153,7 @@ export class WorkSessionManager {
     private readonly db: KernelDatabase, private readonly sideEffects: SideEffectLedger, private readonly runtime: AssistantRuntime,
     private readonly gateway?: KernelGateway, private readonly identity?: IdentityStore, executor?: TaskExecutor,
     private readonly cognitiveIndex?: CognitiveIndex, private readonly feedbackLedger?: FeedbackLedger,
+    private readonly traceStore?: TraceStore,
   ) {
     this.executor = executor ?? new RuntimeTaskExecutor(runtime);
     this.artifactsDir = path.join(db.dataDir, "work_artifacts");
@@ -765,6 +768,11 @@ export class WorkSessionManager {
           sharedSideChatRuleIds: initSpec.sharedSideChatRuleIds,
         }, audience)
       : null;
+    const activeTrace = getCurrentTraceContext();
+    const attemptTraceId = activeTrace?.traceId ?? newTraceId();
+    const attemptSpanId = newSpanId();
+    const ownsAttemptRun = !activeTrace?.traceId;
+    const attemptCarrier = buildTraceCarrier({ traceId: attemptTraceId, originSpanId: attemptSpanId, rootKind: activeTrace?.rootKind ?? "user_turn" });
     const attempt = this.db.createWorkAttempt({
       taskId: workSessionId,
       taskRevision,
@@ -778,8 +786,41 @@ export class WorkSessionManager {
         audience,
         appliedRuleIds: resolution?.applied.map((r) => `${r.itemId}@${r.version}`) ?? [],
         overrideCount: resolution?.activeOverrides.length ?? 0,
+        _trace: attemptCarrier,
       }),
     });
+    if (this.traceStore && ownsAttemptRun) {
+      this.traceStore.startRun({
+        traceId: attemptTraceId,
+        rootKind: "user_turn",
+        sessionId: workSessionId,
+        taskId: workSessionId,
+        taskRevision,
+      });
+    }
+    this.traceStore?.startSpan({
+      spanId: attemptSpanId,
+      traceId: attemptTraceId,
+      parentSpanId: activeTrace?.spanId ?? null,
+      kind: "work_attempt",
+      name: `work.attempt.${target.executorName}`,
+      status: "running",
+      sessionId: workSessionId,
+      taskId: workSessionId,
+      taskRevision,
+      attemptId: attempt.id,
+      summary: { executorName: target.executorName, budgetCapMode: target.budgetCapMode, audience },
+    });
+    const finishAttemptTrace = (status: "ok" | "error" | "aborted", patch?: Record<string, unknown>, errorCode?: string | null) => {
+      this.traceStore?.finishSpan({
+        spanId: attemptSpanId,
+        traceId: attemptTraceId,
+        status,
+        errorCode: errorCode ?? null,
+        summaryPatch: patch,
+      });
+      if (ownsAttemptRun) this.traceStore?.finishRun(attemptTraceId, status);
+    };
     this.activeAttempts.set(workSessionId, attempt.id);
     if (resolution && this.feedbackLedger) {
       this.feedbackLedger.recordResolutionDelivery({ taskId: workSessionId, taskRevision, attemptId: attempt.id, resolution });
@@ -823,33 +864,39 @@ export class WorkSessionManager {
     };
     let result: TaskExecutionResult;
     try {
-      result = await this.executor.execute({
-        workSession: this.db.getSession(workSessionId)!,
-        prompt,
-        dataClass,
-        allowRestrictedModelEgress: initSpec.allowRestrictedModelEgress === true,
-        cwd: initSpec.cwd ?? undefined,
-        agentId: initSpec.acpAgentId ?? undefined,
-        externalConversationId: initSpec.externalConversationId ?? null,
-        worktreePath: initSpec.worktreePath ?? null,
-        attemptId: attempt.id,
-        requireHardBudgetCap: initSpec.requireHardBudgetCap === true,
-        isAuthorized: () => {
-          try {
-            const cur = this.db.getSession(workSessionId);
-            return this.runTokens.get(workSessionId) === token
-              && Boolean(cur && cur.status === "active")
-              && (cur!.taskRevision ?? 1) === taskRevision
-              && this.activeAttempts.get(workSessionId) === attempt.id
-              && this.ownerGeneration === ownerGeneration;
-          } catch {
-            return false;
-          }
-        },
-        onProgress: (ev) => {
-          if (ev.toolName) scheduleLiveWorkProgress();
-        },
-      });
+      result = await runWithTraceContext(
+        { traceId: attemptTraceId, spanId: attemptSpanId, rootKind: activeTrace?.rootKind ?? "user_turn", clientRequestId: activeTrace?.clientRequestId },
+        () => this.executor.execute({
+          workSession: this.db.getSession(workSessionId)!,
+          prompt,
+          dataClass,
+          allowRestrictedModelEgress: initSpec.allowRestrictedModelEgress === true,
+          cwd: initSpec.cwd ?? undefined,
+          agentId: initSpec.acpAgentId ?? undefined,
+          externalConversationId: initSpec.externalConversationId ?? null,
+          worktreePath: initSpec.worktreePath ?? null,
+          attemptId: attempt.id,
+          requireHardBudgetCap: initSpec.requireHardBudgetCap === true,
+          isAuthorized: () => {
+            try {
+              const cur = this.db.getSession(workSessionId);
+              return this.runTokens.get(workSessionId) === token
+                && Boolean(cur && cur.status === "active")
+                && (cur!.taskRevision ?? 1) === taskRevision
+                && this.activeAttempts.get(workSessionId) === attempt.id
+                && this.ownerGeneration === ownerGeneration;
+            } catch {
+              return false;
+            }
+          },
+          onProgress: (ev) => {
+            if (ev.toolName) scheduleLiveWorkProgress();
+          },
+        }),
+      );
+    } catch (err) {
+      finishAttemptTrace("error", { error: (err instanceof Error ? err.message : String(err)).slice(0, 300) }, "work_attempt_exception");
+      throw err;
     } finally {
       if (progressEmitTimer) {
         clearTimeout(progressEmitTimer);
@@ -892,6 +939,7 @@ export class WorkSessionManager {
       } else {
         this.db.updateWorkAttempt(attempt.id, { status: "superseded", finishedAt: new Date().toISOString() });
       }
+      finishAttemptTrace("aborted", { staleFence: true, stopReason: result.stopReason ?? null }, "work_attempt_superseded");
       // If a live update / temporaryOverride bumped taskRevision while active (even with empty note, #10),
       // atomically claim the next pass for that requested pendingRevision instead of stranding in `active`!
       const latestSpec = latest ? parseTaskSpec(latest.taskSpecJson) : null;
@@ -908,7 +956,10 @@ export class WorkSessionManager {
       }
       return;
     }
-    if (!latest) return;
+    if (!latest) {
+      finishAttemptTrace("aborted", { sessionMissing: true }, "work_session_missing");
+      return;
+    }
 
     const spec = parseTaskSpec(latest.taskSpecJson);
     const effectiveDataClass = resolveEffectiveDataClass([latest.dataClass, ...result.toolExecutions.map((e) => e.dataClass)]) as StoredDataClass;
@@ -926,7 +977,10 @@ export class WorkSessionManager {
       this.backgroundPaused() ? "后台执行已暂停。" : "",
     ].filter(Boolean).join("");
     let reason = pauseReason();
-    if (!reason && spec.pendingUpdates.length) return this.runWorkPass(workSessionId, token);
+    if (!reason && spec.pendingUpdates.length) {
+      finishAttemptTrace("ok", { continuedToNextPass: true, stopReason: result.stopReason ?? null });
+      return this.runWorkPass(workSessionId, token);
+    }
 
     let savedArtifact: ArtifactRecord | null = null;
     if (!result.aborted && !result.error && result.outputText.trim()) {
@@ -935,7 +989,10 @@ export class WorkSessionManager {
         expectedOwnerGeneration: ownerGeneration, title: `${latest.title} · 产出报告`,
         content: result.outputText, dataClass: effectiveDataClass, finalStatus: reason ? "paused" : "completed",
       });
-      if (!commit.committed) return;
+      if (!commit.committed) {
+        finishAttemptTrace("aborted", { staleFence: true, reason: commit.reason ?? null }, "work_attempt_superseded");
+        return;
+      }
       savedArtifact = commit.artifact ?? null;
     } else {
       this.db.updateWorkAttempt(attempt.id, {
@@ -958,11 +1015,17 @@ export class WorkSessionManager {
     if (parent && !reason) {
       digested = await this.digestForParent(parent, { ...latest, dataClass: effectiveDataClass }, spec, result.outputText, savedArtifact, state.executions);
       const fresh = this.db.getSession(workSessionId);
-      if (this.runTokens.get(workSessionId) !== token || fresh?.status !== "active") return;
+      if (this.runTokens.get(workSessionId) !== token || fresh?.status !== "active") {
+        finishAttemptTrace("aborted", { staleAfterHandoff: true }, "work_attempt_superseded");
+        return;
+      }
       // Handoff awaits a separate model call. Neither the ledger nor queued user input is frozen.
       state = this.workState(workSessionId, result.toolExecutions);
       reason = pauseReason();
-      if (!reason && parseTaskSpec(fresh.taskSpecJson).pendingUpdates.length) return this.runWorkPass(workSessionId, token);
+      if (!reason && parseTaskSpec(fresh.taskSpecJson).pendingUpdates.length) {
+        finishAttemptTrace("ok", { continuedToNextPass: true, continuedAfterHandoff: true });
+        return this.runWorkPass(workSessionId, token);
+      }
     }
     if (reason) digested = { text: `「${latest.title}」已暂停：${reason}`, digestedByCompanion: false };
     const sessionStatus = reason ? "paused" : "completed";
@@ -988,6 +1051,17 @@ export class WorkSessionManager {
       this.runtime.emit({ type: "message.created", sessionId: parent.id, message: msg });
     }
     this.runtime.emit({ type: "work.updated", sessionId: workSessionId, status: sessionStatus, factCard });
+    finishAttemptTrace(
+      result.error ? "error" : result.aborted ? "aborted" : "ok",
+      {
+        finalStatus,
+        stopReason: result.stopReason ?? null,
+        artifactId: savedArtifact?.id ?? null,
+        toolCount: result.toolExecutions.length,
+        pauseReason: reason ? reason.slice(0, 240) : null,
+      },
+      result.error ? "work_attempt_failed" : null,
+    );
   }
 
   private async digestForParent(
@@ -997,6 +1071,8 @@ export class WorkSessionManager {
     const notice = output.length > 14_000 ? `\n\n[注：以上摘要输入已截断，完整正文共 ${output.length} 字符，请在「待处理与事务」查看对应产物版本]` : "";
     const fallback = output ? `「${work.title}」跑完了：\n\n${output.slice(0, 3600)}${notice}` : `「${work.title}」已完成，但本次没有生成额外正文输出。`;
     if (!this.gateway) return { text: fallback, digestedByCompanion: false };
+    let handoffTraceId: string | null = null;
+    let handoffSpanId: string | null = null;
     try {
       const scope = this.gateway.getChannelDataScope("companion");
       if (scope === "public_only" && work.dataClass !== "public") return { text: fallback, digestedByCompanion: false };
@@ -1008,7 +1084,7 @@ export class WorkSessionManager {
         .filter((m) => m.content.trim()
           && (scope !== "public_only" || m.dataClass === "public")
           && (spec.allowRestrictedModelEgress === true || m.dataClass !== "restricted"))
-        .slice(-6).map((m) => ({ role: m.role as "user" | "assistant", content: m.content.slice(0, 1200), dataClass: m.dataClass }));
+        .slice(-6).map((m) => ({ role: m.role as "user" | "assistant", content: m.content.slice(0, 1200), dataClass: m.dataClass, messageId: m.id }));
       const execLines = execs.slice(0, 20).map((e) => `- ${e.toolName} [${e.status}]${e.sideEffect ? " (sideEffect)" : ""}${e.errorText ? ` error=${e.errorText.slice(0, 240)}` : ""}`);
       const body = [
         "[后台任务汇报素材]", `任务标题：${work.title}`, `任务目标：${spec.goal}`, "执行状态：completed",
@@ -1017,23 +1093,65 @@ export class WorkSessionManager {
       ].filter(Boolean).join("\n");
       let generated = "";
       let finishReason: string | undefined;
-      for await (const chunk of this.gateway.streamModel({
-        sessionId: parent.id, roleSlot: "companion", taskKind: "main_chat", identityHashes: this.identity?.getHashes(),
-        instructions, messages: [...recent, { role: "user", content: body, dataClass: work.dataClass }], maxOutputTokens: 1200,
-        reasoningEffort: "off", reasoningSummary: false,
-        queryPreview: `handoff:${work.title}`, allowRestrictedModelEgress: spec.allowRestrictedModelEgress === true,
-        metadata: { cacheLane: "digest" },
-      })) {
-        if (chunk.type === "delta") generated += chunk.text;
-        if (chunk.type === "completed") {
-          generated = chunk.text || generated;
-          if (chunk.finishReason) finishReason = chunk.finishReason;
+      handoffTraceId = newTraceId();
+      handoffSpanId = newSpanId();
+      if (this.traceStore) {
+        this.traceStore.startRun({ traceId: handoffTraceId, rootKind: "work_handoff", sessionId: parent.id, taskId: work.id, taskRevision: work.taskRevision ?? 1 });
+        this.traceStore.startSpan({
+          spanId: handoffSpanId, traceId: handoffTraceId, kind: "work_handoff", name: "work.handoff_digest", status: "running",
+          sessionId: parent.id, taskId: work.id, taskRevision: work.taskRevision ?? 1,
+        });
+        const latestAttempt = this.db.listWorkAttempts(work.id, 1)[0] ?? null;
+        let parsedBrief: unknown = null;
+        if (latestAttempt?.briefJson) {
+          try { parsedBrief = JSON.parse(latestAttempt.briefJson); } catch { /* ignore */ }
+        }
+        const parsed = parsedBrief ? parseTraceCarrier(parsedBrief) : { valid: false, carrier: null };
+        if (parsed.valid && parsed.carrier) {
+          this.traceStore.addLink({
+            fromTraceId: parsed.carrier.traceId,
+            toTraceId: handoffTraceId,
+            fromSpanId: parsed.carrier.originSpanId,
+            toSpanId: handoffSpanId,
+            relation: "handoff_from",
+            metadata: { workSessionId: work.id },
+          });
         }
       }
+      await runWithTraceContext({ traceId: handoffTraceId, spanId: handoffSpanId, rootKind: "work_handoff" }, async () => {
+        for await (const chunk of this.gateway!.streamModel({
+          sessionId: parent.id, traceId: handoffTraceId!, spanId: handoffSpanId!, roleSlot: "companion", taskKind: "main_chat", identityHashes: this.identity?.getHashes(),
+          instructions, messages: [...recent, { role: "user", content: body, dataClass: work.dataClass }], maxOutputTokens: 1200,
+          reasoningEffort: "off", reasoningSummary: false,
+          queryPreview: `handoff:${work.title}`, allowRestrictedModelEgress: spec.allowRestrictedModelEgress === true,
+          metadata: { cacheLane: "digest" },
+        })) {
+          if (chunk.type === "delta") generated += chunk.text;
+          if (chunk.type === "completed") {
+            generated = chunk.text || generated;
+            if (chunk.finishReason) finishReason = chunk.finishReason;
+          }
+        }
+      });
+      this.traceStore?.finishSpan({ spanId: handoffSpanId, traceId: handoffTraceId, status: "ok", summaryPatch: { finishReason: finishReason ?? null } });
+      this.traceStore?.finishRun(handoffTraceId, "ok");
       if (!isTruncatedFinishReason(finishReason) && generated.trim()) {
         return { text: generated.trim() + (notice && !generated.includes(notice.trim()) ? notice : ""), digestedByCompanion: true };
       }
-    } catch { /* Fallback cleanly to deterministic output summary */ }
+    } catch (err) {
+      if (handoffTraceId && handoffSpanId) {
+        this.traceStore?.finishSpan({
+          spanId: handoffSpanId,
+          traceId: handoffTraceId,
+          status: "error",
+          errorCode: "work_handoff_model_error",
+          errorClass: err instanceof Error ? err.name : "Error",
+          summaryPatch: { error: err instanceof Error ? err.message.slice(0, 240) : String(err).slice(0, 240) },
+        });
+        this.traceStore?.finishRun(handoffTraceId, "error");
+      }
+      /* Fallback cleanly to deterministic output summary */
+    }
     return { text: fallback, digestedByCompanion: false };
   }
 

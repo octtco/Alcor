@@ -8,6 +8,8 @@ import type {
 import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
 import type { FeedbackLedger } from "../cognition/feedback_ledger.ts";
 import { normalizeScope, normalizeVisibility } from "../cognition/markdown_vault.ts";
+import { getCurrentTraceContext, newSpanId, newTraceId, parseTraceCarrier, runWithTraceContext } from "../observability/trace_context.ts";
+import type { TraceStore } from "../observability/trace_store.ts";
 
 export interface LearningSweepReport {
   processed: number;
@@ -78,7 +80,7 @@ export interface LearningProposalOutput {
 export type LearningProposalExtractor = (packet: LearningContextPacket) => Promise<LearningProposalOutput> | LearningProposalOutput;
 
 const LEARNING_PROPOSAL_SYSTEM_PROMPT = [
-  "You are Mori's asynchronous background cognitive learning judge.",
+  "You are Alcor's asynchronous background cognitive learning judge.",
   "Given a JSON context packet containing `targetMessageIds`, `nearbyDialogue` (assistant turns have `contextOnly: true`), and `visibleItems` (existing Wiki entities / candidates visible in this scope), decide whether any durable long-term facts, entity state transitions, or domain-scoped preference observations about the USER should be proposed.",
   "If a long target user message is split across consecutive `partIndex`/`partCount` entries sharing the same `id`, evaluate all parts holistically and prioritize final decisions or corrections stated later in the message over earlier drafts.",
   "",
@@ -301,6 +303,7 @@ export class LearningWorker {
     private readonly gateway?: KernelGateway,
     private readonly checkPinnedModel?: PinnedModelCheck,
     private readonly proposalExtractor?: LearningProposalExtractor,
+    private readonly traceStore?: TraceStore,
   ) {}
 
   public isAutoLearningEnabled(): boolean {
@@ -496,16 +499,51 @@ export class LearningWorker {
           .filter((b) => Boolean(b.message))
           .map((b) => [b.message!.id, { projectId: b.projectId, taskKind: b.taskKind, taskId: b.event.taskId ?? null }]),
       );
-      try {
-        const outcome = await this.evaluateAndCommitMessages({
-          event: lead.event,
-          visibility: lead.visibility,
-          targetMessages,
-          projectId: lead.projectId,
-          taskKind: lead.taskKind,
-          origin: lead.origin,
-          perMessageMeta,
+      const batchTraceId = newTraceId();
+      const batchSpanId = newSpanId();
+      if (this.traceStore) {
+        this.traceStore.startRun({
+          traceId: batchTraceId,
+          rootKind: "learning_event",
+          sessionId: lead.event.sessionId,
         });
+        this.traceStore.startSpan({
+          spanId: batchSpanId,
+          traceId: batchTraceId,
+          kind: "learning",
+          name: "learning.batch_extract",
+          status: "running",
+          sessionId: lead.event.sessionId,
+          learningEventId: lead.event.eventId,
+          summary: { batchSize: batch.length, targetMessageIds: targetMessages.map((m) => m.id) },
+        });
+        for (const item of batch) {
+          this.traceStore.addRef(batchTraceId, batchSpanId, "learning_event", item.event.eventId);
+          const carrier = parseTraceCarrier(item.event.payload);
+          if (carrier.valid && carrier.carrier) {
+            this.traceStore.addLink({
+              fromTraceId: carrier.carrier.traceId,
+              toTraceId: batchTraceId,
+              fromSpanId: carrier.carrier.originSpanId,
+              toSpanId: batchSpanId,
+              relation: "learning_derived_from",
+              metadata: { learningEventId: item.event.eventId },
+            });
+          }
+        }
+      }
+      try {
+        const outcome = await runWithTraceContext({ traceId: batchTraceId, spanId: batchSpanId, rootKind: "learning_event" }, () =>
+          this.evaluateAndCommitMessages({
+            event: lead.event,
+            visibility: lead.visibility,
+            targetMessages,
+            projectId: lead.projectId,
+            taskKind: lead.taskKind,
+            origin: lead.origin,
+            perMessageMeta,
+          }),
+        );
         for (const item of batch) {
           const msgId = item.message?.id ?? "";
           const decisionErr = msgId ? outcome.failedMessages.get(msgId) : undefined;
@@ -520,38 +558,106 @@ export class LearningWorker {
             report.skippedRevoked += 1;
           }
         }
+        const hadPartialFailure = outcome.failedMessages.size > 0;
+        this.traceStore?.finishSpan({
+          spanId: batchSpanId,
+          traceId: batchTraceId,
+          status: hadPartialFailure ? "error" : "ok",
+          errorCode: hadPartialFailure ? "learning_partial_failure" : null,
+          summaryPatch: {
+            packetHash: outcome.packetHash,
+            writtenCount: outcome.written,
+            proposalCount: outcome.proposalOutcomes.length,
+            failedCount: outcome.failedMessages.size,
+            noOpReason: outcome.noOpReason ?? null,
+            proposalOutcomes: outcome.proposalOutcomes,
+          },
+        });
+        this.traceStore?.finishRun(batchTraceId, hadPartialFailure ? "error" : "ok");
       } catch (err) {
         for (const item of batch) {
           this.markEventFailed(item.event, err, nowDate, maxRetries, report);
         }
+        this.traceStore?.finishSpan({
+          spanId: batchSpanId,
+          traceId: batchTraceId,
+          status: "error",
+          errorCode: "learning_batch_failed",
+          errorClass: err instanceof Error ? err.name : "Error",
+          summaryPatch: { error: (err instanceof Error ? err.message : String(err)).slice(0, 300) },
+        });
+        this.traceStore?.finishRun(batchTraceId, "error");
       }
     }
 
     // 2. Run remaining events independently (preserving R09 per-event isolation!)
     for (const { event, visibility } of nonBatchEvents) {
-      try {
-        const custom = this.customHandlers.get(event.eventType);
-        if (custom) {
-          await custom(event);
-          if (this.db.getLearningEvent(event.eventId)) {
-            this.db.updateLearningEvent(event.eventId, { status: "completed", lastError: null });
-            report.completed += 1;
-          } else {
-            report.skippedRevoked += 1;
-          }
-          continue;
+      const evTraceId = newTraceId();
+      const evSpanId = newSpanId();
+      if (this.traceStore) {
+        this.traceStore.startRun({
+          traceId: evTraceId,
+          rootKind: "learning_event",
+          sessionId: event.sessionId,
+          taskId: event.taskId ?? null,
+          taskRevision: event.taskRevision ?? null,
+        });
+        this.traceStore.startSpan({
+          spanId: evSpanId,
+          traceId: evTraceId,
+          kind: "learning",
+          name: `learning.${event.eventType}`,
+          status: "running",
+          sessionId: event.sessionId,
+          taskId: event.taskId ?? null,
+          taskRevision: event.taskRevision ?? null,
+          learningEventId: event.eventId,
+          summary: { eventType: event.eventType, sourceRefCount: event.sourceRefs.length },
+        });
+        this.traceStore.addRef(evTraceId, evSpanId, "learning_event", event.eventId);
+        const carrier = parseTraceCarrier(event.payload);
+        if (carrier.valid && carrier.carrier) {
+          this.traceStore.addLink({
+            fromTraceId: carrier.carrier.traceId,
+            toTraceId: evTraceId,
+            fromSpanId: carrier.carrier.originSpanId,
+            toSpanId: evSpanId,
+            relation: "learning_derived_from",
+            metadata: { learningEventId: event.eventId, eventType: event.eventType },
+          });
         }
-
-        await this.handleBuiltinEvent(event, visibility);
+      }
+      try {
+        await runWithTraceContext({ traceId: evTraceId, spanId: evSpanId, rootKind: "learning_event" }, async () => {
+          const custom = this.customHandlers.get(event.eventType);
+          if (custom) {
+            await custom(event);
+            return;
+          }
+          await this.handleBuiltinEvent(event, visibility);
+        });
         // Guard against mid-flight forget() deleting this outbox row while the async model call was running!
         if (this.db.getLearningEvent(event.eventId)) {
           this.db.updateLearningEvent(event.eventId, { status: "completed", lastError: null });
           report.completed += 1;
+          this.traceStore?.finishSpan({ spanId: evSpanId, traceId: evTraceId, status: "ok", summaryPatch: { outcome: "completed" } });
+          this.traceStore?.finishRun(evTraceId, "ok");
         } else {
           report.skippedRevoked += 1;
+          this.traceStore?.finishSpan({ spanId: evSpanId, traceId: evTraceId, status: "skipped", summaryPatch: { outcome: "skipped_revoked_midflight" } });
+          this.traceStore?.finishRun(evTraceId, "ok");
         }
       } catch (err) {
         this.markEventFailed(event, err, nowDate, maxRetries, report);
+        this.traceStore?.finishSpan({
+          spanId: evSpanId,
+          traceId: evTraceId,
+          status: "error",
+          errorCode: "learning_event_failed",
+          errorClass: err instanceof Error ? err.name : "Error",
+          summaryPatch: { error: (err instanceof Error ? err.message : String(err)).slice(0, 300) },
+        });
+        this.traceStore?.finishRun(evTraceId, "error");
       }
     }
 
@@ -717,8 +823,11 @@ export class LearningWorker {
     const providerInfo = this.gateway.getSlotInfo(slot);
     let rawOutput = "";
     let finishReason: string | undefined;
+    const activeTrace = getCurrentTraceContext();
     for await (const chunk of this.gateway.streamModel({
       sessionId: event.sessionId,
+      traceId: activeTrace?.traceId,
+      spanId: activeTrace?.spanId,
       roleSlot: slot,
       pool: "background_research",
       taskKind: "other",
@@ -762,19 +871,106 @@ export class LearningWorker {
     taskKind: string | null;
     origin: CognitiveEvidenceEntry["origin"];
     perMessageMeta?: ReadonlyMap<string, { projectId: string | null; taskKind: string | null; taskId: string | null }>;
-  }): Promise<{ written: number; failedMessages: Map<string, Error> }> {
+  }): Promise<{
+    written: number;
+    failedMessages: Map<string, Error>;
+    packetHash: string | null;
+    noOpReason?: string;
+    proposalOutcomes: Array<{
+      index: number;
+      kind: string;
+      decision: "accepted" | "rejected" | "skipped" | "unchanged" | "conflict";
+      reason: string;
+      targetItemId?: string | null;
+      writtenDocRef?: string | null;
+      sourceMessageIds: string[];
+    }>;
+  }> {
     const { event, visibility, projectId, taskKind, origin, perMessageMeta } = params;
     // Preserve exact outbox FIFO / causal insertion order on same-millisecond timestamps (never scramble by random UUID!).
     const sortedTargets = [...params.targetMessages].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     const failedMessages = new Map<string, Error>();
-    if (sortedTargets.length === 0) return { written: 0, failedMessages };
+    const proposalOutcomes: Array<{
+      index: number;
+      kind: string;
+      decision: "accepted" | "rejected" | "skipped" | "unchanged" | "conflict";
+      reason: string;
+      targetItemId?: string | null;
+      writtenDocRef?: string | null;
+      sourceMessageIds: string[];
+    }> = [];
+    if (sortedTargets.length === 0) return { written: 0, failedMessages, packetHash: null, proposalOutcomes };
 
     const packet = this.buildContextPacket(event, visibility, sortedTargets, projectId, taskKind);
+    const packetHash = createHash("sha256").update(JSON.stringify(packet), "utf8").digest("hex").slice(0, 16);
+    const activeTrace = getCurrentTraceContext();
+    if (this.traceStore && activeTrace?.traceId) {
+      const pktSpan = this.traceStore.startSpan({
+        traceId: activeTrace.traceId,
+        parentSpanId: activeTrace.spanId,
+        kind: "learning_packet",
+        name: "learning.packet_built",
+        status: "ok",
+        endedAt: new Date().toISOString(),
+        sessionId: event.sessionId,
+        learningEventId: event.eventId,
+        summary: {
+          packetHash,
+          targetMessageIds: packet.targetMessageIds,
+          nearbyDialogueCount: packet.nearbyDialogue.length,
+          visibleItemsCount: packet.visibleItems.length,
+          visibility: packet.visibility,
+        },
+      });
+      this.traceStore.putBlob({
+        traceId: activeTrace.traceId,
+        spanId: pktSpan,
+        role: "learning_packet",
+        kind: "learning_packet_summary",
+        dataClass: "personal",
+        ttlHours: 24 * 14,
+        payload: {
+          packetHash,
+          sessionId: packet.sessionId,
+          visibility: packet.visibility,
+          projectId: packet.projectId,
+          taskKind: packet.taskKind,
+          targetMessageIds: packet.targetMessageIds,
+          visibleItemIds: packet.visibleItems.map((v) => `${v.itemId}@v${v.version}`),
+        },
+        sourceRefs: [
+          { sourceKind: "session", sourceId: event.sessionId, sensitive: false },
+          ...packet.targetMessageIds.map((id) => ({ sourceKind: "message", sourceId: id, sensitive: true })),
+        ],
+      });
+    }
     const dialogueIdSet = new Set(packet.nearbyDialogue.map((m) => m.id));
     const proposal = await this.invokeProposalModel(event, packet);
 
     const eligibleMap = new Map(sortedTargets.map((m) => [m.id, m]));
     let written = 0;
+
+    const recordProposalOutcome = (entry: (typeof proposalOutcomes)[number]) => {
+      proposalOutcomes.push(entry);
+      if (this.traceStore && activeTrace?.traceId) {
+        const pSpan = this.traceStore.startSpan({
+          traceId: activeTrace.traceId,
+          parentSpanId: activeTrace.spanId,
+          kind: "learning_proposal",
+          name: `learning.proposal.${entry.kind}`,
+          status: entry.decision === "conflict" ? "error" : entry.decision === "accepted" ? "ok" : "skipped",
+          endedAt: new Date().toISOString(),
+          sessionId: event.sessionId,
+          learningEventId: event.eventId,
+          errorCode: entry.decision === "rejected" || entry.decision === "conflict" ? `learning.${entry.reason}` : null,
+          summary: entry as unknown as Record<string, unknown>,
+        });
+        if (entry.writtenDocRef) {
+          const docId = entry.writtenDocRef.split("@")[0]!;
+          this.traceStore.addRef(activeTrace.traceId, pSpan, "cognitive_doc", docId);
+        }
+      }
+    };
 
     for (let idx = 0; idx < proposal.decisions.length; idx += 1) {
       const decision = proposal.decisions[idx]!;
@@ -784,6 +980,7 @@ export class LearningWorker {
           eventType: "learning.proposal_rejected", sessionId: event.sessionId, actor: "system", dataClass: "public",
           payload: { eventId: event.eventId, reason: schemaErr },
         });
+        recordProposalOutcome({ index: idx, kind: String(decision.kind), decision: "rejected", reason: schemaErr, targetItemId: decision.targetItemId ?? null, writtenDocRef: null, sourceMessageIds: decision.sourceMessageIds ?? [] });
         continue;
       }
 
@@ -794,6 +991,7 @@ export class LearningWorker {
           eventType: "learning.proposal_rejected", sessionId: event.sessionId, actor: "system", dataClass: "public",
           payload: { eventId: event.eventId, reason: "source_not_in_batch", cited: uniqueCitedIds },
         });
+        recordProposalOutcome({ index: idx, kind: decision.kind, decision: "rejected", reason: "source_not_in_batch", targetItemId: decision.targetItemId ?? null, writtenDocRef: null, sourceMessageIds: uniqueCitedIds });
         continue;
       }
 
@@ -818,6 +1016,7 @@ export class LearningWorker {
           eventType: "learning.proposal_rejected", sessionId: event.sessionId, actor: "system", dataClass: "public",
           payload: { eventId: event.eventId, reason: "source_revoked_or_superseded_midflight", cited: uniqueCitedIds },
         });
+        recordProposalOutcome({ index: idx, kind: decision.kind, decision: "rejected", reason: "source_revoked_or_superseded_midflight", targetItemId: decision.targetItemId ?? null, writtenDocRef: null, sourceMessageIds: uniqueCitedIds });
         continue;
       }
 
@@ -830,6 +1029,7 @@ export class LearningWorker {
             eventType: "learning.proposal_rejected", sessionId: event.sessionId, actor: "system", dataClass: "public",
             payload: { eventId: event.eventId, reason: "target_revoked", targetItemId: decision.targetItemId },
           });
+          recordProposalOutcome({ index: idx, kind: decision.kind, decision: "rejected", reason: "target_revoked", targetItemId: decision.targetItemId, writtenDocRef: null, sourceMessageIds: uniqueCitedIds });
           continue;
         }
         const loaded = this.cognitiveIndex.vault.readDocumentById(decision.targetItemId);
@@ -838,6 +1038,7 @@ export class LearningWorker {
             eventType: "learning.proposal_rejected", sessionId: event.sessionId, actor: "system", dataClass: "public",
             payload: { eventId: event.eventId, reason: "target_missing", targetItemId: decision.targetItemId },
           });
+          recordProposalOutcome({ index: idx, kind: decision.kind, decision: "rejected", reason: "target_missing", targetItemId: decision.targetItemId, writtenDocRef: null, sourceMessageIds: uniqueCitedIds });
           continue;
         }
         const expectedKind = decision.kind === "entity_transition" ? "episode" : "candidate";
@@ -846,6 +1047,7 @@ export class LearningWorker {
             eventType: "learning.proposal_rejected", sessionId: event.sessionId, actor: "system", dataClass: "public",
             payload: { eventId: event.eventId, reason: "target_kind_mismatch", targetItemId: decision.targetItemId, actualKind: loaded.kind },
           });
+          recordProposalOutcome({ index: idx, kind: decision.kind, decision: "rejected", reason: "target_kind_mismatch", targetItemId: decision.targetItemId, writtenDocRef: null, sourceMessageIds: uniqueCitedIds });
           continue;
         }
         // Prevent cross-scope mutation (e.g. side_chat or project modifying global target, or invisible target)
@@ -854,12 +1056,14 @@ export class LearningWorker {
             eventType: "learning.proposal_rejected", sessionId: event.sessionId, actor: "system", dataClass: "public",
             payload: { eventId: event.eventId, reason: "target_visibility_mismatch", targetItemId: decision.targetItemId },
           });
+          recordProposalOutcome({ index: idx, kind: decision.kind, decision: "rejected", reason: "target_visibility_mismatch", targetItemId: decision.targetItemId, writtenDocRef: null, sourceMessageIds: uniqueCitedIds });
           continue;
         }
         if (decision.expectedVersion != null && loaded.version !== decision.expectedVersion) {
           const conflictErr = new Error(
             `Optimistic version conflict on ${decision.targetItemId}: expected v${decision.expectedVersion}, found v${loaded.version}`,
           );
+          recordProposalOutcome({ index: idx, kind: decision.kind, decision: "conflict", reason: `version_conflict:expected_${decision.expectedVersion}_found_${loaded.version}`, targetItemId: decision.targetItemId, writtenDocRef: null, sourceMessageIds: uniqueCitedIds });
           if (sortedTargets.length === 1) throw conflictErr;
           for (const id of uniqueCitedIds) failedMessages.set(id, conflictErr);
           continue;
@@ -883,7 +1087,10 @@ export class LearningWorker {
         : "";
 
       if (decision.kind === "entity_transition") {
-        if (origin === "web") continue;
+        if (origin === "web") {
+          recordProposalOutcome({ index: idx, kind: decision.kind, decision: "skipped", reason: "untrusted_web_origin", targetItemId: decision.targetItemId ?? null, writtenDocRef: null, sourceMessageIds: uniqueCitedIds });
+          continue;
+        }
         const summary = decision.summary!.trim().slice(0, 400);
         const derived = buildSafeEntityKeyAndSlug(decision);
         const entityKey = existingTargetDoc?.entityKey ?? derived.entityKey;
@@ -891,7 +1098,10 @@ export class LearningWorker {
           ? existingTargetDoc.filePath.replace(/\.md$/, "").split(/[\\/]/).pop() || derived.slug
           : derived.slug;
         const title = existingTargetDoc?.title || derived.title;
-        if (!title || !entityKey) continue;
+        if (!title || !entityKey) {
+          recordProposalOutcome({ index: idx, kind: decision.kind, decision: "skipped", reason: "missing_title_or_entity_key", targetItemId: decision.targetItemId ?? null, writtenDocRef: null, sourceMessageIds: uniqueCitedIds });
+          continue;
+        }
         const scope = normalizeScope({
           ...(decision.domain ? { domain: decision.domain } : {}),
           ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}),
@@ -910,14 +1120,24 @@ export class LearningWorker {
           idempotencyKey: `turn_learn:${latestSource.id}:entity:${slug}:${idx}`,
           category: decision.category ?? "entities",
         });
-        if (res.ok && !res.unchanged) written += 1;
+        if (!res.ok) {
+          recordProposalOutcome({ index: idx, kind: decision.kind, decision: "rejected", reason: res.reason, targetItemId: existingTargetDoc?.id ?? null, writtenDocRef: null, sourceMessageIds: uniqueCitedIds });
+        } else if (!res.unchanged) {
+          written += 1;
+          recordProposalOutcome({ index: idx, kind: decision.kind, decision: "accepted", reason: res.created ? "entity_created" : "entity_updated", targetItemId: existingTargetDoc?.id ?? null, writtenDocRef: `${res.document.id}@v${res.document.version}`, sourceMessageIds: uniqueCitedIds });
+        } else {
+          recordProposalOutcome({ index: idx, kind: decision.kind, decision: "unchanged", reason: "idempotent_unchanged", targetItemId: existingTargetDoc?.id ?? null, writtenDocRef: `${res.document.id}@v${res.document.version}`, sourceMessageIds: uniqueCitedIds });
+        }
         continue;
       }
 
       // preference_candidate or counterexample — ALWAYS authority="inferred", strictly scoped to event visibility!
       const summary = decision.summary!.trim().slice(0, 600);
       const isCounterexample = decision.kind === "counterexample";
-      if (isCounterexample && !existingTargetDoc) continue;
+      if (isCounterexample && !existingTargetDoc) {
+        recordProposalOutcome({ index: idx, kind: decision.kind, decision: "skipped", reason: "counterexample_missing_target", targetItemId: decision.targetItemId ?? null, writtenDocRef: null, sourceMessageIds: uniqueCitedIds });
+        continue;
+      }
       const evidence: CognitiveEvidenceEntry = {
         sourceRef: allSourceRefs[0]!,
         taskId: effectiveTaskId,
@@ -941,7 +1161,14 @@ export class LearningWorker {
         additionalSourceRefs: allSourceRefs.slice(1),
         idempotencyKey: `turn_learn:${latestSource.id}:${decision.kind}:${idx}`,
       });
-      if (res.ok && !res.unchanged) written += 1;
+      if (!res.ok) {
+        recordProposalOutcome({ index: idx, kind: decision.kind, decision: "rejected", reason: res.reason, targetItemId: existingTargetDoc?.id ?? null, writtenDocRef: null, sourceMessageIds: uniqueCitedIds });
+      } else if (!res.unchanged) {
+        written += 1;
+        recordProposalOutcome({ index: idx, kind: decision.kind, decision: "accepted", reason: isCounterexample ? "counterexample_recorded" : (res.created ? "candidate_created" : "candidate_updated"), targetItemId: existingTargetDoc?.id ?? null, writtenDocRef: `${res.document.id}@v${res.document.version}`, sourceMessageIds: uniqueCitedIds });
+      } else {
+        recordProposalOutcome({ index: idx, kind: decision.kind, decision: "unchanged", reason: "idempotent_unchanged", targetItemId: existingTargetDoc?.id ?? null, writtenDocRef: `${res.document.id}@v${res.document.version}`, sourceMessageIds: uniqueCitedIds });
+      }
     }
 
     // R03 & R04: Durably mark `learningEvaluatedAt` ONLY on target messages that were BOTH
@@ -955,7 +1182,7 @@ export class LearningWorker {
       }
     }
 
-    return { written, failedMessages };
+    return { written, failedMessages, packetHash, noOpReason: proposal.noOpReason, proposalOutcomes };
   }
 
   private async handleBuiltinEvent(event: LearningOutboxRecord, visibility: CognitiveVisibility): Promise<void> {

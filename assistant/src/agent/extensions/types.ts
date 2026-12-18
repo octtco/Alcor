@@ -1,6 +1,6 @@
 import type { ToolHandler } from "../../kernel/tool_gateway.ts";
 import type {
-  BudgetCapMode, ChannelDataScope, CognitiveVisibility, DevicePlatform, ExecutorCapabilities, MessageRecord, SessionRecord,
+  BudgetCapMode, ChannelDataScope, CognitiveVisibility, ContextContributionDiagnostics, DevicePlatform, ExecutorCapabilities, MessageRecord, SessionRecord,
   StoredDataClass, SyncCursor, SyncDeltaBundle, SyncMergeReport, ToolExecutionRecord,
 } from "../../types.ts";
 
@@ -23,7 +23,7 @@ export interface MemoryAddInput {
   visibility?: CognitiveVisibility; sourceRefs?: string[];
 }
 export interface MemoryAddResult { memory: MemoryRecord | null; blockedReason?: string; }
-export interface MemoryRecallResult { text: string; recalledMemoryIds: string[]; dataClass: StoredDataClass; }
+export interface MemoryRecallResult { text: string; recalledMemoryIds: string[]; dataClass: StoredDataClass; diagnostics?: ContextContributionDiagnostics; }
 
 export interface MemoryModule {
   readonly name: string;
@@ -40,7 +40,7 @@ export interface MemoryModule {
 
 // 2. ContextContributor — dynamic context appended after static system prefix
 export interface ContextContributionInput { session: SessionRecord; userQuery: string; scope: ChannelDataScope; allowRestricted?: boolean; }
-export interface ContextContribution { text: string; dataClass: StoredDataClass; recalledMemoryIds?: string[]; }
+export interface ContextContribution { text: string; dataClass: StoredDataClass; recalledMemoryIds?: string[]; diagnostics?: ContextContributionDiagnostics; }
 export interface ContextContributor {
   readonly name: string;
   contribute(input: ContextContributionInput): ContextContribution | null;

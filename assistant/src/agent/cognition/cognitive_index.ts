@@ -1,7 +1,7 @@
 import type { KernelDatabase } from "../../kernel/db.ts";
 import type {
   CognitiveAuthority, CognitiveIndexRecord, CognitiveKind, CognitiveScope, CognitiveState, CognitiveVisibility,
-  MessageRecord, TopicBoostSlot,
+  ContextManifestMemoryCandidate, MessageRecord, StoredDataClass, TopicBoostSlot,
 } from "../../types.ts";
 import {
   type MarkdownVault, type TransitionEntityStateInput, type UpsertCandidateInput, type UpsertNoteInput,
@@ -498,6 +498,7 @@ export class CognitiveIndex {
     candidates: CognitiveIndexRecord[];
     notes: CognitiveIndexRecord[];
     formattedText: string;
+    diagnostics: ContextManifestMemoryCandidate[];
   } {
     const terms = extractLexicalTerms(params.query);
     const limit = Math.min(Math.max(1, params.limit ?? 6), 20);
@@ -505,6 +506,13 @@ export class CognitiveIndex {
     const domain = params.domain?.trim().toLowerCase() || null;
     const sideChatId = params.sideChatId?.trim() || null;
     const allowRestricted = params.allowRestricted === true;
+
+    const toSource = (kind: CognitiveKind): ContextManifestMemoryCandidate["source"] =>
+      kind === "episode" ? "cognitive_wiki" : kind === "candidate" ? "cognitive_candidate" : "cognitive_note";
+    const toDataClass = (c: string | null | undefined): StoredDataClass =>
+      c === "public" || c === "restricted" ? c : "personal";
+    const diagnostics: ContextManifestMemoryCandidate[] = [];
+    const seenDiagIds = new Set<string>();
 
     const scored: Array<{ item: CognitiveIndexRecord; score: number }> = [];
     if (terms.length > 0) {
@@ -532,14 +540,34 @@ export class CognitiveIndex {
 
       for (const r of rawRows) {
         const item = this.mapRow(r);
-        if (this.vault.isRevoked({ itemId: item.itemId, sourceRefs: item.sourceRefs, contentHash: item.contentHash })) continue;
+        const baseScore = Number(r.match_count ?? 1);
+        const pushSuppressed = (reason: string) => {
+          if (seenDiagIds.has(item.itemId)) return;
+          seenDiagIds.add(item.itemId);
+          diagnostics.push({
+            id: item.itemId,
+            source: toSource(item.kind),
+            kind: item.kind,
+            version: item.version,
+            contentHash: item.contentHash,
+            score: baseScore,
+            rank: null,
+            decision: "suppressed",
+            reason,
+            dataClass: toDataClass(item.classification),
+          });
+        };
+        if (this.vault.isRevoked({ itemId: item.itemId, sourceRefs: item.sourceRefs, contentHash: item.contentHash })) {
+          pushSuppressed("revoked");
+          continue;
+        }
 
         // Hard visibility & V05 restricted isolation (V02 / V05 / D02)
-        if (item.classification === "restricted" && !allowRestricted) continue;
+        if (item.classification === "restricted" && !allowRestricted) { pushSuppressed("restricted_isolated"); continue; }
         if (item.kind === "note" && item.scope.domain?.startsWith("memory:")) continue;
-        if (item.visibility.kind === "side_chat" && item.visibility.id !== sideChatId) continue;
-        if (item.visibility.kind === "project" && (!projectId || item.visibility.id?.toLowerCase() !== projectId)) continue;
-        if (item.scope.projectId && (!projectId || item.scope.projectId.toLowerCase() !== projectId)) continue;
+        if (item.visibility.kind === "side_chat" && item.visibility.id !== sideChatId) { pushSuppressed("visibility_side_chat"); continue; }
+        if (item.visibility.kind === "project" && (!projectId || item.visibility.id?.toLowerCase() !== projectId)) { pushSuppressed("visibility_project"); continue; }
+        if (item.scope.projectId && (!projectId || item.scope.projectId.toLowerCase() !== projectId)) { pushSuppressed("scope_project_mismatch"); continue; }
 
         // R02 + A10 anti-overgeneralization guard for single-observation candidates:
         // Match strictly on substantive natural-language overlap (never requiring an English domain slug,
@@ -549,19 +577,18 @@ export class CognitiveIndex {
           const explicitDomainMatch = Boolean(
             domain && candDomain && (domain === candDomain || candDomain.includes(domain) || domain.includes(candDomain)),
           );
-          if (domain && candDomain && !explicitDomainMatch) continue;
+          if (domain && candDomain && !explicitDomainMatch) { pushSuppressed("candidate_domain_mismatch"); continue; }
           const contentTerms = new Set(extractLexicalTerms(`${item.title} ${item.body}`));
           const substantiveMatches = terms.filter((t) => contentTerms.has(t) && !GENERIC_CANDIDATE_TERMS.has(t));
           const allowed = explicitDomainMatch
             ? substantiveMatches.length >= 1
             : substantiveMatches.length >= 2 || (substantiveMatches.length === 1 && terms.length <= 2);
-          if (!allowed) continue;
+          if (!allowed) { pushSuppressed("candidate_low_overlap"); continue; }
           // Skip candidates that have counterexamples on disk
           const fullDoc = this.vault.readDocumentById(item.itemId);
-          if (fullDoc?.evidence?.some((e) => e.role === "counterexample")) continue;
+          if (fullDoc?.evidence?.some((e) => e.role === "counterexample")) { pushSuppressed("candidate_has_counterexample"); continue; }
         }
 
-        const baseScore = Number(r.match_count ?? 1);
         // Reserved Phase 3 TopicBoostSlot (clamped strictly to betaMax <= 0.20 of base score).
         const rawBoost = params.topicBoost
           ? params.topicBoost.scoreBoost(item, { sessionId: params.sessionId, projectId, query: params.query })
@@ -570,10 +597,86 @@ export class CognitiveIndex {
         const boost = Math.max(0, Math.min(baseScore * clampedBeta, rawBoost));
         scored.push({ item, score: baseScore + boost });
       }
+
+      // Diagnostic-only metadata lookup for lexically matched items filtered at SQL visibility/restricted layer (never leaks body text).
+      const hiddenRows = this.db.raw.query<{
+        item_id: string; kind: string; version: number; content_hash: string;
+        visibility_kind: string; visibility_id: string; classification: string | null; scope_json: string; match_count: number;
+      }, (string | number)[]>(
+        `SELECT ci.item_id, ci.kind, ci.version, ci.content_hash, ci.visibility_kind, ci.visibility_id, ci.classification, ci.scope_json, COUNT(DISTINCT lt.term) AS match_count
+         FROM lexical_terms lt
+         JOIN cognitive_index ci ON ci.item_id = lt.source_id
+         WHERE lt.source_kind = 'cognitive'
+           AND lt.term IN (${placeholders})
+           AND ci.kind IN ('episode', 'note', 'candidate')
+           AND ci.state IN ('active', 'candidate')
+           AND NOT (
+             (
+               ci.visibility_kind = 'global'
+               OR (ci.visibility_kind = 'project' AND LOWER(COALESCE(ci.visibility_id, '')) = ?)
+               OR (ci.visibility_kind = 'side_chat' AND ci.visibility_id = ?)
+             )
+             AND (ci.classification IS NULL OR ci.classification != 'restricted' OR ? = 1)
+           )
+         GROUP BY ci.item_id
+         ORDER BY match_count DESC
+         LIMIT 20`,
+      ).all(...visSqlParams);
+
+      for (const hr of hiddenRows) {
+        if (seenDiagIds.has(hr.item_id)) continue;
+        let isVaultMemoryNote = false;
+        if (hr.kind === "note") {
+          try {
+            const sc = JSON.parse(hr.scope_json || "{}") as { domain?: string };
+            isVaultMemoryNote = Boolean(sc.domain?.startsWith("memory:"));
+          } catch { /* ignore */ }
+        }
+        if (isVaultMemoryNote) continue;
+        seenDiagIds.add(hr.item_id);
+        const reason = hr.classification === "restricted" && !allowRestricted
+          ? "restricted_isolated"
+          : hr.visibility_kind === "side_chat"
+            ? "visibility_side_chat"
+            : hr.visibility_kind === "project"
+              ? "visibility_project"
+              : "visibility_filtered";
+        diagnostics.push({
+          id: hr.item_id,
+          source: toSource(hr.kind as CognitiveKind),
+          kind: hr.kind,
+          version: Number(hr.version ?? 1),
+          contentHash: hr.content_hash,
+          score: Number(hr.match_count ?? 1),
+          rank: null,
+          decision: "suppressed",
+          reason,
+          dataClass: toDataClass(hr.classification),
+        });
+      }
     }
 
     // Reserve global diversity slots if TopicBoostSlot is active (Phase 3 §3.3 guardrail)
     scored.sort((a, b) => b.score - a.score || b.item.updatedAt.localeCompare(a.item.updatedAt));
+    for (let idx = 0; idx < scored.length; idx += 1) {
+      const entry = scored[idx]!;
+      const included = idx < limit;
+      if (!seenDiagIds.has(entry.item.itemId)) {
+        seenDiagIds.add(entry.item.itemId);
+        diagnostics.push({
+          id: entry.item.itemId,
+          source: toSource(entry.item.kind),
+          kind: entry.item.kind,
+          version: entry.item.version,
+          contentHash: entry.item.contentHash,
+          score: Number(entry.score.toFixed(4)),
+          rank: idx + 1,
+          decision: included ? "included" : "suppressed",
+          reason: included ? "lexical_match" : "rank_cutoff",
+          dataClass: toDataClass(entry.item.classification),
+        });
+      }
+    }
     const top = scored.slice(0, limit).map((s) => s.item);
 
     const episodes = top.filter((i) => i.kind === "episode");
@@ -587,6 +690,23 @@ export class CognitiveIndex {
     const directoryRows = this.listVisibleActiveEpisodes({
       projectId, sideChatId, allowRestricted, limit: 16,
     }).filter((e) => !matchedIds.has(e.itemId));
+
+    for (const dirItem of directoryRows) {
+      if (seenDiagIds.has(dirItem.itemId)) continue;
+      seenDiagIds.add(dirItem.itemId);
+      diagnostics.push({
+        id: dirItem.itemId,
+        source: "wiki_directory",
+        kind: dirItem.kind,
+        version: dirItem.version,
+        contentHash: dirItem.contentHash,
+        score: null,
+        rank: null,
+        decision: "included",
+        reason: "active_wiki_directory",
+        dataClass: toDataClass(dirItem.classification),
+      });
+    }
 
     const sections: string[] = [];
     if (episodes.length > 0) {
@@ -615,7 +735,7 @@ export class CognitiveIndex {
       );
     }
 
-    return { episodes, candidates, notes, formattedText: sections.join("\n\n") };
+    return { episodes, candidates, notes, formattedText: sections.join("\n\n"), diagnostics };
   }
 
   private extractCurrentSummaryLine(body: string): string {

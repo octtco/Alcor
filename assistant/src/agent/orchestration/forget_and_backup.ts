@@ -3,6 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { type KernelDatabase, runVacuumBackup, verifyBackupFile } from "../../kernel/db.ts";
 import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
+import type { TraceStore } from "../observability/trace_store.ts";
+
+const MAX_MANIFEST_ENTRY_BYTES = 512 * 1024 * 1024;
 
 export interface ForgetReport {
   tombstoneWritten: boolean;
@@ -13,6 +16,10 @@ export interface ForgetReport {
   clearedCompactions: number;
   scrubbedTaskBriefs: number;
   deletedSpills: number;
+  scrubbedAuditEvents: number;
+  tombstonedTraceBlobs: number;
+  deletedTraceRunFiles: number;
+  scrubbedReplayFixtures: number;
 }
 
 export interface ManifestFileEntry {
@@ -46,6 +53,10 @@ export interface ManifestRestoreResult {
   scrubbedRevokedFiles: number;
   scrubbedRevokedSnapshots: number;
   rebuiltIndexCount: number;
+  scrubbedAuditEvents?: number;
+  mergedTraceTombstones?: number;
+  tombstonedTraceBlobs?: number;
+  orphanedTracesAfterRestore?: number;
   error?: string;
 }
 
@@ -90,6 +101,7 @@ export class ForgetAndBackupService {
     private readonly db: KernelDatabase,
     private readonly cognitiveIndex: CognitiveIndex,
     private readonly onArtifactsRestored?: () => void,
+    private readonly traceStore?: TraceStore,
   ) {}
 
   /**
@@ -113,10 +125,18 @@ export class ForgetAndBackupService {
       }
     }
 
+    const itemIdsForTrace = new Set<string>();
+    const sourceRefsForTrace = new Set<string>();
+    if (params.itemId) itemIdsForTrace.add(params.itemId);
+    if (params.sourceRef) sourceRefsForTrace.add(params.sourceRef);
+
     if (params.itemId) {
       const existing = this.cognitiveIndex.vault.readDocumentById(params.itemId);
       if (existing) {
-        for (const r of existing.sourceRefs) matchTokens.add(r);
+        for (const r of existing.sourceRefs) {
+          matchTokens.add(r);
+          if (!r.startsWith("session:")) sourceRefsForTrace.add(r);
+        }
       }
       const res = this.cognitiveIndex.revokeAndForget(params.itemId, reason);
       if (res.revoked) deletedCognitiveIds.push(params.itemId);
@@ -126,6 +146,7 @@ export class ForgetAndBackupService {
       const res = this.cognitiveIndex.purgeSourceAndSync(params.sourceRef, reason);
       deletedCognitiveIds.push(...res.deletedIds);
       rewrittenCognitiveIds.push(...res.rewrittenIds);
+      for (const id of res.deletedIds) itemIdsForTrace.add(id);
       purgedSnapshots += res.purgedSnapshots;
       deletedOutboxEvents += this.db.deleteLearningEventsBySourceRef(params.sourceRef);
     }
@@ -176,18 +197,46 @@ export class ForgetAndBackupService {
       }
     }
 
+    // T5 Sidecar trace/blob/runs/exports purge (V1.1 §4.2: indexed taint hit, zero full-text blob scan)
+    const traceReport = this.traceStore
+      ? this.traceStore.forgetByTombstone({
+          itemIds: Array.from(itemIdsForTrace),
+          sourceRefs: Array.from(sourceRefsForTrace),
+          matchTokens: tokensArr,
+          reason,
+        })
+      : { tombstonesWritten: 0, tombstonedBlobs: 0, deletedBlobFiles: 0, deletedRunFiles: 0, scrubbedExportLines: 0, redactedSpans: 0 };
+
+    // T5 Controlled audit.jsonl compaction rewrite (strip matching sensitive entries before appending public count-only audit)
+    let scrubbedAuditEvents = 0;
+    if (tokensArr.length > 0) {
+      const compacted = this.db.compactAuditLogForForget((record, rawLine) => {
+        if (record.eventType === "cognition.forgotten_t5") return false;
+        return tokensArr.some((tok) => rawLine.includes(tok));
+      });
+      scrubbedAuditEvents = compacted.removedCount;
+    }
+
     this.db.appendAuditEvent({
       eventType: "cognition.forgotten_t5", actor: "user", dataClass: "public",
       payload: {
         deletedCount: deletedCognitiveIds.length, rewrittenCount: rewrittenCognitiveIds.length,
         purgedSnapshots, deletedOutboxEvents, clearedCompactions, scrubbedTaskBriefs, deletedSpills,
+        scrubbedAuditEvents,
+        deletedTraceBlobCount: traceReport.tombstonedBlobs,
+        deletedTraceRunFiles: traceReport.deletedRunFiles,
+        scrubbedReplayFixtures: traceReport.scrubbedExportLines,
       },
     });
 
     return {
-      tombstoneWritten: Boolean(params.itemId || params.sourceRef),
+      tombstoneWritten: Boolean(params.itemId || params.sourceRef || traceReport.tombstonesWritten > 0),
       deletedCognitiveIds, rewrittenCognitiveIds, purgedSnapshots,
       deletedOutboxEvents, clearedCompactions, scrubbedTaskBriefs, deletedSpills,
+      scrubbedAuditEvents,
+      tombstonedTraceBlobs: traceReport.tombstonedBlobs,
+      deletedTraceRunFiles: traceReport.deletedRunFiles,
+      scrubbedReplayFixtures: traceReport.scrubbedExportLines,
     };
   }
 
@@ -214,9 +263,16 @@ export class ForgetAndBackupService {
     if (fs.existsSync(routinesPath)) fs.copyFileSync(routinesPath, path.join(snapshotDir, "routines.json"));
 
     // 3. identity/, memory/, work_artifacts/ (never memory_meta/revocations.jsonl!)
+    //    Also include lightweight trace/tombstones.jsonl (if present) so T6 restore can union tombstones across backups without copying trace.sqlite or blobs/.
     copyTreeFiltered(path.join(this.db.dataDir, "identity"), path.join(snapshotDir, "identity"));
     copyTreeFiltered(path.join(this.db.dataDir, "memory"), path.join(snapshotDir, "memory"));
     copyTreeFiltered(path.join(this.db.dataDir, "work_artifacts"), path.join(snapshotDir, "work_artifacts"), (rel) => rel.startsWith("archived"));
+    const traceTombstonesSrc = this.traceStore?.tombstonesPath ?? path.join(this.db.dataDir, "trace", "tombstones.jsonl");
+    if (fs.existsSync(traceTombstonesSrc) && fs.lstatSync(traceTombstonesSrc).isFile()) {
+      const traceBackupDir = path.join(snapshotDir, "trace");
+      fs.mkdirSync(traceBackupDir, { recursive: true, mode: 0o700 });
+      fs.copyFileSync(traceTombstonesSrc, path.join(traceBackupDir, "tombstones.jsonl"));
+    }
 
     // 4. Write SHA-256 manifest.json
     const createdAt = new Date().toISOString();
@@ -284,8 +340,34 @@ export class ForgetAndBackupService {
     const missingFiles: string[] = [];
     const corruptedFiles: string[] = [];
     for (const entry of manifest.files) {
-      const full = path.join(resolved, entry.relPath);
+      // V1.1 §4.2 Path safety validation: reject traversal (`..`), absolute paths, symlinks, and oversized entries.
+      const relRaw = typeof entry?.relPath === "string" ? entry.relPath : "";
+      const normRel = path.normalize(relRaw);
+      if (
+        !relRaw
+        || path.isAbsolute(relRaw)
+        || normRel === ".."
+        || normRel.startsWith(`..${path.sep}`)
+        || relRaw.includes("\0")
+      ) {
+        corruptedFiles.push(relRaw || "<invalid_relPath>");
+        continue;
+      }
+      const full = path.resolve(resolved, normRel);
+      if (!full.startsWith(`${resolved}${path.sep}`)) {
+        corruptedFiles.push(relRaw);
+        continue;
+      }
       if (!fs.existsSync(full)) { missingFiles.push(entry.relPath); continue; }
+      const lstat = fs.lstatSync(full);
+      if (lstat.isSymbolicLink() || !lstat.isFile()) {
+        corruptedFiles.push(entry.relPath);
+        continue;
+      }
+      if (lstat.size > MAX_MANIFEST_ENTRY_BYTES || (typeof entry.sizeBytes === "number" && lstat.size !== entry.sizeBytes)) {
+        corruptedFiles.push(entry.relPath);
+        continue;
+      }
       if (sha256File(full) !== entry.sha256) corruptedFiles.push(entry.relPath);
     }
 
@@ -307,6 +389,9 @@ export class ForgetAndBackupService {
         scrubbedRevokedFiles: 0, scrubbedRevokedSnapshots: 0, rebuiltIndexCount: 0, error,
       };
     }
+
+    // V1.1 §4.2 T6 Restore: snapshot current machine tombstones BEFORE touching restored files!
+    const preRestoreTraceTombstones = this.traceStore?.readTombstonesFromDisk() ?? [];
 
     // Restore SQLite + state.json + audit.jsonl + routines.json + identity/ + memory/ + work_artifacts/
     this.db.replaceDatabaseFile(sqliteBackup);
@@ -346,16 +431,43 @@ export class ForgetAndBackupService {
     this.db.setState("restore_paused", "true");
     this.db.setState("restore_paused_reason", `已从清单快照 ${path.basename(resolved)} 恢复并清洗撤销墓碑，请核实后解除暂停。`);
 
-    // CRITICAL (R11 / A10): Apply external revocations.jsonl BEFORE rebuilding index so forgotten items NEVER resurrect!
+    // CRITICAL (R11 / A10 / V1.1 §4.2): Apply union of external revocations.jsonl + trace tombstones.jsonl BEFORE rebuilding index!
     const scrubbed = this.cognitiveIndex.vault.enforceRevocationsOnDisk();
-    for (const tomb of this.cognitiveIndex.vault.readRevocations()) {
+    const revocations = this.cognitiveIndex.vault.readRevocations();
+    const auditScrubTokens = new Set<string>();
+    for (const tomb of revocations) {
       const kind = tomb.scopeKind ?? (tomb.itemId.startsWith("source:") ? "source" : "item");
+      if (tomb.itemId && !tomb.itemId.startsWith("source:")) auditScrubTokens.add(tomb.itemId);
+      for (const ref of tomb.sourceRefs) {
+        if (ref && !ref.startsWith("session:")) auditScrubTokens.add(ref);
+      }
       if (kind === "source") {
         for (const ref of tomb.sourceRefs) {
           if (!ref.startsWith("session:")) this.db.deleteLearningEventsBySourceRef(ref);
         }
       }
     }
+    for (const t of preRestoreTraceTombstones) {
+      if (t.scopeValue && t.scopeKind !== "session") auditScrubTokens.add(t.scopeValue);
+      if (t.sourceRef && !t.sourceRef.startsWith("session:")) auditScrubTokens.add(t.sourceRef);
+    }
+    const auditTokensArr = Array.from(auditScrubTokens).filter((s) => s.length >= 3);
+    const scrubbedAuditEvents = auditTokensArr.length > 0
+      ? this.db.compactAuditLogForForget((record, rawLine) => {
+          if (record.eventType === "cognition.forgotten_t5" || record.eventType === "db.manifest_restored") return false;
+          return auditTokensArr.some((tok) => rawLine.includes(tok));
+        }).removedCount
+      : 0;
+    const backupTombstonesPath = path.join(resolved, "trace", "tombstones.jsonl");
+    const traceReconciled = this.traceStore
+      ? this.traceStore.mergeAndEnforceTombstonesAfterRestore({
+          mainDb: this.db,
+          preRestoreTombstones: preRestoreTraceTombstones,
+          backupTombstonesPath: fs.existsSync(backupTombstonesPath) ? backupTombstonesPath : null,
+          revocationTombstones: revocations,
+        })
+      : { mergedTombstones: 0, tombstonedBlobs: 0, deletedBlobFiles: 0, deletedRunFiles: 0, scrubbedExportLines: 0, orphanedTraces: 0 };
+
     const rebuilt = this.cognitiveIndex.rebuildFromScratch();
     this.cognitiveIndex.backfillMessages({ reset: true, batchSize: 1000 });
     this.onArtifactsRestored?.();
@@ -367,6 +479,10 @@ export class ForgetAndBackupService {
         scrubbedRevokedFiles: scrubbed.scrubbedFiles,
         scrubbedRevokedSnapshots: scrubbed.scrubbedSnapshots,
         rebuiltIndexCount: rebuilt.synced,
+        scrubbedAuditEvents,
+        mergedTraceTombstones: traceReconciled.mergedTombstones,
+        tombstonedTraceBlobs: traceReconciled.tombstonedBlobs,
+        orphanedTracesAfterRestore: traceReconciled.orphanedTraces,
       },
     });
 
@@ -379,6 +495,10 @@ export class ForgetAndBackupService {
       scrubbedRevokedFiles: scrubbed.scrubbedFiles,
       scrubbedRevokedSnapshots: scrubbed.scrubbedSnapshots,
       rebuiltIndexCount: rebuilt.synced,
+      scrubbedAuditEvents,
+      mergedTraceTombstones: traceReconciled.mergedTombstones,
+      tombstonedTraceBlobs: traceReconciled.tombstonedBlobs,
+      orphanedTracesAfterRestore: traceReconciled.orphanedTraces,
     };
   }
 
@@ -421,14 +541,37 @@ export class ForgetAndBackupService {
    * R02: Post-restore T5 revocation enforcement & derived-index reconciliation for SQLite-only restores
    * (`POST /api/backups/restore`), ensuring forgotten rules/facts never resurrect from restored SQLite tables.
    */
-  public reconcileAfterSqliteRestore(): { scrubbedFiles: number; scrubbedSnapshots: number; rebuiltIndexCount: number } {
+  public reconcileAfterSqliteRestore(): {
+    scrubbedFiles: number; scrubbedSnapshots: number; rebuiltIndexCount: number;
+    scrubbedAuditEvents: number; tombstonedTraceBlobs: number; orphanedTracesAfterRestore: number;
+  } {
     this.db.reloadStateFromDisk({ preserveLocalDeviceIdentity: true });
     const scrubbed = this.cognitiveIndex.vault.enforceRevocationsOnDisk();
-    for (const tomb of this.cognitiveIndex.vault.readRevocations()) {
+    const revocations = this.cognitiveIndex.vault.readRevocations();
+    const auditTokens = new Set<string>();
+    for (const tomb of revocations) {
+      if (tomb.itemId && !tomb.itemId.startsWith("source:")) auditTokens.add(tomb.itemId);
       for (const ref of tomb.sourceRefs) {
-        if (!ref.startsWith("session:")) this.db.deleteLearningEventsBySourceRef(ref);
+        if (!ref.startsWith("session:")) {
+          auditTokens.add(ref);
+          this.db.deleteLearningEventsBySourceRef(ref);
+        }
       }
     }
+    const tokensArr = Array.from(auditTokens).filter((s) => s.length >= 3);
+    const scrubbedAuditEvents = tokensArr.length > 0
+      ? this.db.compactAuditLogForForget((record, rawLine) => {
+          if (record.eventType === "cognition.forgotten_t5") return false;
+          return tokensArr.some((tok) => rawLine.includes(tok));
+        }).removedCount
+      : 0;
+    const traceReconciled = this.traceStore
+      ? this.traceStore.mergeAndEnforceTombstonesAfterRestore({
+          mainDb: this.db,
+          preRestoreTombstones: this.traceStore.readTombstonesFromDisk(),
+          revocationTombstones: revocations,
+        })
+      : { mergedTombstones: 0, tombstonedBlobs: 0, deletedBlobFiles: 0, deletedRunFiles: 0, scrubbedExportLines: 0, orphanedTraces: 0 };
     const rebuilt = this.cognitiveIndex.rebuildFromScratch();
     this.cognitiveIndex.backfillMessages({ reset: true, batchSize: 1000 });
     this.onArtifactsRestored?.();
@@ -436,6 +579,9 @@ export class ForgetAndBackupService {
       scrubbedFiles: scrubbed.scrubbedFiles,
       scrubbedSnapshots: scrubbed.scrubbedSnapshots,
       rebuiltIndexCount: rebuilt.synced,
+      scrubbedAuditEvents,
+      tombstonedTraceBlobs: traceReconciled.tombstonedBlobs,
+      orphanedTracesAfterRestore: traceReconciled.orphanedTraces,
     };
   }
 }

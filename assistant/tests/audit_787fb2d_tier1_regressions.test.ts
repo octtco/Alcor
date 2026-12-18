@@ -306,7 +306,7 @@ describe("Audit 787fb2d Tier-1 regressions (S01 / S04 / S05 / S06 / S07 / S08)",
       await Bun.sleep(150);
 
       expect(pushes.length).toBe(1);
-      expect(pushes[0]!.title).toBe("Mori · 待你确认");
+      expect(pushes[0]!.title).toBe("Alcor · 待你确认");
       expect(pushes[0]!.url).toBe("personalagent://inbox");
       expect(JSON.stringify(pushes[0])).not.toContain("敏感命令执行");
 

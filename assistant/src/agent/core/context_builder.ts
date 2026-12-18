@@ -5,12 +5,13 @@ import type { KernelDatabase } from "../../kernel/db.ts";
 import { detectInlineSecretPattern } from "../../kernel/gateway.ts";
 import type { KernelToolGateway } from "../../kernel/tool_gateway.ts";
 import type {
-  ChannelDataScope, MessageImageAttachment, MessageRecord, ModelConversationItem, ModelInputMessage,
-  SessionRecord, StoredDataClass, SupportedImageMime, WireImagePart,
+  ChannelDataScope, ContextManifest, ContextManifestDynamicBlock, ContextManifestMemoryCandidate,
+  ContextManifestRuleCandidate, MessageImageAttachment, MessageRecord, ModelConversationItem, ModelInputMessage,
+  SessionRecord, StoredDataClass, SupportedImageMime, ToolDescriptor, TraceBlobSourceRef, WireImagePart,
 } from "../../types.ts";
 import type { ContextContributor } from "../extensions/types.ts";
 import { COMPANION_GROUNDING_PROTOCOL, NEUTRAL_WORK_SESSION_INSTRUCTIONS, type IdentityStore } from "../identity/identity_store.ts";
-import { parseToolArguments, reserveToolCallId } from "./rolling_context.ts";
+import { estimateTokens, parseToolArguments, reserveToolCallId } from "./rolling_context.ts";
 
 // --- Image Attachment Storage & Validation ---
 
@@ -161,6 +162,20 @@ export function buildStaticInstructions(params: {
   return { instructions, identityHashes: params.identityStore?.getHashes() ?? readFallbackIdentityHashes(params.dataDir) };
 }
 
+function shortHash(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex").slice(0, 16);
+}
+
+export interface DynamicTurnContextResult {
+  blocks: string[];
+  recalledMemoryIds: string[];
+  dataClasses: StoredDataClass[];
+  dynamicBlocks: ContextManifestDynamicBlock[];
+  memoryCandidates: ContextManifestMemoryCandidate[];
+  rules: ContextManifestRuleCandidate[];
+  sourceRefs: TraceBlobSourceRef[];
+}
+
 export function collectDynamicTurnContext(params: {
   db: KernelDatabase; session: SessionRecord; userMessage: MessageRecord; scope: ChannelDataScope;
   allowRestricted?: boolean;
@@ -168,15 +183,23 @@ export function collectDynamicTurnContext(params: {
   buildLiveWorkMap?: (session: SessionRecord, scope: ChannelDataScope, allowRestricted?: boolean) => string | { text: string; dataClass: StoredDataClass } | null;
   contextContributors: readonly ContextContributor[];
   contextAugmenter?: (p: { session: SessionRecord; userQuery: string; scope: ChannelDataScope; allowRestricted?: boolean }) => { text: string; recalledMemoryIds: string[]; dataClass: StoredDataClass } | null;
-}): { blocks: string[]; recalledMemoryIds: string[]; dataClasses: StoredDataClass[] } {
+}): DynamicTurnContextResult {
   const blocks: string[] = [], recalledMemoryIds: string[] = [], dataClasses: StoredDataClass[] = [];
+  const dynamicBlocks: ContextManifestDynamicBlock[] = [];
+  const memoryCandidates: ContextManifestMemoryCandidate[] = [];
+  const rules: ContextManifestRuleCandidate[] = [];
+  const sourceRefs: TraceBlobSourceRef[] = [];
   const { db, session, userMessage, scope } = params;
   const allowRestricted = params.allowRestricted === true;
 
   if (session.kind === "bot" && params.onBeforeBotTurn) {
     try {
       const notice = params.onBeforeBotTurn(session, userMessage.content);
-      if (notice) { blocks.push(notice); dataClasses.push("personal"); }
+      if (notice) {
+        blocks.push(notice);
+        dataClasses.push("personal");
+        dynamicBlocks.push({ name: "before_bot_turn", contentHash: shortHash(notice), tokenEstimate: estimateTokens(notice), dataClass: "personal", included: true });
+      }
     } catch { /* Pre-turn hook never blocks a turn. */ }
   }
 
@@ -198,11 +221,14 @@ export function collectDynamicTurnContext(params: {
               if (m.dataClass === "restricted" && !allowRestricted) continue;
               if (m.dataClass === "restricted") anchorClass = "restricted";
               lines.push(`${m.id === side.anchor_message_id ? "[锚定消息]" : "[邻近上文]"} ${m.role === "user" ? "用户" : "助手"}：${m.content.slice(0, 1200)}`);
+              sourceRefs.push({ sourceKind: "message", sourceId: m.id, sensitive: true });
             }
           }
         }
-        blocks.push(`[SIDE CHAT ANCHOR]\n${lines.join("\n")}\n[/SIDE CHAT ANCHOR]`);
+        const sideBlock = `[SIDE CHAT ANCHOR]\n${lines.join("\n")}\n[/SIDE CHAT ANCHOR]`;
+        blocks.push(sideBlock);
         dataClasses.push(anchorClass);
+        dynamicBlocks.push({ name: "side_chat_anchor", contentHash: shortHash(sideBlock), tokenEstimate: estimateTokens(sideBlock), dataClass: anchorClass, included: true });
       }
     } catch { /* Side chat lookup never blocks turn. */ }
   }
@@ -210,8 +236,11 @@ export function collectDynamicTurnContext(params: {
   if (session.kind === "bot" && scope !== "public_only") {
     const map = params.buildLiveWorkMap?.(session, scope, allowRestricted);
     if (map) {
-      blocks.push(typeof map === "string" ? map : map.text);
-      dataClasses.push(typeof map === "string" ? "personal" : map.dataClass);
+      const mapText = typeof map === "string" ? map : map.text;
+      const mapClass = typeof map === "string" ? "personal" : map.dataClass;
+      blocks.push(mapText);
+      dataClasses.push(mapClass);
+      dynamicBlocks.push({ name: "live_work_map", contentHash: shortHash(mapText), tokenEstimate: estimateTokens(mapText), dataClass: mapClass, included: true });
     }
   }
 
@@ -219,38 +248,197 @@ export function collectDynamicTurnContext(params: {
     for (const c of params.contextContributors) {
       try {
         const extra = c.contribute({ session, userQuery: userMessage.content, scope, allowRestricted });
+        if (extra?.diagnostics?.memoryCandidates?.length) memoryCandidates.push(...extra.diagnostics.memoryCandidates);
+        if (extra?.diagnostics?.rules?.length) rules.push(...extra.diagnostics.rules);
+        if (extra?.diagnostics?.sourceRefs?.length) sourceRefs.push(...extra.diagnostics.sourceRefs);
         if (extra?.text) {
           blocks.push(extra.text);
           if (extra.recalledMemoryIds?.length) recalledMemoryIds.push(...extra.recalledMemoryIds);
           dataClasses.push(extra.dataClass);
+          dynamicBlocks.push({
+            name: c.name,
+            contentHash: shortHash(extra.text),
+            tokenEstimate: estimateTokens(extra.text),
+            dataClass: extra.dataClass,
+            included: true,
+          });
+        } else {
+          dynamicBlocks.push({
+            name: c.name,
+            contentHash: "",
+            tokenEstimate: 0,
+            dataClass: extra?.dataClass ?? "public",
+            included: false,
+            reason: extra ? "empty_text" : "no_contribution",
+          });
         }
-      } catch { /* Context contributor failure never blocks turn execution. */ }
+      } catch {
+        dynamicBlocks.push({
+          name: c.name,
+          contentHash: "",
+          tokenEstimate: 0,
+          dataClass: "public",
+          included: false,
+          reason: "contributor_error",
+        });
+      }
     }
     if (params.contextAugmenter) {
       const extra = params.contextAugmenter({ session, userQuery: userMessage.content, scope, allowRestricted });
-      if (extra?.text) { blocks.push(extra.text); recalledMemoryIds.push(...extra.recalledMemoryIds); dataClasses.push(extra.dataClass); }
+      if (extra?.text) {
+        blocks.push(extra.text);
+        recalledMemoryIds.push(...extra.recalledMemoryIds);
+        dataClasses.push(extra.dataClass);
+        dynamicBlocks.push({
+          name: "context_augmenter",
+          contentHash: shortHash(extra.text),
+          tokenEstimate: estimateTokens(extra.text),
+          dataClass: extra.dataClass,
+          included: true,
+        });
+      }
+    }
+  } else {
+    for (const c of params.contextContributors) {
+      dynamicBlocks.push({
+        name: c.name,
+        contentHash: "",
+        tokenEstimate: 0,
+        dataClass: "public",
+        included: false,
+        reason: "public_only_scope",
+      });
     }
   }
-  return { blocks, recalledMemoryIds, dataClasses };
+  return { blocks, recalledMemoryIds, dataClasses, dynamicBlocks, memoryCandidates, rules, sourceRefs };
+}
+
+export function selectContextHistoryWithDiagnostics(
+  all: MessageRecord[], upToMessageId: string, scope: ChannelDataScope, afterIndex: number, maxMessages: number,
+  includeRestricted = false,
+): { history: ContextMessage[]; excludedMessageCount: number; excludedReasons: Record<string, number> } {
+  const cutoff = all.findIndex((m) => m.id === upToMessageId);
+  const limit = scope === "work_only" ? 1 : maxMessages;
+  const ctx: ContextMessage[] = [];
+  const excludedReasons: Record<string, number> = {};
+  const bump = (reason: string) => { excludedReasons[reason] = (excludedReasons[reason] ?? 0) + 1; };
+  if (afterIndex >= 0) excludedReasons.before_window_anchor = afterIndex + 1;
+
+  const endIdx = cutoff < 0 ? all.length - 1 : cutoff;
+  for (let i = endIdx; i > afterIndex; i -= 1) {
+    const m = all[i]!;
+    if (m.role !== "user" && m.role !== "assistant") { bump("non_dialogue_role"); continue; }
+    const interrupted = m.status === "interrupted" && (m.content.trim().length > 0 || (m.role === "assistant" && Boolean(m.metadata.toolTrace?.length)));
+    if (m.status !== "committed" && !interrupted) { bump(`status_${m.status}`); continue; }
+    // V1.3 V05: legacy restricted history stays isolated locally unless explicitly opted in (keep current message so egress policy can audit/block it).
+    if (!includeRestricted && m.dataClass === "restricted" && m.id !== upToMessageId) { bump("restricted_isolated"); continue; }
+    if (ctx.length >= limit) { bump("max_messages_cutoff"); continue; }
+    ctx.push({ ...m, role: m.role });
+  }
+  const reversed = ctx.reverse();
+  const history = reversed.filter((m) => {
+    if (scope === "public_only" && m.dataClass !== "public") {
+      bump("public_only_filtered");
+      return false;
+    }
+    return true;
+  });
+  const excludedMessageCount = Object.values(excludedReasons).reduce((acc, n) => acc + n, 0);
+  return { history, excludedMessageCount, excludedReasons };
 }
 
 export function selectContextHistory(
   all: MessageRecord[], upToMessageId: string, scope: ChannelDataScope, afterIndex: number, maxMessages: number,
   includeRestricted = false,
 ): ContextMessage[] {
-  const cutoff = all.findIndex((m) => m.id === upToMessageId);
-  const limit = scope === "work_only" ? 1 : maxMessages;
-  const ctx: ContextMessage[] = [];
-  for (let i = cutoff < 0 ? all.length - 1 : cutoff; i > afterIndex && ctx.length < limit; i -= 1) {
-    const m = all[i]!;
-    if (m.role !== "user" && m.role !== "assistant") continue;
-    const interrupted = m.status === "interrupted" && (m.content.trim().length > 0 || (m.role === "assistant" && Boolean(m.metadata.toolTrace?.length)));
-    if (m.status !== "committed" && !interrupted) continue;
-    // V1.3 V05: legacy restricted history stays isolated locally unless explicitly opted in (keep current message so egress policy can audit/block it).
-    if (!includeRestricted && m.dataClass === "restricted" && m.id !== upToMessageId) continue;
-    ctx.push({ ...m, role: m.role });
-  }
-  return ctx.reverse().filter((m) => scope !== "public_only" || m.dataClass === "public");
+  return selectContextHistoryWithDiagnostics(all, upToMessageId, scope, afterIndex, maxMessages, includeRestricted).history;
+}
+
+export function buildContextManifest(params: {
+  stepIndex: number;
+  session: SessionRecord;
+  instructions: string;
+  identityHashes: Record<string, string>;
+  compactionCutoffMessageId: string | null;
+  history: readonly ContextMessage[];
+  excludedMessageCount: number;
+  excludedReasons: Record<string, number>;
+  items: readonly ModelConversationItem[];
+  currentTurnItemStart: number | null;
+  dynamic: DynamicTurnContextResult;
+  tools: ReadonlyArray<ToolDescriptor & { effectiveMode?: string }>;
+  scope: ChannelDataScope;
+  dataClass: StoredDataClass;
+  allowRestricted: boolean;
+  trustedConversation: boolean;
+}): ContextManifest {
+  const baseProtocol = params.session.kind === "work" ? NEUTRAL_WORK_SESSION_INSTRUCTIONS : COMPANION_GROUNDING_PROTOCOL;
+  const instructionsContentHash = shortHash(params.instructions);
+  const protocolHash = shortHash(baseProtocol);
+  const instructionsTokens = estimateTokens(params.instructions);
+  const toolsTokens = estimateTokens(params.tools);
+  const itemsTokens = estimateTokens(params.items);
+
+  const itemShape = params.items.map((it) => {
+    if (it.type === "message") return `m:${it.role}:${it.dataClass}:${shortHash(it.content)}:${it.images?.length ?? 0}`;
+    if (it.type === "function_call") return `fc:${it.callId}:${it.name}:${shortHash(it.argumentsJson)}`;
+    return `fco:${it.callId}:${shortHash(it.output)}`;
+  });
+  const itemOrderHash = shortHash(itemShape.join("|"));
+
+  const toolEntries = params.tools.map((t) => ({
+    name: t.name,
+    schemaHash: shortHash(JSON.stringify({ name: t.name, description: t.description, parameters: t.parameters })),
+    effectiveMode: t.effectiveMode ?? t.defaultPermission,
+  }));
+  const toolsDigest = shortHash(JSON.stringify(toolEntries));
+  const wireInputHash = createHash("sha256")
+    .update(JSON.stringify({
+      instructionsContentHash,
+      toolsDigest,
+      itemOrderHash,
+      currentTurnItemStart: params.currentTurnItemStart,
+      scope: params.scope,
+    }))
+    .digest("hex")
+    .slice(0, 32);
+
+  return {
+    schemaVersion: 1,
+    stepIndex: params.stepIndex,
+    instructions: {
+      contentHash: instructionsContentHash,
+      protocolHash,
+      identityHashes: { ...params.identityHashes },
+      tokenEstimate: instructionsTokens,
+    },
+    history: {
+      windowAnchorMessageId: params.session.windowAnchorMessageId ?? null,
+      compactionCutoffMessageId: params.compactionCutoffMessageId,
+      messageIds: params.history.map((m) => m.id),
+      excludedMessageCount: params.excludedMessageCount,
+      excludedReasons: { ...params.excludedReasons },
+      itemOrderHash,
+      currentTurnItemStart: params.currentTurnItemStart,
+    },
+    memoryCandidates: params.dynamic.memoryCandidates,
+    rules: params.dynamic.rules,
+    dynamicBlocks: params.dynamic.dynamicBlocks,
+    tools: toolEntries,
+    tokenEstimate: {
+      instructions: instructionsTokens,
+      tools: toolsTokens,
+      items: itemsTokens,
+      total: instructionsTokens + toolsTokens + itemsTokens,
+    },
+    egress: {
+      scope: params.scope,
+      dataClass: params.dataClass,
+      allowRestricted: params.allowRestricted,
+      trustedConversation: params.trustedConversation,
+    },
+    wireInputHash,
+  };
 }
 
 function formatHistoryMessageContent(msg: ContextMessage): string {
@@ -328,7 +516,7 @@ export function buildConversationItems(params: {
         { type: "function_call_output", callId, output, dataClass },
       );
     }
-    if (msg.content !== "") items.push({ type: "message", role: msg.role, content: formatHistoryMessageContent(msg), dataClass: msg.dataClass });
+    if (msg.content !== "") items.push({ type: "message", role: msg.role, content: formatHistoryMessageContent(msg), dataClass: msg.dataClass, messageId: msg.id });
     for (let i = start; i < items.length; i += 1) itemMessageIds.set(items[i]!, msg.id);
   }
   return items;

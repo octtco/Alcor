@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import type { AssistantRuntime } from "../core/turn_loop.ts";
+import { newSpanId, newTraceId, runWithTraceContext } from "../observability/trace_context.ts";
+import type { TraceStore } from "../observability/trace_store.ts";
 import type { WorkSessionManager } from "./work_sessions.ts";
 
 export type RoutineSchedule =
@@ -62,7 +64,7 @@ export class RoutineManager {
 
   constructor(private readonly deps: {
     dataDir: string; db: KernelDatabase; workSessions: Pick<WorkSessionManager, "spawnWorkSession">;
-    runtime: Pick<AssistantRuntime, "emit">; now?: () => Date;
+    runtime: Pick<AssistantRuntime, "emit">; traceStore?: TraceStore; now?: () => Date;
   }) {
     this.now = deps.now ?? (() => new Date());
     this.file = path.join(deps.dataDir, "routines.json");
@@ -178,28 +180,42 @@ export class RoutineManager {
   }
 
   private trigger(r: RoutineRecord, now: Date, runKey: string | null, trigger: "schedule" | "manual") {
-    const { db, workSessions, runtime } = this.deps;
+    const { db, workSessions, runtime, traceStore } = this.deps;
     const stamp = now.toISOString();
     const payload = { routineId: r.id, title: r.title, runKey, trigger };
-    // Claim the slot durably before spawning; never replay an uncertain launch after restart.
-    let claimed: RoutineRecord = { ...r, lastRunKey: runKey ?? r.lastRunKey, lastRunAt: stamp,
-      lastStatus: "triggered", lastError: null, updatedAt: stamp };
-    try {
-      this.replace(claimed);
-      const { workSession, completion } = workSessions.spawnWorkSession({
-        parentSessionId: db.getOrCreatePrimaryBotSession().id, title: r.title, goal: r.goal, dataClass: r.dataClass, fromCompanionTool: true,
-      });
-      void completion.catch(() => undefined);
-      claimed = { ...claimed, lastWorkSessionId: workSession.id };
-      const routine = this.replace(claimed);
-      db.appendAuditEvent({ eventType: "routine.triggered", actor: "system", dataClass: r.dataClass, payload: { ...payload, workSessionId: workSession.id } });
-      runtime.emit({ type: "system.status", status: { routineId: r.id, workSessionId: workSession.id } });
-      return { routine, workSession };
-    } catch (error) {
-      const lastError = error instanceof Error ? error.message : String(error);
-      db.appendAuditEvent({ eventType: "routine.failed", actor: "system", dataClass: r.dataClass, payload: { ...payload, error: lastError } });
-      this.replace({ ...claimed, lastStatus: "failed", lastError });
-      throw error;
-    }
+    const traceId = newTraceId();
+    const spanId = newSpanId();
+    traceStore?.startRun({ traceId, rootKind: "routine_run", startedAt: stamp });
+    traceStore?.startSpan({
+      spanId, traceId, kind: "routine", name: `routine.${trigger}`, status: "running", startedAt: stamp,
+      summary: { routineId: r.id, runKey, trigger },
+    });
+    return runWithTraceContext({ traceId, spanId, rootKind: "routine_run" }, () => {
+      // Claim the slot durably before spawning; never replay an uncertain launch after restart.
+      let claimed: RoutineRecord = { ...r, lastRunKey: runKey ?? r.lastRunKey, lastRunAt: stamp,
+        lastStatus: "triggered", lastError: null, updatedAt: stamp };
+      try {
+        this.replace(claimed);
+        const { workSession, completion } = workSessions.spawnWorkSession({
+          parentSessionId: db.getOrCreatePrimaryBotSession().id, title: r.title, goal: r.goal, dataClass: r.dataClass, fromCompanionTool: true,
+        });
+        void completion.catch(() => undefined);
+        claimed = { ...claimed, lastWorkSessionId: workSession.id };
+        const routine = this.replace(claimed);
+        db.appendAuditEvent({ eventType: "routine.triggered", actor: "system", dataClass: r.dataClass, payload: { ...payload, workSessionId: workSession.id } });
+        runtime.emit({ type: "system.status", status: { routineId: r.id, workSessionId: workSession.id } });
+        traceStore?.addRef(traceId, spanId, "task", workSession.id);
+        traceStore?.finishSpan({ spanId, traceId, status: "ok", summaryPatch: { workSessionId: workSession.id } });
+        traceStore?.finishRun(traceId, "ok");
+        return { routine, workSession };
+      } catch (error) {
+        const lastError = error instanceof Error ? error.message : String(error);
+        db.appendAuditEvent({ eventType: "routine.failed", actor: "system", dataClass: r.dataClass, payload: { ...payload, error: lastError } });
+        this.replace({ ...claimed, lastStatus: "failed", lastError });
+        traceStore?.finishSpan({ spanId, traceId, status: "error", errorCode: "routine_failed", errorClass: error instanceof Error ? error.name : "Error", summaryPatch: { error: lastError.slice(0, 300) } });
+        traceStore?.finishRun(traceId, "error");
+        throw error;
+      }
+    });
   }
 }

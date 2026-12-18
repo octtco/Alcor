@@ -1,5 +1,6 @@
 import type { ChildProcess } from "node:child_process";
 import { buildSanitizedChildEnv, spawnManagedProcess, terminateProcessGroup } from "../../../kernel/process_control.ts";
+import type { AcpRawFrameEvent } from "../../observability/acp_frame_recorder.ts";
 
 export interface AcpMcpServerConfig {
   name: string;
@@ -114,6 +115,7 @@ export interface AcpClientOptions {
   allowGeminiApiKey?: boolean;
   onSessionUpdate?: (event: AcpSessionUpdateEvent) => void;
   onPermissionRequest?: (request: AcpPermissionRequest) => Promise<AcpPermissionResponse>;
+  onFrame?: (event: AcpRawFrameEvent) => void;
   onExit?: (info: { code: number | null; signal: NodeJS.Signals | null; stderr: string }) => void;
 }
 
@@ -159,12 +161,14 @@ export class AcpStdioClient {
   private exitInfo: { code: number | null; signal: NodeJS.Signals | null } | null = null;
   private updateHandler?: (event: AcpSessionUpdateEvent) => void;
   private permissionHandler?: (request: AcpPermissionRequest) => Promise<AcpPermissionResponse>;
+  private frameHandler?: (event: AcpRawFrameEvent) => void;
   public agentCapabilities: AcpInitializeResult["agentCapabilities"] = undefined;
   public agentInfo: AcpInitializeResult["agentInfo"] = undefined;
 
   constructor(private readonly options: AcpClientOptions) {
     this.updateHandler = options.onSessionUpdate;
     this.permissionHandler = options.onPermissionRequest;
+    this.frameHandler = options.onFrame;
     const env = buildSanitizedChildEnv({
       baseEnv: options.baseEnv,
       extraEnv: options.extraEnv,
@@ -183,13 +187,21 @@ export class AcpStdioClient {
   public isInitialized(): boolean { return this.initialized && this.isAlive(); }
 
   public getStderrTail(): string { return this.stderrChunks.join("").trim().slice(-2000); }
+  public getExitInfo(): { code: number | null; signal: NodeJS.Signals | null } | null { return this.exitInfo; }
 
   public setHandlers(handlers: {
     onSessionUpdate?: (event: AcpSessionUpdateEvent) => void;
     onPermissionRequest?: (request: AcpPermissionRequest) => Promise<AcpPermissionResponse>;
+    onFrame?: (event: AcpRawFrameEvent) => void;
   }): void {
     if ("onSessionUpdate" in handlers) this.updateHandler = handlers.onSessionUpdate;
     if ("onPermissionRequest" in handlers) this.permissionHandler = handlers.onPermissionRequest;
+    if ("onFrame" in handlers) this.frameHandler = handlers.onFrame;
+  }
+
+  private emitFrame(event: AcpRawFrameEvent): void {
+    if (!this.frameHandler) return;
+    try { this.frameHandler(event); } catch { /* frame recording is strictly fail-open */ }
   }
 
   private bindStreams(): void {
@@ -218,6 +230,12 @@ export class AcpStdioClient {
     this.child.on("close", (code, signal) => {
       this.exitInfo = { code, signal };
       const tail = this.getStderrTail();
+      this.emitFrame({
+        direction: "meta",
+        eventKind: "process_exit",
+        method: "process/exit",
+        payload: { pid: this.child.pid ?? null, code, signal, stderrTail: tail.slice(-1000) },
+      });
       const suffix = tail ? ` (${tail.slice(-300)})` : "";
       this.failAllPending(new Error(`ACP process exited (code=${code ?? "null"}, signal=${signal ?? "null"})${suffix}`));
       this.options.onExit?.({ code, signal, stderr: tail });
@@ -232,10 +250,17 @@ export class AcpStdioClient {
     }
   }
 
-  private writeFrame(payload: Record<string, unknown>): void {
+  private writeFrame(payload: Record<string, unknown>, eventKind?: string): void {
     if (!this.isAlive() || !this.child.stdin || this.child.stdin.destroyed) {
       throw new Error("ACP stdin is closed.");
     }
+    this.emitFrame({
+      direction: "outbound",
+      rpcId: (typeof payload.id === "string" || typeof payload.id === "number") ? payload.id : null,
+      method: typeof payload.method === "string" ? payload.method : (eventKind ?? null),
+      eventKind,
+      payload,
+    });
     this.child.stdin.write(`${JSON.stringify(payload)}\n`);
   }
 
@@ -244,6 +269,12 @@ export class AcpStdioClient {
     try {
       msg = JSON.parse(line) as JsonRpcMessage;
     } catch {
+      this.emitFrame({
+        direction: "inbound",
+        eventKind: "stdout_non_json",
+        method: "stdout/non_json",
+        payload: { line: line.slice(0, 500) },
+      });
       return; // Ignore non-JSON banner/noise on stdout
     }
     if (!msg || typeof msg !== "object") return;
@@ -252,6 +283,13 @@ export class AcpStdioClient {
     if (msg.id !== undefined && msg.method === undefined) {
       const key = String(msg.id);
       const entry = this.pending.get(key);
+      this.emitFrame({
+        direction: "inbound",
+        rpcId: msg.id,
+        method: entry?.method ?? null,
+        eventKind: msg.error ? "rpc_error" : "rpc_response",
+        payload: msg,
+      });
       if (!entry) return;
       this.pending.delete(key);
       if (entry.timer) clearTimeout(entry.timer);
@@ -269,6 +307,13 @@ export class AcpStdioClient {
 
     // 2. Notification from Agent -> Client
     if (msg.method && msg.id === undefined) {
+      this.emitFrame({
+        direction: "inbound",
+        rpcId: null,
+        method: msg.method,
+        eventKind: "notification",
+        payload: msg.params ?? {},
+      });
       if (msg.method === "session/update" && msg.params) {
         const sessionId = typeof msg.params.sessionId === "string" ? msg.params.sessionId : "";
         const update = (msg.params.update && typeof msg.params.update === "object")
@@ -283,6 +328,13 @@ export class AcpStdioClient {
 
     // 3. Incoming Request from Agent -> Client (requires JSON-RPC response!)
     if (msg.method && msg.id !== undefined) {
+      this.emitFrame({
+        direction: "inbound",
+        rpcId: msg.id,
+        method: msg.method,
+        eventKind: msg.method === "session/request_permission" ? "permission_request" : "agent_request",
+        payload: msg.params ?? {},
+      });
       void this.handleAgentRequest(msg.id, msg.method, msg.params ?? {});
     }
   }
@@ -313,7 +365,7 @@ export class AcpStdioClient {
           ? await this.permissionHandler(request)
           : { outcome: { outcome: "cancelled" } };
         if (this.isAlive()) {
-          this.writeFrame({ jsonrpc: "2.0", id, result: response });
+          this.writeFrame({ jsonrpc: "2.0", id, result: response }, "permission_response");
         }
       } catch (err) {
         if (this.isAlive()) {
@@ -321,7 +373,7 @@ export class AcpStdioClient {
             jsonrpc: "2.0",
             id,
             result: { outcome: { outcome: "cancelled" } },
-          });
+          }, "permission_response");
         }
         void err;
       }
@@ -346,6 +398,13 @@ export class AcpStdioClient {
       const timer = timeoutMs > 0
         ? setTimeout(() => {
             this.pending.delete(key);
+            this.emitFrame({
+              direction: "meta",
+              rpcId: id,
+              method,
+              eventKind: "rpc_timeout",
+              payload: { method, timeoutMs },
+            });
             reject(new Error(`ACP request '${method}' timed out after ${timeoutMs}ms.`));
           }, timeoutMs)
         : null;
@@ -385,7 +444,7 @@ export class AcpStdioClient {
           fs: { readTextFile: false, writeTextFile: false },
           terminal: false,
         },
-        clientInfo: options.clientInfo ?? { name: "mori", title: "Mori Personal Agent", version: "1.0.0" },
+        clientInfo: options.clientInfo ?? { name: "alcor", title: "Alcor Personal Agent", version: "1.0.0" },
       },
       options.timeoutMs ?? 20_000,
     );

@@ -1,6 +1,6 @@
 import type { ModelProvider, ModelProviderRequest, ModelStreamChunk, ModelToolCall, ModelUsage, ReasoningEffort, SupportedImageMime } from "../../types.ts";
 import { createToolCallIdMap, parseToolArguments } from "../core/rolling_context.ts";
-import { providerStreamError, readProviderHttpError, retryOptions, StreamInterruptedError, streamWithRetry, type ProviderRetryOptions } from "./http_retry.ts";
+import { extractProviderDiagnosticHeaders, providerStreamError, readProviderHttpError, retryOptions, StreamInterruptedError, streamWithRetry, type ProviderRetryOptions } from "./http_retry.ts";
 import { parseSseStream } from "./openai.ts";
 
 export interface AnthropicMessagesOptions extends ProviderRetryOptions {
@@ -104,6 +104,7 @@ export class AnthropicMessagesProvider implements ModelProvider {
     });
     if (!res.ok) throw await readProviderHttpError(this.name, res);
     if (!res.body) throw new StreamInterruptedError("Anthropic Messages returned an empty stream.");
+    const { providerRequestId, responseHeaders } = extractProviderDiagnosticHeaders(res.headers);
 
     const toolBlocks = new Map<number, ModelToolCall>(), initialToolInput = new Map<number, string>();
     const thinkingBlocks = new Map<number, ThinkingBlock>(), pendingThinking: ThinkingBlock[] = [], calls: ModelToolCall[] = [];
@@ -113,7 +114,7 @@ export class AnthropicMessagesProvider implements ModelProvider {
       let event: Record<string, unknown>;
       try { event = obj(JSON.parse(frame.data)); } catch { continue; }
       const kind = typeof event.type === "string" ? event.type : frame.event;
-      if (kind === "error") throw providerStreamError(this.name, event.error);
+      if (kind === "error") throw providerStreamError(this.name, event.error, { providerRequestId, responseHeaders });
       if (kind === "message_start") {
         const msg = obj(event.message), u = obj(msg.usage);
         if (typeof msg.id === "string") responseId = msg.id;
@@ -162,6 +163,6 @@ export class AnthropicMessagesProvider implements ModelProvider {
       inputTokens, cachedTokens, outputTokens,
       estimatedCostUsd: Number((((inputTokens - cachedTokens) * this.pricing.inputPerMillion + cachedTokens * this.pricing.cachedInputPerMillion + outputTokens * this.pricing.outputPerMillion) / 1_000_000).toFixed(6)),
     };
-    yield { type: "completed", text, toolCalls: calls.length ? calls : undefined, usage, responseId, finishReason };
+    yield { type: "completed", text, toolCalls: calls.length ? calls : undefined, usage, responseId, finishReason, ...(providerRequestId ? { providerRequestId } : {}), responseHeaders };
   }
 }

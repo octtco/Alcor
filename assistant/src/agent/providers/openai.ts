@@ -1,6 +1,6 @@
 import type { ModelProvider, ModelProviderRequest, ModelStreamChunk, ModelToolCall, ModelUsage } from "../../types.ts";
 import { createToolCallIdMap, parseToolArguments } from "../core/rolling_context.ts";
-import { providerStreamError, readProviderHttpError, retryOptions, StreamIdleTimeoutError, StreamInterruptedError, streamWithRetry, type ProviderRetryOptions } from "./http_retry.ts";
+import { extractProviderDiagnosticHeaders, providerStreamError, readProviderHttpError, retryOptions, StreamIdleTimeoutError, StreamInterruptedError, streamWithRetry, type ProviderRetryOptions } from "./http_retry.ts";
 
 export interface OpenAIResponsesOptions extends ProviderRetryOptions {
   apiKey: string; model: string; baseUrl?: string; fetchImpl?: typeof fetch;
@@ -127,6 +127,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
     });
     if (!res.ok) throw await readProviderHttpError(this.name, res);
     if (!res.body) throw new StreamInterruptedError("OpenAI Responses returned an empty stream.");
+    const { providerRequestId, responseHeaders } = extractProviderDiagnosticHeaders(res.headers);
 
     let fullText = "", responseId: string | undefined, finishReason: string | undefined, sawCompletion = false;
     const toolCallsByItemId = new Map<string, ModelToolCall>(), finalizedToolCalls: ModelToolCall[] = [];
@@ -194,11 +195,15 @@ export class OpenAIResponsesProvider implements ModelProvider {
           usage = { inputTokens, cachedTokens, outputTokens, estimatedCostUsd: estimateOpenAICostUsd(this.model, inputTokens, cachedTokens, outputTokens) };
         }
       } else if (eventType === "response.failed" || eventType === "error") {
-        throw providerStreamError(this.name, parsed.error ?? (parsed.response as Record<string, unknown> | undefined)?.error ?? parsed);
+        throw providerStreamError(
+          this.name,
+          parsed.error ?? (parsed.response as Record<string, unknown> | undefined)?.error ?? parsed,
+          { providerRequestId, responseHeaders },
+        );
       }
       if (sawCompletion) break;
     }
     if (!sawCompletion) throw new StreamInterruptedError("OpenAI Responses stream ended prematurely before response.completed.");
-    yield { type: "completed", text: fullText, toolCalls: finalizedToolCalls.length ? finalizedToolCalls : undefined, usage, responseId, finishReason };
+    yield { type: "completed", text: fullText, toolCalls: finalizedToolCalls.length ? finalizedToolCalls : undefined, usage, responseId, finishReason, ...(providerRequestId ? { providerRequestId } : {}), responseHeaders };
   }
 }

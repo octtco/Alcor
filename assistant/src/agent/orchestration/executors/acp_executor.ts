@@ -12,6 +12,9 @@ import {
   type AcpPermissionResponse, type AcpSessionUpdateEvent, type AcpSessionUpdatePayload, type AcpToolCallInfo,
   type AcpUsageMetrics,
 } from "./acp_client.ts";
+import { AcpFrameRecorder, type AcpRawFrameEvent } from "../../observability/acp_frame_recorder.ts";
+import { buildTraceCarrier, getCurrentTraceContext, newSpanId } from "../../observability/trace_context.ts";
+import type { TraceStore } from "../../observability/trace_store.ts";
 import {
   buildAcpLaunchSpec, probeAcpAgentStatus, VALID_ACP_AGENT_IDS,
   type AcpAgentPresetId, type AcpAgentStatus,
@@ -71,6 +74,10 @@ interface PendingPermissionEntry {
   options: AcpPermissionOption[];
   permissionFamilyKey: string | null;
   resolve: (response: AcpPermissionResponse) => void;
+  traceId?: string | null;
+  spanId?: string | null;
+  requestedAtMs?: number;
+  acpRequestId?: string | number;
 }
 
 interface ParsedShellToken {
@@ -1527,7 +1534,7 @@ export class AcpExecutor implements TaskExecutor {
   private readonly pendingPermissions = new Map<string, PendingPermissionEntry>();
   private readonly sessionAllowedKeys = new Map<string, Set<string>>();
 
-  constructor(config: AcpExecutorConfig = {}, permissionBridge?: AcpPermissionBridge) {
+  constructor(config: AcpExecutorConfig = {}, permissionBridge?: AcpPermissionBridge, private readonly traceStore?: TraceStore) {
     this.config = {
       agentId: "agy",
       mode: "accept-edits",
@@ -1603,7 +1610,21 @@ export class AcpExecutor implements TaskExecutor {
     const preferAllowAlways = decision === "approved"
       && options?.allowSimilar === true
       && Boolean(entry.permissionFamilyKey);
-    entry.resolve(choosePermissionResponse(entry.options, decision, optionId, preferAllowAlways));
+    const chosen = choosePermissionResponse(entry.options, decision, optionId, preferAllowAlways);
+    if (this.traceStore && entry.traceId && entry.spanId) {
+      this.traceStore.finishSpan({
+        spanId: entry.spanId,
+        traceId: entry.traceId,
+        status: decision === "approved" ? "ok" : "aborted",
+        summaryPatch: {
+          decision,
+          selectedOptionId: chosen.outcome.outcome === "selected" ? chosen.outcome.optionId : null,
+          allowSimilar: options?.allowSimilar === true,
+          waitMs: entry.requestedAtMs != null ? Math.max(0, Date.now() - entry.requestedAtMs) : null,
+        },
+      });
+    }
+    entry.resolve(chosen);
     return true;
   }
 
@@ -1631,6 +1652,19 @@ export class AcpExecutor implements TaskExecutor {
     for (const [approvalId, entry] of Array.from(this.pendingPermissions.entries())) {
       if (entry.workSessionId !== workSessionId) continue;
       this.pendingPermissions.delete(approvalId);
+      if (this.traceStore && entry.traceId && entry.spanId) {
+        this.traceStore.finishSpan({
+          spanId: entry.spanId,
+          traceId: entry.traceId,
+          status: "aborted",
+          errorCode: "acp_permission_cancelled",
+          summaryPatch: {
+            decision: "cancelled",
+            reason,
+            waitMs: entry.requestedAtMs != null ? Math.max(0, Date.now() - entry.requestedAtMs) : null,
+          },
+        });
+      }
       entry.resolve({ outcome: { outcome: "cancelled" } });
       if (this.permissionBridge) {
         try {
@@ -1748,13 +1782,47 @@ export class AcpExecutor implements TaskExecutor {
     attemptId: string | undefined,
     dataClass: TaskExecutionRequest["dataClass"],
     req: AcpPermissionRequest,
+    traceInfo?: { traceId: string | null; parentSpanId: string | null },
   ): Promise<AcpPermissionResponse> {
+    const traceId = traceInfo?.traceId ?? null;
+    const parentSpanId = traceInfo?.parentSpanId ?? null;
+    const toolTitle = req.toolCall?.title || req.toolCall?.name || req.title || "外部代理操作";
+    const policy = evaluateAcpAutoApprovePolicy(req);
+    const toolKind = policy.toolKind || "execute";
+    const recordImmediatePerm = (decisionSource: string, decision: "approved" | "cancelled") => {
+      if (!this.traceStore || !traceId) return;
+      const now = new Date().toISOString();
+      const sp = this.traceStore.startSpan({
+        traceId,
+        parentSpanId,
+        kind: "acp_permission",
+        name: `acp.permission.${decisionSource}`,
+        status: decision === "approved" ? "ok" : "aborted",
+        startedAt: now,
+        endedAt: now,
+        sessionId: workSessionId,
+        taskId: workSessionId,
+        taskRevision,
+        attemptId: attemptId ?? null,
+        summary: {
+          agentId,
+          acpRequestId: req.requestId,
+          toolTitle,
+          toolKind,
+          decisionSource,
+          decision,
+        },
+      });
+      this.traceStore.addRef(traceId, sp, "acp_request", String(req.requestId));
+    };
+
     if (this.config.dangerouslySkipPermissions === true) {
+      recordImmediatePerm("dangerously_skip", "approved");
       return choosePermissionResponse(req.options, "approved");
     }
 
-    const policy = evaluateAcpAutoApprovePolicy(req);
     if (policy.autoApproved) {
+      recordImmediatePerm("auto_approved", "approved");
       return choosePermissionResponse(req.options, "approved");
     }
 
@@ -1765,16 +1833,16 @@ export class AcpExecutor implements TaskExecutor {
         ? isCommandAllowedBySessionKeys(policy.extractedCommand, sessionSet)
         : (permissionFamilyKey !== null && sessionSet.has(permissionFamilyKey));
       if (allowedBySession) {
+        recordImmediatePerm("session_allowed", "approved");
         return choosePermissionResponse(req.options, "approved");
       }
     }
 
     if (!this.permissionBridge) {
+      recordImmediatePerm("no_bridge", "cancelled");
       return { outcome: { outcome: "cancelled" } };
     }
 
-    const toolTitle = req.toolCall?.title || req.toolCall?.name || req.title || "外部代理操作";
-    const toolKind = policy.toolKind || "execute";
     const summaryParts = [
       req.description || `外部编码代理（${agentId}）请求执行「${toolTitle}」（${toolKind}）。`,
       req.toolCall?.locations?.length
@@ -1786,6 +1854,10 @@ export class AcpExecutor implements TaskExecutor {
     const bindingHash = crypto.createHash("sha256")
       .update(JSON.stringify({ workSessionId, agentId, requestId: req.requestId, toolTitle, toolKind }))
       .digest("hex");
+    const permSpanId = this.traceStore && traceId ? newSpanId() : null;
+    const permCarrier = traceId && permSpanId
+      ? buildTraceCarrier({ traceId, originSpanId: permSpanId, rootKind: "user_turn" })
+      : undefined;
     const approval = this.permissionBridge.ledger.createApproval({
       kind: "confirmation",
       sessionId: workSessionId,
@@ -1798,6 +1870,7 @@ export class AcpExecutor implements TaskExecutor {
       expiresAt: new Date(Date.now() + ttlMs).toISOString(),
       details: {
         dataClass,
+        ...(permCarrier ? { _trace: permCarrier } : {}),
         acpPermission: {
           requestId: req.requestId,
           workSessionId,
@@ -1812,6 +1885,32 @@ export class AcpExecutor implements TaskExecutor {
         },
       },
     });
+    if (this.traceStore && traceId && permSpanId) {
+      this.traceStore.startSpan({
+        spanId: permSpanId,
+        traceId,
+        parentSpanId,
+        kind: "acp_permission",
+        name: "acp.permission.inbox_approval",
+        status: "running",
+        sessionId: workSessionId,
+        taskId: workSessionId,
+        taskRevision,
+        attemptId: attemptId ?? null,
+        approvalId: approval.id,
+        summary: {
+          agentId,
+          approvalId: approval.id,
+          acpRequestId: req.requestId,
+          toolCallId: req.toolCall?.toolCallId ?? null,
+          toolTitle,
+          toolKind,
+          decisionSource: "inbox_approval",
+        },
+      });
+      this.traceStore.addRef(traceId, permSpanId, "approval", approval.id);
+      this.traceStore.addRef(traceId, permSpanId, "acp_request", String(req.requestId));
+    }
     return new Promise<AcpPermissionResponse>((resolve) => {
       this.pendingPermissions.set(approval.id, {
         approvalId: approval.id,
@@ -1820,6 +1919,10 @@ export class AcpExecutor implements TaskExecutor {
         options: req.options,
         permissionFamilyKey,
         resolve,
+        traceId,
+        spanId: permSpanId,
+        requestedAtMs: Date.now(),
+        acpRequestId: req.requestId,
       });
       this.permissionBridge!.onInboxUpdated?.(approval.id);
     });
@@ -1835,12 +1938,14 @@ export class AcpExecutor implements TaskExecutor {
     request: TaskExecutionRequest,
     agentId: AcpAgentPresetId,
     starting: StartingAcpAttempt,
+    onFrame?: (event: AcpRawFrameEvent) => void,
   ): Promise<{ pooled: PooledAcpSession; effectiveMode: AcpExecutionMode } | { aborted: true }> {
     const workSessionId = request.workSession.id;
     const existing = this.pool.get(workSessionId);
     if (existing && existing.agentId === agentId && existing.client.isAlive() && !existing.cancelled) {
       if (existing.idleTimer) { clearTimeout(existing.idleTimer); existing.idleTimer = null; }
       if (!this.isAttemptStillAuthorized(starting, request)) return { aborted: true };
+      if (onFrame) existing.client.setHandlers({ onFrame });
       const effectiveMode = this.computeEffectiveMode(Boolean(existing.worktree?.isolated));
       return { pooled: existing, effectiveMode };
     }
@@ -1891,6 +1996,7 @@ export class AcpExecutor implements TaskExecutor {
       cwd: execCwd,
       baseEnv,
       allowGeminiApiKey: agentId === "agy",
+      onFrame,
       onExit: () => {
         this.sessionAllowedKeys.delete(workSessionId);
         this.cancelPendingPermissionsForSession(workSessionId, "ACP child process exited unexpectedly.");
@@ -2008,6 +2114,119 @@ export class AcpExecutor implements TaskExecutor {
     const agentId = this.resolveAgentId(request.agentId);
     const attemptId = request.attemptId ?? crypto.randomUUID().slice(0, 10);
 
+    const activeTrace = getCurrentTraceContext();
+    let traceId = activeTrace?.traceId ?? null;
+    const parentSpanId = activeTrace?.spanId ?? null;
+    let ownsRun = false;
+    if (this.traceStore && !traceId) {
+      traceId = this.traceStore.startRun({ rootKind: "user_turn", sessionId: workSessionId, taskId: workSessionId, taskRevision }).traceId;
+      ownsRun = true;
+    }
+    const acpSpanId = this.traceStore && traceId ? newSpanId() : null;
+    if (this.traceStore && traceId && acpSpanId) {
+      this.traceStore.startSpan({
+        spanId: acpSpanId,
+        traceId,
+        parentSpanId,
+        kind: "acp_execute",
+        name: `acp.execute.${agentId}`,
+        status: "running",
+        sessionId: workSessionId,
+        taskId: workSessionId,
+        taskRevision,
+        attemptId,
+        summary: { agentId, workSessionId, attemptId },
+      });
+    }
+    const frameRecorder = this.traceStore && traceId && acpSpanId
+      ? new AcpFrameRecorder({
+          traceStore: this.traceStore,
+          traceId,
+          spanId: acpSpanId,
+          workSessionId,
+          attemptId,
+          agentId,
+        })
+      : null;
+    const onFrame = frameRecorder ? (ev: AcpRawFrameEvent) => frameRecorder.record(ev) : undefined;
+    const finalizeAcpTrace = (info: {
+      status: "ok" | "error" | "aborted" | "paused";
+      stopReason?: string | null;
+      error?: string | null;
+      pooled?: PooledAcpSession | null;
+      wtSummary?: ReturnType<typeof inspectWorktreeChanges> | null;
+    }) => {
+      const client = info.pooled?.client ?? starting.client ?? null;
+      const exitInfo = client?.getExitInfo() ?? null;
+      const stderrTail = client?.getStderrTail() ?? "";
+      const stderrHash = stderrTail ? crypto.createHash("sha256").update(stderrTail, "utf8").digest("hex").slice(0, 16) : null;
+      if (stderrTail && frameRecorder) {
+        frameRecorder.record({
+          direction: "meta",
+          eventKind: "stderr",
+          method: "process/stderr",
+          payload: { stderrHash, tail: stderrTail.slice(-1500) },
+        });
+      }
+      const wtInfo = info.pooled?.worktree
+        ? {
+            isolated: info.pooled.worktree.isolated,
+            baseCommit: info.wtSummary?.baseCommit ?? info.pooled.worktree.baseCommit ?? null,
+            headCommit: info.wtSummary?.headCommit ?? null,
+            changedFilesCount: info.wtSummary?.changedFiles.length ?? 0,
+            diffStat: (info.wtSummary?.diffStat ?? "").slice(0, 1000),
+          }
+        : null;
+      if (wtInfo && frameRecorder) {
+        frameRecorder.record({
+          direction: "meta",
+          eventKind: "worktree_snapshot",
+          method: "worktree/snapshot",
+          payload: wtInfo,
+        });
+      }
+      const recSummary = frameRecorder?.finalize({
+        status: info.status,
+        stopReason: info.stopReason ?? null,
+        error: info.error ?? null,
+        exitCode: exitInfo?.code ?? null,
+        exitSignal: exitInfo?.signal ?? null,
+        worktree: wtInfo,
+      });
+      if (this.traceStore && traceId && acpSpanId) {
+        const spanStatus = info.status === "ok" ? "ok" : info.status === "aborted" ? "aborted" : info.status === "paused" ? "ok" : "error";
+        this.traceStore.finishSpan({
+          spanId: acpSpanId,
+          traceId,
+          status: spanStatus,
+          errorCode: info.status === "error" ? "acp_execution_error" : info.status === "paused" ? `acp_${info.stopReason ?? "paused"}` : null,
+          summaryPatch: {
+            agentId,
+            acpSessionId: info.pooled?.acpSessionId ?? null,
+            childPid: client?.pid ?? null,
+            exitCode: exitInfo?.code ?? null,
+            exitSignal: exitInfo?.signal ?? null,
+            stderrHash,
+            stopReason: info.stopReason ?? null,
+            error: info.error ? info.error.slice(0, 300) : null,
+            worktree: wtInfo,
+            ...(recSummary
+              ? {
+                  frameCount: recSummary.frameCount,
+                  criticalFrameCount: recSummary.criticalFrameCount,
+                  coalescedFrameCount: recSummary.coalescedFrameCount,
+                  lastFrameSeq: recSummary.lastFrameSeq,
+                  lastFrameMethod: recSummary.lastFrameMethod,
+                  lastFrameEventKind: recSummary.lastFrameEventKind,
+                  framesBlobHash: recSummary.framesBlobHash,
+                }
+              : {}),
+          },
+        });
+        if (ownsRun) this.traceStore.finishRun(traceId, spanStatus === "ok" ? "ok" : spanStatus);
+      }
+    };
+
     // Register cancellable startup record BEFORE the very first await so cancel() during initialize ALWAYS wins!
     const starting: StartingAcpAttempt = {
       workSessionId,
@@ -2020,20 +2239,24 @@ export class AcpExecutor implements TaskExecutor {
 
     let pooled: PooledAcpSession;
     try {
-      const acquired = await this.acquireOrCreateSession(request, agentId, starting);
+      const acquired = await this.acquireOrCreateSession(request, agentId, starting, onFrame);
       if ("aborted" in acquired) {
+        finalizeAcpTrace({ status: "aborted", stopReason: "cancelled_during_startup" });
         return { outputText: "", toolExecutions: [], aborted: true };
       }
       pooled = acquired.pooled;
     } catch (err) {
       if (starting.cancelled || (request.isAuthorized && !request.isAuthorized())) {
+        finalizeAcpTrace({ status: "aborted", stopReason: "cancelled_during_startup" });
         return { outputText: "", toolExecutions: [], aborted: true };
       }
+      const errMsg = err instanceof Error ? err.message : String(err);
+      finalizeAcpTrace({ status: "error", error: errMsg });
       return {
         outputText: "",
         toolExecutions: [],
         aborted: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: errMsg,
       };
     } finally {
       if (this.starting.get(workSessionId) === starting) {
@@ -2043,6 +2266,7 @@ export class AcpExecutor implements TaskExecutor {
 
     // Final synchronous fence RIGHT BEFORE sending `session/prompt` (never dispatch after cancel/supersede!)
     if (starting.cancelled || pooled.cancelled || (request.isAuthorized && !request.isAuthorized())) {
+      finalizeAcpTrace({ status: "aborted", stopReason: "cancelled_before_prompt", pooled });
       await this.evictSession(workSessionId, true);
       return { outputText: "", toolExecutions: [], aborted: true };
     }
@@ -2205,6 +2429,7 @@ export class AcpExecutor implements TaskExecutor {
 
     pooled.client.setHandlers({
       onSessionUpdate: onUpdate,
+      onFrame,
       onPermissionRequest: (permReq) => {
         if (permReq.toolCall?.toolCallId) {
           toolCallHints.set(permReq.toolCall.toolCallId, permReq.toolCall);
@@ -2216,6 +2441,7 @@ export class AcpExecutor implements TaskExecutor {
           attemptId,
           request.dataClass,
           permReq,
+          { traceId, parentSpanId: acpSpanId },
         );
       },
     });
@@ -2270,6 +2496,7 @@ export class AcpExecutor implements TaskExecutor {
     const diffSummary = wtSummary?.diffStat || undefined;
 
     if (pooled.cancelled || stopReason === "cancelled") {
+      finalizeAcpTrace({ status: "aborted", stopReason, pooled, wtSummary });
       return {
         outputText: textParts.join("").trim(),
         toolExecutions: Array.from(toolMap.values()),
@@ -2284,13 +2511,15 @@ export class AcpExecutor implements TaskExecutor {
     }
 
     if (promptError || !pooled.client.isAlive()) {
+      const errText = promptError || "ACP agent exited before completing turn.";
+      finalizeAcpTrace({ status: "error", stopReason, error: errText, pooled, wtSummary });
       await this.evictSession(workSessionId, true);
       return {
         outputText: textParts.join("").trim(),
         toolExecutions: Array.from(toolMap.values()),
         aborted: false,
         stopReason,
-        error: promptError || "ACP agent exited before completing turn.",
+        error: errText,
         externalConversationId: pooled.acpSessionId,
         worktreePath: pooled.worktree?.isolated && wtSummary?.hasChanges ? pooled.worktree.worktreePath : null,
         changedFiles: changedFiles.length ? changedFiles : undefined,
@@ -2309,12 +2538,14 @@ export class AcpExecutor implements TaskExecutor {
 
     // Explicit ACP stopReason classification — ONLY explicit `end_turn` completes cleanly!
     if (stopReason === "refusal") {
+      const refusalErr = "外部编码代理拒绝执行当前请求（stopReason=refusal）。";
+      finalizeAcpTrace({ status: "error", stopReason, error: refusalErr, pooled, wtSummary });
       return {
         outputText: finalText,
         toolExecutions: Array.from(toolMap.values()),
         aborted: false,
         stopReason,
-        error: "外部编码代理拒绝执行当前请求（stopReason=refusal）。",
+        error: refusalErr,
         externalConversationId: pooled.acpSessionId,
         worktreePath: pooled.worktree?.isolated && wtSummary?.hasChanges ? pooled.worktree.worktreePath : null,
         changedFiles: changedFiles.length ? changedFiles : undefined,
@@ -2328,6 +2559,7 @@ export class AcpExecutor implements TaskExecutor {
         : stopReason === "max_turn_requests"
           ? "外部编码代理达到单轮请求上限（max_turn_requests），任务未完成，已保留进度，可恢复继续。"
           : `外部编码代理以非完成状态结束（stopReason=${stopReason}），请核实部分产物后再决定是否继续。`;
+      finalizeAcpTrace({ status: "paused", stopReason, error: pauseDetail, pooled, wtSummary });
       return {
         outputText: finalText,
         toolExecutions: Array.from(toolMap.values()),
@@ -2343,6 +2575,7 @@ export class AcpExecutor implements TaskExecutor {
       };
     }
 
+    finalizeAcpTrace({ status: "ok", stopReason, pooled, wtSummary });
     return {
       outputText: finalText,
       toolExecutions: Array.from(toolMap.values()),

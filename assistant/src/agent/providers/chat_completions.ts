@@ -1,6 +1,6 @@
 import type { ModelProvider, ModelProviderRequest, ModelStreamChunk, ModelToolCall, ModelUsage } from "../../types.ts";
 import { createToolCallIdMap, parseToolArguments } from "../core/rolling_context.ts";
-import { providerStreamError, readProviderHttpError, retryOptions, StreamInterruptedError, streamWithRetry, type ProviderRetryOptions } from "./http_retry.ts";
+import { extractProviderDiagnosticHeaders, providerStreamError, readProviderHttpError, retryOptions, StreamInterruptedError, streamWithRetry, type ProviderRetryOptions } from "./http_retry.ts";
 import { parseSseStream } from "./openai.ts";
 
 export interface ChatCompletionsOptions extends ProviderRetryOptions {
@@ -118,11 +118,13 @@ export class OpenAIChatCompletionsProvider implements ModelProvider {
       const error = await readProviderHttpError(this.name, res);
       if (res.status !== 400 || !compat.includeUsage || !/stream_options/i.test(error.body)) throw error;
       request.signal?.throwIfAborted();
-      compat.includeUsage = false; delete payload.stream_options; request.onRetry?.();
+      compat.includeUsage = false; delete payload.stream_options;
+      request.onRetry?.({ attempt: 1, delayMs: 0, status: error.status, code: error.code ?? "stream_options_compat", errorName: error.name, providerRequestId: error.providerRequestId });
       res = await send();
       if (!res.ok) throw await readProviderHttpError(this.name, res);
     }
     if (!res.body) throw new StreamInterruptedError("Chat Completions returned an empty stream.");
+    const { providerRequestId, responseHeaders } = extractProviderDiagnosticHeaders(res.headers);
 
     const calls = new Map<number, ModelToolCall>();
     let text = "", toolReasoning = "", responseId: string | undefined, finishReason: string | undefined, sawDone = false, sawFinish = false;
@@ -133,7 +135,7 @@ export class OpenAIChatCompletionsProvider implements ModelProvider {
       let raw: unknown;
       try { raw = JSON.parse(frame.data); } catch { continue; }
       const chunk = obj(raw);
-      if (chunk.error) throw providerStreamError(this.name, chunk.error);
+      if (chunk.error) throw providerStreamError(this.name, chunk.error, { providerRequestId, responseHeaders });
       if (typeof chunk.id === "string") responseId = chunk.id;
       if (chunk.usage) {
         const u = obj(chunk.usage);
@@ -172,6 +174,6 @@ export class OpenAIChatCompletionsProvider implements ModelProvider {
     const toolCalls = [...calls.entries()].sort(([a], [b]) => a - b).map(([, c]) => c);
     if (toolReasoning && toolCalls[0]) toolCalls[0].providerContext = { deepseekReasoning: toolReasoning };
     for (const call of toolCalls) yield { type: "tool_call", call };
-    yield { type: "completed", text, toolCalls: toolCalls.length ? toolCalls : undefined, usage, responseId, finishReason };
+    yield { type: "completed", text, toolCalls: toolCalls.length ? toolCalls : undefined, usage, responseId, finishReason, ...(providerRequestId ? { providerRequestId } : {}), responseHeaders };
   }
 }

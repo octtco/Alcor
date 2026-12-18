@@ -31,6 +31,9 @@ import type { WorkSessionManager } from "../execution/work_sessions.ts";
 import type { BrowserAdapter, MemoryKind, MemoryModule } from "../extensions/types.ts";
 import type { DocKey, IdentityStore } from "../identity/identity_store.ts";
 import type { ModelSettings, ModelSettingsManager } from "../providers/model_settings.ts";
+import { isValidTraceId, newSpanId, newTraceId, parseTraceCarrier, runWithTraceContext } from "../observability/trace_context.ts";
+import type { TraceQueryService } from "../observability/trace_queries.ts";
+import type { TraceStore } from "../observability/trace_store.ts";
 import type { ReversibleWorkspace } from "../tools/workspace.ts";
 
 const MAX_UPLOAD_TEXT_BYTES = 1_048_576;
@@ -51,6 +54,8 @@ export interface ApiRouterDeps {
   learningWorker?: LearningWorker; recoveryWatchdog?: RecoveryWatchdog; forgetAndBackup?: ForgetAndBackupService;
   multiDeviceSync?: MultiDeviceSyncService; objectRegistry?: ObjectRegistryService;
   executorRouter?: WorkExecutorRouter;
+  traceStore?: TraceStore;
+  traceQueries?: TraceQueryService;
   getConnectedDevices?: () => ConnectedDeviceSnapshot[];
   workspace?: ReversibleWorkspace; browserAdapter?: BrowserAdapter;
   notifications?: NotificationManager; routines?: RoutineManager;
@@ -75,6 +80,23 @@ function parseIfMatch(req: Request, bodyExpectedHash?: unknown): string | undefi
 }
 
 const VALID_PLATFORMS = new Set<DevicePlatform>(["macos", "ios", "ipados", "watchos", "linux", "web", "cli", "unknown"]);
+
+function extractClientRequestId(req: Request): string | undefined {
+  const raw = (
+    req.headers.get("X-Client-Request-Id")
+    ?? req.headers.get("X-Mori-Client-Request-Id")
+    ?? req.headers.get("Idempotency-Key")
+    ?? ""
+  ).trim().slice(0, 120);
+  return raw || undefined;
+}
+
+function withTraceHeaders(res: Response, traceId: string): Response {
+  const headers = new Headers(res.headers);
+  if (!headers.has("X-Trace-Id")) headers.set("X-Trace-Id", traceId);
+  if (!headers.has("X-Mori-Trace-Id")) headers.set("X-Mori-Trace-Id", headers.get("X-Trace-Id") ?? traceId);
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+}
 
 /** Parses optional multi-device identity headers (`X-Mori-*`) or WebSocket query params without breaking legacy clients. */
 export function extractDeviceContext(req: Request, url: URL): DeviceContext | undefined {
@@ -203,6 +225,107 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
   const distill = /^\/api\/side-chats\/([^/]+)\/distill$/.exec(p);
   if (distill && m === "POST") return json({ sideChat: await deps.sideChats.distillSideChatAuto(distill[1]!, await readJson(req)) });
   if (p === "/api/traces" && m === "GET") return json({ turnTraces: deps.db.listTurnTraces(Number(url.searchParams.get("limit") ?? "50")), budget: deps.gateway.getBudgetSummary() });
+  if (deps.traceStore && p === "/api/traces/settings") {
+    if (m === "GET") {
+      return json({
+        debugWireCapture: deps.traceStore.getDebugWireCaptureMode(),
+        debugWireCaptureExpiresAt: deps.traceStore.getDebugWireCaptureExpiresAt(),
+        health: deps.traceStore.getHealth(),
+      });
+    }
+    if (m === "PUT") {
+      const b = await readJson<{ debugWireCapture?: unknown }>(req);
+      if (b?.debugWireCapture !== "off" && b?.debugWireCapture !== "errors_only" && b?.debugWireCapture !== "24h") {
+        return err("`debugWireCapture` must be 'off' | 'errors_only' | '24h'.");
+      }
+      deps.traceStore.setDebugWireCaptureMode(b.debugWireCapture);
+      return json({
+        debugWireCapture: deps.traceStore.getDebugWireCaptureMode(),
+        debugWireCaptureExpiresAt: deps.traceStore.getDebugWireCaptureExpiresAt(),
+        health: deps.traceStore.getHealth(),
+      });
+    }
+  }
+  if (deps.traceStore && p === "/api/traces/gc" && m === "POST") {
+    const b = req.headers.get("content-length") === "0"
+      ? {}
+      : await readJson<{ dryRun?: boolean; traceRetentionDays?: number }>(req).catch(() => ({} as { dryRun?: boolean; traceRetentionDays?: number }));
+    const report = deps.traceStore.runGc({
+      dryRun: b?.dryRun === true,
+      traceRetentionDays: typeof b?.traceRetentionDays === "number" ? b.traceRetentionDays : undefined,
+    });
+    return json({ report });
+  }
+  if (deps.traceQueries) {
+    if (p === "/api/traces/errors" && m === "GET") {
+      return json({
+        errors: deps.traceQueries.listRecentErrors({
+          code: url.searchParams.get("code") ?? undefined,
+          since: url.searchParams.get("since") ?? undefined,
+          limit: Number(url.searchParams.get("limit") ?? "30"),
+        }),
+      });
+    }
+    if (p === "/api/traces/fingerprints" && m === "GET") {
+      return json({ fingerprints: deps.traceQueries.listFingerprints(Number(url.searchParams.get("limit") ?? "20")) });
+    }
+    if (p === "/api/traces/compare" && m === "GET") {
+      const from = url.searchParams.get("from")?.trim() ?? "";
+      const to = url.searchParams.get("to")?.trim() ?? "";
+      if (!from || !to) return err("`from` and `to` fingerprint selectors are required.");
+      const report = deps.traceQueries.compareFingerprints(from, to);
+      return report ? json({ report }) : err("One or both fingerprints were not found.", 404);
+    }
+    const byMsg = /^\/api\/traces\/by-message\/([^/]+)$/.exec(p);
+    if (byMsg && m === "GET") {
+      const messageId = decodeURIComponent(byMsg[1]!);
+      return json({ messageId, traces: deps.traceQueries.findTraces({ messageId, limit: Number(url.searchParams.get("limit") ?? "20") }) });
+    }
+    const byTask = /^\/api\/traces\/by-task\/([^/]+)$/.exec(p);
+    if (byTask && m === "GET") {
+      const taskId = decodeURIComponent(byTask[1]!);
+      return json({ taskId, traces: deps.traceQueries.findTraces({ taskId, limit: Number(url.searchParams.get("limit") ?? "20") }) });
+    }
+    const byApproval = /^\/api\/traces\/by-approval\/([^/]+)$/.exec(p);
+    if (byApproval && m === "GET") {
+      const approvalId = decodeURIComponent(byApproval[1]!);
+      return json({ approvalId, traces: deps.traceQueries.findTraces({ approvalId, limit: Number(url.searchParams.get("limit") ?? "20") }) });
+    }
+    const timeline = /^\/api\/traces\/([^/]+)\/timeline$/.exec(p);
+    if (timeline && m === "GET") {
+      const traceId = decodeURIComponent(timeline[1]!);
+      const result = deps.traceQueries.getTimeline(traceId, {
+        depth: Number(url.searchParams.get("depth") ?? "1"),
+        maxSpans: Number(url.searchParams.get("maxSpans") ?? "200"),
+        includePayloads: url.searchParams.get("includePayloads") === "true",
+      });
+      return result ? json(result) : err("Trace not found.", 404);
+    }
+  }
+  if (p === "/api/client-diagnostics" && m === "POST") {
+    if (!deps.traceStore) return err("Trace store unavailable.", 503);
+    const b = await readJson<{
+      clientRequestId?: unknown; traceId?: unknown; clientVersion?: unknown;
+      errorKind?: unknown; websocketState?: unknown; networkState?: unknown; decodeTarget?: unknown; summary?: unknown;
+    }>(req);
+    if (!b || typeof b.errorKind !== "string" || typeof b.summary !== "string") {
+      return err("`errorKind` and `summary` strings are required.");
+    }
+    const device = extractDeviceContext(req, url);
+    const recorded = deps.traceStore.recordClientDiagnostic({
+      clientRequestId: typeof b.clientRequestId === "string" ? b.clientRequestId : extractClientRequestId(req) ?? null,
+      traceId: typeof b.traceId === "string" && isValidTraceId(b.traceId) ? b.traceId : null,
+      device,
+      clientVersion: typeof b.clientVersion === "string" ? b.clientVersion : device?.clientVersion ?? null,
+      errorKind: b.errorKind,
+      websocketState: typeof b.websocketState === "string" ? b.websocketState : null,
+      networkState: typeof b.networkState === "string" ? b.networkState : null,
+      decodeTarget: typeof b.decodeTarget === "string" ? b.decodeTarget : null,
+      summary: b.summary,
+    });
+    if (!recorded.ok) return err(recorded.error, recorded.status);
+    return json({ ok: true, traceId: recorded.traceId }, 202, { "X-Trace-Id": recorded.traceId, "X-Mori-Trace-Id": recorded.traceId });
+  }
   return null;
 }
 
@@ -234,8 +357,9 @@ function expireSupersededApprovals(deps: ApiRouterDeps, sessionId: string, messa
   }
 }
 
-async function reviseMessage(req: Request, url: URL, deps: ApiRouterDeps, sessionId: string, messageId: string): Promise<Response> {
+async function reviseMessage(req: Request, url: URL, deps: ApiRouterDeps, sessionId: string, messageId: string, requestTraceId: string): Promise<Response> {
   const b = await readJson<(EgressOptions & { action?: string; content?: unknown }) | null>(req);
+  const clientRequestId = extractClientRequestId(req);
   const { db, runtime } = deps;
   const session = db.getSession(sessionId);
   if (!session) return err("Session not found", 404);
@@ -273,23 +397,29 @@ async function reviseMessage(req: Request, url: URL, deps: ApiRouterDeps, sessio
   const supersededIds = start ? db.supersedeMessagesFrom(sessionId, start.id, b.action) : [];
   if (supersededIds.length) expireSupersededApprovals(deps, sessionId, supersededIds);
   runtime.emit({ type: "messages.superseded", sessionId, messageIds: supersededIds });
-  const handle = edit ? runtime.sendMessage(edit) : runtime.retryUserMessage({ sessionId, userMessageId: messages[trigger]!.id, allowRestrictedModelEgress });
-  const response = { accepted: true, supersededIds, session: handle.session, userMessage: handle.userMessage };
+  const prevTraceId = typeof messages[trigger]?.metadata?.traceId === "string" ? messages[trigger]!.metadata.traceId : undefined;
+  const linkFrom = prevTraceId && isValidTraceId(prevTraceId) ? { traceId: prevTraceId, relation: "retry_of" as const } : undefined;
+  const handle = edit
+    ? runtime.sendMessage({ ...edit, traceId: requestTraceId, clientRequestId, linkFrom })
+    : runtime.retryUserMessage({ sessionId, userMessageId: messages[trigger]!.id, allowRestrictedModelEgress, traceId: requestTraceId, clientRequestId, linkFrom });
+  const response = { accepted: true, traceId: handle.traceId, supersededIds, session: handle.session, userMessage: handle.userMessage };
   if (url.searchParams.get("sync") === "true") {
     const { assistantMessage, factCard, usage, aborted, error } = await handle.completion;
-    return json({ ...response, assistantMessage, factCard, usage, aborted, error });
+    return json({ ...response, assistantMessage, factCard, usage, aborted, error }, 200, { "X-Trace-Id": handle.traceId });
   }
   handle.completion.catch(() => undefined);
-  return json(response, 202);
+  return json(response, 202, { "X-Trace-Id": handle.traceId });
 }
 
-async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRouterDeps): Promise<Response | null> {
+async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRouterDeps, requestTraceId: string): Promise<Response | null> {
   const p = url.pathname, m = req.method.toUpperCase();
   const requestDevice = extractDeviceContext(req, url);
+  const clientRequestId = extractClientRequestId(req);
 
   // --- Status, Settings & System ---
   if (m === "GET" && p === "/api/status") {
     const cred = deps.credBroker.getOpenAIStatus();
+    const traceHealth = deps.traceStore?.getHealth();
     return json({
       online: true, chatControls: true, slice: "core", startedAt: deps.startedAt, provider: deps.gateway.getProviderInfo(),
       credentialSource: cred.source, credentialPresent: cred.present, budget: deps.gateway.getBudgetSummary(),
@@ -301,6 +431,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       device: deps.db.getLocalDeviceIdentity(),
       latestEventSeq: deps.runtime.getLatestEventSeq(),
       connectedDevices: deps.getConnectedDevices?.() ?? [],
+      ...(traceHealth ? { traceDegraded: traceHealth.degraded, traceHealth } : {}),
     });
   }
   if (deps.notifications) {
@@ -466,7 +597,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   }
 
   const revise = /^\/api\/sessions\/([^/]+)\/messages\/([^/]+)\/revise$/.exec(p);
-  if (m === "POST" && revise) return reviseMessage(req, url, deps, decodeURIComponent(revise[1]!), decodeURIComponent(revise[2]!));
+  if (m === "POST" && revise) return reviseMessage(req, url, deps, decodeURIComponent(revise[1]!), decodeURIComponent(revise[2]!), requestTraceId);
 
   const search = /^\/api\/sessions\/([^/]+)\/messages\/search$/.exec(p);
   if (m === "GET" && search) {
@@ -570,21 +701,23 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
         sessionId, content, images, chat: chatOptions(b.chat, session, deps.gateway),
         userAuthored: true,
         dataClass: parseClass(b.dataClass), allowRestrictedModelEgress: b.allowRestrictedModelEgress === true,
+        traceId: requestTraceId,
+        ...(clientRequestId ? { clientRequestId } : {}),
         ...(requestDevice ? { originDevice: requestDevice } : {}),
         ...(clientMutationId ? { clientMutationId } : {}),
       };
       if (isSteer || (b.steerIfActive === true && deps.runtime.isSessionActive(sessionId))) {
-        const { mode, session: steeredSession, userMessage, completion } = deps.runtime.steerSession(input);
+        const { mode, session: steeredSession, userMessage, traceId, completion } = deps.runtime.steerSession(input);
         completion?.catch(() => undefined);
-        return json({ mode, session: steeredSession, userMessage, accepted: true }, 202);
+        return json({ mode, session: steeredSession, userMessage, traceId, accepted: true }, 202, { "X-Trace-Id": traceId });
       }
       const handle = deps.runtime.sendMessage(input);
       if (url.searchParams.get("sync") === "true") {
         const result = await handle.completion;
-        return json({ session: deps.db.getSession(sessionId), userMessage: handle.userMessage, assistantMessage: result.assistantMessage, factCard: result.factCard, usage: result.usage, aborted: result.aborted, error: result.error });
+        return json({ session: deps.db.getSession(sessionId), userMessage: handle.userMessage, assistantMessage: result.assistantMessage, factCard: result.factCard, usage: result.usage, aborted: result.aborted, error: result.error, traceId: handle.traceId }, 200, { "X-Trace-Id": handle.traceId });
       }
       handle.completion.catch(() => undefined);
-      return json({ session: handle.session, userMessage: handle.userMessage, accepted: true }, 202);
+      return json({ session: handle.session, userMessage: handle.userMessage, traceId: handle.traceId, accepted: true }, 202, { "X-Trace-Id": handle.traceId });
     }
   }
   const abortM = /^\/api\/sessions\/([^/]+)\/abort$/.exec(p);
@@ -663,6 +796,56 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     const id = decodeURIComponent(apprM[1]!), action = apprM[2]!;
     const pending = deps.toolGateway.ledger.getApproval(id);
     if (!pending) throw new Error("Approval not found.");
+    const apprSpanId = newSpanId();
+    if (deps.traceStore) {
+      deps.traceStore.startRun({
+        traceId: requestTraceId,
+        rootKind: "approval_resolution",
+        clientRequestId: clientRequestId ?? null,
+        sessionId: pending.sessionId,
+        taskId: pending.taskId ?? null,
+        taskRevision: pending.taskRevision ?? null,
+      });
+      deps.traceStore.startSpan({
+        spanId: apprSpanId,
+        traceId: requestTraceId,
+        kind: "approval",
+        name: `approval.${action}`,
+        status: "running",
+        sessionId: pending.sessionId,
+        taskId: pending.taskId ?? null,
+        taskRevision: pending.taskRevision ?? null,
+        attemptId: pending.attemptId ?? null,
+        approvalId: id,
+        summary: { action, kind: pending.kind, acpPermission: Boolean(pending.details?.acpPermission) },
+      });
+      const carrier = parseTraceCarrier(pending.details);
+      if (carrier.valid && carrier.carrier) {
+        deps.traceStore.addLink({
+          fromTraceId: carrier.carrier.traceId,
+          toTraceId: requestTraceId,
+          fromSpanId: carrier.carrier.originSpanId,
+          toSpanId: apprSpanId,
+          relation: "approval_resolution",
+          metadata: { approvalId: id, action },
+        });
+      }
+    }
+    const pendingCreatedMs = Date.parse(pending.createdAt);
+    const approvalWaitMs = Number.isFinite(pendingCreatedMs) ? Math.max(0, Date.now() - pendingCreatedMs) : null;
+    const bridgeStartedMs = Date.now();
+    const finalizeApprovalTrace = (status: "ok" | "error", patch?: Record<string, unknown>) => {
+      const bridgeDispatchMs = Math.max(0, Date.now() - bridgeStartedMs);
+      deps.traceStore?.finishSpan({
+        spanId: apprSpanId,
+        traceId: requestTraceId,
+        status,
+        summaryPatch: { approvalWaitMs, bridgeDispatchMs, ...patch },
+      });
+      deps.traceStore?.finishRun(requestTraceId, status);
+      deps.traceStore?.flush();
+    };
+    return runWithTraceContext({ traceId: requestTraceId, spanId: apprSpanId, rootKind: "approval_resolution", clientRequestId }, async () => {
     if (requestDevice) {
       deps.toolGateway.ledger.updateApprovalDetails(id, { ...pending.details, resolvedByDevice: requestDevice });
       deps.db.appendAuditEvent({
@@ -677,25 +860,30 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
         deps.executorRouter?.acpExecutor.resolvePermission(id, "rejected");
       }
       deps.runtime.emit({ type: "inbox.updated", approvalId: id });
+      finalizeApprovalTrace("ok", { resolvedStatus: approval.status });
       return json({ approval });
     }
     if (action === "resolve-unknown") {
       const b = await readJson<{ outcome?: "completed" | "failed"; note?: string }>(req);
-      if (b.outcome !== "completed" && b.outcome !== "failed") return err("`outcome` must be 'completed' or 'failed'.");
+      if (b.outcome !== "completed" && b.outcome !== "failed") { finalizeApprovalTrace("error", { reason: "invalid_outcome" }); return err("`outcome` must be 'completed' or 'failed'."); }
       const res = deps.toolGateway.resolveUnknownManually(id, b.outcome, b.note);
       deps.runtime.emit({ type: "inbox.updated", approvalId: id });
+      finalizeApprovalTrace("ok", { outcome: b.outcome });
       return json(res);
     }
     const b = await readJson<{ note?: string; continueInChat?: boolean; dueIso?: string; optionId?: string; allowSimilar?: boolean } | null>(req) ?? {};
     if (pending.details.reminderDraft) {
       const session = deps.db.getSession(pending.sessionId);
-      if (!session || pending.status !== "pending") return err("提醒已处理或失效。", 409);
-      try { return json(await confirmReminder(deps.toolGateway, session, pending, b.dueIso)); }
-      finally { deps.runtime.emit({ type: "inbox.updated", approvalId: id }); }
+      if (!session || pending.status !== "pending") { finalizeApprovalTrace("error", { reason: "reminder_invalid" }); return err("提醒已处理或失效。", 409); }
+      try {
+        const res = await confirmReminder(deps.toolGateway, session, pending, b.dueIso);
+        finalizeApprovalTrace("ok", { reminderConfirmed: true });
+        return json(res);
+      } finally { deps.runtime.emit({ type: "inbox.updated", approvalId: id }); }
     }
-    if (pending.details?.docKey) return err("Identity proposals must be approved via /api/identity/proposals/:id/approve");
+    if (pending.details?.docKey) { finalizeApprovalTrace("error", { reason: "identity_proposal_route" }); return err("Identity proposals must be approved via /api/identity/proposals/:id/approve"); }
     if (pending.kind === "confirmation" && !pending.toolExecutionId) {
-      if (pending.status !== "pending") return err(`审批卡状态为 ${pending.status}，无法重复批准。`, 409);
+      if (pending.status !== "pending") { finalizeApprovalTrace("error", { reason: `status_${pending.status}` }); return err(`审批卡状态为 ${pending.status}，无法重复批准。`, 409); }
       const sess = deps.db.getSession(pending.sessionId);
       let staleReason: string | null = null;
       if (pending.expiresAt && Number.isFinite(Date.parse(pending.expiresAt)) && Date.now() > Date.parse(pending.expiresAt)) {
@@ -717,6 +905,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
           payload: { approvalId: id, reason: staleReason },
         });
         deps.runtime.emit({ type: "inbox.updated", approvalId: id });
+        finalizeApprovalTrace("error", { reason: "stale_expired", staleReason });
         return err(staleReason, 409);
       }
       const allowSimilar = b.allowSimilar === true;
@@ -734,6 +923,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
         ? (deps.executorRouter?.acpExecutor.resolvePermission(id, "approved", optionId, { allowSimilar }) ?? false)
         : undefined;
       deps.runtime.emit({ type: "inbox.updated", approvalId: id });
+      finalizeApprovalTrace("ok", { resolvedStatus: approval.status, acpDelivered: acpDelivered ?? null });
       return json(acpDelivered === undefined ? { approval } : { approval, acpDelivered });
     }
     const outcome = await deps.toolGateway.approveAndExecute(id, b.note);
@@ -751,18 +941,24 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
           const h = deps.runtime.sendMessage({
             sessionId: target.id, dataClass, untrustedToolResult: outcome.untrustedOutput, systemContinuation: true, allowRestrictedModelEgress: deps.gateway.getChannelDataScope("companion") === "full_trust",
             content: `[系统通知：用户已批准并尝试执行 ${toolName}（状态：${status}）]\n${bodyText.slice(0, 24_000)}\n\n${tail}`,
+            linkFrom: { traceId: requestTraceId, spanId: apprSpanId, relation: "approval_resolution" },
           });
           void h.completion.catch(() => undefined);
+          finalizeApprovalTrace("ok", { executionStatus: status, continuedMessageId: h.userMessage.id });
           return json({ outcome, continuedSessionId: target.id, continuedMessageId: h.userMessage.id });
-        } catch (error) { return json({ outcome, continuationError: error instanceof Error ? error.message : String(error) }); }
+        } catch (error) { finalizeApprovalTrace("error", { continuationError: error instanceof Error ? error.message : String(error) }); return json({ outcome, continuationError: error instanceof Error ? error.message : String(error) }); }
       }
       if (target?.kind === "work") {
         try {
-          return json({ outcome, continuedSessionId: target.id, resumedWork: deps.workSessions.deliverApprovedToolOutput(target.id, toolName, `${bodyText}\n\n请基于该结果调整计划或如实汇报。`, dataClass).resumed });
-        } catch (error) { return json({ outcome, continuedSessionId: target.id, resumedWork: false, continuationError: error instanceof Error ? error.message : String(error) }); }
+          const resumed = deps.workSessions.deliverApprovedToolOutput(target.id, toolName, `${bodyText}\n\n请基于该结果调整计划或如实汇报。`, dataClass).resumed;
+          finalizeApprovalTrace("ok", { executionStatus: status, resumedWork: resumed });
+          return json({ outcome, continuedSessionId: target.id, resumedWork: resumed });
+        } catch (error) { finalizeApprovalTrace("error", { continuationError: error instanceof Error ? error.message : String(error) }); return json({ outcome, continuedSessionId: target.id, resumedWork: false, continuationError: error instanceof Error ? error.message : String(error) }); }
       }
     }
+    finalizeApprovalTrace("ok", { executionStatus: outcome.execution.status });
     return json({ outcome });
+    });
   }
 
   if (deps.routines) {
@@ -807,8 +1003,72 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     const id = decodeURIComponent(workCtrl[1]!);
     const b = await readJson<{ action?: string; note?: string }>(req);
     if (b.action !== "update" && b.action !== "pause" && b.action !== "cancel" && b.action !== "resume") return err("`action` must be update | pause | cancel | resume.");
-    if (deps.db.getSession(id)?.kind !== "work") throw new Error("Work session not found.");
-    return json({ result: deps.workSessions.controlWorkSession(id, b.action, b.note) });
+    const workSession = deps.db.getSession(id);
+    if (workSession?.kind !== "work") throw new Error("Work session not found.");
+    const ctrlSpanId = newSpanId();
+    if (deps.traceStore && (b.action === "update" || b.action === "resume" || b.action === "pause" || b.action === "cancel")) {
+      deps.traceStore.startRun({
+        traceId: requestTraceId,
+        rootKind: "task_followup",
+        clientRequestId: clientRequestId ?? null,
+        sessionId: id,
+        taskId: id,
+        taskRevision: workSession.taskRevision ?? 1,
+      });
+      deps.traceStore.startSpan({
+        spanId: ctrlSpanId,
+        traceId: requestTraceId,
+        kind: "work_control",
+        name: `work.control.${b.action}`,
+        status: "running",
+        sessionId: id,
+        taskId: id,
+        taskRevision: workSession.taskRevision ?? 1,
+        summary: { action: b.action, hasNote: Boolean(b.note?.trim()) },
+      });
+      const latestAttempt = deps.db.listWorkAttempts(id, 1)[0] ?? null;
+      if (latestAttempt?.briefJson) {
+        try {
+          const parsed = parseTraceCarrier(JSON.parse(latestAttempt.briefJson));
+          if (parsed.valid && parsed.carrier) {
+            deps.traceStore.addLink({
+              fromTraceId: parsed.carrier.traceId,
+              toTraceId: requestTraceId,
+              fromSpanId: parsed.carrier.originSpanId,
+              toSpanId: ctrlSpanId,
+              relation: "task_followup",
+              metadata: { workSessionId: id, action: b.action },
+            });
+          }
+        } catch { /* ignore malformed brief */ }
+      }
+    }
+    return runWithTraceContext({ traceId: requestTraceId, spanId: ctrlSpanId, rootKind: "task_followup", clientRequestId }, () => {
+      try {
+        const result = deps.workSessions.controlWorkSession(id, b.action as "update" | "pause" | "cancel" | "resume", b.note);
+        deps.traceStore?.finishSpan({
+          spanId: ctrlSpanId,
+          traceId: requestTraceId,
+          status: "ok",
+          summaryPatch: { nextStatus: result.session.status, taskRevision: result.session.taskRevision ?? 1 },
+        });
+        deps.traceStore?.finishRun(requestTraceId, "ok");
+        deps.traceStore?.flush();
+        return json({ result });
+      } catch (e) {
+        deps.traceStore?.finishSpan({
+          spanId: ctrlSpanId,
+          traceId: requestTraceId,
+          status: "error",
+          errorCode: "work_control_failed",
+          errorClass: e instanceof Error ? e.name : "Error",
+          summaryPatch: { error: (e instanceof Error ? e.message : String(e)).slice(0, 300) },
+        });
+        deps.traceStore?.finishRun(requestTraceId, "error");
+        deps.traceStore?.flush();
+        throw e;
+      }
+    });
   }
   const workDet = /^\/api\/work\/([^/]+)$/.exec(p);
   if (m === "GET" && workDet) {
@@ -1135,9 +1395,18 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
 }
 
 export async function handleApiRequest(req: Request, url: URL, deps: ApiRouterDeps): Promise<Response> {
-  try {
-    return (await handleCoreAndCapabilityRoutes(req, url, deps)) ?? (await handleMuseRoutes(req, url, deps)) ?? err(`Unknown API route: ${req.method} ${url.pathname}`, 404);
-  } catch (error) {
-    return err(error instanceof Error ? error.message : String(error), 400);
-  }
+  // Always generate server-side traceId; never trust client-supplied X-Trace-Id as primary key.
+  const requestTraceId = newTraceId();
+  const requestSpanId = newSpanId();
+  const clientRequestId = extractClientRequestId(req);
+  return runWithTraceContext({ traceId: requestTraceId, spanId: requestSpanId, rootKind: "http_request", clientRequestId }, async () => {
+    try {
+      const res = (await handleCoreAndCapabilityRoutes(req, url, deps, requestTraceId))
+        ?? (await handleMuseRoutes(req, url, deps))
+        ?? err(`Unknown API route: ${req.method} ${url.pathname}`, 404);
+      return withTraceHeaders(res, requestTraceId);
+    } catch (error) {
+      return withTraceHeaders(err(error instanceof Error ? error.message : String(error), 400), requestTraceId);
+    }
+  });
 }

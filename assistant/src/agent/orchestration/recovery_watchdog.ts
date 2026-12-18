@@ -3,6 +3,8 @@ import type { KernelToolGateway } from "../../kernel/tool_gateway.ts";
 import type { SessionRecord } from "../../types.ts";
 import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
 import type { ArtifactRecord, WorkSessionManager } from "../execution/work_sessions.ts";
+import { newSpanId, newTraceId } from "../observability/trace_context.ts";
+import type { TraceStore } from "../observability/trace_store.ts";
 
 export interface WatchdogSweepReport {
   vaultSynced: number;
@@ -33,6 +35,7 @@ export class RecoveryWatchdog {
     private readonly workSessions: WorkSessionManager,
     private readonly expireOrphanedAcpPermissions?: () => number,
     private readonly onApprovalExpired?: (approvalId: string) => void,
+    private readonly traceStore?: TraceStore,
   ) {}
 
   public async runSweep(nowDate = new Date()): Promise<WatchdogSweepReport> {
@@ -78,7 +81,7 @@ export class RecoveryWatchdog {
       await this.toolGateway.verifyUnknownExecution(ex.id).catch(() => undefined);
     }
 
-    return {
+    const report: WatchdogSweepReport = {
       vaultSynced: sync.synced,
       expiredLeasesRecovered,
       expiredApprovalsCleaned,
@@ -86,6 +89,22 @@ export class RecoveryWatchdog {
       stalledActiveWorkPaused,
       unknownExecutionsChecked: unknowns.length,
     };
+
+    // No-op tick = 0 writes (V1.1 SSD discipline): only record a watchdog trace when actual recovery work occurred.
+    const actionCount = expiredLeasesRecovered + expiredApprovalsCleaned + orphanedAcpPermissionsCleaned + stalledActiveWorkPaused + unknowns.length;
+    if (actionCount > 0 && this.traceStore) {
+      const traceId = newTraceId();
+      const spanId = newSpanId();
+      const at = nowDate.toISOString();
+      this.traceStore.startRun({ traceId, rootKind: "watchdog_recovery", startedAt: at });
+      this.traceStore.startSpan({
+        spanId, traceId, kind: "watchdog", name: "watchdog.sweep", status: "ok", startedAt: at, endedAt: at,
+        summary: { ...report },
+      });
+      this.traceStore.finishRun(traceId, "ok");
+    }
+
+    return report;
   }
 
   /**

@@ -12,7 +12,12 @@ import type {
   TurnOutcomeSignal, TurnTraceRecord, WorkAttemptRecord,
 } from "../types.ts";
 
-export interface KernelDatabaseOptions { dataDir: string; migrationsDir: string; maxBackups?: number; }
+export interface KernelDatabaseOptions {
+  dataDir: string;
+  migrationsDir: string;
+  maxBackups?: number;
+  getTraceContext?: () => { traceId?: string; spanId?: string } | undefined;
+}
 export interface SessionCompaction {
   sessionId: string; cutoffMessageId: string; summaryText: string; dataClass: StoredDataClass;
   tokensBefore: number; tokensAfter: number; updatedAt: string;
@@ -176,8 +181,10 @@ export class KernelDatabase {
   private hlcMs = 0;
   private hlcCounter = 0;
   private hlcDirty = false;
+  private readonly getTraceContext?: () => { traceId?: string; spanId?: string } | undefined;
 
   constructor(options: KernelDatabaseOptions) {
+    this.getTraceContext = options.getTraceContext;
     this.dataDir = path.resolve(options.dataDir);
     this.dbPath = path.join(this.dataDir, "assistant.sqlite");
     this.backupsDir = path.join(this.dataDir, "backups");
@@ -224,11 +231,50 @@ export class KernelDatabase {
     return { kv: {}, permissionRules: {}, migrations: [] };
   }
 
+  /** Reads up to `maxLines` trailing lines from a JSONL file backwards in fixed chunks (avoids full-file readFileSync). */
+  private readTailLines(filePath: string, maxLines: number, maxBytes = 4 * 1024 * 1024): string[] {
+    if (!fs.existsSync(filePath) || maxLines <= 0) return [];
+    let fd: number | null = null;
+    try {
+      const stat = fs.statSync(filePath);
+      if (stat.size <= 0) return [];
+      fd = fs.openSync(filePath, "r");
+      const chunkSize = 64 * 1024;
+      let pos = stat.size;
+      let totalRead = 0;
+      const chunks: Buffer[] = [];
+      let newlineCount = 0;
+      while (pos > 0 && totalRead < maxBytes && newlineCount <= maxLines) {
+        const readLen = Math.min(chunkSize, pos, maxBytes - totalRead);
+        pos -= readLen;
+        const buf = Buffer.allocUnsafe(readLen);
+        const bytesRead = fs.readSync(fd, buf, 0, readLen, pos);
+        if (bytesRead <= 0) break;
+        const slice = bytesRead === readLen ? buf : buf.subarray(0, bytesRead);
+        chunks.unshift(slice);
+        totalRead += bytesRead;
+        for (let i = 0; i < slice.length; i += 1) {
+          if (slice[i] === 0x0a) newlineCount += 1;
+        }
+      }
+      const text = Buffer.concat(chunks).toString("utf8");
+      const lines = text.split("\n");
+      // If we stopped mid-file, the first element may be a partial line — drop it.
+      if (pos > 0 && lines.length > 1) lines.shift();
+      return lines.filter((l) => l.trim().length > 0).slice(-maxLines);
+    } catch {
+      return [];
+    } finally {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch { /* ignore */ }
+      }
+    }
+  }
+
   private readLastAuditSeq(): number {
     if (!fs.existsSync(this.auditPath)) return 0;
     try {
-      for (const line of fs.readFileSync(this.auditPath, "utf8").trim().split("\n").reverse()) {
-        if (!line.trim()) continue;
+      for (const line of this.readTailLines(this.auditPath, 20, 128 * 1024).reverse()) {
         const id = (JSON.parse(line) as { id?: unknown }).id;
         if (typeof id === "number" && Number.isFinite(id)) return id;
       }
@@ -463,7 +509,7 @@ export class KernelDatabase {
       this.state.kv.local_device_label = label;
       changed = true;
     } else if (!label) {
-      label = os.hostname() || "Mori Local Node";
+      label = os.hostname() || "Alcor Local Node";
       this.state.kv.local_device_label = label;
       changed = true;
     }
@@ -573,18 +619,71 @@ export class KernelDatabase {
   public listPermissionRules(): StoredPermissionRule[] { return Object.values(this.state.permissionRules).sort((a, b) => a.toolName.localeCompare(b.toolName)); }
   public upsertPermissionRule(rule: StoredPermissionRule): void { this.state.permissionRules[rule.toolName] = rule; this.saveStateFile(); }
 
-  public appendAuditEvent(params: { eventType: string; sessionId?: string | null; actor: AuditActor; dataClass?: StoredDataClass; payload?: Record<string, unknown> }): AuditEventRecord {
-    const rec: AuditEventRecord = { id: ++this.auditSeq, eventType: params.eventType, sessionId: params.sessionId ?? null, actor: params.actor, dataClass: params.dataClass ?? "public", payload: params.payload ?? {}, createdAt: nowIso() };
+  public appendAuditEvent(params: {
+    eventType: string; sessionId?: string | null; actor: AuditActor; dataClass?: StoredDataClass;
+    payload?: Record<string, unknown>; traceId?: string | null; spanId?: string | null;
+  }): AuditEventRecord {
+    const active = this.getTraceContext?.();
+    const traceId = params.traceId !== undefined ? params.traceId : (active?.traceId ?? null);
+    const spanId = params.spanId !== undefined ? params.spanId : (active?.spanId ?? null);
+    const rec: AuditEventRecord = {
+      id: ++this.auditSeq,
+      eventType: params.eventType,
+      sessionId: params.sessionId ?? null,
+      actor: params.actor,
+      dataClass: params.dataClass ?? "public",
+      payload: params.payload ?? {},
+      createdAt: nowIso(),
+      ...(traceId ? { traceId } : {}),
+      ...(spanId ? { spanId } : {}),
+    };
     try { fs.appendFileSync(this.auditPath, `${JSON.stringify(rec)}\n`, { encoding: "utf8", mode: 0o600 }); } catch { /* Audit never crashes execution */ }
     return rec;
   }
   public listAuditEvents(limit = 50): AuditEventRecord[] {
-    if (!fs.existsSync(this.auditPath)) return [];
+    const bounded = Math.min(Math.max(1, Math.trunc(limit)), 500);
     const out: AuditEventRecord[] = [];
-    for (const line of fs.readFileSync(this.auditPath, "utf8").trim().split("\n").filter(Boolean).slice(-Math.min(Math.max(1, limit), 500)).reverse()) {
+    for (const line of this.readTailLines(this.auditPath, bounded).reverse()) {
       try { out.push(JSON.parse(line) as AuditEventRecord); } catch { /* skip partial line */ }
     }
     return out;
+  }
+
+  /**
+   * T5 / T6 controlled compaction rewrite for `audit.jsonl` (Spec V1.1 §4.2):
+   * removes events matching `shouldRemove` atomically via temp+fsync+rename while keeping `auditSeq` monotonic.
+   */
+  public compactAuditLogForForget(shouldRemove: (record: AuditEventRecord, rawLine: string) => boolean): { removedCount: number; keptCount: number } {
+    if (!fs.existsSync(this.auditPath)) return { removedCount: 0, keptCount: 0 };
+    const raw = fs.readFileSync(this.auditPath, "utf8");
+    const keptLines: string[] = [];
+    let removedCount = 0;
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let parsed: AuditEventRecord | null = null;
+      try { parsed = JSON.parse(trimmed) as AuditEventRecord; } catch { /* treat unparseable line as raw check */ }
+      const remove = parsed
+        ? shouldRemove(parsed, trimmed)
+        : shouldRemove({ id: 0, eventType: "corrupt", sessionId: null, actor: "system", dataClass: "public", payload: {}, createdAt: "" }, trimmed);
+      if (remove) {
+        removedCount += 1;
+      } else {
+        keptLines.push(trimmed);
+      }
+    }
+    if (removedCount === 0) return { removedCount: 0, keptCount: keptLines.length };
+    const tmp = `${this.auditPath}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+    const fd = fs.openSync(tmp, "wx", 0o600);
+    try {
+      const content = keptLines.length ? `${keptLines.join("\n")}\n` : "";
+      if (content) fs.writeFileSync(fd, content, "utf8");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, this.auditPath);
+    return { removedCount, keptCount: keptLines.length };
   }
 
   // --- Sessions, Messages & Turn Traces ---
