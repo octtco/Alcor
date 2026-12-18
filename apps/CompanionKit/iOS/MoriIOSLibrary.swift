@@ -591,7 +591,7 @@ struct MoriIOSMemoryView: View {
     private var zh: Bool { store.language == .zh }
 
     private var tabTitles: [String] {
-        zh ? ["关于你", "关于 Mori", "长期记忆"] : ["About you", "About Mori", "Long-term"]
+        zh ? ["关于你", "关于 Alcor", "长期记忆"] : ["About you", "About Alcor", "Long-term"]
     }
 
     private enum MemoryFeedEntry: Identifiable {

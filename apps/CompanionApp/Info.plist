@@ -10,7 +10,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>PersonalAgent</string>
+	<string>Alcor</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -46,9 +46,9 @@
 		<true/>
 	</dict>
 	<key>NSHealthShareUsageDescription</key>
-	<string>Personal Agent 读取您的心率、HRV、睡眠和活动数据，仅用于本地时间轴对齐与个人复盘。</string>
+	<string>Alcor 读取您的心率、HRV、睡眠和活动数据，仅用于本地时间轴对齐与个人复盘。</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Personal Agent 通过局域网或 Tailscale 连接您的本地 Mac 服务并同步采集数据。</string>
+	<string>Alcor 通过局域网或 Tailscale 连接您的本地 Mac 服务并同步采集数据。</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>fetch</string>

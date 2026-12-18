@@ -1102,7 +1102,7 @@ struct MoriIOSWorkTaskSheet: View {
     private func attentionSection(_ detail: WorkSessionDetailDTO, isPaused: Bool) -> some View {
         if isPaused, let question = detail.spec?.pendingClarification?.question, !question.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
-                Label(zh ? "Mori 想先确认" : "Mori asks", systemImage: "questionmark.bubble")
+                Label(zh ? "Alcor 想先确认" : "Alcor asks", systemImage: "questionmark.bubble")
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(store.accent.textColor)
                 Text(question)
@@ -1533,7 +1533,7 @@ struct MoriIOSWorkTaskSheet: View {
             || detail.factCard?.status == "unknown"
             || detail.executions?.contains(where: { $0.status == "awaiting_approval" }) == true
         let suspended = store.restorePaused || store.backgroundPaused
-        let prompt = needsReply ? (zh ? "回复 Mori…" : "Reply to Mori…") : (zh ? "补充要求…" : "Add instructions…")
+        let prompt = needsReply ? (zh ? "回复 Alcor…" : "Reply to Alcor…") : (zh ? "补充要求…" : "Add instructions…")
         let canResume = !(blocked || suspended || (note.isEmpty && needsReply))
 
         return VStack(alignment: .leading, spacing: 12) {

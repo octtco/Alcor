@@ -219,7 +219,7 @@ struct MoriIOSComposerActionSheetContent: View {
             actionRow(
                 symbol: "photo",
                 title: zh ? "从相册选取图片" : "Photo Library",
-                subtitle: zh ? "添加照片一起发送给 Mori" : "Send photos from your library"
+                subtitle: zh ? "添加照片一起发送给 Alcor" : "Send photos from your library"
             ) {
                 onDismiss()
                 context.onPhotoLibrary()
@@ -360,7 +360,7 @@ struct MoriIOSComposer: View {
         if isSideChat {
             return zh ? "继续旁聊…" : "Continue side chat…"
         }
-        return zh ? "和 Mori 说点什么…" : "Message Mori…"
+        return zh ? "和 Alcor 说点什么…" : "Message Alcor…"
     }
 
     private var sendModeIsEnterSend: Bool {

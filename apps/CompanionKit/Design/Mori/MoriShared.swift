@@ -339,14 +339,14 @@ struct MoriReplyHeader: View {
             #if os(iOS)
             HStack(spacing: 8) {
                 MoriMark().frame(width: compact ? 20 : 24).rotationEffect(.degrees(tilt))
-                Text("Mori")
+                Text("Alcor")
                     .font(.system(size: compact ? 14.5 : 16.5, weight: .semibold))
                     .tracking(-0.3)
             }
             #else
             HStack(spacing: 6) {
                 MoriMark().frame(width: compact ? 16 : 19).rotationEffect(.degrees(tilt))
-                Text("Mori").font(.system(size: compact ? 13 : 14.5, weight: .semibold))
+                Text("Alcor").font(.system(size: compact ? 13 : 14.5, weight: .semibold))
             }
             #endif
         }
@@ -723,7 +723,7 @@ enum MoriProfile: String, CaseIterable, Identifiable, Hashable {
     func title(_ zh: Bool) -> String {
         switch self {
         case .user: return zh ? "关于你" : "About you"
-        case .soul: return zh ? "关于 Mori" : "About Mori"
+        case .soul: return zh ? "关于 Alcor" : "About Alcor"
         case .style: return zh ? "表达习惯" : "Expression"
         case .rules: return zh ? "协作原则" : "Collaboration"
         }

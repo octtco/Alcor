@@ -364,7 +364,7 @@ struct MoriMacShell: View {
                                 .frame(width: compact ? 58 : 88).padding(.leading, compact ? 0 : -8)
                             if !compact {
                                 VStack(alignment: .leading, spacing: 5) {
-                                    Text("Mori").font(.system(size: 22, weight: .semibold)).tracking(-0.9)
+                                    Text("Alcor").font(.system(size: 22, weight: .semibold)).tracking(-0.9)
                                     HStack(spacing: 5) {
                                         Circle().fill(state.0 == .resting ? MoriStyle.quiet : store.accent.color).frame(width: 4, height: 4)
                                         Text(state.1).font(.system(size: 11)).foregroundStyle(MoriStyle.quiet)
@@ -373,7 +373,7 @@ struct MoriMacShell: View {
                                 Spacer(minLength: 0)
                             }
                         }.contentShape(Rectangle())
-                    }.buttonStyle(.plain).help("Mori · \(state.1)").accessibilityLabel("Mori · \(state.1)")
+                    }.buttonStyle(.plain).help("Alcor · \(state.1)").accessibilityLabel("Alcor · \(state.1)")
                         .frame(height: compact ? 64 : 88).padding(.bottom, 5)
                     VStack(spacing: 4) {
                         navRow(nil, "bubble.left", zh ? "主对话" : "Chat", compact)

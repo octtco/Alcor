@@ -238,7 +238,7 @@ private struct MoriIOSTopBarView: View {
                     HStack(spacing: 3) {
                         MoriMark(mood: activeMood, accent: store.accent.color, orbital: true)
                             .frame(width: narrow ? 40 : 48, height: 44)
-                        Text("Mori")
+                        Text("Alcor")
                             .font(.system(size: narrow ? 17 : 19, weight: .semibold))
                             .tracking(-0.5)
                             .foregroundStyle(MoriStyle.ink)
@@ -248,7 +248,7 @@ private struct MoriIOSTopBarView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(zh ? "查看 Mori 状态" : "View Mori status")
+                .accessibilityLabel(zh ? "查看 Alcor 状态" : "View Alcor status")
             }
         }
         .frame(height: barHeight)
@@ -382,6 +382,12 @@ private struct MoriIOSModalLayer<CaptureSection: View>: View {
                 modalState: modalState
             )
             .zIndex(41)
+
+            MoriIOSDebugMascotCompareHost(
+                store: store,
+                modalState: modalState
+            )
+            .zIndex(42)
             #endif
         }
     }
@@ -538,6 +544,111 @@ private struct MoriIOSDebugDepthModesHost: View {
             .padding(.vertical, 14)
             .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         }
+    }
+}
+
+private struct MoriIOSDebugMascotCompareHost: View {
+    @ObservedObject var store: CompanionStore
+    @ObservedObject var modalState: MoriIOSModalState
+
+    private var zh: Bool { store.language == .zh }
+
+    private static let previewMoods: [(MoriMark.Mood, String)] = [
+        (.idle, "idle"),
+        (.thinking, "think"),
+        (.happy, "happy"),
+        (.resting, "rest"),
+    ]
+
+    var body: some View {
+        if modalState.showDebugMascotCompare {
+            ZStack {
+                MoriStyle.canvas.ignoresSafeArea()
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(zh ? "Alcor 形象对照" : "Alcor Mascot Styles")
+                            .font(.system(size: 18, weight: .semibold))
+                            .tracking(-0.4)
+                            .foregroundStyle(MoriStyle.ink)
+                            .padding(.top, 4)
+                            .padding(.horizontal, 2)
+
+                        ForEach(MoriMascotStyle.allCases, id: \.rawValue) { style in
+                            styleCard(style)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 18)
+                }
+                .scrollIndicators(.hidden)
+            }
+            .environment(\.moriSurfaceVisible, true)
+        }
+    }
+
+    private func styleCard(_ style: MoriMascotStyle) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(style.displayName(zh: zh))
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(MoriStyle.ink)
+                    .lineLimit(1)
+                Text(style.subtitle(zh: zh))
+                    .font(.system(size: 11))
+                    .foregroundStyle(MoriStyle.quiet)
+                    .lineLimit(1)
+            }
+
+            HStack(spacing: 4) {
+                ForEach(Self.previewMoods, id: \.1) { mood, tag in
+                    VStack(spacing: 2) {
+                        MoriMark(mood: mood, accent: store.accent.color, orbital: true, styleOverride: style)
+                            .frame(height: 58)
+                        Text(tag)
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(MoriStyle.quiet)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+            }
+
+            HStack(spacing: 14) {
+                HStack(spacing: 6) {
+                    MoriMark(mood: .idle, accent: MoriStyle.ink, orbital: false, styleOverride: style)
+                        .frame(width: 24, height: 24)
+                    Text("Alcor")
+                        .font(.system(size: 15.5, weight: .semibold))
+                        .tracking(-0.3)
+                        .foregroundStyle(MoriStyle.ink)
+                    Text("24")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(MoriStyle.quiet)
+                }
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 5) {
+                    MoriMark(mood: .idle, accent: MoriStyle.ink, orbital: false, styleOverride: style)
+                        .frame(width: 18, height: 18)
+                    Text("18")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(MoriStyle.quiet)
+                }
+
+                HStack(spacing: 5) {
+                    MoriMark(mood: .idle, accent: store.accent.color, orbital: false, styleOverride: style)
+                        .frame(width: 13, height: 13)
+                    Text("13")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(MoriStyle.quiet)
+                }
+            }
+            .padding(.top, 1)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 }
 #endif
@@ -1367,6 +1478,8 @@ private struct MoriIOSShellStoreBridge: ViewModifier {
                     modalState.debugThinkingPreviewStyle = 2
                 case "depthModes":
                     modalState.showDebugDepthModes = true
+                case "mascotCompare":
+                    modalState.showDebugMascotCompare = true
                 case "taskDetail":
                     let fmt = ISO8601DateFormatter()
                     let t0 = fmt.string(from: Date().addingTimeInterval(-140))

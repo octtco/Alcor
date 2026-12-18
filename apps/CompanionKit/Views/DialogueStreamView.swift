@@ -710,7 +710,7 @@ public struct DialogueStreamView: View {
         HStack(spacing: 10) {
             Circle().fill(store.accent.color.opacity(0.6)).frame(width: 7, height: 7)
             VStack(alignment: .leading, spacing: 2) {
-                Text(isZh ? "尚未连接到本地 Mori 服务" : "Local Mori backend offline").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(MoriStyle.ink)
+                Text(isZh ? "尚未连接到本地 Alcor 服务" : "Local Alcor backend offline").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(MoriStyle.ink)
                 Text("\(store.serverURL) · \(detail)").font(.system(size: 11, design: .monospaced)).foregroundStyle(MoriStyle.quiet).lineLimit(1)
             }
             Spacer(minLength: 8)
@@ -898,7 +898,7 @@ public struct DialogueStreamView: View {
                     MoriIconButton(symbol: "xmark", label: isZh ? "移除引用" : "Remove quote") { store.quotedText = nil }
                 }.padding(.leading, 7)
             }
-            let prompt = store.isSendingMain ? (isZh ? "继续补充…" : "Add a thought…") : (isZh ? "和 Mori 说点什么…" : "Message Mori…")
+            let prompt = store.isSendingMain ? (isZh ? "继续补充…" : "Add a thought…") : (isZh ? "和 Alcor 说点什么…" : "Message Alcor…")
             TextField(prompt, text: $draftText, prompt: Text(prompt).foregroundColor(MoriStyle.quiet), axis: .vertical)
                 .lineLimit(1...4).textFieldStyle(.plain).font(.system(size: MoriStyle.messageSize))
                 .focused($composerFocused).frame(minHeight: 24).padding(.horizontal, 7)

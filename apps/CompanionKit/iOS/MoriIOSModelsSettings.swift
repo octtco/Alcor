@@ -673,7 +673,7 @@ struct MoriIOSModelsSettingsView: View {
         case .acpMode:
             let modes = [
                 MoriPickerOption(id: "accept-edits", title: "Accept Edits", subtitle: zh ? "隔离目录改文件放行，命令走审批卡" : "Edits allowed; shell commands ask Inbox"),
-                MoriPickerOption(id: "default", title: "Default", subtitle: zh ? "读写与命令全部走 Mori 审批卡" : "All reads, writes & commands ask Inbox"),
+                MoriPickerOption(id: "default", title: "Default", subtitle: zh ? "读写与命令全部走 Alcor 审批卡" : "All reads, writes & commands ask Inbox"),
                 MoriPickerOption(id: "auto", title: "Auto", subtitle: zh ? "沙箱内自动，高危动作走审批卡" : "Sandboxed auto, high-risk asks Inbox"),
                 MoriPickerOption(id: "plan", title: "Plan", subtitle: zh ? "只读规划模式" : "Read-only planning"),
             ]

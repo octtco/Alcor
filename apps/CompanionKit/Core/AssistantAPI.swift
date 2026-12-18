@@ -76,7 +76,7 @@ public enum ClientDeviceIdentity {
         #elseif os(iOS)
         return "iPhone"
         #else
-        return "Mori Client"
+        return "Alcor Client"
         #endif
     }
 

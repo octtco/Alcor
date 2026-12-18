@@ -113,13 +113,9 @@ enum MoriSkyWavePalette {
         s.fill(unitStarPath, with: .color(color))
     }
 
-    static func centerTime(poseX: Double, labels: [String]) -> Double {
-        let count = labels.count
-        let depthNorm = count > 1 ? unit(poseX / Double(count - 1)) : 0.5
-        let startsWithOff = labels.first?.lowercased() == "off"
-        let startTime = startsWithOff ? 500.0 : 785.0
-        let endTime = 1110.0
-        return startTime + depthNorm * (endTime - startTime)
+    /// Spatially fixed pre-arranged sky time across normalized horizontal bar position `p ∈ [0, 1]`.
+    static func fixedBarTime(at p: Double) -> Double {
+        380.0 + unit(p) * 760.0
     }
 }
 
@@ -237,11 +233,11 @@ struct MoriDepthWave: View {
     @AppStorage("mori.reduceMotion") private var appReduce = false
     @AppStorage("mori.multi") private var multi = true
     @AppStorage("mori.minimal") private var simple = false
-    @State private var pose = Pose()
+    @State private var pose: Pose
     @State private var motion: Task<Void, Never>?
     @State private var contact: Int?
     @State private var wheelAt = 0.0
-    @State private var barCount = 32
+    @State private var barCount: Int
     @State private var lastDragStop: Int?
     @State private var dragged = false
     #if os(macOS)
@@ -253,49 +249,66 @@ struct MoriDepthWave: View {
     private static let pad = 8.0
 
     #if os(macOS)
+    private static let defaultBarCount: Int = 48
     private static let readoutOffsetY: CGFloat = 4
     private static let readoutHeight: CGFloat = 18
-    private static let readoutFontSize: CGFloat = 13
-    private static let faceSize: CGFloat = 19
-    private static let faceRestY: Double = 40
-    private static let baselineY: Double = 84
-    private static let maxBarH: Double = 29
-    private static let barMinH: Double = 4.5
-    private static let starScale: Double = 0.72
-    private static let markerOffsetY: CGFloat = 93
+    private static let readoutFontSize: CGFloat = 12.5
+    private static let faceSize: CGFloat = 18
+    private static let faceRestY: Double = 39
+    private static let baselineY: Double = 80
+    private static let maxBarH: Double = 26
+    private static let barMinH: Double = 3.5
+    private static let barWidth: Double = 2.4
+    private static let barTickOpacity: Double = 0.10
+    private static let markerOffsetY: CGFloat = 89
     private static let markerHeight: CGFloat = 12
-    private static let dotSize: CGFloat = 3.5
-    private static let activePillWidth: CGFloat = 11
-    private static let totalHeight: CGFloat = 108
+    private static let dotSize: CGFloat = 3
+    private static let activePillWidth: CGFloat = 10
+    private static let totalHeight: CGFloat = 102
     private static let dragLift: Double = 3
     #else
-    private static let readoutOffsetY: CGFloat = 10
-    private static let readoutHeight: CGFloat = 24
-    private static let readoutFontSize: CGFloat = 16.5
-    private static let faceSize: CGFloat = 23
-    private static let faceRestY: Double = 62
-    private static let baselineY: Double = 128
-    private static let maxBarH: Double = 44
-    private static let barMinH: Double = 6.5
-    private static let starScale: Double = 0.92
-    private static let markerOffsetY: CGFloat = 142
+    private static let defaultBarCount: Int = 58
+    private static let readoutOffsetY: CGFloat = 12
+    private static let readoutHeight: CGFloat = 22
+    private static let readoutFontSize: CGFloat = 16
+    private static let faceSize: CGFloat = 21
+    private static let faceRestY: Double = 64
+    private static let baselineY: Double = 122
+    private static let maxBarH: Double = 38
+    private static let barMinH: Double = 4.5
+    private static let barWidth: Double = 3.0
+    private static let barTickOpacity: Double = 0.15
+    private static let markerOffsetY: CGFloat = 136
     private static let markerHeight: CGFloat = 14
-    private static let dotSize: CGFloat = 4
-    private static let activePillWidth: CGFloat = 14
-    private static let totalHeight: CGFloat = 166
+    private static let dotSize: CGFloat = 3.5
+    private static let activePillWidth: CGFloat = 12
+    private static let totalHeight: CGFloat = 158
     private static let dragLift: Double = 9
     #endif
 
     private struct Pose {
         var x = 0.0, lift = 0.0, tilt = 0.0, press = 0.0, velocity = 0.0
         var bars: [Double] = []
+        var tones: [Double] = []
+    }
+
+    init(labels: [String], accent: Color, selected: Binding<Int>, zh: Bool = true, labelColor: Color? = nil) {
+        self.labels = labels
+        self.accent = accent
+        self._selected = selected
+        self.zh = zh
+        self.labelColor = labelColor
+        let initialIndex = labels.isEmpty ? 0 : min(labels.count - 1, max(0, selected.wrappedValue))
+        let count = Self.defaultBarCount
+        self._barCount = State(initialValue: count)
+        self._pose = State(initialValue: Self.restPose(Double(initialIndex), count: count, labelCount: labels.count))
     }
 
     private func targetBarCount(for width: CGFloat) -> Int {
         #if os(macOS)
-        return max(24, min(32, Int((width / 9.5).rounded())))
+        return 48
         #else
-        return max(28, min(38, Int((width / 10.6).rounded())))
+        return max(52, min(68, Int((width / 5.8).rounded())))
         #endif
     }
 
@@ -307,7 +320,6 @@ struct MoriDepthWave: View {
             let step = usable / Double(max(1, labels.count))
             let activeIndex = labels.isEmpty ? 0 : min(labels.count - 1, max(0, Int(pose.x.rounded())))
             let peakX = pad + (pose.x + 0.5) * step
-            let centerTime = MoriSkyWavePalette.centerTime(poseX: pose.x, labels: labels)
             let mono = MoriSkyWavePalette.monoRamp(accent: accent, isDark: isDark)
 
             ZStack(alignment: .topLeading) {
@@ -324,24 +336,27 @@ struct MoriDepthWave: View {
                         .allowsHitTesting(false)
                 }
 
-                // Layer 2: Exact paintRuler35 two-tone stratified sky-wave capsules + dust + 4-pt stars
+                // Layer 2: Fixed pre-arranged two-tone sky spectrum revealed strictly by Mori's active lantern
                 Canvas { ctx, size in
                     let inner = max(1, size.width - pad * 2)
                     let count = pose.bars.count
                     guard count > 0 else { return }
                     let denom = Double(max(1, count - 1))
-                    let barSpacing = inner / Double(count)
-                    let fullWidth = min(7.2, max(4.2, barSpacing * 0.62))
-                    let ww = simple ? min(3.0, fullWidth) : fullWidth
+                    let ww = simple ? min(2.2, Self.barWidth) : Self.barWidth
 
                     for (j, rawH) in pose.bars.enumerated() {
                         let p = Double(j) / denom
                         let x = pad + inner * p
-                        let dEdge = abs(p - 0.5) * 2.0
-                        let fade = min(1.0, max(0.14, (1.0 - dEdge) * 3.2 + 0.11))
-                        let ht = max(Self.barMinH * 0.7, rawH)
+                        let ht = max(Self.barMinH * 0.75, rawH)
                         let top = Self.baselineY - ht
-                        let barTime = centerTime + (x - peakX) * 0.48
+                        let tone = j < pose.tones.count ? pose.tones[j] : 0.0
+                        let barPath = Path(roundedRect: CGRect(x: x - ww / 2, y: top, width: ww, height: ht), cornerRadius: ww / 2)
+
+                        // Calm neutral tick smoothly recedes as the lantern reveals the fixed sky bar
+                        ctx.fill(barPath, with: .color(MoriStyle.ink.opacity(Self.barTickOpacity * (1.0 - tone))))
+
+                        guard tone > 0.008 else { continue }
+                        let barTime = MoriSkyWavePalette.fixedBarTime(at: p)
                         let upperColor = MoriSkyWavePalette.ink(
                             time: barTime,
                             u: p,
@@ -349,17 +364,12 @@ struct MoriDepthWave: View {
                             mono: mono,
                             isDark: isDark
                         )
-                        let barPath = Path(roundedRect: CGRect(x: x - ww / 2, y: top, width: ww, height: ht), cornerRadius: ww / 2)
+                        ctx.fill(barPath, with: .color(upperColor.opacity(tone)))
 
-                        if simple {
-                            let isLeft = x <= peakX + 1
-                            let quietTick = Color(hex: isDark ? 0x57565E : 0xDBDBE2)
-                            ctx.fill(barPath, with: .color((isLeft ? upperColor : quietTick).opacity(fade)))
-                        } else {
-                            ctx.fill(barPath, with: .color(upperColor.opacity(fade)))
+                        if !simple {
                             let altColor = MoriSkyWavePalette.ink(
                                 time: barTime + 94.0,
-                                u: min(1.0, p + 0.38),
+                                u: min(1.0, p + 0.14),
                                 multi: multi,
                                 mono: mono,
                                 isDark: isDark
@@ -369,67 +379,88 @@ struct MoriDepthWave: View {
                             let h1 = ht * (0.35 + 0.22 * cos(barTime * 0.037))
                             clipped.fill(
                                 Path(CGRect(x: x - ww / 2, y: Self.baselineY - h1, width: ww, height: h1 + 1)),
-                                with: .color(altColor.opacity(fade))
+                                with: .color(altColor.opacity(tone))
                             )
                             let h2 = ht * (0.15 + 0.10 * cos(barTime * 0.064))
                             clipped.fill(
                                 Path(CGRect(x: x - ww / 2, y: Self.baselineY - h2, width: ww, height: h2 + 1)),
-                                with: .color(altColor.opacity(fade * 0.58))
+                                with: .color(altColor.opacity(tone * 0.58))
                             )
 
-                            // Crisp floating micro-square pixel dust above flanking bars
-                            if dEdge < 0.90 && abs(x - peakX) > 25 {
+                            // Delicate ultra-fine micro-glints ONLY over illuminated flanking bars
+                            let distFromPeak = abs(x - peakX)
+                            #if os(macOS)
+                            let minGlintDist = 14.0, maxGlintDist = 66.0
+                            #else
+                            let minGlintDist = 17.0, maxGlintDist = 88.0
+                            #endif
+                            if tone > 0.22 && distFromPeak > minGlintDist && distFromPeak < maxGlintDist {
                                 for a in 1...3 {
                                     let rVal = (sin(Double(j) * 27.11 + Double(a) * 91.5) + 1.0) * 0.5
-                                    guard rVal >= 0.29 else { continue }
-                                    let sq = (0.6 + rVal) * 1.45
-                                    let py = top - Double(a) * (3.0 + rVal * 4.2)
+                                    guard rVal >= 0.34 else { continue }
+                                    let sq = 1.0 + rVal * 0.5
+                                    let py = top - Double(a) * (2.6 + rVal * 3.4)
+                                    let alpha = tone * (0.78 - 0.18 * Double(a))
                                     ctx.fill(
                                         Path(CGRect(x: x - sq / 2, y: py - sq / 2, width: sq, height: sq)),
-                                        with: .color(upperColor.opacity(fade * (0.9 - 0.2 * Double(a))))
+                                        with: .color(upperColor.opacity(alpha))
                                     )
                                 }
                             }
                         }
                     }
 
-                    // 4 crisp concave four-point sparkle stars across the sky
+                    // 3 petite delicate concave 4-point stars flanking Mori's active illuminated crest
                     if !simple {
+                        #if os(macOS)
                         let starSpecs: [(Double, Double, Double)] = [
-                            (0.18, 0.44, 5.2),
-                            (0.34, 0.20, 3.8),
-                            (0.68, 0.24, 5.8),
-                            (0.84, 0.50, 3.6),
+                            (-36.0, 0.40, 2.6),
+                            (-18.0, 0.18, 2.2),
+                            (26.0, 0.24, 3.0),
                         ]
-                        let skyTop = Self.baselineY - Self.maxBarH - 12.0
-                        for (fx, fy, rawR) in starSpecs {
-                            let sx = pad + inner * fx
-                            guard abs(sx - peakX) > 22 else { continue }
-                            let sy = skyTop + fy * Self.maxBarH
-                            let starTime = centerTime + (sx - peakX) * 0.48
+                        #else
+                        let starSpecs: [(Double, Double, Double)] = [
+                            (-48.0, 0.42, 3.4),
+                            (-24.0, 0.18, 2.7),
+                            (34.0, 0.24, 3.9),
+                        ]
+                        #endif
+                        let minX = pad + 8.0
+                        let maxX = size.width - pad - 8.0
+                        let skyTop = Self.baselineY - Self.maxBarH - 8.0
+                        for (dx, yFrac, r) in starSpecs {
+                            let sx = peakX + dx
+                            guard sx >= minX && sx <= maxX else { continue }
+                            let edgeDist = min(sx - minX, maxX - sx)
+                            let starAlpha = unit(edgeDist / 16.0)
+                            guard starAlpha > 0.05 else { continue }
+                            let sp = unit((sx - pad) / inner)
+                            let starTime = MoriSkyWavePalette.fixedBarTime(at: sp)
                             let col = MoriSkyWavePalette.ink(
                                 time: starTime,
-                                u: fx,
+                                u: sp,
                                 multi: multi,
                                 mono: mono,
                                 isDark: isDark
                             )
                             MoriSkyWavePalette.drawStar(
                                 &ctx,
-                                at: CGPoint(x: sx, y: sy),
-                                radius: rawR * Self.starScale,
-                                color: col
+                                at: CGPoint(x: sx, y: skyTop + yFrac * Self.maxBarH),
+                                radius: r,
+                                color: col,
+                                opacity: starAlpha
                             )
                         }
                     }
                 }
                 .allowsHitTesting(false)
 
-                // Crisp dark ink Mori mascot riding the peak with subtle resting tilt
+                // Crisp dark ink Mori mascot riding the illuminated crest
                 MoriMark().frame(width: Self.faceSize, height: Self.faceSize)
                     .scaleEffect(x: 1 + pose.press, y: 1 - pose.press, anchor: .bottom)
                     .rotationEffect(.degrees(6.0 + pose.tilt))
                     .position(x: peakX, y: Self.faceRestY - pose.lift)
+                    .transaction { $0.animation = nil }
                     .allowsHitTesting(false)
 
                 // Layer 3: Minimalist stop-position markers directly beneath each stop crest
@@ -513,15 +544,19 @@ struct MoriDepthWave: View {
             #endif
             .onAppear {
                 let n = targetBarCount(for: width)
-                barCount = n
-                pose = rest(Double(selected), count: n)
+                syncPoseWithoutAnimation(Double(selected), count: n)
             }
             .onChange(of: width) { _, nextWidth in
                 let n = targetBarCount(for: nextWidth)
                 guard n != barCount else { return }
-                barCount = n
                 if contact == nil && motion == nil {
-                    pose = rest(Double(selected), count: n)
+                    syncPoseWithoutAnimation(Double(selected), count: n)
+                } else {
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    withTransaction(tx) {
+                        barCount = n
+                    }
                 }
             }
         }
@@ -531,11 +566,13 @@ struct MoriDepthWave: View {
         .accessibilityValue(labels.indices.contains(selected) ? labels[selected] : "")
         .accessibilityAdjustableAction { choose(selected + ($0 == .increment ? 1 : -1)) }
         .onChange(of: selected) { _, value in
-            if contact == nil && motion == nil { pose = rest(Double(value), count: barCount) }
+            if contact == nil && motion == nil {
+                syncPoseWithoutAnimation(Double(value), count: barCount)
+            }
         }
         .onChange(of: labels.count) { _, _ in
             motion?.cancel(); motion = nil
-            pose = rest(Double(selected), count: barCount)
+            syncPoseWithoutAnimation(Double(selected), count: barCount)
         }
         .onDisappear { motion?.cancel(); motion = nil }
 
@@ -555,32 +592,48 @@ struct MoriDepthWave: View {
         #endif
     }
 
-    private func floorHeight(_ j: Int, count total: Int) -> Double {
-        let p = Double(j) / Double(max(1, total - 1))
-        let dEdge = abs(p - 0.5) * 2.0
-        return max(Self.barMinH * 0.75, Self.maxBarH * (0.14 + 0.14 * (1.0 - pow(dEdge, 1.6))))
+    private func floorHeight(_ j: Int) -> Double {
+        let scale = Self.maxBarH / 26.5
+        return max(Self.barMinH * 0.8, (3.6 + 1.4 * pow(sin(Double(j) * 0.82), 2)) * scale)
+    }
+
+    private func syncPoseWithoutAnimation(_ targetX: Double, count n: Int) {
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            barCount = n
+            pose = rest(targetX, count: n)
+        }
     }
 
     private func rest(_ x: Double, count n: Int) -> Pose {
+        Self.restPose(x, count: n, labelCount: labels.count)
+    }
+
+    private static func restPose(_ x: Double, count n: Int, labelCount: Int) -> Pose {
         let total = max(2, n)
-        let maxIdx = Double(max(0, labels.count - 1))
+        let maxIdx = Double(max(0, labelCount - 1))
         let safeX = min(maxIdx, max(0, x))
-        let center = (safeX + 0.5) / Double(max(1, labels.count))
+        let scaledX = labelCount > 1 ? (safeX / Double(labelCount - 1)) * 3.0 : 1.5
+        let center = (safeX + 0.5) / Double(max(1, labelCount))
+        let scale = Self.maxBarH / 26.5
         var bars: [Double] = []
+        var tones: [Double] = []
         bars.reserveCapacity(total)
+        tones.reserveCapacity(total)
         for j in 0..<total {
             let p = Double(j) / Double(total - 1)
-            let dPeak = abs(p - center)
-            let dEdge = abs(p - 0.5) * 2.0
-            let peakNorm = min(1.4, dPeak / 0.56)
-            let env = max(0.0, 1.0 - pow(min(1.0, peakNorm), 1.6)) * (1.0 - pow(dEdge, 2.2) * 0.46)
-            let beat = sin(Double(j) * 0.34 + safeX * 1.1 + 1.9) * 0.135 + sin(Double(j) * 0.68 + safeX * 0.7) * 0.052
-            let amp = simple
-                ? (0.22 + 0.38 * exp(-dPeak * 10.0) + (j % 4 == 0 ? 0.14 : 0))
-                : unit(0.105 + env * (0.54 + beat) + 0.36 * exp(-dPeak * 12.0))
-            bars.append(max(Self.barMinH, Self.maxBarH * max(0.12, amp)))
+            let d = abs(p - center)
+            let peak = exp(-90 * d * d)
+            let ring = pow(0.5 + 0.5 * cos(d * 29), 2)
+            let ripple = (4.0 + scaledX * 2.1) * ring * exp(-d * 3.0)
+            let rawH = 3.2 + ripple + 13.5 * peak + 1.8 * pow(sin(Double(j) * 0.82 + scaledX), 2)
+            let h = max(Self.barMinH, rawH * scale)
+            let tone = unit(0.90 * peak + 0.10 * ring + 0.20 * exp(-d * 5.0) * (1.0 - peak))
+            bars.append(h)
+            tones.append(tone)
         }
-        return Pose(x: safeX, bars: bars)
+        return Pose(x: safeX, bars: bars, tones: tones)
     }
 
     private func choose(_ index: Int, snap: Bool = false) {
@@ -595,14 +648,14 @@ struct MoriDepthWave: View {
         #if os(iOS)
         if snap || changed { ChromaticHaptics.soft() }
         #endif
-        guard !still, start.bars.count == count else { pose = end; return }
+        guard !still, start.bars.count == count, start.tones.count == count else { pose = end; return }
         let dx = end.x - start.x, distance = abs(dx)
         if !redirect && distance < 0.001 { pose = end; return }
         let prep = redirect ? 0.0 : 44.0, flight = 185 + 36 * (distance - 1)
         let hop = min(12, 10 * (0.88 + 0.12 * distance)) * min(1, distance * 1.6)
         let tangent = dx * start.velocity > 0 ? min(1.7, start.velocity * flight / dx) : 0
         let began = ProcessInfo.processInfo.systemUptime
-        let hScale = Self.maxBarH / 28.5
+        let hScale = Self.maxBarH / 26.5
         motion = Task { @MainActor in
             while !Task.isCancelled {
                 let ms = (ProcessInfo.processInfo.systemUptime - began) * 1000
@@ -629,13 +682,14 @@ struct MoriDepthWave: View {
                     let release = 1 - smooth(t / 0.59), rise = smooth((t - 0.42) / 0.55)
                     let catchUp = rise * (1 - smooth((land - 48) / 122)), wave = unit((land - 18) / 165)
                     for j in next.bars.indices {
-                        let p = Double(j) / Double(count - 1), base = floorHeight(j, count: count)
+                        let p = Double(j) / Double(count - 1), base = floorHeight(j)
                         let d = abs(p - (end.x + 0.5) / Double(labels.count))
                         let gap = p - (start.x + 0.5) / Double(labels.count)
                         let old = start.bars[j] - base - 2.7 * hScale * load * exp(-gap * gap * 170)
                         let cushion = ((Self.maxBarH - end.bars[j]) * catchUp - impact * hScale) * exp(-d * d * 240)
                         let echo = 3.6 * hScale * pulse(wave) * exp(-465 * pow(d - 0.04 - 0.31 * wave, 2))
-                        next.bars[j] = max(Self.barMinH * 0.7, base + old * release + (end.bars[j] - base) * rise + cushion + echo)
+                        next.bars[j] = max(Self.barMinH * 0.75, base + old * release + (end.bars[j] - base) * rise + cushion + echo)
+                        next.tones[j] = unit(start.tones[j] * release + end.tones[j] * rise + echo * 0.06)
                     }
                     pose = next
                 }

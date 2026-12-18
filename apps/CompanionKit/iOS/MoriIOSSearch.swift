@@ -61,7 +61,7 @@ struct MoriIOSSearch: View {
                     .foregroundStyle(store.accent.textColor)
 
                 TextField(
-                    sideOnly ? (zh ? "搜索旁聊…" : "Search side chats…") : (zh ? "搜索 Mori…" : "Search Mori…"),
+                    sideOnly ? (zh ? "搜索旁聊…" : "Search side chats…") : (zh ? "搜索 Alcor…" : "Search Alcor…"),
                     text: queryBinding
                 )
                 .textFieldStyle(.plain)
@@ -571,7 +571,7 @@ struct MoriIOSSearch: View {
                 items.append(SearchItem(
                     id: "local-msg:\(msg.id)",
                     category: zh ? "对话" : "Messages",
-                    title: msg.isUser ? (zh ? "你 · 主对话" : "You · Main chat") : "Mori",
+                    title: msg.isUser ? (zh ? "你 · 主对话" : "You · Main chat") : "Alcor",
                     detail: msg.content,
                     tag: zh ? "对话" : "Chat",
                     symbol: "bubble.left",

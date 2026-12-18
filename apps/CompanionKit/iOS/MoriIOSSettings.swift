@@ -628,6 +628,7 @@ struct MoriPickerOption: Identifiable {
     var subtitle: String? = nil
     var swatch: Color? = nil
     var mood: MoriMark.Mood? = nil
+    var mascotStyle: MoriMascotStyle? = nil
 }
 
 struct MoriSettingsPickerSheet: View {
@@ -666,7 +667,10 @@ struct MoriSettingsPickerSheet: View {
                             dismiss()
                         } label: {
                             HStack(spacing: 12) {
-                                if let mood = item.mood {
+                                if let mascotStyle = item.mascotStyle {
+                                    MoriMark(mood: item.mood ?? .idle, accent: accent.color, orbital: true, styleOverride: mascotStyle)
+                                        .frame(width: 54, height: 40)
+                                } else if let mood = item.mood {
                                     MoriMark(mood: mood, accent: accent.color, orbital: true)
                                         .frame(width: 51, height: 38)
                                 } else if let swatch = item.swatch {
@@ -1021,7 +1025,7 @@ struct MoriIOSSettingsRoot<CaptureSection: View>: View {
                         }
                         .buttonStyle(.plain)
                         .padding(.trailing, -5)
-                        .accessibilityLabel(zh ? "和 Mori 打招呼" : "Say hi to Mori")
+                        .accessibilityLabel(zh ? "和 Alcor 打招呼" : "Say hi to Alcor")
                     }
                     .frame(minHeight: 71)
                     .padding(.top, 1)
@@ -1331,7 +1335,7 @@ private struct MoriIOSMemorySettingsView: View {
 
                         MoriSettingsToggleRow(
                             title: zh ? "允许主动关怀" : "Proactive outreach",
-                            subtitle: zh ? "允许 Mori 在合适时机主动发起关怀（预留偏好）" : "Allow Mori to initiate thoughtful check-ins",
+                            subtitle: zh ? "允许 Alcor 在合适时机主动发起关怀（预留偏好）" : "Allow Alcor to initiate thoughtful check-ins",
                             isOn: Binding(
                                 get: { store.proactiveOutreachEnabled },
                                 set: { next in Task { await store.updateModelPreferences(proactiveOutreachEnabled: next) } }
@@ -1987,6 +1991,7 @@ private struct MoriIOSAppearanceSettingsView: View {
     @AppStorage("mori.appearance") private var appearance = "system"
     @AppStorage("mori.minimal") private var minimal = false
     @AppStorage("mori.multi") private var multi = true
+    @AppStorage(MoriMascotStyle.storageKey) private var mascotStyleRaw = MoriMascotStyle.classicBean.rawValue
     @AppStorage("mori.fontSize") private var fontSize: Double = Double(MoriStyle.replySize)
     @AppStorage("mori.fontFamily") private var fontFamily: String = "system"
     @AppStorage("mori.reduceMotion") private var appReduceMotion = false
@@ -1994,7 +1999,7 @@ private struct MoriIOSAppearanceSettingsView: View {
     @State private var activePicker: PickerKind?
 
     private enum PickerKind: String, Identifiable {
-        case scheme, color, cards, tint, font
+        case scheme, color, cards, tint, mascot, font
         var id: String { rawValue }
     }
 
@@ -2049,6 +2054,15 @@ private struct MoriIOSAppearanceSettingsView: View {
                             value: multi ? (zh ? "多色" : "Multicolor") : (zh ? "单色" : "Monochrome"),
                             minHeight: 52
                         ) { activePicker = .tint }
+
+                        MoriSettingsNavRow(
+                            title: zh ? "吉祥物" : "Mascot",
+                            value: MoriMascotStyle.resolve(mascotStyleRaw).displayName(zh: zh),
+                            minHeight: 52
+                        ) { activePicker = .mascot } accessory: {
+                            MoriMark(accent: store.accent.color)
+                                .frame(width: 18, height: 18)
+                        }
                     }
 
                     MoriSettingsGroup(title: zh ? "文字" : "Typography", topSpacing: 25) {
@@ -2130,6 +2144,7 @@ private struct MoriIOSAppearanceSettingsView: View {
                             store.accent = .iris
                             minimal = false
                             multi = true
+                            mascotStyleRaw = MoriMascotStyle.classicBean.rawValue
                             fontSize = Double(MoriStyle.replySize)
                             fontFamily = "system"
                             appReduceMotion = false
@@ -2153,6 +2168,7 @@ private struct MoriIOSAppearanceSettingsView: View {
     private func detent(for kind: PickerKind) -> PresentationDetent {
         switch kind {
         case .color: return .height(455)
+        case .mascot: return .height(255)
         case .scheme: return .height(275)
         case .cards, .tint, .font: return .height(225)
         }
@@ -2217,6 +2233,22 @@ private struct MoriIOSAppearanceSettingsView: View {
                 accent: store.accent,
                 zh: zh
             ) { multi = ($0 == "multi") }
+
+        case .mascot:
+            MoriSettingsPickerSheet(
+                title: zh ? "吉祥物" : "Mascot",
+                options: MoriMascotStyle.allCases.map { style in
+                    MoriPickerOption(
+                        id: style.rawValue,
+                        title: style.displayName(zh: zh),
+                        subtitle: style.subtitle(zh: zh),
+                        mascotStyle: style
+                    )
+                },
+                selectedId: MoriMascotStyle.resolve(mascotStyleRaw).rawValue,
+                accent: store.accent,
+                zh: zh
+            ) { mascotStyleRaw = $0 }
 
         case .font:
             MoriSettingsPickerSheet(
@@ -2584,7 +2616,7 @@ private struct MoriIOSNotificationsSettingsView: View {
             }
 
             MoriSettingsField(label: zh ? "通知分组" : "Group") {
-                TextField("Mori", text: binding(\.group, fallback: current.group))
+                TextField("Alcor", text: binding(\.group, fallback: current.group))
                     .textFieldStyle(.plain)
                     .autocorrectionDisabled()
             }
@@ -2923,7 +2955,7 @@ private enum MoriToolPolicyCatalog {
         case "workspace_write": return zh ? "新建或修改工作区文件" : "Create or edit workspace files"
         case "calendar_list_events": return zh ? "查看近期日历安排" : "View upcoming schedule"
         case "calendar_create_event": return zh ? "在日历中添加新日程" : "Add new calendar events"
-        case "reminder_agent_inbox": return zh ? "增删专属提醒收件箱" : "Manage Mori reminder inbox"
+        case "reminder_agent_inbox": return zh ? "增删专属提醒收件箱" : "Manage Alcor reminder inbox"
         case "web_search": return zh ? "检索公开网页信息" : "Search public web pages"
         case "web_fetch": return zh ? "提取指定链接正文" : "Fetch public webpage text"
         case "memory_search": return zh ? "查阅已保存的记忆" : "Look up saved memories"

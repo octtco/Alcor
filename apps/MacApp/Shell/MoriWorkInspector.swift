@@ -269,7 +269,7 @@ struct MoriTaskDetail: View {
         let note = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         let blocked = !pending.isEmpty || detail.factCard?.status == "unknown" || detail.executions?.contains { $0.status == "awaiting_approval" } == true
         let suspended = store.restorePaused || store.backgroundPaused
-        let prompt = needsReply ? (zh ? "回复 Mori…" : "Reply to Mori…") : (zh ? "补充要求…" : "Add instructions…")
+        let prompt = needsReply ? (zh ? "回复 Alcor…" : "Reply to Alcor…") : (zh ? "补充要求…" : "Add instructions…")
         return VStack(alignment: .leading, spacing: 12) {
             if paused && (blocked || suspended) {
                 Text(blocked ? (zh ? "请先核实或确认待处理的操作。" : "Review pending actions first.") : (zh ? "后台任务已全局暂停。" : "Background work is paused."))

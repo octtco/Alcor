@@ -56,6 +56,7 @@
 		61E18469AAEA26852EF9FDF6 /* SystemErrorNoticeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9947FF29EE53ECDB61A26355 /* SystemErrorNoticeView.swift */; };
 		648ED21CFC9DF71A902F971D /* MoriIOSReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 582055415089A06CF29663D6 /* MoriIOSReader.swift */; };
 		6519F6463FA0AEDA0E99D5C1 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 587C24EC597DC83F6E6DA75C /* Assets.xcassets */; };
+		A1C0A55E7001000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A1C0A55E7001000000000002 /* Assets.xcassets */; };
 		656D0F587FE496EC246E20EF /* RichMarkdownView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D578213A631D76B27617CB74 /* RichMarkdownView.swift */; };
 		667DD4C1F7D5D2A802CC783E /* MessageImageStrip.swift in Sources */ = {isa = PBXBuildFile; fileRef = 692CFD11EA4D5E2D24C82554 /* MessageImageStrip.swift */; };
 		6C8A8651603DAD0C3093BFAB /* MoriWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 97015088D4194C3D3B0483C8 /* MoriWorkspace.swift */; };
@@ -165,6 +166,7 @@
 		55E94DE38F8C3D78FE9DA6E3 /* PhoneConnectivityManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneConnectivityManager.swift; sourceTree = "<group>"; };
 		582055415089A06CF29663D6 /* MoriIOSReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoriIOSReader.swift; sourceTree = "<group>"; };
 		587C24EC597DC83F6E6DA75C /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		A1C0A55E7001000000000002 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		595584EB92A8943F29C511C6 /* MoriMark.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoriMark.swift; sourceTree = "<group>"; };
 		5F47CDC46A00B12619FA4D72 /* PersonalAgentMac.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = PersonalAgentMac.entitlements; sourceTree = "<group>"; };
 		62088154A592E2B0033B83AA /* CompanionStoreActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanionStoreActions.swift; sourceTree = "<group>"; };
@@ -282,6 +284,7 @@
 		45FD589E643499C172EB922F /* MacApp */ = {
 			isa = PBXGroup;
 			children = (
+				A1C0A55E7001000000000002 /* Assets.xcassets */,
 				88CE48D12FC117E9059D4E75 /* Info.plist */,
 				5F47CDC46A00B12619FA4D72 /* PersonalAgentMac.entitlements */,
 				AD1131AB8B090AC7700ECBD1 /* PersonalAgentMacApp.swift */,
@@ -445,6 +448,7 @@
 			buildConfigurationList = FEE6E6127435A0E2F3130A57 /* Build configuration list for PBXNativeTarget "PersonalAgentMac" */;
 			buildPhases = (
 				F3EB2EAD9C6FED6E965AD631 /* Sources */,
+				A1C0A55E7001000000000003 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -515,6 +519,14 @@
 			buildActionMask = 2147483647;
 			files = (
 				6519F6463FA0AEDA0E99D5C1 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A1C0A55E7001000000000003 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A1C0A55E7001000000000001 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -34,6 +34,7 @@ final class MoriIOSModalState: ObservableObject {
     #if DEBUG
     @Published var debugThinkingPreviewStyle: Int? = nil
     @Published var showDebugDepthModes: Bool = false
+    @Published var showDebugMascotCompare: Bool = false
     #endif
 }
 
@@ -71,7 +72,7 @@ final class MoriIOSDrawerController: ObservableObject {
     var isOpen: Bool { activeSide != nil }
 
     func drawerWidth(for side: MoriIOSDrawerSide, containerWidth: CGFloat) -> CGFloat {
-        side == .left ? containerWidth * 0.79 : containerWidth * 0.86
+        side == .left ? containerWidth * 0.76 : containerWidth * 0.86
     }
 
     /// Main content horizontal follow offset (max 19pt, 0 when Reduce Motion is enabled).
@@ -679,7 +680,7 @@ struct MoriIOSDrawerSwipeHost: UIViewRepresentable {
     }
 }
 
-// MARK: - Left Navigation Drawer (79% width, 32pt trailing corners)
+// MARK: - Left Navigation Drawer (76% width, 24pt trailing corners)
 
 struct MoriIOSLeftDrawer: View {
     @ObservedObject var store: CompanionStore
@@ -722,47 +723,62 @@ struct MoriIOSLeftDrawer: View {
         let shape = UnevenRoundedRectangle(
             topLeadingRadius: 0,
             bottomLeadingRadius: 0,
-            bottomTrailingRadius: 32,
-            topTrailingRadius: 32,
+            bottomTrailingRadius: 24,
+            topTrailingRadius: 24,
             style: .continuous
         )
 
         VStack(alignment: .leading, spacing: 0) {
-            // Mori Profile Header — opens compact Mood Sheet (never silently disables followMood!)
+            // Alcor Profile Header — opens compact Mood Sheet (never silently disables followMood!)
             Button {
                 ChromaticHaptics.soft()
                 onOpenMoodSheet()
             } label: {
-                HStack(spacing: 13) {
+                HStack(spacing: 11) {
                     MoriMark(mood: state.mood, accent: store.accent.color, orbital: true)
-                        .frame(width: narrow ? 79 : 98)
-                        .padding(.leading, -1)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Mori")
-                            .font(.system(size: 27, weight: .semibold))
-                            .tracking(-0.8)
+                        .frame(width: narrow ? 74 : 84)
+                        .padding(.leading, -5)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Alcor")
+                            .font(.system(size: 23, weight: .semibold))
+                            .tracking(-0.6)
                             .foregroundStyle(MoriStyle.ink)
-                        HStack(spacing: 4) {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(store.connectionState.isConnected ? store.accent.color : MoriStyle.quiet)
+                                .frame(width: 5, height: 5)
                             Text(state.label)
-                                .font(.system(size: 13))
-                                .foregroundStyle(MoriStyle.quiet)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(MoriStyle.quiet)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(MoriStyle.secondary)
                         }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(MoriStyle.surface, in: Capsule())
+                        .overlay(
+                            Capsule().strokeBorder(
+                                MoriStyle.line.opacity(colorScheme == .dark ? 0.55 : 0.45),
+                                lineWidth: 0.5
+                            )
+                        )
                     }
                     Spacer(minLength: 0)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Mori · \(state.label)")
-            .accessibilityHint(zh ? "轻点查看或切换 Mori 状态" : "Tap to choose Mori mood")
-            .padding(.top, safeAreaInsets.top + 22)
-            .padding(.bottom, 35)
+            .accessibilityLabel("Alcor · \(state.label)")
+            .accessibilityHint(zh ? "轻点查看或切换 Alcor 状态" : "Tap to choose Alcor mood")
+            .padding(.top, safeAreaInsets.top + 18)
+            .padding(.bottom, 22)
 
-            // 4 Real Primary Navigation Items (NO fake Feed tab)
-            VStack(spacing: 5) {
+            Rectangle()
+                .fill(MoriStyle.line.opacity(0.45))
+                .frame(height: 0.5)
+                .padding(.horizontal, 4)
+                .padding(.bottom, 16)
+
+            // 4 Real Primary Navigation Items (razor-aligned along a single vertical axis)
+            VStack(spacing: 4) {
                 ForEach(MoriIOSPage.allCases) { target in
                     navItem(target)
                 }
@@ -770,18 +786,42 @@ struct MoriIOSLeftDrawer: View {
 
             Spacer(minLength: 16)
 
-            // Bottom Footer: Connection Status (Left) + Gear Icon Only (Bottom-Right)
-            HStack(spacing: 12) {
-                HStack(spacing: 7) {
-                    Circle()
-                        .fill(store.connectionState.isConnected ? store.accent.color : MoriStyle.quiet)
-                        .frame(width: 6, height: 6)
-                    Text(connectionLabel)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(MoriStyle.quiet)
-                        .lineLimit(1)
+            Rectangle()
+                .fill(MoriStyle.line.opacity(0.5))
+                .frame(height: 0.5)
+                .padding(.horizontal, 4)
+                .padding(.bottom, 12)
+
+            // Grounded Footer: Connection Status + Model (Left) & Jewel Circular Gear Icon ONLY (Bottom-Right)
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2.5) {
+                    HStack(spacing: 7) {
+                        ZStack {
+                            if store.connectionState.isConnected {
+                                Circle()
+                                    .fill(store.accent.color.opacity(0.18))
+                                    .frame(width: 12, height: 12)
+                            }
+                            Circle()
+                                .fill(store.connectionState.isConnected ? store.accent.color : MoriStyle.quiet)
+                                .frame(width: 6, height: 6)
+                        }
+                        .frame(width: 12, height: 12)
+                        Text(connectionLabel)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(MoriStyle.secondary)
+                            .lineLimit(1)
+                    }
+
+                    if store.connectionState.isConnected && !store.primaryModelName.isEmpty {
+                        Text(store.primaryModelName)
+                            .font(.system(size: 11))
+                            .foregroundStyle(MoriStyle.quiet)
+                            .lineLimit(1)
+                            .padding(.leading, 19)
+                    }
                 }
-                .padding(.leading, 10)
+                .padding(.leading, 6)
 
                 Spacer(minLength: 12)
 
@@ -790,24 +830,42 @@ struct MoriIOSLeftDrawer: View {
                     onOpenSettings()
                 } label: {
                     Image(systemName: "gearshape")
-                        .font(.system(size: 19.5, weight: .light))
+                        .font(.system(size: 16.5, weight: .regular))
                         .foregroundStyle(MoriStyle.secondary)
+                        .frame(width: 36, height: 36)
+                        .background(MoriStyle.surface, in: Circle())
+                        .overlay(
+                            Circle().strokeBorder(
+                                MoriStyle.line.opacity(colorScheme == .dark ? 0.6 : 0.45),
+                                lineWidth: 0.5
+                            )
+                        )
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(MoriRowStyle())
+                .buttonStyle(MoriIOSDrawerGearStyle())
                 .accessibilityLabel(zh ? "设置" : "Settings")
             }
             .padding(.bottom, max(safeAreaInsets.bottom, 12) + 6)
         }
-        .padding(.horizontal, 21)
+        .padding(.horizontal, 18)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .environment(\.moriSurfaceVisible, !pageState.modalCoversBase)
+        .overlay(
+            shape
+                .strokeBorder(
+                    MoriStyle.line.opacity(colorScheme == .dark ? 0.9 : 0.6),
+                    lineWidth: 0.5
+                )
+                .padding(.leading, -1)
+                .padding(.vertical, -1)
+        )
         .clipShape(shape)
         .background(
             shape
                 .fill(MoriStyle.canvas)
-                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.42 : 0.09), radius: 18, x: 7, y: 0)
+                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.48 : 0.07), radius: 22, x: 6, y: 0)
+                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.16 : 0.03), radius: 4, x: 1, y: 0)
         )
     }
 
@@ -818,55 +876,80 @@ struct MoriIOSLeftDrawer: View {
             onClose()
             router.switchPage(target)
         } label: {
-            ZStack(alignment: .leading) {
+            HStack(spacing: 13) {
+                Image(systemName: target.symbol)
+                    .font(.system(size: 17.5, weight: active ? .medium : .light))
+                    .foregroundStyle(active ? MoriStyle.ink : MoriStyle.secondary)
+                    .frame(width: 22)
+                Text(target.title(zh))
+                    .font(.system(size: 15.5, weight: active ? .medium : .regular))
+                    .foregroundStyle(active ? MoriStyle.ink : MoriStyle.secondary)
+                Spacer(minLength: 8)
+                if target == .workspace && store.inboxBadgeCount > 0 {
+                    Text("\(store.inboxBadgeCount)")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(store.accent.textColor)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(store.accent.color.opacity(0.12), in: Capsule())
+                }
                 if active {
                     MoriMark(accent: store.accent.color)
-                        .frame(width: 13, height: 13)
-                        .padding(.leading, 9)
+                        .frame(width: 12.5, height: 12.5)
                 }
-                HStack(spacing: 15) {
-                    Image(systemName: target.symbol)
-                        .font(.system(size: 19, weight: .light))
-                        .foregroundStyle(active ? store.accent.textColor : MoriStyle.secondary)
-                        .frame(width: 22)
-                    Text(target.title(zh))
-                        .font(.system(size: 16, weight: active ? .medium : .regular))
-                        .foregroundStyle(active ? MoriStyle.ink : MoriStyle.secondary)
-                    Spacer(minLength: 0)
-                    if target == .workspace && store.inboxBadgeCount > 0 {
-                        Text("\(store.inboxBadgeCount)")
-                            .font(.system(size: 12, weight: .medium))
-                            .monospacedDigit()
-                            .foregroundStyle(store.accent.textColor)
-                            .padding(.trailing, 14)
-                    }
-                }
-                .padding(.leading, 31)
             }
-            .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
-            .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .padding(.horizontal, 13)
+            .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
-        .buttonStyle(MoriIOSDrawerRowStyle(active: active, accent: store.accent.color, cornerRadius: 13))
+        .buttonStyle(MoriIOSDrawerRowStyle(active: active, cornerRadius: 12))
         .accessibilityAddTraits(active ? .isSelected : [])
     }
 }
 
 private struct MoriIOSDrawerRowStyle: ButtonStyle {
     let active: Bool
-    let accent: Color
     let cornerRadius: CGFloat
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .background {
-                let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                if active {
-                    shape.fill(MoriStyle.canvas).overlay(shape.fill(accent.opacity(0.06)))
-                } else if configuration.isPressed {
-                    shape.fill(MoriStyle.bubble)
+        RowBody(configuration: configuration, active: active, cornerRadius: cornerRadius)
+    }
+
+    private struct RowBody: View {
+        let configuration: Configuration
+        let active: Bool
+        let cornerRadius: CGFloat
+        @Environment(\.colorScheme) private var colorScheme
+
+        var body: some View {
+            configuration.label
+                .background {
+                    let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    if active {
+                        shape
+                            .fill(MoriStyle.surface)
+                            .overlay(
+                                shape.strokeBorder(
+                                    MoriStyle.line.opacity(colorScheme == .dark ? 0.5 : 0.3),
+                                    lineWidth: 0.5
+                                )
+                            )
+                    } else if configuration.isPressed {
+                        shape.fill(MoriStyle.bubble)
+                    }
                 }
-            }
-            .scaleEffect(configuration.isPressed ? 0.985 : 1)
+                .scaleEffect(configuration.isPressed ? 0.985 : 1)
+        }
+    }
+}
+
+private struct MoriIOSDrawerGearStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.93 : 1)
+            .opacity(configuration.isPressed ? 0.78 : 1)
+            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
     }
 }
 
@@ -902,7 +985,7 @@ struct MoriIOSMoodSheetContent: View {
         VStack(alignment: .leading, spacing: 14) {
             // Header
             HStack(spacing: 8) {
-                Text(zh ? "Mori 状态" : "Mori Mood")
+                Text(zh ? "Alcor 状态" : "Alcor Mood")
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(MoriStyle.ink)
                 Spacer(minLength: 0)

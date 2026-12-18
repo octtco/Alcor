@@ -88,7 +88,7 @@ public final class CompanionStore: ObservableObject {
     // MARK: - Live Connection & Companion Identity
     @Published public var connectionState: ConnectionState = .connecting
     @Published public var status: StatusResponseDTO?
-    @Published public var companionName: String = "Mori"
+    @Published public var companionName: String = "Alcor"
     @Published public var companionBio: String = "诚实、克制、长期陪伴的个人助理"
     @Published public var isSendingMain = false
     @Published public var sendingSideSessionIds: Set<String> = []
@@ -564,7 +564,7 @@ public final class CompanionStore: ObservableObject {
                   self.macNotificationsEnabled, NSApp?.isActive != true else { return }
             let content = UNMutableNotificationContent()
             content.title = title
-            content.body = hideBody ? (self.language == .zh ? "请在 Mori 内查看详情。" : "Open Mori to view details.") : String(body.prefix(180))
+            content.body = hideBody ? (self.language == .zh ? "请在 Alcor 内查看详情。" : "Open Alcor to view details.") : String(body.prefix(180))
             content.sound = .default
             try? await center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
         }
