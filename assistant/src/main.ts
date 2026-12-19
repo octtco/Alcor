@@ -92,6 +92,16 @@ export function loadConfig(argv: string[] = process.argv.slice(2), env: Record<s
   };
 }
 
+export interface MaintenanceTickReport {
+  skippedReason?: string;
+  backupCreated: boolean;
+  backupsPruned: number;
+  traceGcRan: boolean;
+  traceGcDeletedRuns: number;
+  traceGcDeletedBlobs: number;
+  traceGcDeletedRunFiles: number;
+}
+
 export interface BootstrappedAssistant<Server = RunningAssistantServer> {
   config: AssistantConfig; db: KernelDatabase; backupService: BackupService; credBroker: CredentialBroker;
   budgetLedger: BudgetLedger; gateway: KernelGateway; toolGateway: KernelToolGateway; workspace: ReversibleWorkspace;
@@ -103,7 +113,9 @@ export interface BootstrappedAssistant<Server = RunningAssistantServer> {
   acpExecutor: AcpExecutor; executorRouter: WorkExecutorRouter; legacyMemoryMigration: LegacyFileMemoryMigrationReport | null; server: Server;
   notifications: NotificationManager; routines: RoutineManager;
   traceStore: TraceStore; traceQueries: TraceQueryService;
-  recoveryReport: RecoveryReport; shutdown: () => void; shutdownGracefully: (timeoutMs?: number) => Promise<void>;
+  recoveryReport: RecoveryReport;
+  runMaintenanceTick: (options?: { now?: Date; force?: boolean }) => MaintenanceTickReport;
+  shutdown: () => void; shutdownGracefully: (timeoutMs?: number) => Promise<void>;
 }
 
 export interface BootstrapOverrides {
@@ -536,6 +548,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       runtime.emit({ type: "inbox.updated", approvalId });
     },
     traceStore,
+    path.join(config.dataDir, "worktrees"),
   );
   let routinesRef: RoutineManager | null = null;
   const forgetAndBackup = new ForgetAndBackupService(db, cognitiveIndex, () => {
@@ -631,6 +644,70 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   }, Math.max(100, overrides.learningIntervalMs ?? 45_000));
   learningTimer?.unref?.();
 
+  const DAILY_MAINTENANCE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+  const runMaintenanceTick = (options: { now?: Date; force?: boolean } = {}): MaintenanceTickReport => {
+    const nowDate = options.now ?? new Date();
+    const nowMs = nowDate.getTime();
+    const nowIsoStr = nowDate.toISOString();
+    const report: MaintenanceTickReport = {
+      backupCreated: false,
+      backupsPruned: 0,
+      traceGcRan: false,
+      traceGcDeletedRuns: 0,
+      traceGcDeletedBlobs: 0,
+      traceGcDeletedRunFiles: 0,
+    };
+    if (shuttingDown) {
+      report.skippedReason = "shutting_down";
+      return report;
+    }
+    if (!options.force && (db.getState("restore_paused") === "true" || db.getState("pause_all_background") === "true")) {
+      report.skippedReason = "background_paused";
+      return report;
+    }
+
+    const lastBackupAt = db.getState("last_auto_manifest_backup_at");
+    const lastBackupMs = lastBackupAt ? Date.parse(lastBackupAt) : NaN;
+    if (options.force || !Number.isFinite(lastBackupMs) || nowMs - lastBackupMs >= DAILY_MAINTENANCE_INTERVAL_MS) {
+      try {
+        forgetAndBackup.createManifestBackup("daily_auto");
+        report.backupCreated = true;
+        report.backupsPruned = forgetAndBackup.pruneManifestBackups(Math.max(3, config.maxBackups));
+        db.setState("last_auto_manifest_backup_at", nowIsoStr);
+      } catch {
+        console.error("[personal-agent] Daily automatic manifest backup failed.");
+      }
+    }
+
+    const lastGcAt = db.getState("last_auto_trace_gc_at");
+    const lastGcMs = lastGcAt ? Date.parse(lastGcAt) : NaN;
+    if (options.force || !Number.isFinite(lastGcMs) || nowMs - lastGcMs >= DAILY_MAINTENANCE_INTERVAL_MS) {
+      try {
+        const gc = traceStore.runGc({ now: nowDate, traceRetentionDays: 30, acpRetentionDays: 7, dryRun: false });
+        report.traceGcRan = true;
+        report.traceGcDeletedRuns = gc.deletedRuns;
+        report.traceGcDeletedBlobs = gc.deletedBlobs;
+        report.traceGcDeletedRunFiles = gc.deletedRunFiles;
+        db.setState("last_auto_trace_gc_at", nowIsoStr);
+      } catch {
+        console.error("[personal-agent] Daily automatic trace GC failed.");
+      }
+    }
+
+    return report;
+  };
+
+  const maintenanceTimer = overrides.disableBackgroundTimers ? undefined : setInterval(() => {
+    if (shuttingDown) return;
+    runMaintenanceTick();
+  }, 60 * 60 * 1000);
+  maintenanceTimer?.unref?.();
+  const startupMaintenanceTimer = overrides.disableBackgroundTimers ? undefined : setTimeout(() => {
+    if (shuttingDown) return;
+    runMaintenanceTick();
+  }, 15_000);
+  startupMaintenanceTimer?.unref?.();
+
   if (!overrides.disableBackgroundTimers) {
     queueMicrotask(() => {
       if (shuttingDown) return;
@@ -647,6 +724,8 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     if (routineTimer) clearInterval(routineTimer);
     if (watchdogTimer) clearInterval(watchdogTimer);
     if (learningTimer) clearInterval(learningTimer);
+    if (maintenanceTimer) clearInterval(maintenanceTimer);
+    if (startupMaintenanceTimer) clearTimeout(startupMaintenanceTimer);
   };
   const shutdown = () => {
     if (shutdownComplete) return;
@@ -678,6 +757,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     config, db, backupService, credBroker, budgetLedger, gateway, toolGateway, workspace, pimBackend,
     memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, runtime, workSessions, orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, acpExecutor, executorRouter, legacyMemoryMigration, server, recoveryReport,
     notifications, routines, browserAdapter, traceStore, traceQueries,
+    runMaintenanceTick,
     shutdown,
     shutdownGracefully,
   };

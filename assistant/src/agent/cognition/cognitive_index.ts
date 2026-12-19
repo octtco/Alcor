@@ -4,9 +4,9 @@ import type {
   ContextManifestMemoryCandidate, MessageRecord, StoredDataClass, TopicBoostSlot,
 } from "../../types.ts";
 import {
-  type MarkdownVault, type TransitionEntityStateInput, type UpsertCandidateInput, type UpsertNoteInput,
-  type UpsertRuleInput, type UpsertSkillInput, type UpsertWikiPageInput, type VaultDocument, type VaultWriteResult,
-  normalizeScope, normalizeVisibility,
+  type CandidatePromotionResult, type MarkdownVault, type TransitionEntityStateInput, type UpsertCandidateInput,
+  type UpsertNoteInput, type UpsertRuleInput, type UpsertSkillInput, type UpsertWikiPageInput, type VaultDocument,
+  type VaultWriteResult, normalizeScope, normalizeVisibility,
 } from "./markdown_vault.ts";
 
 export function extractLexicalTerms(text: string): string[] {
@@ -86,6 +86,58 @@ export class CognitiveIndex {
     if (!res.ok) return res;
     try { this.upsertDocument(res.document, { internalWrite: true }); return res; }
     catch (err) { return { ...res, syncPending: true, syncError: err instanceof Error ? err.message : String(err) }; }
+  }
+
+  /**
+   * Promotes an eligible repeatedly-observed user candidate to an active Preference Wiki page
+   * and synchronizes both the new Wiki page and the superseded candidate into the derived index.
+   */
+  public promoteCandidateAndSync(
+    candidateId: string,
+    options: { minSupport?: number; force?: boolean } = {},
+  ): CandidatePromotionResult {
+    const res = this.vault.promoteCandidateToPreferenceWiki(candidateId, options);
+    if (res.promoted) {
+      if (res.wiki) this.upsertDocument(res.wiki, { internalWrite: true });
+      if (res.candidate) this.upsertDocument(res.candidate, { internalWrite: true });
+    }
+    return res;
+  }
+
+  /**
+   * Consolidates duplicate active candidates with matching `(visibility, scope, authority, normalizedTitle)`
+   * and promotes any eligible active candidates that have reached `minSupport` independent user observations.
+   */
+  public consolidateCandidatesAndPromote(options: { minSupport?: number } = {}): {
+    mergedGroups: number;
+    supersededIds: string[];
+    promoted: Array<{ candidateId: string; wikiId: string; title: string; supportCount: number }>;
+  } {
+    const merged = this.vault.consolidateDuplicateCandidates();
+    for (const id of [...merged.primaryIds, ...merged.supersededIds]) {
+      const fresh = this.vault.readDocumentById(id);
+      if (fresh) this.upsertDocument(fresh, { internalWrite: true });
+    }
+    const promoted: Array<{ candidateId: string; wikiId: string; title: string; supportCount: number }> = [];
+    const activeCandidates = this.vault.scanAll().filter(
+      (d) => d.kind === "candidate" && d.state === "candidate" && !d.promotedTo,
+    );
+    for (const cand of activeCandidates) {
+      const promo = this.promoteCandidateAndSync(cand.id, options);
+      if (promo.promoted && promo.wiki) {
+        promoted.push({
+          candidateId: cand.id,
+          wikiId: promo.wiki.id,
+          title: promo.wiki.title,
+          supportCount: promo.supportCount,
+        });
+      }
+    }
+    return {
+      mergedGroups: merged.mergedGroups,
+      supersededIds: merged.supersededIds,
+      promoted,
+    };
   }
 
   public upsertNoteAndSync(input: UpsertNoteInput): VaultWriteResult & { syncPending?: boolean; syncError?: string } {

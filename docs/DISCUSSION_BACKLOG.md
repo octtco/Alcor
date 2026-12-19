@@ -240,14 +240,12 @@
   - **位置**：[markdown_vault.ts](../assistant/src/agent/cognition/markdown_vault.ts#L1371-L1391)、[db.ts](../assistant/src/kernel/db.ts#L910-L936)
   - **问题**：两端独立跑 `enforceRevocationsOnDisk()` 后内容语义一致但 `updatedAt`/`syncClock` 不同，导致磁盘 `contentHash` 分叉；`semanticSig` 仅返回 `unchanged` 不收敛哈希，下一次正常更新必触发假 `.conflict.*.md`。另 `importRemoteSessionIfMissing` 遇已有会话直接早退，不会同步更新对端 `side_chats` 标题、状态和蒸馏总结。
   - **验收方向**：`semanticSig` 命中时按确定性平局规则收敛至同一 `contentHash`（并将 `evidence` 纳入语义签名）；`importRemoteSessionIfMissing` 按较新 `updatedAt` 更新 `sessions.title/status` 与 `side_chats.topic/status/distilled_summary/distilled_refs_json`。
-- [ ] **`S03`（P1 · 自动学习上下文）`listMessagesAround` 漏选隐式 `rowid` 致同毫秒乱序 + 宽批次丢弃新消息紧邻上文**
-  - **位置**：[db.ts](../assistant/src/kernel/db.ts#L837-L983)、[learning_worker.ts](../assistant/src/agent/orchestration/learning_worker.ts#L463-L485)
-  - **问题**：SQLite `SELECT * FROM messages` 不含 `rowid`，导致 `Number(row.rowid ?? 0)` 恒为 `0`、同毫秒消息退化为按随机 UUID 排序，极端情况下关闭学习期的助手回复排在用户消息前绕过 `prevUserExcluded`；另跨 >64 条消息的批次仍硬合并，导致后一条短回答丢失紧邻问句。
-  - **验收方向**：`listMessagesAround` 全部 SQL 显式 `SELECT rowid AS _rowid, *` 并按 `_rowid` 排序；`turnBatches` 按消息跨度/时间间隔拆桶，确保每条目标消息都携带紧邻上下文。
-- [ ] **`S09`（P2 · 自动学习容错）重试中的失败学习事件仍与健康新消息合并成批**
-  - **位置**：[learning_worker.ts](../assistant/src/agent/orchestration/learning_worker.ts#L463-L485)
-  - **问题**：已失败进入重试的单个毒丸事件（`retryCount > 0`）在退避到期后与健康新消息合并进同一 `turnBatch`，会把健康新消息一并拖入 `failed`。
-  - **验收方向**：凡 `event.retryCount > 0` 或 `status === "failed"` 的事件不参与多事件批合并，单独 1 条隔离重试。
+- [x] **`S03`（P1 · 自动学习上下文）`listMessagesAround` 漏选隐式 `rowid` 致同毫秒乱序 + 宽批次丢弃新消息紧邻上文**（已于 `feat/backend-observability` 修复并纳入 `foundation_hardening.test.ts`）
+  - **位置**：[db.ts](../assistant/src/kernel/db.ts)、[learning_worker.ts](../assistant/src/agent/orchestration/learning_worker.ts)
+  - **修复结果**：`listMessagesAround` 全部 4 条 SQL 显式 `SELECT rowid AS _rowid, *` 并按 `_rowid` 排序；`LearningWorker` 按消息数量（≤8）、时间间隔（≤30 分钟）与 `rowid` 跨度（≤40）拆桶，确保后一条短回答始终携带紧邻问句。
+- [x] **`S09`（P2 · 自动学习容错）重试中的失败学习事件仍与健康新消息合并成批**（已于 `feat/backend-observability` 修复并纳入 `foundation_hardening.test.ts`）
+  - **位置**：[learning_worker.ts](../assistant/src/agent/orchestration/learning_worker.ts)
+  - **修复结果**：凡 `event.retryCount > 0` 的重试事件改走独立批次键 `retry:<eventId>` 隔离执行，不再与健康新消息合并成批。
 - [ ] **`S10`（P2 · 10 万行性能）`reviseMessage` 与 `supersedeMessagesFrom` 仍全表扫 `db.listMessages`**
   - **位置**：[routes.ts](../assistant/src/agent/server/routes.ts#L243)、[db.ts](../assistant/src/kernel/db.ts#L922)
   - **问题**：在 10 万条消息的主会话中编辑/重试最后一条消息仍触发 2 次全表扫（加载 200,004 行，~370ms）。

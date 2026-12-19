@@ -987,14 +987,14 @@ export class KernelDatabase {
 
     const beforeRows = beforeLimit > 0
       ? this.db.query<RowObj, [string, string, number, number]>(
-          `SELECT * FROM messages
+          `SELECT rowid AS _rowid, * FROM messages
            WHERE session_id = ? AND ${visibleMessage} AND (created_at, rowid) < (?, ?)
            ORDER BY created_at DESC, rowid DESC LIMIT ?`,
         ).all(sessionId, first.created_at, first.rowid, beforeLimit).reverse()
       : [];
 
     const betweenRows = this.db.query<RowObj, [string, string, number, string, number, number]>(
-      `SELECT * FROM messages
+      `SELECT rowid AS _rowid, * FROM messages
        WHERE session_id = ? AND ${visibleMessage}
          AND (created_at, rowid) >= (?, ?)
          AND (created_at, rowid) <= (?, ?)
@@ -1003,7 +1003,7 @@ export class KernelDatabase {
 
     const afterRows = afterLimit > 0
       ? this.db.query<RowObj, [string, string, number, number]>(
-          `SELECT * FROM messages
+          `SELECT rowid AS _rowid, * FROM messages
            WHERE session_id = ? AND ${visibleMessage} AND (created_at, rowid) > (?, ?)
            ORDER BY created_at ASC, rowid ASC LIMIT ?`,
         ).all(sessionId, last.created_at, last.rowid, afterLimit)
@@ -1011,7 +1011,7 @@ export class KernelDatabase {
 
     // R03: Explicitly fetch EVERY requested targetMessageId so `maxBetween` truncation can NEVER drop a target message!
     const explicitTargetRows = this.db.query<RowObj, string[]>(
-      `SELECT * FROM messages WHERE session_id = ? AND id IN (${placeholders}) AND ${visibleMessage} ORDER BY created_at ASC, rowid ASC`,
+      `SELECT rowid AS _rowid, * FROM messages WHERE session_id = ? AND id IN (${placeholders}) AND ${visibleMessage} ORDER BY created_at ASC, rowid ASC`,
     ).all(sessionId, ...ids);
 
     const byId = new Map<string, { createdAt: string; rowid: number; msg: MessageRecord }>();
@@ -1019,7 +1019,7 @@ export class KernelDatabase {
       for (const row of rows) {
         const mapped = this.mapMessage(row);
         if (byId.has(mapped.id)) continue;
-        byId.set(mapped.id, { createdAt: mapped.createdAt, rowid: Number(row.rowid ?? 0), msg: mapped });
+        byId.set(mapped.id, { createdAt: mapped.createdAt, rowid: Number(row._rowid ?? row.rowid ?? 0), msg: mapped });
       }
     };
     addRows(beforeRows);
@@ -1030,6 +1030,35 @@ export class KernelDatabase {
     return Array.from(byId.values())
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.rowid - b.rowid || a.msg.id.localeCompare(b.msg.id))
       .map((e) => e.msg);
+  }
+
+  /** S03: O(1) indexed rowid lookup used to split wide learning batches without full-table scans. */
+  public getMessageRowId(sessionId: string, messageId: string): number | null {
+    const row = this.db.query<{ _rowid: number }, [string, string]>(
+      "SELECT rowid AS _rowid FROM messages WHERE session_id = ? AND id = ?",
+    ).get(sessionId, messageId);
+    return row ? Number(row._rowid) : null;
+  }
+
+  /** S03: Bounded indexed count of chronological visible messages strictly between two `(created_at, rowid)` anchors (immune to backdated historical imports). */
+  public countMessagesBetween(
+    sessionId: string,
+    first: { createdAt: string; rowid: number },
+    second: { createdAt: string; rowid: number },
+    limit = 64,
+  ): number {
+    const cap = boundedInt(limit, 64, 1, 500);
+    const row = this.db.query<{ cnt: number }, [string, string, number, string, number, number]>(
+      `SELECT COUNT(*) AS cnt FROM (
+         SELECT 1 FROM messages
+         WHERE session_id = ?
+           AND ${visibleMessage}
+           AND (created_at, rowid) > (?, ?)
+           AND (created_at, rowid) < (?, ?)
+         LIMIT ?
+       )`,
+    ).get(sessionId, first.createdAt, first.rowid, second.createdAt, second.rowid, cap);
+    return Number(row?.cnt ?? 0);
   }
 
   /** R13: O(1) indexed freshness probe for control fast-path without scanning 100k messages. */

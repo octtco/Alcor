@@ -90,8 +90,9 @@ const LEARNING_PROPOSAL_SYSTEM_PROMPT = [
   "    // 1) Create or update an entity/fact/decision:",
   "    { \"kind\": \"entity_transition\", \"entityKey\": \"hardware:nut75\", \"title\": \"Nut75 键盘\", \"nextStatus\": \"owned\", \"summary\": \"用户购买并持有 Nut75 键盘\", \"domain\": \"键盘\", \"sourceMessageIds\": [\"msg_1\"] },",
   "    //    (When updating an existing item from `visibleItems`, include `targetItemId` and `expectedVersion`.)",
-  "    // 2) Record a domain-scoped preference candidate:",
+  "    // 2) Record or reinforce a domain-scoped preference candidate:",
   "    { \"kind\": \"preference_candidate\", \"title\": \"键盘外观偏好\", \"summary\": \"用户喜欢键盘上的羽毛图案\", \"domain\": \"键盘\", \"sourceMessageIds\": [\"msg_1\"] },",
+  "    //    (If an existing candidate in `visibleItems` expresses the same preference/behavior, ALWAYS include its `targetItemId` and `expectedVersion` to reinforce it instead of creating a duplicate!)",
   "    // 3) Retract/contradict an existing candidate from `visibleItems`:",
   "    { \"kind\": \"counterexample\", \"targetItemId\": \"cand_xxx\", \"expectedVersion\": 1, \"summary\": \"羽毛图案是同事的偏好，撤回原说法\", \"sourceMessageIds\": [\"msg_2\"] }",
   "  ],",
@@ -466,14 +467,18 @@ export class LearningWorker {
           }
           continue;
         }
-        const batchKey = [
-          event.sessionId,
-          canonicalVisKey(gate.visibility),
-          event.pinnedProvider ?? "",
-          event.pinnedModel ?? "",
-          event.pinnedSlot ?? "companion",
-          origin,
-        ].join("|");
+        // S09: Retrying events (`retryCount > 0`) MUST run isolated (1 event per batch) so a poison retry
+        // never drags healthy new messages in the same session into failure!
+        const batchKey = event.retryCount > 0
+          ? `retry:${event.eventId}`
+          : [
+              event.sessionId,
+              canonicalVisKey(gate.visibility),
+              event.pinnedProvider ?? "",
+              event.pinnedModel ?? "",
+              event.pinnedSlot ?? "companion",
+              origin,
+            ].join("|");
         const list = turnBatches.get(batchKey) ?? [];
         list.push({
           event,
@@ -490,8 +495,57 @@ export class LearningWorker {
       nonBatchEvents.push({ event, visibility: gate.visibility });
     }
 
+    // S03: Split wide healthy batches into contiguous buckets by chronological message span (>40), time gap (>30m), or size (>=8)
+    // so a short reply hours/dozens of messages later NEVER loses its immediately preceding question to `maxBetween` truncation!
+    const MAX_BUCKET_SIZE = 8;
+    const MAX_BUCKET_TIME_GAP_MS = 30 * 60_000;
+    const MAX_BUCKET_MESSAGE_SPAN = 40;
+    const executionBatches: ReadyTurnEvent[][] = [];
+    for (const [key, rawBatch] of turnBatches.entries()) {
+      if (key.startsWith("retry:") || rawBatch.length <= 1) {
+        executionBatches.push(rawBatch);
+        continue;
+      }
+      const decorated = rawBatch.map((item) => ({
+        item,
+        rowId: item.message ? this.db.getMessageRowId(item.event.sessionId, item.message.id) : null,
+        tsMs: item.message ? Date.parse(item.message.createdAt) : NaN,
+      }));
+      decorated.sort((a, b) =>
+        (a.item.message?.createdAt ?? "").localeCompare(b.item.message?.createdAt ?? "")
+        || ((a.rowId ?? 0) - (b.rowId ?? 0)),
+      );
+      let current: typeof decorated = [];
+      for (const entry of decorated) {
+        if (current.length === 0) {
+          current.push(entry);
+          continue;
+        }
+        const first = current[0]!;
+        const prev = current.at(-1)!;
+        const sizeExceeded = current.length >= MAX_BUCKET_SIZE;
+        const timeGapExceeded = Number.isFinite(entry.tsMs) && Number.isFinite(prev.tsMs)
+          && (entry.tsMs - prev.tsMs) > MAX_BUCKET_TIME_GAP_MS;
+        const messageSpanExceeded = entry.rowId != null && first.rowId != null && entry.item.message && first.item.message
+          ? this.db.countMessagesBetween(
+              entry.item.event.sessionId,
+              { createdAt: first.item.message.createdAt, rowid: first.rowId },
+              { createdAt: entry.item.message.createdAt, rowid: entry.rowId },
+              MAX_BUCKET_MESSAGE_SPAN + 1,
+            ) > MAX_BUCKET_MESSAGE_SPAN
+          : false;
+        if (sizeExceeded || timeGapExceeded || messageSpanExceeded) {
+          executionBatches.push(current.map((e) => e.item));
+          current = [entry];
+        } else {
+          current.push(entry);
+        }
+      }
+      if (current.length > 0) executionBatches.push(current.map((e) => e.item));
+    }
+
     // 1. Run coalesced `turn_learning_extract` batches with per-event metadata preservation & per-decision fault isolation (R03, R04 / R09).
-    for (const batch of turnBatches.values()) {
+    for (const batch of executionBatches) {
       const lead = batch[0]!;
       const targetMessages = batch.map((b) => b.message!).filter(Boolean);
       const perMessageMeta = new Map(
@@ -1165,7 +1219,38 @@ export class LearningWorker {
         recordProposalOutcome({ index: idx, kind: decision.kind, decision: "rejected", reason: res.reason, targetItemId: existingTargetDoc?.id ?? null, writtenDocRef: null, sourceMessageIds: uniqueCitedIds });
       } else if (!res.unchanged) {
         written += 1;
-        recordProposalOutcome({ index: idx, kind: decision.kind, decision: "accepted", reason: isCounterexample ? "counterexample_recorded" : (res.created ? "candidate_created" : "candidate_updated"), targetItemId: existingTargetDoc?.id ?? null, writtenDocRef: `${res.document.id}@v${res.document.version}`, sourceMessageIds: uniqueCitedIds });
+        let promotedDocRef: string | null = null;
+        if (!isCounterexample && origin === "user") {
+          const promo = this.cognitiveIndex.promoteCandidateAndSync(res.document.id, { minSupport: 2 });
+          if (promo.promoted && promo.wiki) {
+            promotedDocRef = `${promo.wiki.id}@v${promo.wiki.version}`;
+            this.db.appendAuditEvent({
+              eventType: "learning.candidate_promoted",
+              sessionId: event.sessionId,
+              actor: "system",
+              dataClass: "public",
+              payload: {
+                candidateId: res.document.id,
+                wikiId: promo.wiki.id,
+                supportCount: promo.supportCount,
+                title: promo.wiki.title,
+              },
+            });
+          }
+        }
+        recordProposalOutcome({
+          index: idx,
+          kind: decision.kind,
+          decision: "accepted",
+          reason: isCounterexample
+            ? "counterexample_recorded"
+            : promotedDocRef
+              ? "candidate_promoted_to_preference_wiki"
+              : (res.created ? "candidate_created" : "candidate_updated"),
+          targetItemId: existingTargetDoc?.id ?? null,
+          writtenDocRef: promotedDocRef ?? `${res.document.id}@v${res.document.version}`,
+          sourceMessageIds: uniqueCitedIds,
+        });
       } else {
         recordProposalOutcome({ index: idx, kind: decision.kind, decision: "unchanged", reason: "idempotent_unchanged", targetItemId: existingTargetDoc?.id ?? null, writtenDocRef: `${res.document.id}@v${res.document.version}`, sourceMessageIds: uniqueCitedIds });
       }
@@ -1232,6 +1317,23 @@ export class LearningWorker {
         idempotencyKey: event.idempotencyKey,
       });
       if (!res.ok) throw new Error(res.reason);
+      if (!res.unchanged && event.eventType === "preference_candidate" && origin === "user" && evidence.role !== "counterexample") {
+        const promo = this.cognitiveIndex.promoteCandidateAndSync(res.document.id, { minSupport: 2 });
+        if (promo.promoted && promo.wiki) {
+          this.db.appendAuditEvent({
+            eventType: "learning.candidate_promoted",
+            sessionId: event.sessionId,
+            actor: "system",
+            dataClass: "public",
+            payload: {
+              candidateId: res.document.id,
+              wikiId: promo.wiki.id,
+              supportCount: promo.supportCount,
+              title: promo.wiki.title,
+            },
+          });
+        }
+      }
       return;
     }
 

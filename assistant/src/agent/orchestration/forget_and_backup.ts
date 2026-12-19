@@ -525,6 +525,29 @@ export class ForgetAndBackupService {
     return results.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.name.localeCompare(a.name));
   }
 
+  /** Prunes oldest managed T6 manifest snapshots beyond `maxKeep` (defaults to 7) so daily auto-backups stay bounded. */
+  public pruneManifestBackups(maxKeep = 7): number {
+    const keep = Math.max(1, Math.floor(maxKeep));
+    const list = this.listManifestBackups();
+    if (list.length <= keep) return 0;
+    let deleted = 0;
+    for (const entry of list.slice(keep)) {
+      try {
+        fs.rmSync(entry.snapshotDir, { recursive: true, force: true });
+        deleted += 1;
+      } catch { /* ignore concurrent cleanup */ }
+    }
+    if (deleted > 0) {
+      this.db.appendAuditEvent({
+        eventType: "db.manifest_backups_pruned",
+        actor: "system",
+        dataClass: "public",
+        payload: { deleted, kept: keep },
+      });
+    }
+    return deleted;
+  }
+
   /** Resolves a managed manifest snapshot name or path strictly inside `backupsDir` (prevents path traversal). */
   public resolveManagedManifestBackup(nameOrPath: string): string {
     const raw = nameOrPath.trim();

@@ -70,12 +70,21 @@ export class RoutineManager {
     this.file = path.join(deps.dataDir, "routines.json");
     if (fs.existsSync(this.file)) {
       const records: RoutineRecord[] = JSON.parse(fs.readFileSync(this.file, "utf8"));
-      this.records = records.map((r) => ({ ...r, ...validate(r) }));
+      let migrated = false;
+      this.records = records.map((r) => {
+        if (r.id === "rtn_morning_brief" && typeof r.goal === "string" && r.goal.includes("reminders_list_agent_inbox()")) {
+          migrated = true;
+          const fixedGoal = r.goal.replaceAll("reminders_list_agent_inbox()", 'reminder_agent_inbox(action="list")');
+          return { ...r, ...validate({ ...r, goal: fixedGoal }) };
+        }
+        return { ...r, ...validate(r) };
+      });
+      if (migrated) this.save(this.records);
     } else {
       fs.mkdirSync(deps.dataDir, { recursive: true, mode: 0o700 });
       this.save([this.makeRecord("rtn_morning_brief", {
         title: "每日晨间简报", enabled: false, schedule: { kind: "daily", time: "08:30" }, dataClass: "personal",
-        goal: "先调用 calendar_list_events(daysAhead=2) 和 reminders_list_agent_inbox() 核实今日与明日的真实日程与待办，再基于工具返回的真实结果整理简洁的每日晨间简报。若工具调用失败或无权限，必须如实说明无法核实，严禁编造或声称 0 项。",
+        goal: "先调用 calendar_list_events(daysAhead=2) 和 reminder_agent_inbox(action=\"list\") 核实今日与明日的真实日程与待办，再基于工具返回的真实结果整理简洁的每日晨间简报。若工具调用失败或无权限，必须如实说明无法核实，严禁编造或声称 0 项。",
       })]);
     }
   }
