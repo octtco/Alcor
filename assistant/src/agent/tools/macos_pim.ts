@@ -10,7 +10,7 @@ export interface AgentReminderItem { id: string; listName: string; title: string
 export interface PimBackend {
   readonly backendName: string;
   listUpcomingEvents(daysAhead: number): Promise<CalendarEventItem[]>;
-  createCalendarEvent(input: { calendarName: string; title: string; startIso: string; endIso: string; notes?: string }): Promise<CalendarEventItem>;
+  createCalendarEvent(input: { calendarName?: string; title: string; startIso: string; endIso: string; notes?: string }): Promise<CalendarEventItem>;
   listAgentInboxReminders(): Promise<AgentReminderItem[]>;
   upsertAgentInboxReminder(input: { title: string; dueIso?: string | null; notes?: string; idempotencyKey: string }): Promise<{ item: AgentReminderItem; deduplicated: boolean }>;
   completeAgentInboxReminder(agentTag: string): Promise<{ updated: boolean }>;
@@ -57,8 +57,9 @@ export class InMemoryPimBackend implements PimBackend {
     return this.events.filter((e) => { const ts = Date.parse(e.startIso); return Number.isFinite(ts) && ts >= now - 3_600_000 && ts <= limit; });
   }
 
-  public async createCalendarEvent(input: { calendarName: string; title: string; startIso: string; endIso: string; notes?: string }): Promise<CalendarEventItem> {
-    const item: CalendarEventItem = { id: `evt_${crypto.randomUUID().slice(0, 12)}`, ...input };
+  public async createCalendarEvent(input: { calendarName?: string; title: string; startIso: string; endIso: string; notes?: string }): Promise<CalendarEventItem> {
+    const calendarName = input.calendarName?.trim() || "Default";
+    const item: CalendarEventItem = { id: `evt_${crypto.randomUUID().slice(0, 12)}`, ...input, calendarName };
     this.events.push(item);
     return item;
   }
@@ -161,12 +162,43 @@ const HELPER_INFO_PLIST = `<?xml version="1.0" encoding="UTF-8"?>
 </plist>
 `;
 
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+async function terminatePidFromFile(pidFilePath: string): Promise<void> {
+  if (!fs.existsSync(pidFilePath)) return;
+  let pid = NaN;
+  try {
+    pid = Number.parseInt(fs.readFileSync(pidFilePath, "utf8").trim(), 10);
+  } catch {
+    return;
+  }
+  if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) return;
+  try { process.kill(pid, "SIGTERM"); } catch { return; }
+  for (let i = 0; i < 6; i += 1) {
+    if (!isPidAlive(pid)) return;
+    await Bun.sleep(50);
+  }
+  try { process.kill(pid, "SIGKILL"); } catch { /* already exited */ }
+  await Bun.sleep(50);
+}
+
 async function defaultCommandRunner(cmd: string[], options: { timeoutMs: number }): Promise<PimCommandResult> {
   const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe" });
   let timedOut = false;
+  let forceKillTimer: ReturnType<typeof setTimeout> | null = null;
   const timer = setTimeout(() => {
     timedOut = true;
     try { proc.kill("SIGTERM"); } catch { /* process already exited */ }
+    forceKillTimer = setTimeout(() => {
+      try { proc.kill("SIGKILL"); } catch { /* process already exited */ }
+    }, 250);
   }, Math.max(100, options.timeoutMs));
   try {
     const [stdout, stderr, exitCode] = await Promise.all([
@@ -183,6 +215,7 @@ async function defaultCommandRunner(cmd: string[], options: { timeoutMs: number 
     };
   } finally {
     clearTimeout(timer);
+    if (forceKillTimer) clearTimeout(forceKillTimer);
   }
 }
 
@@ -303,16 +336,26 @@ export class MacOSPimBackend implements PimBackend {
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "alcor-pim-"));
     const outPath = path.join(tmpDir, "out.json");
+    const pidPath = path.join(tmpDir, "helper.pid");
     const inputPath = opts.inputJson !== undefined ? path.join(tmpDir, "in.json") : null;
     try {
       if (inputPath) {
         fs.writeFileSync(inputPath, JSON.stringify(opts.inputJson), { encoding: "utf8", mode: 0o600 });
       }
-      const helperArgs = ["--cmd", cmd, "--out", outPath, ...(inputPath ? ["--input", inputPath] : []), ...(opts.args ?? [])];
+      const helperArgs = [
+        "--cmd", cmd,
+        "--out", outPath,
+        "--pid-file", pidPath,
+        ...(inputPath ? ["--input", inputPath] : []),
+        ...(opts.args ?? []),
+      ];
       const timeoutMs = opts.timeoutMs ?? (opts.sideEffect ? this.writeTimeoutMs : this.readTimeoutMs);
       const res = await this.runCmd(["/usr/bin/open", "-W", "-g", "-j", "-n", appPath, "--args", ...helperArgs], { timeoutMs });
 
       if (res.timedOut || res.signalCode === "SIGTERM") {
+        // `/usr/bin/open -W` launches the helper via LaunchServices, so killing `open` alone can leave the helper running;
+        // terminate the recorded helper PID before removing `tmpDir`.
+        await terminatePidFromFile(pidPath);
         const msg = opts.sideEffect
           ? `macOS EventKit write (${cmd}) timed out after ${timeoutMs}ms (possibly awaiting macOS Calendar/Reminders permission confirmation).`
           : `macOS EventKit read (${cmd}) timed out after ${timeoutMs}ms — 可能正在等待 Mac 桌面弹出「Alcor 日历助手」日历/提醒事项授权确认，请在 Mac「系统设置 → 隐私与安全性 → 日历/提醒事项」中允许「Alcor 日历助手」后重试。`;
@@ -380,16 +423,17 @@ export class MacOSPimBackend implements PimBackend {
     );
   }
 
-  public async createCalendarEvent(input: { calendarName: string; title: string; startIso: string; endIso: string; notes?: string }): Promise<CalendarEventItem> {
+  public async createCalendarEvent(input: { calendarName?: string; title: string; startIso: string; endIso: string; notes?: string }): Promise<CalendarEventItem> {
     const normalized = {
       ...input,
+      calendarName: input.calendarName?.trim() || undefined,
       startIso: normalizeLocalIsoTimestamp(input.startIso),
       endIso: normalizeLocalIsoTimestamp(input.endIso),
     };
     return this.withEventKitOrJxaFallback(
       () => this.runEventKit<CalendarEventItem>("create_event", { inputJson: normalized, sideEffect: true }),
       () => {
-        const script = `function run(a){const p=JSON.parse(a[0]),app=Application("Calendar"),cs=app.calendars.whose({name:p.calendarName})(),c=cs.length?cs[0]:app.calendars()[0];if(!c)throw new Error("No macOS calendar available");const ev=app.Event({summary:p.title,startDate:new Date(p.startIso),endDate:new Date(p.endIso),description:p.notes||""});c.events.push(ev);return JSON.stringify({id:String(ev.uid()),calendarName:c.name(),title:p.title,startIso:p.startIso,endIso:p.endIso,notes:p.notes||""});}`;
+        const script = `function run(a){const p=JSON.parse(a[0]),app=Application("Calendar"),req=(p.calendarName||"").trim(),useDef=!req||req.toLowerCase()==="default"||req==="默认";let c=null;if(useDef){c=app.calendars()[0];}else{const cs=app.calendars.whose({name:req})();c=cs.length?cs[0]:null;if(!c){const avail=app.calendars().map(x=>x.name()).join(", ");throw new Error("Calendar '"+req+"' not found. Available calendars: "+avail);}}if(!c)throw new Error("No macOS calendar available");const ev=app.Event({summary:p.title,startDate:new Date(p.startIso),endDate:new Date(p.endIso),description:p.notes||""});c.events.push(ev);return JSON.stringify({id:String(ev.uid()),calendarName:c.name(),title:p.title,startIso:p.startIso,endIso:p.endIso,notes:p.notes||""});}`;
         return this.runJxa<CalendarEventItem>(script, [JSON.stringify(normalized)], { sideEffect: true });
       },
     );
@@ -492,11 +536,11 @@ export function createPimTools(backend: PimBackend): ToolHandler[] {
     {
       descriptor: {
         name: "calendar_create_event", description: "在用户本机日历中创建新日程（默认免审批直接执行，可在隐私与权限中调整）。",
-        parameters: { type: "object", properties: { calendarName: { type: "string", minLength: 1, maxLength: 80 }, title: { type: "string", minLength: 1, maxLength: 160 }, startIso: { type: "string", minLength: 10, description: "ISO-8601 开始时间（推荐带时区偏移如 2026-12-20T18:00:00+08:00，无时区按本机时区解析）。" }, endIso: { type: "string", minLength: 10, description: "ISO-8601 结束时间（推荐带时区偏移如 2026-12-20T19:00:00+08:00，无时区按本机时区解析）。" }, notes: { type: "string", maxLength: 600 } }, required: ["calendarName", "title", "startIso", "endIso"], additionalProperties: false },
+        parameters: { type: "object", properties: { calendarName: { type: "string", minLength: 1, maxLength: 80, description: "可选目标日历名；省略或填\"默认\"/\"default\"则写入系统默认日历；显式指定不存在的日历名会报错并返回可用列表。" }, title: { type: "string", minLength: 1, maxLength: 160 }, startIso: { type: "string", minLength: 10, description: "ISO-8601 开始时间（推荐带时区偏移如 2026-12-20T18:00:00+08:00，无时区按本机时区解析）。" }, endIso: { type: "string", minLength: 10, description: "ISO-8601 结束时间（推荐带时区偏移如 2026-12-20T19:00:00+08:00，无时区按本机时区解析）。" }, notes: { type: "string", maxLength: 600 } }, required: ["title", "startIso", "endIso"], additionalProperties: false },
         defaultPermission: "auto_allow", sideEffect: true, egressTarget: "local", resultDataClass: "personal",
       },
       async execute(args) {
-        return { output: await backend.createCalendarEvent({ calendarName: String(args.calendarName), title: String(args.title), startIso: normalizeLocalIsoTimestamp(String(args.startIso)), endIso: normalizeLocalIsoTimestamp(String(args.endIso)), notes: typeof args.notes === "string" ? args.notes : undefined }), dataClass: "personal" };
+        return { output: await backend.createCalendarEvent({ calendarName: typeof args.calendarName === "string" ? args.calendarName : undefined, title: String(args.title), startIso: normalizeLocalIsoTimestamp(String(args.startIso)), endIso: normalizeLocalIsoTimestamp(String(args.endIso)), notes: typeof args.notes === "string" ? args.notes : undefined }), dataClass: "personal" };
       },
     },
   ];

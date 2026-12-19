@@ -509,10 +509,11 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     }
   });
 
+  const worktreesBaseDir = overrides.acpConfig?.worktreesBaseDir ?? path.join(config.dataDir, "worktrees");
   const acpExecutor = new AcpExecutor(
     {
       defaultCwd: workspace.workspaceDir,
-      worktreesBaseDir: path.join(config.dataDir, "worktrees"),
+      worktreesBaseDir,
       env,
       ...overrides.acpConfig,
     },
@@ -548,7 +549,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       runtime.emit({ type: "inbox.updated", approvalId });
     },
     traceStore,
-    path.join(config.dataDir, "worktrees"),
+    worktreesBaseDir,
   );
   let routinesRef: RoutineManager | null = null;
   const forgetAndBackup = new ForgetAndBackupService(db, cognitiveIndex, () => {

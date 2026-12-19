@@ -49,7 +49,7 @@ struct CompleteReminderResultDTO: Encodable {
 }
 
 struct CreateEventInput: Decodable {
-    let calendarName: String
+    let calendarName: String?
     let title: String
     let startIso: String
     let endIso: String
@@ -225,7 +225,7 @@ func ensureReminderFullAccess(store: EKEventStore, outPath: String?) {
     )
 }
 
-func fetchIncompleteReminders(store: EKEventStore, calendar: EKCalendar) -> [EKReminder] {
+func fetchIncompleteReminders(store: EKEventStore, calendar: EKCalendar, outPath: String?) -> [EKReminder] {
     let pred = store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil, calendars: [calendar])
     let sem = DispatchSemaphore(value: 0)
     var fetched: [EKReminder] = []
@@ -233,7 +233,9 @@ func fetchIncompleteReminders(store: EKEventStore, calendar: EKCalendar) -> [EKR
         fetched = items ?? []
         sem.signal()
     }
-    _ = sem.wait(timeout: .now() + 12)
+    if sem.wait(timeout: .now() + 12) == .timedOut {
+        fail("Timed out fetching macOS reminders from '\(calendar.title)'.", code: "reminders_timeout", outPath: outPath)
+    }
     return fetched
 }
 
@@ -269,6 +271,9 @@ let args = CommandLine.arguments
 let cmd = argValue("--cmd", in: args) ?? "status"
 let outPath = argValue("--out", in: args)
 let inputPath = argValue("--input", in: args)
+if let pidPath = argValue("--pid-file", in: args), !pidPath.isEmpty {
+    try? "\(ProcessInfo.processInfo.processIdentifier)\n".write(toFile: pidPath, atomically: true, encoding: .utf8)
+}
 let store = EKEventStore()
 
 switch cmd {
@@ -309,9 +314,22 @@ case "create_event":
         fail("Invalid startIso or endIso timestamp.", code: "invalid_input", outPath: outPath)
     }
     let writableCalendars = store.calendars(for: .event).filter { $0.allowsContentModifications }
-    let targetCal = writableCalendars.first { $0.title == input.calendarName }
-        ?? store.defaultCalendarForNewEvents
-        ?? writableCalendars.first
+    let requestedName = (input.calendarName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let useDefault = requestedName.isEmpty || requestedName.lowercased() == "default" || requestedName == "默认"
+    let targetCal: EKCalendar?
+    if useDefault {
+        targetCal = store.defaultCalendarForNewEvents ?? writableCalendars.first
+    } else {
+        targetCal = writableCalendars.first { $0.title == requestedName }
+        if targetCal == nil {
+            let names = writableCalendars.map { $0.title }.sorted().joined(separator: ", ")
+            fail(
+                "Calendar '\(requestedName)' not found among writable macOS calendars. Available calendars: \(names.isEmpty ? "(none)" : names)",
+                code: "calendar_not_found",
+                outPath: outPath
+            )
+        }
+    }
     guard let calendar = targetCal else {
         fail("No writable macOS calendar available.", code: "no_calendar", outPath: outPath)
     }
@@ -342,7 +360,7 @@ case "list_reminders":
     guard let targetCal = store.calendars(for: .reminder).first(where: { $0.title == listName }) else {
         emit(HelperResponse(ok: true, data: [ReminderDTO](), error: nil, errorCode: nil, authStatus: "full_access"), outPath: outPath)
     }
-    let items = fetchIncompleteReminders(store: store, calendar: targetCal)
+    let items = fetchIncompleteReminders(store: store, calendar: targetCal, outPath: outPath)
         .prefix(100)
         .map { reminderToDTO($0, listName: listName) }
     emit(HelperResponse(ok: true, data: Array(items), error: nil, errorCode: nil, authStatus: "full_access"), outPath: outPath)
@@ -370,7 +388,7 @@ case "upsert_reminder":
         }
     }
     let cal = targetCal!
-    let existing = fetchIncompleteReminders(store: store, calendar: cal).map { reminderToDTO($0, listName: listName) }
+    let existing = fetchIncompleteReminders(store: store, calendar: cal, outPath: outPath).map { reminderToDTO($0, listName: listName) }
     let normTitle = input.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     if let dup = existing.first(where: { $0.agentTag == input.tag || $0.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normTitle }) {
         emit(HelperResponse(ok: true, data: UpsertReminderResultDTO(item: dup, deduplicated: true), error: nil, errorCode: nil, authStatus: "full_access"), outPath: outPath)
@@ -407,7 +425,7 @@ case "complete_reminder":
     guard let targetCal = store.calendars(for: .reminder).first(where: { $0.title == listName }) else {
         emit(HelperResponse(ok: true, data: CompleteReminderResultDTO(updated: false), error: nil, errorCode: nil, authStatus: "full_access"), outPath: outPath)
     }
-    let items = fetchIncompleteReminders(store: store, calendar: targetCal)
+    let items = fetchIncompleteReminders(store: store, calendar: targetCal, outPath: outPath)
     if let match = items.first(where: { ($0.notes ?? "").contains(tag) }) {
         match.isCompleted = true
         do {

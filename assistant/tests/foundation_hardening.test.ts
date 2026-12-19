@@ -574,4 +574,62 @@ describe("Foundation Hardening — Daily Ops, Worktree GC, Routine Migration, S0
     expect(app.markdownVault.readDocumentById("cand_legacy_dup_b")?.state).toBe("superseded");
     expect(app.markdownVault.readDocumentById(consolidated.promoted[0]!.wikiId)?.currentStatus).toBe("confirmed_preference");
   });
+
+  test("P2-2 & P2-3: Watchdog cleans custom acpConfig.worktreesBaseDir, and promoteCandidateAndSync reports syncPending on SQLite failure and self-heals", async () => {
+    const dataDir = makeTempDir("pa-fh-p22-p23-");
+    const customWtDir = makeTempDir("pa-fh-custom-wt-");
+    const app = bootstrapAssistant(
+      { ...loadConfig(["--data-dir", dataDir, "--port", "0", "--provider", "mock"], {}), migrationsDir: MIGRATIONS_DIR },
+      {
+        pimBackend: new InMemoryPimBackend(),
+        secretStore: new LocalFileSecretStore(dataDir),
+        acpConfig: { worktreesBaseDir: customWtDir },
+        disableBackgroundTimers: true,
+        disableHttpServer: true,
+      },
+    );
+    apps.push(app);
+
+    // P2-2: stale terminal worktree inside custom worktreesBaseDir is cleaned by Watchdog
+    const doneWork = app.db.createSession({ kind: "work", title: "Custom wt done" });
+    app.db.updateSessionStatus(doneWork.id, "completed");
+    const staleCustomDir = path.join(customWtDir, `${doneWork.id}-att_custom1`);
+    fs.mkdirSync(staleCustomDir, { recursive: true });
+    const oldTime = new Date(Date.now() - 3 * 60 * 60 * 1000);
+    fs.utimesSync(staleCustomDir, oldTime, oldTime);
+
+    const sweep = await app.recoveryWatchdog.runSweep(new Date());
+    expect(sweep.staleWorktreesCleaned).toBe(1);
+    expect(fs.existsSync(staleCustomDir)).toBe(false);
+
+    // P2-3: R08 index write failure during promoteCandidateAndSync returns syncPending without throwing, and heals on syncFromVault()
+    const c1 = app.cognitiveIndex.upsertCandidateAndSync({
+      scope: { domain: "效率" },
+      visibility: { kind: "global" },
+      title: "优先给可执行命令",
+      body: "排查问题时直接给出可直接复制运行的命令。",
+      evidence: { sourceRef: "message:r08_1", occurredAt: "2026-12-18T00:00:00.000Z", origin: "user", role: "support" },
+    });
+    expect(c1.ok).toBe(true);
+    app.cognitiveIndex.upsertCandidateAndSync({
+      scope: { domain: "效率" },
+      visibility: { kind: "global" },
+      title: "优先给可执行命令",
+      body: "不要泛泛而谈，直接附带命令。",
+      evidence: { sourceRef: "message:r08_2", occurredAt: "2026-12-19T00:00:00.000Z", origin: "user", role: "support" },
+    });
+    if (c1.ok) {
+      app.cognitiveIndex.injectNextIndexFailure("SIMULATED_SQLITE_BUSY");
+      const promo = app.cognitiveIndex.promoteCandidateAndSync(c1.document.id, { minSupport: 2 });
+      expect(promo.promoted).toBe(true);
+      expect(promo.syncPending).toBe(true);
+      expect(promo.syncError).toContain("SIMULATED_SQLITE_BUSY");
+      expect(promo.wiki).toBeTruthy();
+      // Disk Wiki already persisted; Watchdog syncFromVault heals the index cleanly!
+      expect(app.cognitiveIndex.getItem(promo.wiki!.id)).toBeNull();
+      app.cognitiveIndex.syncFromVault();
+      expect(app.cognitiveIndex.getItem(promo.wiki!.id)?.currentStatus).toBe("confirmed_preference");
+      expect(app.cognitiveIndex.getItem(c1.document.id)?.state).toBe("superseded");
+    }
+  });
 });

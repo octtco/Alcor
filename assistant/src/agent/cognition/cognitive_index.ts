@@ -95,13 +95,20 @@ export class CognitiveIndex {
   public promoteCandidateAndSync(
     candidateId: string,
     options: { minSupport?: number; force?: boolean } = {},
-  ): CandidatePromotionResult {
+  ): CandidatePromotionResult & { syncPending?: boolean; syncError?: string } {
     const res = this.vault.promoteCandidateToPreferenceWiki(candidateId, options);
-    if (res.promoted) {
-      if (res.wiki) this.upsertDocument(res.wiki, { internalWrite: true });
-      if (res.candidate) this.upsertDocument(res.candidate, { internalWrite: true });
+    if (!res.promoted) return res;
+    let syncError: string | undefined;
+    for (const doc of [res.wiki, res.candidate]) {
+      if (!doc) continue;
+      try {
+        this.upsertDocument(doc, { internalWrite: true });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        syncError = syncError ? `${syncError}; ${msg}` : msg;
+      }
     }
-    return res;
+    return syncError ? { ...res, syncPending: true, syncError } : res;
   }
 
   /**
@@ -112,11 +119,15 @@ export class CognitiveIndex {
     mergedGroups: number;
     supersededIds: string[];
     promoted: Array<{ candidateId: string; wikiId: string; title: string; supportCount: number }>;
+    syncPending?: boolean;
   } {
     const merged = this.vault.consolidateDuplicateCandidates();
+    let syncPending = false;
     for (const id of [...merged.primaryIds, ...merged.supersededIds]) {
       const fresh = this.vault.readDocumentById(id);
-      if (fresh) this.upsertDocument(fresh, { internalWrite: true });
+      if (!fresh) continue;
+      try { this.upsertDocument(fresh, { internalWrite: true }); }
+      catch { syncPending = true; }
     }
     const promoted: Array<{ candidateId: string; wikiId: string; title: string; supportCount: number }> = [];
     const activeCandidates = this.vault.scanAll().filter(
@@ -124,6 +135,7 @@ export class CognitiveIndex {
     );
     for (const cand of activeCandidates) {
       const promo = this.promoteCandidateAndSync(cand.id, options);
+      if (promo.syncPending) syncPending = true;
       if (promo.promoted && promo.wiki) {
         promoted.push({
           candidateId: cand.id,
@@ -137,6 +149,7 @@ export class CognitiveIndex {
       mergedGroups: merged.mergedGroups,
       supersededIds: merged.supersededIds,
       promoted,
+      ...(syncPending ? { syncPending: true } : {}),
     };
   }
 
