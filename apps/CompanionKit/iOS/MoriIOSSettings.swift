@@ -1,4 +1,5 @@
 #if os(iOS)
+import Combine
 import SwiftUI
 import UIKit
 
@@ -12,6 +13,10 @@ private struct MoriSettingsNarrowKey: EnvironmentKey {
     static let defaultValue: Bool = false
 }
 
+private struct MoriSettingsReduceMotionKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
 extension EnvironmentValues {
     var moriSettingsInset: CGFloat {
         get { self[MoriSettingsInsetKey.self] }
@@ -21,6 +26,11 @@ extension EnvironmentValues {
     var moriSettingsNarrow: Bool {
         get { self[MoriSettingsNarrowKey.self] }
         set { self[MoriSettingsNarrowKey.self] = newValue }
+    }
+
+    var moriSettingsReduceMotion: Bool {
+        get { self[MoriSettingsReduceMotionKey.self] }
+        set { self[MoriSettingsReduceMotionKey.self] = newValue }
     }
 }
 
@@ -97,15 +107,12 @@ struct MoriIOSToggleStyle: ToggleStyle {
         let accent: Color
 
         @Environment(\.isEnabled) private var isEnabled
-        @Environment(\.accessibilityReduceMotion) private var sysReduce
-        @AppStorage("mori.reduceMotion") private var appReduce = false
+        @Environment(\.moriSettingsReduceMotion) private var still
 
         @State private var peekOpacity: Double = 0
         @State private var peekScale: CGFloat = 0.6
         @State private var peekRotation: Double = -26
         @State private var peekTask: Task<Void, Never>?
-
-        private var still: Bool { sysReduce || appReduce }
 
         var body: some View {
             Button {
@@ -213,31 +220,77 @@ struct MoriMiniDepthWave: View {
     let accent: Color
     var compact: Bool = false
 
-    @Environment(\.accessibilityReduceMotion) private var sysReduce
-    @AppStorage("mori.reduceMotion") private var appReduce = false
-    private var still: Bool { sysReduce || appReduce }
+    @Environment(\.moriSettingsReduceMotion) private var still
 
-    private func barHeight(_ i: Int) -> CGFloat {
+    private var targetProgress: Double {
         let clampedIdx = max(0, min(max(0, totalLevels - 1), depthIndex))
-        let progress = totalLevels <= 1 ? 0.5 : Double(clampedIdx) / Double(totalLevels - 1)
-        let centerBar = 4.0 + progress * 15.0
-        let d = Double(i) - centerBar
-        let raw = 2.0 + abs(3.0 * sin(Double(i) * 0.65)) + 17.0 * exp(-pow(d / 3.3, 2))
-        return CGFloat(raw.rounded())
+        return totalLevels <= 1 ? 0.5 : Double(clampedIdx) / Double(totalLevels - 1)
     }
 
     var body: some View {
-        HStack(alignment: .center, spacing: compact ? 1.0 : 1.6) {
-            ForEach(0..<23, id: \.self) { i in
-                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(accent.opacity(0.78))
-                    .frame(width: compact ? 1.3 : 1.85, height: barHeight(i))
-            }
-        }
-        .frame(height: 26)
-        .animation(still ? nil : .easeOut(duration: 0.24), value: depthIndex)
-        .animation(still ? nil : .easeOut(duration: 0.24), value: totalLevels)
+        MoriMiniDepthWaveCanvas(
+            progress: targetProgress,
+            targetProgress: targetProgress,
+            accent: accent,
+            compact: compact
+        )
+        .animation(still ? nil : .easeOut(duration: 0.24), value: targetProgress)
         .accessibilityHidden(true)
+    }
+}
+
+private struct MoriMiniDepthWaveCanvas: View, Animatable {
+    var progress: Double
+    let targetProgress: Double
+    let accent: Color
+    let compact: Bool
+
+    var animatableData: Double {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    private static let barCount = 23
+    private static let baseHeights: [Double] = (0..<barCount).map {
+        2.0 + abs(3.0 * sin(Double($0) * 0.65))
+    }
+
+    private var barWidth: CGFloat { compact ? 1.3 : 1.85 }
+    private var spacing: CGFloat { compact ? 1.0 : 1.6 }
+    private var totalWidth: CGFloat {
+        CGFloat(Self.barCount) * barWidth + CGFloat(Self.barCount - 1) * spacing
+    }
+
+    var body: some View {
+        Canvas(opaque: false, colorMode: .nonLinear, rendersAsynchronously: false) { context, size in
+            let w = barWidth
+            let step = w + spacing
+            let centerBar = 4.0 + progress * 15.0
+            let invSigma = 1.0 / 3.3
+            let halfHeight = size.height * 0.5
+            let settled = abs(progress - targetProgress) < 1e-4
+
+            var path = Path()
+            for i in 0..<Self.barCount {
+                let d = (Double(i) - centerBar) * invSigma
+                let raw = Self.baseHeights[i] + 17.0 * exp(-(d * d))
+                let barHeight = CGFloat(settled ? raw.rounded() : raw)
+                let rect = CGRect(
+                    x: CGFloat(i) * step,
+                    y: halfHeight - barHeight * 0.5,
+                    width: w,
+                    height: barHeight
+                )
+                let radius = min(1.5, min(w, barHeight) * 0.5)
+                path.addRoundedRect(
+                    in: rect,
+                    cornerSize: CGSize(width: radius, height: radius),
+                    style: .continuous
+                )
+            }
+            context.fill(path, with: .color(accent.opacity(0.78)))
+        }
+        .frame(width: totalWidth, height: 26)
     }
 }
 
@@ -571,14 +624,13 @@ struct MoriSettingsField<Content: View>: View {
 }
 
 struct MoriSettingsPressStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var sysReduce
-    @AppStorage("mori.reduceMotion") private var appReduce = false
+    @Environment(\.moriSettingsReduceMotion) private var still
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed && !(sysReduce || appReduce) ? 0.985 : 1)
+            .scaleEffect(configuration.isPressed && !still ? 0.985 : 1)
             .opacity(configuration.isPressed ? 0.72 : 1)
-            .animation((sysReduce || appReduce) ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
+            .animation(still ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }
 
@@ -719,7 +771,6 @@ struct MoriSettingsPickerSheet: View {
         .background(MoriStyle.canvas)
         .foregroundStyle(MoriStyle.ink)
         .scrollIndicators(.hidden)
-        .compositingGroup()
         .preferredColorScheme(preferredScheme)
     }
 }
@@ -814,7 +865,6 @@ struct MoriSettingsDepthSheet: View {
         .background(MoriStyle.canvas)
         .foregroundStyle(MoriStyle.ink)
         .scrollIndicators(.hidden)
-        .compositingGroup()
         .preferredColorScheme(preferredScheme)
         .onChange(of: currentBackendEffort) { _, next in
             if pendingKey == nil {
@@ -863,7 +913,7 @@ private enum MoriSettingsDebugPreview {
 
 struct MoriIOSSettingsRoot<CaptureSection: View>: View {
     @ObservedObject var store: CompanionStore
-    @ObservedObject var router: MoriIOSRouter
+    let router: MoriIOSRouter
     let sourceTitle: String
     let onClose: () -> Void
     @ViewBuilder let captureSection: () -> CaptureSection
@@ -958,12 +1008,11 @@ struct MoriIOSSettingsRoot<CaptureSection: View>: View {
             }
             #endif
         }
-        .onChange(of: router.settingsInitialCategory) { _, next in
-            if let next {
-                path = [.category(next)]
-                router.settingsInitialCategory = nil
-            }
+        .onReceive(router.$settingsInitialCategory.dropFirst().compactMap { $0 }) { next in
+            path = [.category(next)]
+            router.settingsInitialCategory = nil
         }
+        .environment(\.moriSettingsReduceMotion, still)
         .onDisappear {
             winkTask?.cancel()
             winkTask = nil
@@ -1470,6 +1519,7 @@ private struct MoriIOSProfileReaderView: View {
 
                     if let content = doc?.content {
                         RichMarkdownView(content: content, accent: store.accent, isZh: zh)
+                            .equatable()
                             .textSelection(.enabled)
                     } else {
                         Text(zh ? "暂时无法读取档案，请检查后端连接。" : "Profile unavailable. Check backend connection.")
@@ -1570,7 +1620,6 @@ private struct MoriIOSProfileReaderView: View {
             .background(MoriStyle.canvas)
             .foregroundStyle(MoriStyle.ink)
             .scrollIndicators(.hidden)
-            .compositingGroup()
             .preferredColorScheme(preferredScheme)
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.hidden)
@@ -1852,7 +1901,6 @@ private struct MoriIOSProfileConflictSheet: View {
         .background(MoriStyle.canvas)
         .foregroundStyle(MoriStyle.ink)
         .scrollIndicators(.hidden)
-        .compositingGroup()
     }
 }
 
@@ -1861,13 +1909,10 @@ private struct MoriIOSMemoryChangesSubpage: View {
     let onBack: () -> Void
 
     @Environment(\.moriSettingsInset) private var inset
-    @State private var events: [AuditEventDTO] = []
+    @State private var identityEvents: [AuditEventDTO] = []
     @State private var loading = false
 
     private var zh: Bool { store.language == .zh }
-    private var identityEvents: [AuditEventDTO] {
-        events.filter { $0.eventType.hasPrefix("identity.") || $0.eventType.hasPrefix("memory.") }
-    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1958,7 +2003,7 @@ private struct MoriIOSMemoryChangesSubpage: View {
             guard !Task.isCancelled, store.connectionState.isConnected else { return }
             if let loaded = try? await store.api.listAuditEvents(baseURL: store.serverURL, limit: 80),
                !Task.isCancelled {
-                events = loaded
+                identityEvents = loaded.filter { $0.eventType.hasPrefix("identity.") || $0.eventType.hasPrefix("memory.") }
             }
         }
     }
@@ -2061,6 +2106,7 @@ private struct MoriIOSAppearanceSettingsView: View {
                             minHeight: 52
                         ) { activePicker = .mascot } accessory: {
                             MoriMark(accent: store.accent.color)
+                                .environment(\.moriSurfaceVisible, activePicker == nil)
                                 .frame(width: 18, height: 18)
                         }
                     }
@@ -2402,6 +2448,7 @@ private struct MoriIOSGeneralSettingsView: View {
                         HStack {
                             Spacer()
                             MoriMark(mood: currentMoodOption.mood, accent: store.accent.color, orbital: true)
+                                .environment(\.moriSurfaceVisible, activePicker == nil)
                                 .frame(width: 121, height: 90)
                             Spacer()
                         }
@@ -2917,6 +2964,10 @@ private enum MoriToolPolicyCatalog {
         "conversation_history", "runtime_audit_inspect", "spill_read",
     ]
 
+    static let knownGroupNames: Set<String> = Set(
+        localGroupOrder + webMemoryGroupOrder + systemGroupOrder
+    )
+
     static func title(for name: String, zh: Bool) -> String {
         switch name {
         case "browser_read": return zh ? "网页读取" : "Read web pages"
@@ -3016,6 +3067,10 @@ private enum MoriToolPolicyCatalog {
     static func matrixTools(from all: [ToolDescriptorSummaryDTO]) -> [ToolDescriptorSummaryDTO] {
         all.filter { !excludedFromMatrix.contains($0.name) }
     }
+
+    static func matrixToolCount(from all: [ToolDescriptorSummaryDTO]) -> Int {
+        all.reduce(0) { $0 + (excludedFromMatrix.contains($1.name) ? 0 : 1) }
+    }
 }
 
 private struct MoriIOSPrivacySettingsView: View {
@@ -3027,7 +3082,7 @@ private struct MoriIOSPrivacySettingsView: View {
     @State private var editingTool: ToolDescriptorSummaryDTO?
 
     private var zh: Bool { store.language == .zh }
-    private var matrixCount: Int { MoriToolPolicyCatalog.matrixTools(from: store.allToolPolicies).count }
+    private var matrixCount: Int { MoriToolPolicyCatalog.matrixToolCount(from: store.allToolPolicies) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -3183,26 +3238,45 @@ private struct MoriIOSToolPoliciesSubpage: View {
     @Environment(\.moriSettingsInset) private var inset
     @State private var editingTool: ToolDescriptorSummaryDTO?
 
+    private struct ToolGroupSection: Identifiable {
+        let id: String
+        let title: String
+        let tools: [ToolDescriptorSummaryDTO]
+    }
+
     private var zh: Bool { store.language == .zh }
 
-    private var groupedTools: [(title: String, tools: [ToolDescriptorSummaryDTO])] {
+    private var groupedTools: [ToolGroupSection] {
         let available = MoriToolPolicyCatalog.matrixTools(from: store.allToolPolicies)
+        guard !available.isEmpty else { return [] }
         let byName = Dictionary(uniqueKeysWithValues: available.map { ($0.name, $0) })
 
         let local = MoriToolPolicyCatalog.localGroupOrder.compactMap { byName[$0] }
         let webMem = MoriToolPolicyCatalog.webMemoryGroupOrder.compactMap { byName[$0] }
         let sys = MoriToolPolicyCatalog.systemGroupOrder.compactMap { byName[$0] }
-        let placed = Set((local + webMem + sys).map(\.name))
-        let others = available.filter { !placed.contains($0.name) }.sorted { $0.name < $1.name }
+        let others = available
+            .filter { !MoriToolPolicyCatalog.knownGroupNames.contains($0.name) }
+            .sorted { $0.name < $1.name }
+        let systemGroup = others.isEmpty ? sys : (sys + others)
 
-        var groups: [(String, [ToolDescriptorSummaryDTO])] = []
-        if !local.isEmpty { groups.append((zh ? "文件与日程" : "Files & Schedule", local)) }
-        if !webMem.isEmpty { groups.append((zh ? "联网与记忆" : "Web & Memory", webMem)) }
-        if !(sys + others).isEmpty { groups.append((zh ? "任务与系统" : "Tasks & System", sys + others)) }
+        var groups: [ToolGroupSection] = []
+        groups.reserveCapacity(3)
+        if !local.isEmpty {
+            groups.append(ToolGroupSection(id: "local", title: zh ? "文件与日程" : "Files & Schedule", tools: local))
+        }
+        if !webMem.isEmpty {
+            groups.append(ToolGroupSection(id: "webMem", title: zh ? "联网与记忆" : "Web & Memory", tools: webMem))
+        }
+        if !systemGroup.isEmpty {
+            groups.append(ToolGroupSection(id: "system", title: zh ? "任务与系统" : "Tasks & System", tools: systemGroup))
+        }
         return groups
     }
 
     var body: some View {
+        let groups = groupedTools
+        let firstGroupId = groups.first?.id
+
         VStack(spacing: 0) {
             MoriSettingsHeader(
                 backTitle: MoriIOSSettingsCategory.privacy.title(zh),
@@ -3212,7 +3286,7 @@ private struct MoriIOSToolPoliciesSubpage: View {
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 0) {
-                    if groupedTools.isEmpty {
+                    if groups.isEmpty {
                         MoriSettingsGroup(topSpacing: 14) {
                             MoriSettingsInfoRow(
                                 title: zh ? "工具策略" : "Tool policies",
@@ -3222,8 +3296,8 @@ private struct MoriIOSToolPoliciesSubpage: View {
                             )
                         }
                     } else {
-                        ForEach(Array(groupedTools.enumerated()), id: \.offset) { idx, group in
-                            MoriSettingsGroup(title: group.title, topSpacing: idx == 0 ? 14 : 32) {
+                        ForEach(groups) { group in
+                            MoriSettingsGroup(title: group.title, topSpacing: group.id == firstGroupId ? 14 : 32) {
                                 ForEach(group.tools) { tool in
                                     let mode = tool.enabled ? tool.effectiveMode : "deny"
                                     MoriSettingsNavRow(

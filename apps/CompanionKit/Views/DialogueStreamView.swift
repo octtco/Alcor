@@ -11,29 +11,23 @@ public struct DialogueStreamView: View {
 
     @Environment(\.accessibilityReduceMotion) private var still
     @AppStorage("mori.showTimestamps") private var showTimestamps = true
-    #if os(iOS)
-    @AppStorage("mori.fontSize") private var moriFontSize: Double = 16
+    @AppStorage("mori.fontSize") private var moriFontSize: Double = Double(MoriStyle.replySize)
     @AppStorage("mori.fontFamily") private var moriFontFamily: String = "system"
+    #if os(iOS)
     @AppStorage("mori.reduceMotion") private var appReduceMotion = false
     private let iosRouter: MoriIOSRouter?
     private let iosSheetHub: MoriIOSComposerSheetHub?
     @State private var iosStreamWidth: CGFloat = 393
     @State private var pinnedApprovalIndex: Int = 0
     @State private var heldMessage: MoriIOSHeldMessage?
-    @State private var iosComposerFocused = false
-    @State private var isPhotoPickerPresented = false
-    @State private var selectedPhotoItem: PhotosPickerItem?
     #endif
     @State private var editingMessage: MessageDTO?
-    @State private var draftText: String = ""
-    @State private var didInitialScroll = false
-    @State private var autoFollowBottom = true
-    @State private var isUserScrolling = false
-    @State private var lastFollowScrollAt: TimeInterval = 0
+    @State private var scrollTracker = DialogueScrollTracker()
     @State private var scrollToBottomTrigger: Int = 0
-    @State private var isFileImporterPresented = false
-    @State private var isDropTargeted = false
-    @FocusState private var composerFocused: Bool
+    @State private var focusComposerNonce: Int = 0
+    @State private var dismissFocusNonce: Int = 0
+    @State private var clearDraftNonce: Int = 0
+    @State private var clearDraftMatchingPrompt: String? = nil
 
     public init(store: CompanionStore, topPadding: CGFloat = 22, horizontalInset: CGFloat = 24) {
         self.store = store; self.topPadding = topPadding; self.horizontalInset = horizontalInset
@@ -54,9 +48,28 @@ public struct DialogueStreamView: View {
     #endif
 
     private var isZh: Bool { store.language == .zh }
-    private var canSubmit: Bool { !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.pendingMainAttachments.isEmpty || !store.pendingMainImages.isEmpty }
-    private var pendingSteers: Int { store.mainSession.flatMap { store.pendingSteerCountBySession[$0.id] } ?? 0 }
-    private var queuedFollowUps: [QueuedFollowUpItem] { store.mainSession.flatMap { store.queuedFollowUpsBySession[$0.id] } ?? [] }
+
+    private static func groupSideChatsByAnchor(_ sideChats: [SideChatDTO]) -> [String: [SideChatDTO]] {
+        guard !sideChats.isEmpty else { return [:] }
+        var map: [String: [SideChatDTO]] = [:]
+        map.reserveCapacity(sideChats.count)
+        for side in sideChats {
+            if let anchor = side.anchorMessageId {
+                map[anchor, default: []].append(side)
+            }
+        }
+        return map
+    }
+
+    private static func sideChatTopicMap(_ sideChats: [SideChatDTO]) -> [String: String] {
+        guard !sideChats.isEmpty else { return [:] }
+        var map: [String: String] = [:]
+        map.reserveCapacity(sideChats.count)
+        for side in sideChats where map[side.id] == nil {
+            map[side.id] = side.topic
+        }
+        return map
+    }
 
     #if os(macOS)
     private let columnWidth = MoriStyle.readingWidth
@@ -82,17 +95,13 @@ public struct DialogueStreamView: View {
                     callbacks: iosMessageActionCallbacks
                 )
             }
-            .onChange(of: isUserScrolling) { _, scrolling in
-                if scrolling && heldMessage != nil { heldMessage = nil }
-            }
-            .onChange(of: store.pendingComposerRestore) { _, restored in
-                if let restored, !restored.isEmpty {
-                    draftText = draftText.isEmpty ? restored : draftText + "\n" + restored
-                    store.pendingComposerRestore = nil
-                    iosComposerFocused = true
+            .onAppear {
+                scrollTracker.onUserScrollBegan = {
+                    if heldMessage != nil { heldMessage = nil }
                 }
             }
             .onDisappear {
+                scrollTracker.onUserScrollBegan = nil
                 heldMessage = nil
             }
             .sheet(item: $editingMessage) { message in
@@ -101,15 +110,6 @@ public struct DialogueStreamView: View {
             .sheet(item: $store.presentedArtifact) { artifact in
                 WorkArtifactSheet(artifact: artifact, accent: store.accent, isZh: isZh)
             }
-            .fileImporter(isPresented: $isFileImporterPresented, allowedContentTypes: [.image, .plainText, .sourceCode, .json, .xml, .html, .data], allowsMultipleSelection: false) { result in
-                if case .success(let urls) = result, let url = urls.first { Task { await store.importFileURL(url, forSideChat: false) } }
-            }
-            .photosPicker(isPresented: $isPhotoPickerPresented, selection: $selectedPhotoItem, matching: .images)
-            .onChange(of: selectedPhotoItem) { _, item in
-                guard let item else { return }
-                selectedPhotoItem = nil
-                Task { if let data = try? await item.loadTransferable(type: Data.self) { await store.importImageData(data, filename: "photo-\(Int(Date().timeIntervalSince1970)).jpg", forSideChat: false) } }
-            }
         #else
         macOSBody
             .sheet(item: $editingMessage) { message in
@@ -117,9 +117,6 @@ public struct DialogueStreamView: View {
             }
             .sheet(item: $store.presentedArtifact) { artifact in
                 WorkArtifactSheet(artifact: artifact, accent: store.accent, isZh: isZh)
-            }
-            .fileImporter(isPresented: $isFileImporterPresented, allowedContentTypes: [.image, .plainText, .sourceCode, .json, .xml, .html, .data], allowsMultipleSelection: false) { result in
-                if case .success(let urls) = result, let url = urls.first { Task { await store.importFileURL(url, forSideChat: false) } }
             }
         #endif
     }
@@ -155,12 +152,29 @@ public struct DialogueStreamView: View {
 
             iosMessageStream(hasPinnedApprovals: !pendingApprovals.isEmpty, pinnedIds: pinnedIds)
                 .background(ChromaticPalette.bgDialogue)
-                .overlay(alignment: .bottom) { iosScrollBottomOverlay }
-                .animation(still || appReduceMotion ? nil : .easeOut(duration: 0.18), value: autoFollowBottom)
+                .overlay(alignment: .bottom) {
+                    DialogueIOSScrollBottomOverlay(
+                        tracker: scrollTracker,
+                        hasMessages: !store.mainMessages.isEmpty,
+                        veilHeight: 14,
+                        reduceMotion: still || appReduceMotion,
+                        onScrollToBottom: { scrollToBottomTrigger &+= 1 }
+                    )
+                }
                 .zIndex(0)
 
-            composerDock
-                .zIndex(2)
+            DialogueComposerDock(
+                store: store,
+                columnWidth: columnWidth,
+                horizontalInset: horizontalInset,
+                focusComposerNonce: focusComposerNonce,
+                dismissFocusNonce: dismissFocusNonce,
+                clearDraftNonce: clearDraftNonce,
+                clearDraftMatchingPrompt: clearDraftMatchingPrompt,
+                iosRouter: iosRouter,
+                iosSheetHub: iosSheetHub
+            )
+            .zIndex(2)
         }
         .animation(still || appReduceMotion ? nil : .easeOut(duration: 0.2), value: pendingApprovals.map(\.id))
         .onChange(of: pendingApprovals.count) { _, count in
@@ -178,27 +192,27 @@ public struct DialogueStreamView: View {
                 .onAppear { snapToBottom(proxy: proxy, animated: false) }
                 .onChange(of: store.scrollToMessageRequest?.nonce) { _, _ in
                     guard let target = store.scrollToMessageRequest?.id else { return }
-                    autoFollowBottom = false
+                    scrollTracker.autoFollowBottom = false
                     proxy.scrollTo(target, anchor: .center)
                     DispatchQueue.main.async {
                         withAnimation(.easeOut(duration: 0.22)) { proxy.scrollTo(target, anchor: .center) }
                     }
                 }
                 .onChange(of: scrollToBottomTrigger) { _, _ in
-                    autoFollowBottom = true
+                    scrollTracker.autoFollowBottom = true
                     snapToBottom(proxy: proxy, animated: true)
                 }
                 .onChange(of: store.mainMessages.count) { _, count in
                     guard count > 0, store.highlightedMessageId == nil else { return }
-                    if !didInitialScroll { snapToBottom(proxy: proxy, animated: false) }
+                    if !scrollTracker.didInitialScroll { snapToBottom(proxy: proxy, animated: false) }
                 }
                 .onChange(of: store.mainMessages.last?.id) { _, lastId in
                     guard lastId != nil, store.highlightedMessageId == nil else { return }
-                    if !didInitialScroll { snapToBottom(proxy: proxy, animated: false) }
+                    if !scrollTracker.didInitialScroll { snapToBottom(proxy: proxy, animated: false) }
                     else if store.mainMessages.last?.isUser == true {
-                        autoFollowBottom = true
+                        scrollTracker.autoFollowBottom = true
                         snapToBottom(proxy: proxy, animated: true)
-                    } else if autoFollowBottom && !isUserScrolling {
+                    } else if scrollTracker.autoFollowBottom && !scrollTracker.isUserScrolling {
                         followBottomIfNeeded(proxy: proxy)
                     }
                 }
@@ -208,9 +222,9 @@ public struct DialogueStreamView: View {
                 .onChange(of: store.liveActivitiesByMessage) { _, _ in if store.isSendingMain { followBottomIfNeeded(proxy: proxy) } }
                 .onChange(of: store.liveReasoningByMessage) { _, _ in if store.isSendingMain { followBottomIfNeeded(proxy: proxy) } }
                 .onChange(of: store.liveApprovalsByMessage) { _, _ in followBottomIfNeeded(proxy: proxy) }
-                .onChange(of: store.approvals.count) { _, _ in if !didInitialScroll { snapToBottom(proxy: proxy, animated: false) } }
+                .onChange(of: store.approvals.count) { _, _ in if !scrollTracker.didInitialScroll { snapToBottom(proxy: proxy, animated: false) } }
                 .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
-                    guard autoFollowBottom && !store.mainMessages.isEmpty else { return }
+                    guard scrollTracker.autoFollowBottom && !store.mainMessages.isEmpty else { return }
                     DispatchQueue.main.async {
                         var tx = Transaction(); tx.disablesAnimations = true
                         withTransaction(tx) { proxy.scrollTo("bottom-anchor", anchor: .bottom) }
@@ -220,17 +234,26 @@ public struct DialogueStreamView: View {
     }
 
     private func iosScrollContent(proxy: ScrollViewProxy, hasPinnedApprovals: Bool, pinnedIds: Set<String>) -> some View {
-        ScrollView(.vertical, showsIndicators: false) {
+        let messages = store.mainMessages
+        let sideChatsByAnchorId = Self.groupSideChatsByAnchor(store.sideChats)
+        let sideChatTopicById = Self.sideChatTopicMap(store.sideChats)
+        let hasLiveApprovals = !store.liveApprovalsByMessage.isEmpty
+
+        return ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: messageSpacing) {
                 if store.mainHasMoreMessages { olderMessagesButton(proxy: proxy) }
-                if store.mainMessages.isEmpty && store.connectionState.isConnected {
+                if messages.isEmpty && store.connectionState.isConnected {
                     calmEmptyDialogue
                 } else {
-                    ForEach(Array(store.mainMessages.enumerated()), id: \.element.id) { idx, msg in
+                    ForEach(Array(messages.enumerated()), id: \.element.id) { idx, msg in
                         dialogueMessageCell(
                             idx: idx,
                             msg: msg,
+                            prevMessage: idx > 0 ? messages[idx - 1] : nil,
                             viewportWidth: iosStreamWidth,
+                            sideChatsByAnchorId: sideChatsByAnchorId,
+                            sideChatTopicById: sideChatTopicById,
+                            hasLiveApprovals: hasLiveApprovals,
                             pinnedApprovalIds: pinnedIds
                         )
                     }
@@ -238,12 +261,7 @@ public struct DialogueStreamView: View {
 
                 Color.clear.frame(height: bottomInset)
                 Color.clear.frame(height: 1).id("bottom-anchor")
-                    .onAppear {
-                        if #unavailable(iOS 18.0, macOS 15.0) { autoFollowBottom = true }
-                    }
-                    .onDisappear {
-                        if #unavailable(iOS 18.0, macOS 15.0) { autoFollowBottom = false }
-                    }
+                    .legacyBottomAnchorTracking(tracker: scrollTracker)
             }
             .padding(.top, hasPinnedApprovals ? 4 : topPadding)
             .padding(.horizontal, iosStreamWidth < 357 ? 16 : horizontalInset)
@@ -252,8 +270,7 @@ public struct DialogueStreamView: View {
             .contentShape(Rectangle())
             .onTapGesture {
                 if heldMessage != nil { heldMessage = nil }
-                iosComposerFocused = false
-                composerFocused = false
+                dismissFocusNonce &+= 1
                 NativeKeyboard.dismiss()
             }
         }
@@ -266,38 +283,8 @@ public struct DialogueStreamView: View {
         }
         .scrollIndicators(.hidden)
         .scrollDismissesKeyboard(.interactively)
-        .streamingScrollTracking(autoFollow: $autoFollowBottom, isUserScrolling: $isUserScrolling)
+        .streamingScrollTracking(tracker: scrollTracker)
         .defaultScrollAnchor(store.mainMessages.isEmpty ? .top : .bottom)
-    }
-
-    private var iosScrollBottomOverlay: some View {
-        ZStack(alignment: .bottom) {
-            LinearGradient(
-                colors: [MoriStyle.canvas.opacity(0), MoriStyle.canvas],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .frame(height: 14)
-            .allowsHitTesting(false)
-
-            if !autoFollowBottom && !store.mainMessages.isEmpty {
-                Button {
-                    ChromaticHaptics.light()
-                    scrollToBottomTrigger &+= 1
-                } label: {
-                    Image(systemName: "arrow.down")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(MoriStyle.secondary)
-                        .frame(width: 34, height: 34)
-                        .background(MoriStyle.elevated, in: Circle())
-                        .overlay(Circle().strokeBorder(MoriStyle.line, lineWidth: 0.65))
-                        .shadow(color: Color.black.opacity(0.08), radius: 6, y: 2)
-                }
-                .buttonStyle(.plain)
-                .padding(.bottom, 10)
-                .transition(.opacity.combined(with: .scale(scale: 0.85)))
-            }
-        }
     }
 
     private func iosTopApprovalDock(pending: [ApprovalDTO]) -> some View {
@@ -394,7 +381,12 @@ public struct DialogueStreamView: View {
     }
     #else
     private var macOSBody: some View {
-        streamLayout {
+        let messages = store.mainMessages
+        let sideChatsByAnchorId = Self.groupSideChatsByAnchor(store.sideChats)
+        let sideChatTopicById = Self.sideChatTopicMap(store.sideChats)
+        let hasLiveApprovals = !store.liveApprovalsByMessage.isEmpty
+
+        return streamLayout {
             GeometryReader { viewport in
                 ScrollViewReader { proxy in
                     ScrollView(.vertical, showsIndicators: false) {
@@ -402,15 +394,23 @@ public struct DialogueStreamView: View {
                             if case .offline(let detail) = store.connectionState { offlineBanner(detail: detail) }
 
                             if store.mainHasMoreMessages { olderMessagesButton(proxy: proxy) }
-                            if store.mainMessages.isEmpty && store.connectionState.isConnected {
+                            if messages.isEmpty && store.connectionState.isConnected {
                                 calmEmptyDialogue
                             } else {
-                                ForEach(Array(store.mainMessages.enumerated()), id: \.element.id) { idx, msg in
-                                    dialogueMessageCell(idx: idx, msg: msg, viewportWidth: viewport.size.width)
+                                ForEach(Array(messages.enumerated()), id: \.element.id) { idx, msg in
+                                    dialogueMessageCell(
+                                        idx: idx,
+                                        msg: msg,
+                                        prevMessage: idx > 0 ? messages[idx - 1] : nil,
+                                        viewportWidth: viewport.size.width,
+                                        sideChatsByAnchorId: sideChatsByAnchorId,
+                                        sideChatTopicById: sideChatTopicById,
+                                        hasLiveApprovals: hasLiveApprovals
+                                    )
                                 }
                             }
 
-                            let pending = store.unanchoredPendingApprovals(in: store.mainMessages)
+                            let pending = store.unanchoredPendingApprovals(in: messages)
                             if !pending.isEmpty {
                                 VStack(alignment: .leading, spacing: 12) {
                                     ForEach(pending) { app in unanchoredApprovalCard(app) }
@@ -420,12 +420,7 @@ public struct DialogueStreamView: View {
 
                             Color.clear.frame(height: bottomInset)
                             Color.clear.frame(height: 1).id("bottom-anchor")
-                                .onAppear {
-                                    if #unavailable(iOS 18.0, macOS 15.0) { autoFollowBottom = true }
-                                }
-                                .onDisappear {
-                                    if #unavailable(iOS 18.0, macOS 15.0) { autoFollowBottom = false }
-                                }
+                                .legacyBottomAnchorTracking(tracker: scrollTracker)
                         }
                         .frame(maxWidth: columnWidth, alignment: .leading).padding(.top, topPadding).padding(.horizontal, horizontalInset)
                         .frame(maxWidth: .infinity, minHeight: viewport.size.height, alignment: .top)
@@ -433,28 +428,28 @@ public struct DialogueStreamView: View {
                     }
                     .scrollIndicators(.hidden)
                     .scrollDismissesKeyboard(.interactively)
-                    .streamingScrollTracking(autoFollow: $autoFollowBottom, isUserScrolling: $isUserScrolling)
+                    .streamingScrollTracking(tracker: scrollTracker)
                     .defaultScrollAnchor(.bottom)
                     .onAppear { snapToBottom(proxy: proxy, animated: false) }
                     .onChange(of: store.scrollToMessageRequest?.nonce) { _, _ in
                         guard let target = store.scrollToMessageRequest?.id else { return }
-                        autoFollowBottom = false
+                        scrollTracker.autoFollowBottom = false
                         proxy.scrollTo(target, anchor: .center)
                         DispatchQueue.main.async {
                             withAnimation(.easeOut(duration: 0.22)) { proxy.scrollTo(target, anchor: .center) }
                         }
                     }
                     .onChange(of: scrollToBottomTrigger) { _, _ in
-                        autoFollowBottom = true
+                        scrollTracker.autoFollowBottom = true
                         snapToBottom(proxy: proxy, animated: true)
                     }
                     .onChange(of: store.mainMessages.last?.id) { _, lastId in
                         guard lastId != nil, store.highlightedMessageId == nil else { return }
-                        if !didInitialScroll { snapToBottom(proxy: proxy, animated: false) }
+                        if !scrollTracker.didInitialScroll { snapToBottom(proxy: proxy, animated: false) }
                         else if store.mainMessages.last?.isUser == true {
-                            autoFollowBottom = true
+                            scrollTracker.autoFollowBottom = true
                             snapToBottom(proxy: proxy, animated: true)
-                        } else if autoFollowBottom && !isUserScrolling {
+                        } else if scrollTracker.autoFollowBottom && !scrollTracker.isUserScrolling {
                             followBottomIfNeeded(proxy: proxy)
                         }
                     }
@@ -464,48 +459,64 @@ public struct DialogueStreamView: View {
                     .onChange(of: store.liveActivitiesByMessage) { _, _ in if store.isSendingMain { followBottomIfNeeded(proxy: proxy) } }
                     .onChange(of: store.liveReasoningByMessage) { _, _ in if store.isSendingMain { followBottomIfNeeded(proxy: proxy) } }
                     .onChange(of: store.liveApprovalsByMessage) { _, _ in followBottomIfNeeded(proxy: proxy) }
-                    .onChange(of: store.approvals.count) { _, _ in if !didInitialScroll { snapToBottom(proxy: proxy, animated: false) } }
+                    .onChange(of: store.approvals.count) { _, _ in if !scrollTracker.didInitialScroll { snapToBottom(proxy: proxy, animated: false) } }
                 }
                 .id(store.mainSession?.id ?? "main-loading")
             }
             .background(ChromaticPalette.bgDialogue)
 
             VStack(spacing: 8) {
-                if !autoFollowBottom && !store.mainMessages.isEmpty {
-                    Button {
-                        ChromaticHaptics.light()
-                        scrollToBottomTrigger &+= 1
-                    } label: {
-                        Image(systemName: "arrow.down")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(ChromaticPalette.fgSecondary)
-                            .frame(width: 32, height: 32)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .transition(.opacity.combined(with: .scale(scale: 0.85)))
-                }
-                composerDock
+                DialogueMacScrollBottomButton(
+                    tracker: scrollTracker,
+                    hasMessages: !store.mainMessages.isEmpty,
+                    reduceMotion: still,
+                    onScrollToBottom: { scrollToBottomTrigger &+= 1 }
+                )
+                DialogueComposerDock(
+                    store: store,
+                    columnWidth: columnWidth,
+                    horizontalInset: horizontalInset,
+                    focusComposerNonce: focusComposerNonce,
+                    dismissFocusNonce: dismissFocusNonce,
+                    clearDraftNonce: clearDraftNonce,
+                    clearDraftMatchingPrompt: clearDraftMatchingPrompt
+                )
             }
-            .animation(.easeOut(duration: 0.18), value: autoFollowBottom)
         }
     }
     #endif
 
     @ViewBuilder
-    private func dialogueMessageCell(idx: Int, msg: MessageDTO, viewportWidth: CGFloat, pinnedApprovalIds: Set<String> = []) -> some View {
-        let traceInfo = store.effectiveTraceSteps(for: msg)
-        let reasoningInfo = store.effectiveReasoningSummary(for: msg)
-        let approvals = store.inlineApprovals(for: msg)
-        let anchored = store.sideChats.filter { $0.anchorMessageId == msg.id }
+    private func dialogueMessageCell(
+        idx: Int,
+        msg: MessageDTO,
+        prevMessage: MessageDTO?,
+        viewportWidth: CGFloat,
+        sideChatsByAnchorId: [String: [SideChatDTO]],
+        sideChatTopicById: [String: String],
+        hasLiveApprovals: Bool,
+        pinnedApprovalIds: Set<String> = []
+    ) -> some View {
+        let hasInline = msg.metadata?["inlineApprovals"] != nil || (hasLiveApprovals && store.liveApprovalsByMessage[msg.id] != nil)
+        let approvals = hasInline ? store.inlineApprovals(for: msg) : []
+        let anchored = sideChatsByAnchorId[msg.id] ?? []
+        let isThinkingPlaceholder = !msg.isUser && !msg.isSystemError && !msg.isDistilled && !msg.isSystemContinuation
+            && msg.status == "streaming" && msg.content.isEmpty && approvals.isEmpty
+        let thinkingStyle = isThinkingPlaceholder ? store.inkStyle(for: msg.id) : 0
+        let liveFileActivity: String? = isThinkingPlaceholder
+            ? MoriReplyHeader.fileActivity(from: store.liveActivitiesByMessage[msg.id], isZh: isZh)
+            : nil
+        let distilledTopic: String? = msg.isDistilled ? msg.distilledSessionId.flatMap { sideChatTopicById[$0] } : nil
+        let restorePrompt: String? = msg.isSystemError ? (prevMessage?.isUser == true ? prevMessage?.parsedUserAttachments.prompt : nil) : nil
+        let hasTimestamp = shouldShowTimestamp(at: idx)
+        let dateHeaderText = hasTimestamp ? msg.displayDateHeader(isZh: isZh) : ""
+        let isHighlighted = store.highlightedMessageId == msg.id
         #if os(iOS)
-        let displayApprovals = approvals.filter { !($0.status == "pending" && pinnedApprovalIds.contains($0.id)) }
+        let displayApprovals = approvals.isEmpty ? [] : approvals.filter { !($0.status == "pending" && pinnedApprovalIds.contains($0.id)) }
         let hasPinnedStandaloneReminder = (msg.metadata?["manualReminder"] != nil || msg.content.isEmpty || msg.content == "请确认提醒时间。")
             && displayApprovals.isEmpty
             && approvals.contains { $0.reminderDraft != nil && pinnedApprovalIds.contains($0.id) }
         let narrowStream = viewportWidth < 375
-        let hasTimestamp = shouldShowTimestamp(at: idx)
-        let prevMessage: MessageDTO? = idx > 0 ? store.mainMessages[idx - 1] : nil
         let precededByAssistant = prevMessage.map { !$0.isUser && !$0.isSystemContinuation } ?? false
         let showHeaderTimestamp = precededByAssistant
             && !msg.isUser
@@ -520,108 +531,128 @@ public struct DialogueStreamView: View {
             if !prev.isUser && msg.isUser { return narrowStream ? 24 : 30 }
             return narrowStream ? 16 : 22
         }()
+        let rowApprovalLayers: [String: ApprovalLayer] = displayApprovals.isEmpty
+            ? [:]
+            : Dictionary(uniqueKeysWithValues: displayApprovals.map { ($0.id, store.approvalLayer(for: $0.id)) })
+        let rowBusyApprovalIds: Set<String> = displayApprovals.isEmpty
+            ? []
+            : Set(displayApprovals.map(\.id).filter { store.busyApprovalIds.contains($0) })
         if !hasPinnedStandaloneReminder {
-            VStack(alignment: .leading, spacing: 12) {
-                if hasTimestamp {
-                    Text(msg.displayDateHeader(isZh: isZh))
-                        .font(.system(size: 12)).monospacedDigit()
-                        .foregroundStyle(MoriStyle.quiet)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.top, idx == 0 ? 0 : 4)
-                        .padding(.bottom, narrowStream ? 2 : 5)
-                }
-                MessageRowView(
-                    store: store, message: msg, serverURL: store.serverURL, traceSteps: traceInfo.steps, isTraceLive: traceInfo.isLive,
-                    reasoningSummary: reasoningInfo.text, isReasoningLive: reasoningInfo.isLive,
-                    inlineApprovals: displayApprovals,
-                    anchoredSideChats: anchored,
-                    accent: store.accent, isZh: isZh,
-                    approvalLayer: { store.approvalLayer(for: $0) },
-                    isApprovalBusy: { store.busyApprovalIds.contains($0) },
-                    onSelectApprovalLayer: { id, layer in store.setApprovalLayer(layer, for: id) },
-                    onApprove: { app in Task { await store.resolveApproval(app, approve: true, continueInChat: false) } },
-                    onApproveAndContinue: { app in Task { await store.resolveApproval(app, approve: true, continueInChat: true) } },
-                    onReject: { app in Task { await store.resolveApproval(app, approve: false, continueInChat: false) } },
-                    onResolveUnknown: { app, outcome in Task { await store.resolveUnknownApproval(app, outcome: outcome) } },
-                    onOpenSideChat: { sid in
-                        if let iosRouter { iosRouter.openSideChat(id: sid, in: store) }
-                        else { store.openSideChat(id: sid) }
-                    },
-                    onOpenSettings: {
-                        if let iosRouter { iosRouter.openSettings(.models) }
-                        else { store.openHub(section: .settings) }
-                    },
-                    onEdit: { editingMessage = msg },
-                    onRetry: {
-                        let failedPrompt = store.failedSends[msg.id]?.prompt
-                        Task {
-                            if await store.retryMessage(msg, isSide: false), draftText == failedPrompt { draftText = "" }
-                        }
-                    },
-                    onBranch: {
-                        let quote = String(msg.content.prefix(36)) + (msg.content.count > 36 ? "…" : "")
-                        MoriIOSSideChatHelper.startDirect(anchorMessageId: msg.id, anchorQuote: quote, in: store, router: iosRouter)
-                    },
-                    onApproveSimilar: { app in
-                        Task { await store.resolveApproval(app, approve: true, continueInChat: false, allowSimilar: true) }
-                    },
-                    rowIndex: idx,
-                    streamWidth: viewportWidth,
-                    fontSize: CGFloat(moriFontSize),
-                    fontFamily: moriFontFamily,
-                    showHeaderTimestamp: showHeaderTimestamp,
-                    iosRouter: iosRouter,
-                    heldMessage: $heldMessage,
-                    holdCallbacks: iosMessageActionCallbacks
-                )
-            }
-            .padding(.top, rowTopGap)
-            .background {
-                if store.highlightedMessageId == msg.id {
-                    RoundedRectangle(cornerRadius: 16).fill(store.accent.color.opacity(0.10)).padding(-6)
-                }
-            }
-            .id(msg.id)
-        }
-        #else
-        VStack(alignment: .leading, spacing: 12) {
-            if shouldShowTimestamp(at: idx) {
-                Text(msg.displayDateHeader(isZh: isZh)).font(.system(size: 11)).foregroundStyle(ChromaticPalette.fgMuted)
-                    .frame(maxWidth: .infinity, alignment: .center).padding(.top, idx == 0 ? 2 : 8)
-            }
             MessageRowView(
-                store: store, message: msg, serverURL: store.serverURL, traceSteps: traceInfo.steps, isTraceLive: traceInfo.isLive,
-                reasoningSummary: reasoningInfo.text, isReasoningLive: reasoningInfo.isLive,
-                inlineApprovals: approvals,
+                store: store,
+                message: msg,
+                serverURL: store.serverURL,
+                inlineApprovals: displayApprovals,
+                approvalLayers: rowApprovalLayers,
+                busyApprovalIds: rowBusyApprovalIds,
                 anchoredSideChats: anchored,
-                accent: store.accent, isZh: isZh,
-                approvalLayer: { store.approvalLayer(for: $0) },
-                isApprovalBusy: { store.busyApprovalIds.contains($0) },
+                accent: store.accent,
+                isZh: isZh,
+                isSending: store.isSendingMain,
+                isHighlighted: isHighlighted,
+                isThinkingPlaceholder: isThinkingPlaceholder,
+                thinkingStyle: thinkingStyle,
+                liveFileActivity: liveFileActivity,
+                distilledTopic: distilledTopic,
+                restorePrompt: restorePrompt,
+                fontSize: CGFloat(moriFontSize),
+                fontFamily: moriFontFamily,
+                rowIndex: idx,
+                hasTimestamp: hasTimestamp,
+                dateHeaderText: dateHeaderText,
                 onSelectApprovalLayer: { id, layer in store.setApprovalLayer(layer, for: id) },
                 onApprove: { app in Task { await store.resolveApproval(app, approve: true, continueInChat: false) } },
                 onApproveAndContinue: { app in Task { await store.resolveApproval(app, approve: true, continueInChat: true) } },
                 onReject: { app in Task { await store.resolveApproval(app, approve: false, continueInChat: false) } },
                 onResolveUnknown: { app, outcome in Task { await store.resolveUnknownApproval(app, outcome: outcome) } },
-                onOpenSideChat: { store.openSideChat(id: $0) },
-                onOpenSettings: { store.openHub(section: .settings) },
+                onOpenSideChat: { sid in
+                    if let iosRouter { iosRouter.openSideChat(id: sid, in: store) }
+                    else { store.openSideChat(id: sid) }
+                },
+                onOpenSettings: {
+                    if let iosRouter { iosRouter.openSettings(.models) }
+                    else { store.openHub(section: .settings) }
+                },
                 onEdit: { editingMessage = msg },
                 onRetry: {
                     let failedPrompt = store.failedSends[msg.id]?.prompt
                     Task {
-                        if await store.retryMessage(msg, isSide: false), draftText == failedPrompt { draftText = "" }
+                        if await store.retryMessage(msg, isSide: false), let failedPrompt {
+                            clearDraftMatchingPrompt = failedPrompt
+                            clearDraftNonce &+= 1
+                        }
                     }
                 },
                 onBranch: {
                     let quote = String(msg.content.prefix(36)) + (msg.content.count > 36 ? "…" : "")
-                    store.presentNewSideChat(anchorMessageId: msg.id, anchorQuote: quote)
-                }
+                    MoriIOSSideChatHelper.startDirect(anchorMessageId: msg.id, anchorQuote: quote, in: store, router: iosRouter)
+                },
+                onApproveSimilar: { app in
+                    Task { await store.resolveApproval(app, approve: true, continueInChat: false, allowSimilar: true) }
+                },
+                streamWidth: viewportWidth,
+                showHeaderTimestamp: showHeaderTimestamp,
+                rowTopGap: rowTopGap,
+                isHeld: heldMessage?.id == msg.id,
+                iosRouter: iosRouter,
+                heldMessageBinding: $heldMessage,
+                holdCallbacks: iosMessageActionCallbacks
             )
+            .equatable()
+            .id(msg.id)
         }
-        .background {
-            if store.highlightedMessageId == msg.id {
-                RoundedRectangle(cornerRadius: 16).fill(store.accent.color.opacity(0.10)).padding(-6)
+        #else
+        let rowApprovalLayers: [String: ApprovalLayer] = approvals.isEmpty
+            ? [:]
+            : Dictionary(uniqueKeysWithValues: approvals.map { ($0.id, store.approvalLayer(for: $0.id)) })
+        let rowBusyApprovalIds: Set<String> = approvals.isEmpty
+            ? []
+            : Set(approvals.map(\.id).filter { store.busyApprovalIds.contains($0) })
+        MessageRowView(
+            store: store,
+            message: msg,
+            serverURL: store.serverURL,
+            inlineApprovals: approvals,
+            approvalLayers: rowApprovalLayers,
+            busyApprovalIds: rowBusyApprovalIds,
+            anchoredSideChats: anchored,
+            accent: store.accent,
+            isZh: isZh,
+            isSending: store.isSendingMain,
+            isHighlighted: isHighlighted,
+            isThinkingPlaceholder: isThinkingPlaceholder,
+            thinkingStyle: thinkingStyle,
+            liveFileActivity: liveFileActivity,
+            distilledTopic: distilledTopic,
+            restorePrompt: restorePrompt,
+            fontSize: CGFloat(moriFontSize),
+            fontFamily: moriFontFamily,
+            rowIndex: idx,
+            hasTimestamp: hasTimestamp,
+            dateHeaderText: dateHeaderText,
+            onSelectApprovalLayer: { id, layer in store.setApprovalLayer(layer, for: id) },
+            onApprove: { app in Task { await store.resolveApproval(app, approve: true, continueInChat: false) } },
+            onApproveAndContinue: { app in Task { await store.resolveApproval(app, approve: true, continueInChat: true) } },
+            onReject: { app in Task { await store.resolveApproval(app, approve: false, continueInChat: false) } },
+            onResolveUnknown: { app, outcome in Task { await store.resolveUnknownApproval(app, outcome: outcome) } },
+            onOpenSideChat: { store.openSideChat(id: $0) },
+            onOpenSettings: { store.openHub(section: .settings) },
+            onEdit: { editingMessage = msg },
+            onRetry: {
+                let failedPrompt = store.failedSends[msg.id]?.prompt
+                Task {
+                    if await store.retryMessage(msg, isSide: false), let failedPrompt {
+                        clearDraftMatchingPrompt = failedPrompt
+                        clearDraftNonce &+= 1
+                    }
+                }
+            },
+            onBranch: {
+                let quote = String(msg.content.prefix(36)) + (msg.content.count > 36 ? "…" : "")
+                store.presentNewSideChat(anchorMessageId: msg.id, anchorQuote: quote)
             }
-        }
+        )
+        .equatable()
         .id(msg.id)
         #endif
     }
@@ -630,7 +661,7 @@ public struct DialogueStreamView: View {
         Button {
             Task {
                 guard let anchorId = await store.loadOlderMainMessages() else { return }
-                autoFollowBottom = false
+                scrollTracker.autoFollowBottom = false
                 await Task.yield()
                 var tx = Transaction()
                 tx.disablesAnimations = true
@@ -647,10 +678,10 @@ public struct DialogueStreamView: View {
     }
 
     private func followBottomIfNeeded(proxy: ScrollViewProxy) {
-        guard autoFollowBottom && !isUserScrolling else { return }
+        guard scrollTracker.autoFollowBottom && !scrollTracker.isUserScrolling else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastFollowScrollAt >= 0.09 else { return }
-        lastFollowScrollAt = now
+        guard now - scrollTracker.lastFollowScrollAt >= 0.09 else { return }
+        scrollTracker.lastFollowScrollAt = now
         var tx = Transaction(); tx.disablesAnimations = true
         withTransaction(tx) { proxy.scrollTo("bottom-anchor", anchor: .bottom) }
     }
@@ -660,7 +691,7 @@ public struct DialogueStreamView: View {
         if animated { withAnimation(.easeOut(duration: 0.22)) { proxy.scrollTo("bottom-anchor", anchor: .bottom) }; return }
         var tx = Transaction(); tx.disablesAnimations = true
         withTransaction(tx) { proxy.scrollTo("bottom-anchor", anchor: .bottom) }
-        DispatchQueue.main.async { withTransaction(tx) { proxy.scrollTo("bottom-anchor", anchor: .bottom) }; didInitialScroll = true }
+        DispatchQueue.main.async { withTransaction(tx) { proxy.scrollTo("bottom-anchor", anchor: .bottom) }; scrollTracker.didInitialScroll = true }
     }
 
     private func unanchoredApprovalCard(_ app: ApprovalDTO) -> some View {
@@ -736,7 +767,155 @@ public struct DialogueStreamView: View {
         #endif
     }
 
-    private var composerDock: some View {
+    #if os(iOS)
+    private var iosMessageActionCallbacks: MoriIOSMessageActionCallbacks {
+        MoriIOSMessageActionCallbacks(
+            onCopy: { text in
+                NativeClipboard.copy(text)
+                store.showToast(isZh ? "已复制" : "Copied")
+            },
+            onQuote: { text in
+                store.quotedText = text
+                focusComposerNonce &+= 1
+            },
+            onBranch: { msg in
+                let quote = String(msg.content.prefix(36)) + (msg.content.count > 36 ? "…" : "")
+                MoriIOSSideChatHelper.startDirect(anchorMessageId: msg.id, anchorQuote: quote, in: store, router: iosRouter)
+            },
+            onEdit: { msg in
+                editingMessage = msg
+            },
+            onRetry: { msg in
+                if msg.isSystemError {
+                    let failedPrompt = store.failedSends[msg.id]?.prompt
+                    Task {
+                        if await store.retryMessage(msg, isSide: false), let failedPrompt {
+                            clearDraftMatchingPrompt = failedPrompt
+                            clearDraftNonce &+= 1
+                        }
+                    }
+                } else if msg.canRegenerate {
+                    Task { await store.regenerateMessage(msg, isSide: false) }
+                }
+            },
+            onOpenSettings: {
+                if let iosRouter { iosRouter.openSettings(.models) }
+                else { store.openHub(section: .settings) }
+            }
+        )
+    }
+    #endif
+}
+
+// MARK: - Isolated Scroll-to-Bottom Leaf Views (Zero Stream Invalidation Mid-Scroll)
+
+#if os(iOS)
+struct DialogueIOSScrollBottomOverlay: View {
+    @ObservedObject var tracker: DialogueScrollTracker
+    let hasMessages: Bool
+    let veilHeight: CGFloat
+    let reduceMotion: Bool
+    let onScrollToBottom: () -> Void
+
+    var body: some View {
+        let visible = tracker.showScrollToBottomButton && hasMessages
+        ZStack(alignment: .bottom) {
+            LinearGradient(
+                colors: [MoriStyle.canvas.opacity(0), MoriStyle.canvas],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: veilHeight)
+            .allowsHitTesting(false)
+
+            Button {
+                ChromaticHaptics.light()
+                onScrollToBottom()
+            } label: {
+                Image(systemName: "arrow.down")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(MoriStyle.secondary)
+                    .frame(width: 34, height: 34)
+                    .background(MoriStyle.elevated, in: Circle())
+                    .overlay(Circle().strokeBorder(MoriStyle.line, lineWidth: 0.65))
+                    .shadow(color: Color.black.opacity(0.08), radius: 6, y: 2)
+            }
+            .buttonStyle(.plain)
+            .padding(.bottom, 10)
+            .opacity(visible ? 1 : 0)
+            .scaleEffect(visible ? 1 : 0.85)
+            .allowsHitTesting(visible)
+            .accessibilityHidden(!visible)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: visible)
+        }
+    }
+}
+#else
+private struct DialogueMacScrollBottomButton: View {
+    @ObservedObject var tracker: DialogueScrollTracker
+    let hasMessages: Bool
+    let reduceMotion: Bool
+    let onScrollToBottom: () -> Void
+
+    var body: some View {
+        let visible = tracker.showScrollToBottomButton && hasMessages
+        Group {
+            if visible {
+                Button {
+                    ChromaticHaptics.light()
+                    onScrollToBottom()
+                } label: {
+                    Image(systemName: "arrow.down")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(ChromaticPalette.fgSecondary)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .transition(.opacity.combined(with: .scale(scale: 0.85)))
+            }
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: visible)
+    }
+}
+#endif
+
+// MARK: - Isolated Composer Dock (Owns Draft State so Keystrokes Never Invalidate Message Stream)
+
+private struct DialogueComposerDock: View {
+    @ObservedObject var store: CompanionStore
+    let columnWidth: CGFloat
+    let horizontalInset: CGFloat
+    let focusComposerNonce: Int
+    let dismissFocusNonce: Int
+    let clearDraftNonce: Int
+    let clearDraftMatchingPrompt: String?
+    #if os(iOS)
+    let iosRouter: MoriIOSRouter?
+    let iosSheetHub: MoriIOSComposerSheetHub?
+    #endif
+
+    @Environment(\.accessibilityReduceMotion) private var still
+    @State private var draftText: String = ""
+    @State private var isDropTargeted = false
+    @State private var isFileImporterPresented = false
+    @FocusState private var composerFocused: Bool
+    #if os(iOS)
+    @State private var iosComposerFocused = false
+    @State private var isPhotoPickerPresented = false
+    @State private var selectedPhotoItem: PhotosPickerItem?
+    #endif
+
+    private var isZh: Bool { store.language == .zh }
+    private var canSubmit: Bool {
+        !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !store.pendingMainAttachments.isEmpty
+            || !store.pendingMainImages.isEmpty
+    }
+    private var pendingSteers: Int { store.mainSession.flatMap { store.pendingSteerCountBySession[$0.id] } ?? 0 }
+    private var queuedFollowUps: [QueuedFollowUpItem] { store.mainSession.flatMap { store.queuedFollowUpsBySession[$0.id] } ?? [] }
+
+    var body: some View {
         VStack(spacing: 8) {
             if store.isSendingMain && pendingSteers > 0 {
                 HStack(spacing: 6) {
@@ -821,29 +1000,69 @@ public struct DialogueStreamView: View {
 
             composer
                 .onDrop(of: [.fileURL, .image], isTargeted: $isDropTargeted) { providers in
-                for provider in providers {
-                    if provider.canLoadObject(ofClass: URL.self) {
-                        _ = provider.loadObject(ofClass: URL.self) { url, _ in guard let url else { return }; Task { @MainActor in await store.importFileURL(url) } }
-                    } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
-                        provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
-                            guard let data else { return }
-                            Task { @MainActor in await store.importImageData(data, filename: "dropped-\(Int(Date().timeIntervalSince1970)).png") }
+                    for provider in providers {
+                        if provider.canLoadObject(ofClass: URL.self) {
+                            _ = provider.loadObject(ofClass: URL.self) { url, _ in guard let url else { return }; Task { @MainActor in await store.importFileURL(url) } }
+                        } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                            provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                                guard let data else { return }
+                                Task { @MainActor in await store.importImageData(data, filename: "dropped-\(Int(Date().timeIntervalSince1970)).png") }
+                            }
                         }
                     }
+                    return !providers.isEmpty
                 }
-                return !providers.isEmpty
-            }
-            #if os(macOS)
-            .padding(.horizontal, horizontalInset).padding(.top, 6).padding(.bottom, 18)
-            #else
-            .padding(.horizontal, 15).padding(.top, 8).padding(.bottom, 8)
-            #endif
+                #if os(macOS)
+                .padding(.horizontal, horizontalInset).padding(.top, 6).padding(.bottom, 18)
+                #else
+                .padding(.horizontal, 15).padding(.top, 8).padding(.bottom, 8)
+                #endif
         }
         #if os(macOS)
         .padding(.top, 8).frame(maxWidth: .infinity)
         #else
         .frame(maxWidth: .infinity)
         .background(MoriStyle.canvas)
+        #endif
+        .onChange(of: store.pendingComposerRestore) { _, restored in
+            if let restored, !restored.isEmpty {
+                draftText = draftText.isEmpty ? restored : draftText + "\n" + restored
+                store.pendingComposerRestore = nil
+                #if os(iOS)
+                iosComposerFocused = true
+                #else
+                composerFocused = true
+                #endif
+            }
+        }
+        .onChange(of: focusComposerNonce) { _, _ in
+            #if os(iOS)
+            iosComposerFocused = true
+            #else
+            composerFocused = true
+            #endif
+        }
+        .onChange(of: dismissFocusNonce) { _, _ in
+            #if os(iOS)
+            iosComposerFocused = false
+            #endif
+            composerFocused = false
+        }
+        .onChange(of: clearDraftNonce) { _, _ in
+            if let prompt = clearDraftMatchingPrompt, draftText == prompt {
+                draftText = ""
+            }
+        }
+        .fileImporter(isPresented: $isFileImporterPresented, allowedContentTypes: [.image, .plainText, .sourceCode, .json, .xml, .html, .data], allowsMultipleSelection: false) { result in
+            if case .success(let urls) = result, let url = urls.first { Task { await store.importFileURL(url, forSideChat: false) } }
+        }
+        #if os(iOS)
+        .photosPicker(isPresented: $isPhotoPickerPresented, selection: $selectedPhotoItem, matching: .images)
+        .onChange(of: selectedPhotoItem) { _, item in
+            guard let item else { return }
+            selectedPhotoItem = nil
+            Task { if let data = try? await item.loadTransferable(type: Data.self) { await store.importImageData(data, filename: "photo-\(Int(Date().timeIntervalSince1970)).jpg", forSideChat: false) } }
+        }
         #endif
     }
 
@@ -926,13 +1145,6 @@ public struct DialogueStreamView: View {
         .moriComposer(active: active, radius: MoriStyle.composerRadius)
         .animation(still ? nil : .easeOut(duration: 0.24), value: active)
         .onChange(of: store.quotedText) { if store.quotedText != nil { composerFocused = true } }
-        .onChange(of: store.pendingComposerRestore) {
-            if let restored = store.pendingComposerRestore, !restored.isEmpty {
-                draftText = draftText.isEmpty ? restored : draftText + "\n" + restored
-                store.pendingComposerRestore = nil
-                composerFocused = true
-            }
-        }
         #else
         MoriIOSComposer(
             store: store,
@@ -988,40 +1200,6 @@ public struct DialogueStreamView: View {
             isFileImporterPresented = true
         }
     }
-
-    private var iosMessageActionCallbacks: MoriIOSMessageActionCallbacks {
-        MoriIOSMessageActionCallbacks(
-            onCopy: { text in
-                NativeClipboard.copy(text)
-                store.showToast(isZh ? "已复制" : "Copied")
-            },
-            onQuote: { text in
-                store.quotedText = text
-                iosComposerFocused = true
-            },
-            onBranch: { msg in
-                let quote = String(msg.content.prefix(36)) + (msg.content.count > 36 ? "…" : "")
-                MoriIOSSideChatHelper.startDirect(anchorMessageId: msg.id, anchorQuote: quote, in: store, router: iosRouter)
-            },
-            onEdit: { msg in
-                editingMessage = msg
-            },
-            onRetry: { msg in
-                if msg.isSystemError {
-                    let failedPrompt = store.failedSends[msg.id]?.prompt
-                    Task {
-                        if await store.retryMessage(msg, isSide: false), draftText == failedPrompt { draftText = "" }
-                    }
-                } else if msg.canRegenerate {
-                    Task { await store.regenerateMessage(msg, isSide: false) }
-                }
-            },
-            onOpenSettings: {
-                if let iosRouter { iosRouter.openSettings(.models) }
-                else { store.openHub(section: .settings) }
-            }
-        )
-    }
     #endif
 
     private func queueMainFollowUp() {
@@ -1051,25 +1229,46 @@ public struct DialogueStreamView: View {
 
 // MARK: - Message Row
 
-private struct MessageRowView: View {
+private struct MessageRowView: View, Equatable {
     let store: CompanionStore
-    let message: MessageDTO, serverURL: String, traceSteps: [TraceStepItem], isTraceLive: Bool
-    let reasoningSummary: String, isReasoningLive: Bool, inlineApprovals: [ApprovalDTO], anchoredSideChats: [SideChatDTO]
-    let accent: ChromaticAccent, isZh: Bool
-    let approvalLayer: (String) -> ApprovalLayer, isApprovalBusy: (String) -> Bool
-    let onSelectApprovalLayer: (String, ApprovalLayer) -> Void
-    let onApprove: (ApprovalDTO) -> Void, onApproveAndContinue: (ApprovalDTO) -> Void, onReject: (ApprovalDTO) -> Void
-    let onResolveUnknown: (ApprovalDTO, String) -> Void
-    let onOpenSideChat: (String) -> Void, onOpenSettings: () -> Void, onEdit: () -> Void, onRetry: () -> Void, onBranch: () -> Void
-    #if os(iOS)
-    let onApproveSimilar: (ApprovalDTO) -> Void
-    let rowIndex: Int
-    let streamWidth: CGFloat
+    let message: MessageDTO
+    let serverURL: String
+    let inlineApprovals: [ApprovalDTO]
+    let approvalLayers: [String: ApprovalLayer]
+    let busyApprovalIds: Set<String>
+    let anchoredSideChats: [SideChatDTO]
+    let accent: ChromaticAccent
+    let isZh: Bool
+    let isSending: Bool
+    let isHighlighted: Bool
+    let isThinkingPlaceholder: Bool
+    let thinkingStyle: Int
+    let liveFileActivity: String?
+    let distilledTopic: String?
+    let restorePrompt: String?
     let fontSize: CGFloat
     let fontFamily: String
+    let rowIndex: Int
+    let hasTimestamp: Bool
+    let dateHeaderText: String
+    let onSelectApprovalLayer: (String, ApprovalLayer) -> Void
+    let onApprove: (ApprovalDTO) -> Void
+    let onApproveAndContinue: (ApprovalDTO) -> Void
+    let onReject: (ApprovalDTO) -> Void
+    let onResolveUnknown: (ApprovalDTO, String) -> Void
+    let onOpenSideChat: (String) -> Void
+    let onOpenSettings: () -> Void
+    let onEdit: () -> Void
+    let onRetry: () -> Void
+    let onBranch: () -> Void
+    #if os(iOS)
+    let onApproveSimilar: (ApprovalDTO) -> Void
+    let streamWidth: CGFloat
     let showHeaderTimestamp: Bool
+    let rowTopGap: CGFloat
+    let isHeld: Bool
     let iosRouter: MoriIOSRouter?
-    @Binding var heldMessage: MoriIOSHeldMessage?
+    let heldMessageBinding: Binding<MoriIOSHeldMessage?>
     let holdCallbacks: MoriIOSMessageActionCallbacks
     #endif
 
@@ -1079,9 +1278,36 @@ private struct MessageRowView: View {
     @State private var didCopy = false
     @State private var copyResetTask: Task<Void, Never>?
 
-    #if os(iOS)
-    private var isHeld: Bool { heldMessage?.id == message.id }
-    #endif
+    static func == (lhs: MessageRowView, rhs: MessageRowView) -> Bool {
+        #if os(iOS)
+        guard lhs.streamWidth == rhs.streamWidth,
+              lhs.showHeaderTimestamp == rhs.showHeaderTimestamp,
+              lhs.rowTopGap == rhs.rowTopGap,
+              lhs.isHeld == rhs.isHeld else {
+            return false
+        }
+        #endif
+        return lhs.message == rhs.message
+            && lhs.serverURL == rhs.serverURL
+            && lhs.inlineApprovals == rhs.inlineApprovals
+            && lhs.approvalLayers == rhs.approvalLayers
+            && lhs.busyApprovalIds == rhs.busyApprovalIds
+            && lhs.anchoredSideChats == rhs.anchoredSideChats
+            && lhs.accent == rhs.accent
+            && lhs.isZh == rhs.isZh
+            && lhs.isSending == rhs.isSending
+            && lhs.isHighlighted == rhs.isHighlighted
+            && lhs.isThinkingPlaceholder == rhs.isThinkingPlaceholder
+            && lhs.thinkingStyle == rhs.thinkingStyle
+            && lhs.liveFileActivity == rhs.liveFileActivity
+            && lhs.distilledTopic == rhs.distilledTopic
+            && lhs.restorePrompt == rhs.restorePrompt
+            && lhs.fontSize == rhs.fontSize
+            && lhs.fontFamily == rhs.fontFamily
+            && lhs.rowIndex == rhs.rowIndex
+            && lhs.hasTimestamp == rhs.hasTimestamp
+            && lhs.dateHeaderText == rhs.dateHeaderText
+    }
 
     private var isPureSystemError: Bool { message.isSystemError && message.partialAssistantContent.isEmpty }
     private var copyableText: String {
@@ -1114,49 +1340,73 @@ private struct MessageRowView: View {
     #endif
 
     var body: some View {
-        VStack(alignment: (message.isUser && !message.isSystemContinuation) ? .trailing : .leading, spacing: toolGap) {
-            if message.isSystemContinuation {
-                continuationBlock
-            } else if message.isUser {
-                userBubble
-            } else if message.isSystemError {
-                errorBlock
-            } else if message.isDistilled {
-                distilledBlock
-            } else {
-                assistantBlock
+        VStack(alignment: .leading, spacing: 12) {
+            if hasTimestamp {
+                #if os(iOS)
+                Text(dateHeaderText)
+                    .font(.system(size: 12)).monospacedDigit()
+                    .foregroundStyle(MoriStyle.quiet)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.top, rowIndex == 0 ? 0 : 4)
+                    .padding(.bottom, streamWidth < 375 ? 2 : 5)
+                #else
+                Text(dateHeaderText).font(.system(size: 11)).foregroundStyle(ChromaticPalette.fgMuted)
+                    .frame(maxWidth: .infinity, alignment: .center).padding(.top, rowIndex == 0 ? 2 : 8)
+                #endif
             }
 
+            VStack(alignment: (message.isUser && !message.isSystemContinuation) ? .trailing : .leading, spacing: toolGap) {
+                if message.isSystemContinuation {
+                    continuationBlock
+                } else if message.isUser {
+                    userBubble
+                } else if message.isSystemError {
+                    errorBlock
+                } else if message.isDistilled {
+                    distilledBlock
+                } else {
+                    assistantBlock
+                }
+
+                #if os(macOS)
+                if !isPureSystemError && !message.isSystemContinuation && message.status != "streaming" && message.metadata?["manualReminder"] == nil {
+                    actionBar
+                } else {
+                    Color.clear.frame(height: 22).accessibilityHidden(true)
+                }
+                #endif
+            }
+            .contentShape(Rectangle())
             #if os(macOS)
-            if !isPureSystemError && !message.isSystemContinuation && message.status != "streaming" && message.metadata?["manualReminder"] == nil {
-                actionBar
-            } else {
-                Color.clear.frame(height: 22).accessibilityHidden(true)
+            .focusable().focused($rowFocus).focusEffectDisabled()
+            .onHover { hovering in withAnimation(.easeOut(duration: 0.14)) { isHovered = hovering } }
+            .contextMenu {
+                if isPureSystemError {
+                    Button(action: onRetry) { Label(isZh ? "重试" : "Retry", systemImage: "arrow.clockwise") }
+                    Button { NativeClipboard.copy(message.systemErrorDetail) } label: { Label(isZh ? "复制报错详情" : "Copy Error Details", systemImage: "doc.on.doc") }
+                    Button { onOpenSettings() } label: { Label(isZh ? "打开设置" : "Open Settings", systemImage: "gearshape") }
+                } else {
+                    if !copyableText.isEmpty { Button { triggerCopy() } label: { Label(isZh ? "复制内容" : "Copy", systemImage: "doc.on.doc") } }
+                    if message.isUser && !message.isSystemContinuation {
+                        Button(action: onEdit) { Label(isZh ? "编辑重发" : "Edit and resend", systemImage: "pencil") }
+                    } else if message.canRegenerate {
+                        Button { Task { await store.regenerateMessage(message, isSide: false) } } label: {
+                            Label(isZh ? "重新生成" : "Regenerate", systemImage: "arrow.clockwise")
+                        }
+                    }
+                    Button { onBranch() } label: { Label(isZh ? "拉起旁聊" : "Branch to Side Chat", systemImage: "arrow.triangle.branch") }
+                }
             }
             #endif
         }
-        .contentShape(Rectangle())
-        #if os(macOS)
-        .focusable().focused($rowFocus).focusEffectDisabled()
-        .onHover { hovering in withAnimation(.easeOut(duration: 0.14)) { isHovered = hovering } }
-        .contextMenu {
-            if isPureSystemError {
-                Button(action: onRetry) { Label(isZh ? "重试" : "Retry", systemImage: "arrow.clockwise") }
-                Button { NativeClipboard.copy(message.systemErrorDetail) } label: { Label(isZh ? "复制报错详情" : "Copy Error Details", systemImage: "doc.on.doc") }
-                Button { onOpenSettings() } label: { Label(isZh ? "打开设置" : "Open Settings", systemImage: "gearshape") }
-            } else {
-                if !copyableText.isEmpty { Button { triggerCopy() } label: { Label(isZh ? "复制内容" : "Copy", systemImage: "doc.on.doc") } }
-                if message.isUser && !message.isSystemContinuation {
-                    Button(action: onEdit) { Label(isZh ? "编辑重发" : "Edit and resend", systemImage: "pencil") }
-                } else if message.canRegenerate {
-                    Button { Task { await store.regenerateMessage(message, isSide: false) } } label: {
-                        Label(isZh ? "重新生成" : "Regenerate", systemImage: "arrow.clockwise")
-                    }
-                }
-                Button { onBranch() } label: { Label(isZh ? "拉起旁聊" : "Branch to Side Chat", systemImage: "arrow.triangle.branch") }
+        #if os(iOS)
+        .padding(.top, rowTopGap)
+        #endif
+        .background {
+            if isHighlighted {
+                RoundedRectangle(cornerRadius: 16).fill(accent.color.opacity(0.10)).padding(-6)
             }
         }
-        #endif
     }
 
     private var continuationBlock: some View {
@@ -1256,8 +1506,8 @@ private struct MessageRowView: View {
                 canEdit: !message.isSystemContinuation,
                 canRetry: false,
                 isZh: isZh,
-                isBusy: store.isSendingMain,
-                heldMessage: $heldMessage,
+                isBusy: isSending,
+                heldMessage: heldMessageBinding,
                 callbacks: holdCallbacks
             )
             #endif
@@ -1271,16 +1521,17 @@ private struct MessageRowView: View {
     }
 
     private var errorBlock: some View {
-        let restorePrompt: String? = {
-            if let idx = store.mainMessages.firstIndex(where: { $0.id == message.id }), idx > 0 {
-                let prev = store.mainMessages[idx - 1]
-                if prev.isUser { return prev.parsedUserAttachments.prompt }
-            }
-            return nil
-        }()
-        return VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 10) {
             if !message.partialAssistantContent.isEmpty {
-                let md = RichMarkdownView(content: message.partialAssistantContent, accent: accent, isZh: isZh, isStreaming: false, compact: false)
+                let md = RichMarkdownContentView(
+                    content: message.partialAssistantContent,
+                    accent: accent,
+                    isZh: isZh,
+                    isStreaming: false,
+                    compact: false,
+                    fontSize: fontSize,
+                    fontFamily: fontFamily
+                )
                     .equatable()
                     .frame(maxWidth: MoriStyle.readingWidth, alignment: .leading)
                 #if os(macOS)
@@ -1294,8 +1545,8 @@ private struct MessageRowView: View {
                     canRetry: true,
                     isPureSystemError: false,
                     isZh: isZh,
-                    isBusy: store.isSendingMain,
-                    heldMessage: $heldMessage,
+                    isBusy: isSending,
+                    heldMessage: heldMessageBinding,
                     callbacks: holdCallbacks
                 )
                 #endif
@@ -1304,7 +1555,7 @@ private struct MessageRowView: View {
                 code: message.systemErrorCode, detail: message.systemErrorDetail, providerModel: message.errorProviderModel,
                 timestamp: message.displayTime, isZh: isZh, compact: false, accent: accent,
                 onOpenSettings: onOpenSettings,
-                onRetry: store.isSendingMain ? nil : onRetry,
+                onRetry: isSending ? nil : onRetry,
                 onRestoreToComposer: restorePrompt.map { prompt in { store.pendingComposerRestore = prompt } }
             )
             #if os(iOS)
@@ -1316,8 +1567,8 @@ private struct MessageRowView: View {
                 canRetry: true,
                 isPureSystemError: isPureSystemError,
                 isZh: isZh,
-                isBusy: store.isSendingMain,
-                heldMessage: $heldMessage,
+                isBusy: isSending,
+                heldMessage: heldMessageBinding,
                 callbacks: holdCallbacks
             )
             #endif
@@ -1329,11 +1580,10 @@ private struct MessageRowView: View {
         #if os(macOS)
         VStack(alignment: .leading, spacing: 6) {
             if let id = message.distilledSessionId {
-                let topic = store.sideChats.first { $0.id == id }?.topic
                 Button { onOpenSideChat(id) } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "quote.opening").foregroundStyle(accent.color)
-                        Text([isZh ? "来自旁聊" : "From side chat", topic].compactMap { $0 }.joined(separator: " · ")).lineLimit(1)
+                        Text([isZh ? "来自旁聊" : "From side chat", distilledTopic].compactMap { $0 }.joined(separator: " · ")).lineLimit(1)
                     }.font(.system(size: 11.5))
                 }.buttonStyle(.plain)
             }
@@ -1342,8 +1592,7 @@ private struct MessageRowView: View {
         #else
         VStack(alignment: .leading, spacing: 4) {
             if let id = message.distilledSessionId {
-                let topic = store.sideChats.first { $0.id == id }?.topic
-                let title = [isZh ? "来自旁聊" : "From side chat", topic].compactMap { $0 }.joined(separator: " · ")
+                let title = [isZh ? "来自旁聊" : "From side chat", distilledTopic].compactMap { $0 }.joined(separator: " · ")
                 Button {
                     ChromaticHaptics.soft()
                     onOpenSideChat(id)
@@ -1381,8 +1630,8 @@ private struct MessageRowView: View {
                     canEdit: false,
                     canRetry: false,
                     isZh: isZh,
-                    isBusy: store.isSendingMain,
-                    heldMessage: $heldMessage,
+                    isBusy: isSending,
+                    heldMessage: heldMessageBinding,
                     callbacks: holdCallbacks
                 )
         }
@@ -1408,7 +1657,17 @@ private struct MessageRowView: View {
         VStack(alignment: .leading, spacing: 11) {
             #if os(macOS)
             if !isStandaloneReminder {
-                MoriReplyHeader(store: store, message: message).padding(.bottom, -3)
+                MoriReplyHeaderContent(
+                    isThinkingPlaceholder: isThinkingPlaceholder,
+                    thinkingStyle: thinkingStyle,
+                    accent: accent.color,
+                    fileActivity: liveFileActivity,
+                    compact: false,
+                    tilt: 10,
+                    messageId: message.id
+                )
+                .equatable()
+                .padding(.bottom, -3)
             }
             if message.workClarificationQuestion != nil {
                 HStack(spacing: 6) {
@@ -1425,7 +1684,15 @@ private struct MessageRowView: View {
             }
             if !message.content.isEmpty && message.metadata?["manualReminder"] == nil && !isStandaloneReminder {
                 let streaming = message.status == "streaming"
-                let md = RichMarkdownView(content: message.content, accent: accent, isZh: isZh, isStreaming: streaming, compact: false)
+                let md = RichMarkdownContentView(
+                    content: message.content,
+                    accent: accent,
+                    isZh: isZh,
+                    isStreaming: streaming,
+                    compact: false,
+                    fontSize: fontSize,
+                    fontFamily: fontFamily
+                )
                     .equatable()
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if streaming { md } else { md.textSelection(.enabled) }
@@ -1435,7 +1702,7 @@ private struct MessageRowView: View {
                     Label(isZh ? "内容因长度上限未完整生成" : "Reply truncated at length limit", systemImage: "text.badge.minus")
                         .font(.system(size: 11.5))
                         .foregroundStyle(MoriStyle.quiet)
-                    if !store.isSendingMain {
+                    if !isSending {
                         Button(isZh ? "继续生成" : "Continue") {
                             Task {
                                 _ = await store.sendMainMessage(isZh ? "请接着刚才被截断的地方继续生成剩余内容。" : "Please continue from where the previous reply was truncated.")
@@ -1466,9 +1733,18 @@ private struct MessageRowView: View {
                         ChromaticHaptics.soft()
                         iosRouter?.presentSheet(.thinkingPreview)
                     } label: {
-                        MoriReplyHeader(store: store, message: message, compact: false, tilt: tilt)
-                            .opacity(isHeld ? 0.5 : 1)
-                            .frame(minHeight: 25, alignment: .leading)
+                        MoriReplyHeaderContent(
+                            isThinkingPlaceholder: isThinkingPlaceholder,
+                            thinkingStyle: thinkingStyle,
+                            accent: accent.color,
+                            fileActivity: liveFileActivity,
+                            compact: false,
+                            tilt: tilt,
+                            messageId: message.id
+                        )
+                        .equatable()
+                        .opacity(isHeld ? 0.5 : 1)
+                        .frame(minHeight: 25, alignment: .leading)
                     }
                     .buttonStyle(.plain)
                     if showHeaderTimestamp && !message.displayTime.isEmpty {
@@ -1503,7 +1779,15 @@ private struct MessageRowView: View {
             }
             if !message.content.isEmpty && message.metadata?["manualReminder"] == nil && !isStandaloneReminder {
                 let streaming = message.status == "streaming"
-                RichMarkdownView(content: message.content, accent: accent, isZh: isZh, isStreaming: streaming, compact: false)
+                RichMarkdownContentView(
+                    content: message.content,
+                    accent: accent,
+                    isZh: isZh,
+                    isStreaming: streaming,
+                    compact: false,
+                    fontSize: fontSize,
+                    fontFamily: fontFamily
+                )
                     .equatable()
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(isHeld ? 6 : 0)
@@ -1518,8 +1802,8 @@ private struct MessageRowView: View {
                         canEdit: false,
                         canRetry: message.canRegenerate,
                         isZh: isZh,
-                        isBusy: store.isSendingMain,
-                        heldMessage: $heldMessage,
+                        isBusy: isSending,
+                        heldMessage: heldMessageBinding,
                         callbacks: holdCallbacks
                     )
             }
@@ -1528,7 +1812,7 @@ private struct MessageRowView: View {
                     Label(isZh ? "内容因长度上限未完整生成" : "Reply truncated at length limit", systemImage: "text.badge.minus")
                         .font(.system(size: 11.5))
                         .foregroundStyle(MoriStyle.quiet)
-                    if !store.isSendingMain {
+                    if !isSending {
                         Button(isZh ? "继续生成" : "Continue") {
                             Task {
                                 _ = await store.sendMainMessage(isZh ? "请接着刚才被截断的地方继续生成剩余内容。" : "Please continue from where the previous reply was truncated.")
@@ -1601,7 +1885,7 @@ private struct MessageRowView: View {
                         let approveSimilarHandler: (() -> Void)? = nil
                         #endif
                         InlineApprovalCard(
-                            store: store, approval: app, layer: approvalLayer(app.id), accent: accent, isZh: isZh, isBusy: isApprovalBusy(app.id),
+                            store: store, approval: app, layer: approvalLayers[app.id] ?? .summary, accent: accent, isZh: isZh, isBusy: busyApprovalIds.contains(app.id),
                             onSelectLayer: { onSelectApprovalLayer(app.id, $0) }, onApprove: { onApprove(app) },
                             onApproveAndContinue: app.supportsContinueInChat ? { onApproveAndContinue(app) } : nil,
                             onReject: { onReject(app) },
@@ -1668,13 +1952,13 @@ private struct MessageRowView: View {
                     Image(systemName: "pencil").font(.system(size: 12)).foregroundStyle(MoriStyle.quiet)
                         .frame(width: 24, height: 22).contentShape(Rectangle())
                 }
-                .buttonStyle(actionStyle).help(isZh ? "编辑重发" : "Edit and resend").disabled(store.isSendingMain).opacity(show ? (store.isSendingMain ? 0.4 : 1) : 0)
+                .buttonStyle(actionStyle).help(isZh ? "编辑重发" : "Edit and resend").disabled(isSending).opacity(show ? (isSending ? 0.4 : 1) : 0)
             } else if canRegen {
                 Button { ChromaticHaptics.light(); Task { await store.regenerateMessage(message, isSide: false) } } label: {
                     Image(systemName: "arrow.clockwise").font(.system(size: 12)).foregroundStyle(MoriStyle.quiet)
                         .frame(width: 24, height: 22).contentShape(Rectangle())
                 }
-                .buttonStyle(actionStyle).help(isZh ? "重新生成" : "Regenerate").disabled(store.isSendingMain).opacity(show ? (store.isSendingMain ? 0.4 : 1) : 0)
+                .buttonStyle(actionStyle).help(isZh ? "重新生成" : "Regenerate").disabled(isSending).opacity(show ? (isSending ? 0.4 : 1) : 0)
             }
             if !message.isUser { Spacer() }
         }

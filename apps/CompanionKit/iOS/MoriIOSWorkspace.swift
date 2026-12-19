@@ -30,6 +30,19 @@ struct MoriIOSWorkspaceView: View {
             let narrow = MoriIOSMetrics.isNarrow(geo.size.width)
             let veryNarrow = MoriIOSMetrics.isVeryNarrow(geo.size.width)
             let list = workList
+            let artifactsBySessionId: [String: WorkArtifactDTO] = Dictionary(
+                store.workArtifacts.map { ($0.sessionId, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            let pendingApprovalSessionIds: Set<String> = Set(
+                store.approvals.compactMap { $0.status == "pending" ? $0.sessionId : nil }
+            )
+            let isConnected = store.connectionState.isConnected
+            let busyWorkIds = store.busyWorkSessionIds
+            let restorePaused = store.restorePaused
+            let backgroundPaused = store.backgroundPaused
+            let accent = store.accent
+            let isZh = zh
 
             VStack(spacing: 0) {
                 MoriIOSJumpTabs(
@@ -82,13 +95,55 @@ struct MoriIOSWorkspaceView: View {
                                 ForEach(Array(list.sections.enumerated()), id: \.element.id) { idx, section in
                                     sectionHeaderView(section, isFirst: idx == 0)
                                     ForEach(section.rows) { item in
+                                        let taskSpec: WorkTaskSpecDTO? = {
+                                            guard case .task(let task) = item,
+                                                  task.dataClass != "restricted" else { return nil }
+                                            return MoriJSONCache.decodeTaskSpec(task.taskSpecJson)
+                                        }()
+                                        let artifact: WorkArtifactDTO? = {
+                                            if case .task(let task) = item { return artifactsBySessionId[task.id] }
+                                            return nil
+                                        }()
+                                        let hasPendingApproval: Bool = {
+                                            if case .task(let task) = item { return pendingApprovalSessionIds.contains(task.id) }
+                                            return false
+                                        }()
+                                        let reminderDue: Date? = {
+                                            guard case .approval(let a) = item, let draft = a.reminderDraft else { return nil }
+                                            return store.reminderDates[a.id] ?? LocalTimestampFormatter.parse(draft["dueIso"]?.stringValue)
+                                        }()
+                                        let isBusy: Bool = {
+                                            if case .task(let task) = item { return busyWorkIds.contains(task.id) }
+                                            return false
+                                        }()
                                         MoriIOSWorkRowView(
-                                            store: store,
                                             item: item,
+                                            taskSpec: taskSpec,
+                                            artifactTitle: artifact?.title,
+                                            hasArtifact: artifact != nil,
+                                            hasPendingApproval: hasPendingApproval,
+                                            reminderDue: reminderDue,
+                                            isBusy: isBusy,
+                                            isConnected: isConnected,
+                                            restorePaused: restorePaused,
+                                            backgroundPaused: backgroundPaused,
+                                            accent: accent,
+                                            zh: isZh,
                                             narrow: narrow,
                                             veryNarrow: veryNarrow,
-                                            onOpen: { openWorkItem(item) }
+                                            onOpen: { openWorkItem(item) },
+                                            onPause: {
+                                                if case .task(let task) = item {
+                                                    Task { await store.controlWorkSession(task.id, action: "pause") }
+                                                }
+                                            },
+                                            onResume: {
+                                                if case .task(let task) = item {
+                                                    Task { await store.controlWorkSession(task.id, action: "resume") }
+                                                }
+                                            }
                                         )
+                                        .equatable()
                                     }
                                 }
                             }
@@ -244,22 +299,82 @@ struct MoriIOSWorkspaceView: View {
     }
 }
 
+// MARK: - Cached Reminder Date Formatter
+
+private enum MoriIOSReminderDateFormatter {
+    private static let lock = NSLock()
+    private static let zhMonthDay: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "M月d日"
+        return f
+    }()
+    private static let enMonthDay: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US")
+        f.dateFormat = "MMM d"
+        return f
+    }()
+
+    static func formatDue(_ date: Date, zh: Bool) -> String {
+        let cal = Calendar.current
+        let timeStr = LocalTimestampFormatter.clockHHMM(from: date)
+        if cal.isDateInToday(date) { return zh ? "今天 \(timeStr)" : "Today \(timeStr)" }
+        if cal.isDateInTomorrow(date) { return zh ? "明天 \(timeStr)" : "Tomorrow \(timeStr)" }
+        let tz = TimeZone.current
+        lock.lock()
+        let f = zh ? zhMonthDay : enMonthDay
+        if f.timeZone != tz { f.timeZone = tz }
+        let dayStr = f.string(from: date)
+        lock.unlock()
+        return "\(dayStr) \(timeStr)"
+    }
+}
+
 // MARK: - Workspace Row
 
-private struct MoriIOSWorkRowView: View {
-    @ObservedObject var store: CompanionStore
+private struct MoriIOSWorkRowView: View, Equatable {
     let item: MoriWorkItem
+    let taskSpec: WorkTaskSpecDTO?
+    let artifactTitle: String?
+    let hasArtifact: Bool
+    let hasPendingApproval: Bool
+    let reminderDue: Date?
+    let isBusy: Bool
+    let isConnected: Bool
+    let restorePaused: Bool
+    let backgroundPaused: Bool
+    let accent: ChromaticAccent
+    let zh: Bool
     let narrow: Bool
     let veryNarrow: Bool
     let onOpen: () -> Void
+    let onPause: () -> Void
+    let onResume: () -> Void
 
-    private var zh: Bool { store.language == .zh }
+    static func == (lhs: MoriIOSWorkRowView, rhs: MoriIOSWorkRowView) -> Bool {
+        itemsEqual(lhs.item, rhs.item)
+            && lhs.taskSpec == rhs.taskSpec
+            && lhs.artifactTitle == rhs.artifactTitle
+            && lhs.hasArtifact == rhs.hasArtifact
+            && lhs.hasPendingApproval == rhs.hasPendingApproval
+            && lhs.reminderDue == rhs.reminderDue
+            && lhs.isBusy == rhs.isBusy
+            && lhs.isConnected == rhs.isConnected
+            && lhs.restorePaused == rhs.restorePaused
+            && lhs.backgroundPaused == rhs.backgroundPaused
+            && lhs.accent == rhs.accent
+            && lhs.zh == rhs.zh
+            && lhs.narrow == rhs.narrow
+            && lhs.veryNarrow == rhs.veryNarrow
+    }
 
-    private var taskSpec: WorkTaskSpecDTO? {
-        guard case .task(let task) = item,
-              task.dataClass != "restricted",
-              let json = task.taskSpecJson else { return nil }
-        return try? JSONDecoder().decode(WorkTaskSpecDTO.self, from: Data(json.utf8))
+    private static func itemsEqual(_ lhs: MoriWorkItem, _ rhs: MoriWorkItem) -> Bool {
+        switch (lhs, rhs) {
+        case (.approval(let a), .approval(let b)): return a == b
+        case (.task(let a), .task(let b)): return a == b
+        default: return false
+        }
     }
 
     private var isActiveTask: Bool {
@@ -275,9 +390,8 @@ private struct MoriIOSWorkRowView: View {
     private var subtitle: String {
         switch item {
         case .approval(let a):
-            if let draft = a.reminderDraft {
-                let due = store.reminderDates[a.id] ?? LocalTimestampFormatter.parse(draft["dueIso"]?.stringValue)
-                let dueLabel = due.map { formatReminderDue($0, zh: zh) }
+            if a.reminderDraft != nil {
+                let dueLabel = reminderDue.map { MoriIOSReminderDateFormatter.formatDue($0, zh: zh) }
                 if item.phase == .waiting {
                     if let dueLabel { return zh ? "\(dueLabel) · 待确认" : "\(dueLabel) · Review" }
                     return zh ? "确认提醒时间" : "Review reminder"
@@ -307,8 +421,8 @@ private struct MoriIOSWorkRowView: View {
                 return goal
             }
         }
-        if let file = store.workArtifacts.first(where: { $0.sessionId == task.id }) {
-            return file.title.hasPrefix(task.title) ? (zh ? "查看产出报告" : "View report") : file.title
+        if let artifactTitle {
+            return artifactTitle.hasPrefix(task.title) ? (zh ? "查看产出报告" : "View report") : artifactTitle
         }
         guard item.phase != .history else { return nil }
         return LocalTimestampFormatter.dialogueHeader(from: item.timestamp, isZh: zh)
@@ -334,26 +448,25 @@ private struct MoriIOSWorkRowView: View {
                 action: onOpen
             )
 
-            if case .task(let task) = item, hasInlineControl {
-                let busy = store.busyWorkSessionIds.contains(task.id)
+            if case .task = item, hasInlineControl {
                 let needsDetailToResume = isPausedTask && (
                     taskSpec?.pendingClarification != nil
-                    || store.approvals.contains { $0.sessionId == task.id && $0.status == "pending" }
-                    || store.restorePaused
-                    || store.backgroundPaused
+                    || hasPendingApproval
+                    || restorePaused
+                    || backgroundPaused
                 )
                 Button {
                     ChromaticHaptics.light()
                     if isActiveTask {
-                        Task { await store.controlWorkSession(task.id, action: "pause") }
+                        onPause()
                     } else if needsDetailToResume {
                         onOpen()
                     } else {
-                        Task { await store.controlWorkSession(task.id, action: "resume") }
+                        onResume()
                     }
                 } label: {
                     Group {
-                        if busy {
+                        if isBusy {
                             ProgressView().controlSize(.mini)
                         } else {
                             Image(systemName: isPausedTask ? "play.fill" : "pause")
@@ -365,7 +478,7 @@ private struct MoriIOSWorkRowView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(MoriIOSRowButtonStyle(cornerRadius: 10))
-                .disabled(!store.connectionState.isConnected || busy)
+                .disabled(!isConnected || isBusy)
                 .padding(.trailing, -12)
                 .accessibilityLabel(isPausedTask ? (zh ? "继续任务" : "Resume task") : (zh ? "暂停任务" : "Pause task"))
             }
@@ -378,7 +491,7 @@ private struct MoriIOSWorkRowView: View {
         case .approval(let approval):
             Image(systemName: item.symbol)
                 .font(.system(size: 18, weight: .light))
-                .foregroundStyle(approval.status == "pending" ? store.accent.color : MoriStyle.secondary)
+                .foregroundStyle(approval.status == "pending" ? accent.color : MoriStyle.secondary)
                 .frame(width: 24, height: 24)
         case .task(let task):
             if item.phase == .running {
@@ -387,11 +500,10 @@ private struct MoriIOSWorkRowView: View {
                     progress: nil,
                     paused: item.paused,
                     completed: false,
-                    accent: store.accent.color
+                    accent: accent.color
                 )
                 .frame(width: 24, height: 24)
             } else {
-                let hasArtifact = store.workArtifacts.contains { $0.sessionId == task.id }
                 Image(systemName: hasArtifact && task.status == "completed" ? "doc.text" : item.symbol)
                     .font(.system(size: 18, weight: .light))
                     .foregroundStyle(MoriStyle.secondary)
@@ -423,22 +535,13 @@ private struct MoriIOSWorkRowView: View {
                 .lineLimit(1)
         }
     }
-
-    private func formatReminderDue(_ date: Date, zh: Bool) -> String {
-        let cal = Calendar.current
-        let timeStr = date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
-        if cal.isDateInToday(date) { return zh ? "今天 \(timeStr)" : "Today \(timeStr)" }
-        if cal.isDateInTomorrow(date) { return zh ? "明天 \(timeStr)" : "Tomorrow \(timeStr)" }
-        let dayStr = date.formatted(.dateTime.month().day())
-        return "\(dayStr) \(timeStr)"
-    }
 }
 
 // MARK: - Sheet: Reminder Detail (iPhone 05 `work.png` Layout)
 
 struct MoriIOSReminderDetailSheet: View {
     @ObservedObject var store: CompanionStore
-    @ObservedObject var router: MoriIOSRouter
+    let router: MoriIOSRouter
     let approvalId: String
 
     @Environment(\.recordMoriVisit) private var recordVisit
@@ -571,7 +674,7 @@ struct MoriIOSReminderDetailSheet: View {
 
 struct MoriIOSNewReminderSheet: View {
     @ObservedObject var store: CompanionStore
-    @ObservedObject var router: MoriIOSRouter
+    let router: MoriIOSRouter
 
     @State private var title = ""
     @State private var date = MoriTime.suggested
@@ -703,7 +806,7 @@ struct MoriIOSNewReminderSheet: View {
 
 struct MoriIOSApprovalSheet: View {
     @ObservedObject var store: CompanionStore
-    @ObservedObject var router: MoriIOSRouter
+    let router: MoriIOSRouter
     let approvalId: String
 
     @Environment(\.recordMoriVisit) private var recordVisit
@@ -882,7 +985,7 @@ struct MoriIOSApprovalSheet: View {
 
 struct MoriIOSWorkTaskSheet: View {
     @ObservedObject var store: CompanionStore
-    @ObservedObject var router: MoriIOSRouter
+    let router: MoriIOSRouter
     let taskId: String
 
     @State private var loading = true
@@ -948,6 +1051,7 @@ struct MoriIOSWorkTaskSheet: View {
                     let isPaused = work.status == "paused"
                     let isActive = work.status == "active" || work.status == "running"
                     let isCompleted = work.status == "completed"
+                    let pending = pendingApprovals
 
                     VStack(alignment: .leading, spacing: 20) {
                         taskFocusHeader(work: work, isPaused: isPaused, isCompleted: isCompleted)
@@ -956,7 +1060,7 @@ struct MoriIOSWorkTaskSheet: View {
                             if isCompleted {
                                 artifactsSection(detail, work: work)
                             }
-                            attentionSection(detail, isPaused: isPaused)
+                            attentionSection(detail, isPaused: isPaused, pending: pending)
                             if !isCompleted {
                                 artifactsSection(detail, work: work)
                             }
@@ -969,7 +1073,7 @@ struct MoriIOSWorkTaskSheet: View {
                                 activityLogSection(entries)
                             }
                             if isActive || isPaused {
-                                controlsSection(detail, work: work, isPaused: isPaused)
+                                controlsSection(detail, work: work, isPaused: isPaused, pending: pending)
                             }
                         } else if loading {
                             ProgressView()
@@ -1099,7 +1203,7 @@ struct MoriIOSWorkTaskSheet: View {
     }
 
     @ViewBuilder
-    private func attentionSection(_ detail: WorkSessionDetailDTO, isPaused: Bool) -> some View {
+    private func attentionSection(_ detail: WorkSessionDetailDTO, isPaused: Bool, pending: [ApprovalDTO]) -> some View {
         if isPaused, let question = detail.spec?.pendingClarification?.question, !question.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 Label(zh ? "Alcor 想先确认" : "Alcor asks", systemImage: "questionmark.bubble")
@@ -1128,10 +1232,10 @@ struct MoriIOSWorkTaskSheet: View {
                 .foregroundStyle(MoriStyle.secondary)
         }
 
-        if !pendingApprovals.isEmpty {
+        if !pending.isEmpty {
             VStack(alignment: .leading, spacing: 0) {
-                MoriIOSSectionHeader(title: zh ? "待确认操作" : "Pending review", count: pendingApprovals.count, isFirst: true)
-                ForEach(pendingApprovals) { item in
+                MoriIOSSectionHeader(title: zh ? "待确认操作" : "Pending review", count: pending.count, isFirst: true)
+                ForEach(pending) { item in
                     MoriIOSAiryRow(
                         title: item.title,
                         subtitle: item.summary,
@@ -1429,6 +1533,10 @@ struct MoriIOSWorkTaskSheet: View {
 
     private func formatStepTimestamp(_ raw: String?) -> String {
         guard let date = LocalTimestampFormatter.parse(raw) else { return "" }
+        let tz = TimeZone.current
+        if Self.secondTimestampFormatter.timeZone != tz {
+            Self.secondTimestampFormatter.timeZone = tz
+        }
         return Self.secondTimestampFormatter.string(from: date)
     }
 
@@ -1526,10 +1634,10 @@ struct MoriIOSWorkTaskSheet: View {
         }
     }
 
-    private func controlsSection(_ detail: WorkSessionDetailDTO, work: SessionDTO, isPaused: Bool) -> some View {
+    private func controlsSection(_ detail: WorkSessionDetailDTO, work: SessionDTO, isPaused: Bool, pending: [ApprovalDTO]) -> some View {
         let needsReply = detail.spec?.pendingClarification != nil
         let note = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let blocked = !pendingApprovals.isEmpty
+        let blocked = !pending.isEmpty
             || detail.factCard?.status == "unknown"
             || detail.executions?.contains(where: { $0.status == "awaiting_approval" }) == true
         let suspended = store.restorePaused || store.backgroundPaused
@@ -1717,7 +1825,7 @@ struct MoriIOSWorkTaskSheet: View {
 
 struct MoriIOSRoutinesSheet: View {
     @ObservedObject var store: CompanionStore
-    @ObservedObject var router: MoriIOSRouter
+    let router: MoriIOSRouter
 
     @State private var editor: RoutineEditorTarget?
     @State private var pendingDelete: RoutineDTO?
@@ -1744,8 +1852,11 @@ struct MoriIOSRoutinesSheet: View {
                         editor = RoutineEditorTarget(routine: nil)
                     }
                 } else {
+                    let activeWorkSessionIds: Set<String> = Set(
+                        store.workSessions.lazy.filter { $0.status == "active" }.map(\.id)
+                    )
                     ForEach(store.routines) { routine in
-                        routineRow(routine)
+                        routineRow(routine, isActive: routine.lastWorkSessionId.map { activeWorkSessionIds.contains($0) } ?? false)
                     }
                 }
             }
@@ -1777,9 +1888,8 @@ struct MoriIOSRoutinesSheet: View {
         }
     }
 
-    private func routineRow(_ routine: RoutineDTO) -> some View {
+    private func routineRow(_ routine: RoutineDTO, isActive active: Bool) -> some View {
         let busy = store.busyRoutineIds.contains(routine.id)
-        let active = store.workSessions.contains { $0.id == routine.lastWorkSessionId && $0.status == "active" }
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 12) {

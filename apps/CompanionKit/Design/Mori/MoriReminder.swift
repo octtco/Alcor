@@ -547,7 +547,9 @@ struct MoriRuler: View {
     @State private var squashY = 1.0
     @State private var touchLift = 0.0
     @State private var edge = 0.0
-    @State private var motion: Task<Void, Never>?
+    @State private var settleClock = MoriDisplayClock()
+    @State private var edgeClock = MoriDisplayClock()
+    @State private var wheelTask: Task<Void, Never>?
     @State private var wheeling = false
     @State private var dragged = false
     @State private var wheelOrigin: Double?
@@ -582,7 +584,7 @@ struct MoriRuler: View {
             #if os(macOS)
             .gesture(DragGesture(minimumDistance: 0).onChanged { g in
                 focus = true
-                if origin == nil { motion?.cancel(); motion = nil; wheeling = false; wheelOrigin = nil; origin = p; initialMinute = minute; squashX = 1; squashY = 1; dragged = false }
+                if origin == nil { settleClock.stop(); wheelTask?.cancel(); wheelTask = nil; wheeling = false; wheelOrigin = nil; origin = p; initialMinute = minute; squashX = 1; squashY = 1; dragged = false }
                 guard dragged || abs(g.translation.width) >= 3 else { return }
                 dragged = true
                 let f = g.location.x / width
@@ -596,8 +598,8 @@ struct MoriRuler: View {
             .overlay(MoriWheel { delta in
                 guard origin == nil else { return }
                 if !wheeling { wheelOrigin = minute }
-                motion?.cancel(); wheeling = true; move(p + max(-60, min(60, delta / 2.4)))
-                motion = Task { @MainActor in
+                settleClock.stop(); wheelTask?.cancel(); wheeling = true; move(p + max(-60, min(60, delta / 2.4)))
+                wheelTask = Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(150))
                     if !Task.isCancelled { settle(minute) }
                 }
@@ -611,7 +613,7 @@ struct MoriRuler: View {
                         settle(target)
                     },
                     onDragBegan: { _ in
-                        motion?.cancel(); motion = nil
+                        settleClock.stop(); wheelTask?.cancel(); wheelTask = nil
                         wheeling = false; wheelOrigin = nil
                         origin = p
                         initialMinute = minute
@@ -640,7 +642,7 @@ struct MoriRuler: View {
                     },
                     onDragCancelled: {
                         let restore = initialMinute ?? minute
-                        motion?.cancel(); motion = nil
+                        settleClock.stop(); edgeClock.stop(); wheelTask?.cancel(); wheelTask = nil
                         origin = nil; initialMinute = nil; edge = 0; lean = 0; faceLean = 0
                         touchLift = 0; squashX = 1; squashY = 1; dragged = false
                         p = restore
@@ -653,23 +655,23 @@ struct MoriRuler: View {
         .frame(height: Self.rulerHeight)
         .accessibilityElement(children: .ignore).accessibilityLabel(zh ? "提醒时间" : "Reminder time").accessibilityValue(date.formatted())
         .accessibilityAdjustableAction { settle(minute + ($0 == .increment ? 5 : -5)) }
-        .onChange(of: date, initial: true) { if origin == nil && !wheeling && motion == nil { p = minute } }
-        .task(id: edge) {
-            guard edge != 0 else { return }
-            var last = ProcessInfo.processInfo.systemUptime
-            while !Task.isCancelled && origin != nil {
-                try? await Task.sleep(for: .milliseconds(16))
-                guard !Task.isCancelled, let start = origin else { break }
-                let now = ProcessInfo.processInfo.systemUptime
-                let step = edge * min(now - last, 0.04) * 75
+        .onChange(of: date, initial: true) { if origin == nil && !wheeling && !settleClock.isRunning { p = minute } }
+        .onChange(of: edge) { _, nextEdge in
+            edgeClock.stop()
+            guard nextEdge != 0 else { return }
+            var last = MoriDisplayClock.now()
+            edgeClock.start { now in
+                guard let start = origin, edge != 0 else { return false }
+                let step = edge * min(max(0, now - last), 0.04) * 75
                 let clamped = MoriTime.valid(p + step)
                 let applied = clamped - p
                 origin = start + applied
                 if applied != 0 { move(clamped) }
                 last = now
+                return true
             }
         }
-        .onDisappear { motion?.cancel(); motion = nil; origin = nil; initialMinute = nil; edge = 0; wheeling = false; wheelOrigin = nil; touchLift = 0 }
+        .onDisappear { settleClock.stop(); edgeClock.stop(); wheelTask?.cancel(); wheelTask = nil; origin = nil; initialMinute = nil; edge = 0; wheeling = false; wheelOrigin = nil; touchLift = 0 }
 
         #if os(macOS)
         base
@@ -707,26 +709,28 @@ struct MoriRuler: View {
     }
 
     private func settle(_ value: Double) {
-        let target = MoriTime.valid(value), start = p, began = ProcessInfo.processInfo.systemUptime
-        motion?.cancel(); origin = nil; initialMinute = nil; edge = 0; lean = 0; faceLean = 0; wheeling = false; wheelOrigin = nil; dragged = false
+        let target = MoriTime.valid(value), start = p, began = MoriDisplayClock.now()
+        settleClock.stop(); edgeClock.stop(); wheelTask?.cancel(); wheelTask = nil
+        origin = nil; initialMinute = nil; edge = 0; lean = 0; faceLean = 0; wheeling = false; wheelOrigin = nil; dragged = false
         date = MoriTime.date(target)
         #if os(iOS)
         withAnimation(still ? nil : .easeOut(duration: 0.22)) { touchLift = 0 }
         ChromaticHaptics.soft()
         #endif
-        if still { p = target; squashX = 1; squashY = 1; motion = nil; return }
-        motion = Task { @MainActor in
-            while !Task.isCancelled {
-                let ms = (ProcessInfo.processInfo.systemUptime - began) * 1000
-                let u = min(1, max(0, ms / 200))
-                p = target + (start - target) * pow(1 - u, 3)
-                // 320ms bounce: 1 -> (1.15, 0.88) -> (0.94, 1.08) -> 1
-                let b = min(1, max(0, ms / 320))
-                let (sx, sy) = bounceScale(at: b)
-                squashX = sx; squashY = sy
-                if ms >= 320 { p = target; squashX = 1; squashY = 1; motion = nil; break }
-                try? await Task.sleep(for: .milliseconds(12))
+        if still { p = target; squashX = 1; squashY = 1; return }
+        settleClock.start { now in
+            let ms = max(0, now - began) * 1000
+            let u = min(1, max(0, ms / 200))
+            p = target + (start - target) * pow(1 - u, 3)
+            // 320ms bounce: 1 -> (1.15, 0.88) -> (0.94, 1.08) -> 1
+            let b = min(1, max(0, ms / 320))
+            let (sx, sy) = bounceScale(at: b)
+            squashX = sx; squashY = sy
+            if ms >= 320 {
+                p = target; squashX = 1; squashY = 1
+                return false
             }
+            return true
         }
     }
 
@@ -765,7 +769,7 @@ struct MoriRuler: View {
         let ww = simple ? min(3.0, fullWidth) : fullWidth
         let first = Int(floor((p - span / 2) / Double(step))) * step
         let earliest = MoriTime.earliest
-        let mono = MoriSkyWavePalette.monoRamp(accent: accent, isDark: isDark)
+        let mono = multi ? [] : MoriSkyWavePalette.monoRamp(accent: accent, isDark: isDark)
         let tzOffsetMin = Double(TimeZone.current.secondsFromGMT(for: MoriTime.date(p)) / 60)
         let localCenter = p + tzOffsetMin
 

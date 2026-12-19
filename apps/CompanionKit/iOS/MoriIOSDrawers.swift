@@ -54,7 +54,7 @@ final class MoriIOSDrawerMotion: ObservableObject {
 @MainActor
 final class MoriIOSDrawerController: ObservableObject {
     @Published var activeSide: MoriIOSDrawerSide? = nil
-    @Published var isDragging: Bool = false
+    var isDragging: Bool = false
 
     let motion = MoriIOSDrawerMotion()
 
@@ -463,6 +463,8 @@ struct MoriIOSDrawerSwipeHost: UIViewRepresentable {
         var parent: MoriIOSDrawerSwipeHost
         private weak var attachedView: UIView?
         private var panGesture: UIPanGestureRecognizer?
+        private var keyboardVisible = false
+        private var observingKeyboard = false
 
         private var trackingActive = false
         private var lockedSide: MoriIOSDrawerSide?
@@ -478,6 +480,10 @@ struct MoriIOSDrawerSwipeHost: UIViewRepresentable {
             self.parent = parent
         }
 
+        deinit {
+            NotificationCenter.default.removeObserver(self)
+        }
+
         func installIfNeeded(from anchor: UIView) {
             guard let host = anchor.superview else { return }
             if attachedView === host, panGesture != nil { return }
@@ -490,6 +496,12 @@ struct MoriIOSDrawerSwipeHost: UIViewRepresentable {
             host.addGestureRecognizer(pan)
             attachedView = host
             panGesture = pan
+            if !observingKeyboard {
+                let nc = NotificationCenter.default
+                nc.addObserver(self, selector: #selector(handleKeyboardWillShow), name: UIResponder.keyboardWillShowNotification, object: nil)
+                nc.addObserver(self, selector: #selector(handleKeyboardDidHide), name: UIResponder.keyboardDidHideNotification, object: nil)
+                observingKeyboard = true
+            }
         }
 
         func uninstall() {
@@ -498,10 +510,23 @@ struct MoriIOSDrawerSwipeHost: UIViewRepresentable {
             }
             panGesture = nil
             attachedView = nil
+            if observingKeyboard {
+                NotificationCenter.default.removeObserver(self)
+                observingKeyboard = false
+                keyboardVisible = false
+            }
+        }
+
+        @objc private func handleKeyboardWillShow() {
+            keyboardVisible = true
+        }
+
+        @objc private func handleKeyboardDidHide() {
+            keyboardVisible = false
         }
 
         private func isActiveTextInputPresent(in root: UIView?) -> Bool {
-            guard let window = root?.window else { return false }
+            guard keyboardVisible, let window = root?.window else { return false }
             return findFirstResponder(in: window) != nil
         }
 
@@ -1101,7 +1126,7 @@ struct MoriIOSMoodSheetContent: View {
 
 struct MoriIOSRecentsDrawer: View {
     @ObservedObject var store: CompanionStore
-    @ObservedObject var router: MoriIOSRouter
+    let router: MoriIOSRouter
     @Binding var order: MoriRecentOrder
     let containerWidth: CGFloat
     let safeAreaInsets: EdgeInsets
@@ -1114,13 +1139,14 @@ struct MoriIOSRecentsDrawer: View {
     @State private var files: [WorkspaceFileItemDTO] = []
     @State private var loadFailed = false
     @State private var refreshNonce = 0
+    @State private var groupCache = RecentsGroupCache()
 
     private var still: Bool { sysReduce || appReduce }
     private var zh: Bool { store.language == .zh }
     private var narrow: Bool { containerWidth < 375 }
     private var inset: CGFloat { narrow ? 17 : 23 }
 
-    private enum RecentItem: Identifiable {
+    private enum RecentItem: Identifiable, Equatable {
         case file(WorkspaceFileItemDTO)
         case side(SideChatDTO)
         case approval(ApprovalDTO)
@@ -1210,7 +1236,7 @@ struct MoriIOSRecentsDrawer: View {
         }
     }
 
-    private struct GroupedRecents {
+    private struct GroupedRecents: Equatable {
         var pins: [RecentItem] = []
         var files: [RecentItem] = []
         var sides: [RecentItem] = []
@@ -1221,8 +1247,43 @@ struct MoriIOSRecentsDrawer: View {
         }
     }
 
+    private struct RecentsCacheKey: Equatable {
+        let sourceFiles: [WorkspaceFileItemDTO]
+        let sideChats: [SideChatDTO]
+        let approvals: [ApprovalDTO]
+        let workSessions: [SessionDTO]
+        let cognitiveDocs: [CognitiveDocDTO]
+        let memories: [MemoryDTO]
+        let order: MoriRecentOrder
+    }
+
+    private final class RecentsGroupCache {
+        var key: RecentsCacheKey?
+        var value = GroupedRecents()
+    }
+
+    private func cachedGroups() -> GroupedRecents {
+        let sourceFiles = files.isEmpty ? store.workspaceFiles : files
+        let key = RecentsCacheKey(
+            sourceFiles: sourceFiles,
+            sideChats: store.sideChats,
+            approvals: store.approvals,
+            workSessions: store.workSessions,
+            cognitiveDocs: store.cognitiveDocs,
+            memories: store.memories,
+            order: order
+        )
+        if groupCache.key == key {
+            return groupCache.value
+        }
+        let computed = computeGroups(sourceFiles: sourceFiles)
+        groupCache.key = key
+        groupCache.value = computed
+        return computed
+    }
+
     var body: some View {
-        let grouped = computeGroups()
+        let grouped = cachedGroups()
         let shape = UnevenRoundedRectangle(
             topLeadingRadius: 32,
             bottomLeadingRadius: 32,
@@ -1402,7 +1463,7 @@ struct MoriIOSRecentsDrawer: View {
 
     // MARK: - Grouping & Deduplication
 
-    private func computeGroups() -> GroupedRecents {
+    private func computeGroups(sourceFiles: [WorkspaceFileItemDTO]) -> GroupedRecents {
         let visitRank = Dictionary(uniqueKeysWithValues: order.visits.enumerated().map { ($1, $0) })
         let pinSet = Set(order.pinnedObjectIds)
         var pinnedById: [String: RecentItem] = [:]
@@ -1429,7 +1490,6 @@ struct MoriIOSRecentsDrawer: View {
             return Array(local.prefix(limit))
         }
 
-        let sourceFiles = files.isEmpty ? store.workspaceFiles : files
         var out = GroupedRecents()
         out.files = filterAndSort(sourceFiles.map(RecentItem.file), limit: 4)
         out.sides = filterAndSort(store.sideChats.map(RecentItem.side), limit: 3)

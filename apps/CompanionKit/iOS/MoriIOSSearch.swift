@@ -13,8 +13,10 @@ struct MoriIOSSearch: View {
 
     @State private var remoteMatches: [MessageSearchHitDTO] = []
     @State private var remoteFiles: [WorkspaceFileItemDTO] = []
+    @State private var remoteResultsVersion: Int = 0
     @State private var isSearching = false
     @State private var searchFailed = false
+    @State private var resultsCache = SearchResultsCache()
     @FocusState private var fieldFocused: Bool
 
     private var still: Bool { sysReduce || appReduce }
@@ -49,8 +51,54 @@ struct MoriIOSSearch: View {
         let open: () -> Void
     }
 
+    private struct SearchCacheKey: Equatable {
+        let queryText: String
+        let sideOnly: Bool
+        let zh: Bool
+        let remoteResultsVersion: Int
+        let sideChats: [SideChatDTO]
+        let workspaceFiles: [WorkspaceFileItemDTO]
+        let approvals: [ApprovalDTO]
+        let workSessions: [SessionDTO]
+        let cognitiveDocs: [CognitiveDocDTO]
+        let memories: [MemoryDTO]
+        let sideDraftTextBySession: [String: String]
+        let sideMessagesBySession: [String: [MessageDTO]]
+        let mainMessages: [MessageDTO]
+    }
+
+    private final class SearchResultsCache {
+        var key: SearchCacheKey?
+        var items: [SearchItem] = []
+    }
+
+    private func cachedResults() -> [SearchItem] {
+        let key = SearchCacheKey(
+            queryText: queryText,
+            sideOnly: sideOnly,
+            zh: zh,
+            remoteResultsVersion: remoteResultsVersion,
+            sideChats: store.sideChats,
+            workspaceFiles: sideOnly ? [] : store.workspaceFiles,
+            approvals: sideOnly ? [] : store.approvals,
+            workSessions: sideOnly ? [] : store.workSessions,
+            cognitiveDocs: sideOnly ? [] : store.cognitiveDocs,
+            memories: sideOnly ? [] : store.memories,
+            sideDraftTextBySession: store.sideDraftTextBySession,
+            sideMessagesBySession: store.sideMessagesBySession,
+            mainMessages: sideOnly ? [] : store.mainMessages
+        )
+        if resultsCache.key == key {
+            return resultsCache.items
+        }
+        let items = buildResults()
+        resultsCache.key = key
+        resultsCache.items = items
+        return items
+    }
+
     var body: some View {
-        let list = buildResults()
+        let list = cachedResults()
         let showCategoryHeaders = !sideOnly && !queryText.isEmpty
 
         VStack(alignment: .leading, spacing: 0) {
@@ -151,8 +199,11 @@ struct MoriIOSSearch: View {
             }
         }
         .task(id: queryText) {
-            remoteMatches = []
-            remoteFiles = []
+            if !remoteMatches.isEmpty || !remoteFiles.isEmpty {
+                remoteMatches = []
+                remoteFiles = []
+                remoteResultsVersion &+= 1
+            }
             searchFailed = false
             isSearching = false
             let q = queryText
@@ -170,10 +221,12 @@ struct MoriIOSSearch: View {
                 )
                 try Task.checkCancellation()
                 remoteMatches = hits
+                remoteResultsVersion &+= 1
                 if !sideOnly {
                     let fileList = try await store.api.listWorkspaceFiles(baseURL: store.serverURL, query: q)
                     try Task.checkCancellation()
                     remoteFiles = fileList.files
+                    remoteResultsVersion &+= 1
                 }
             } catch {
                 if !Task.isCancelled {
@@ -228,12 +281,12 @@ struct MoriIOSSearch: View {
                     .frame(width: 20)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    highlighted(item.title)
+                    highlighted(item.title, fontSize: 14.5)
                         .font(.system(size: 14.5, weight: sideOnly ? .medium : .regular))
                         .foregroundStyle(MoriStyle.ink)
                         .lineLimit(1)
                     if showDetail && !item.detail.isEmpty {
-                        highlighted(snippetAroundMatch(item.detail))
+                        highlighted(snippetAroundMatch(item.detail), fontSize: 12.5)
                             .font(.system(size: 12.5))
                             .foregroundStyle(MoriStyle.quiet)
                             .lineLimit(1)
@@ -271,7 +324,7 @@ struct MoriIOSSearch: View {
         return "…" + String(clean[start...])
     }
 
-    private func highlighted(_ string: String) -> Text {
+    private func highlighted(_ string: String, fontSize: CGFloat) -> Text {
         let tokens = terms
         guard !tokens.isEmpty, !string.isEmpty else { return Text(string) }
         var ranges: [Range<String.Index>] = []
@@ -293,15 +346,17 @@ struct MoriIOSSearch: View {
                 merged.append(r)
             }
         }
-        var out = Text("")
-        var cursor = string.startIndex
+        var attributed = AttributedString(string)
+        let highlightFont = Font.system(size: fontSize, weight: .medium)
+        let highlightColor = store.accent.textColor
         for r in merged {
-            if cursor < r.lowerBound { out = out + Text(string[cursor..<r.lowerBound]) }
-            out = out + Text(string[r]).foregroundColor(store.accent.textColor).fontWeight(.medium)
-            cursor = r.upperBound
+            if let start = AttributedString.Index(r.lowerBound, within: attributed),
+               let end = AttributedString.Index(r.upperBound, within: attributed) {
+                attributed[start..<end].foregroundColor = highlightColor
+                attributed[start..<end].font = highlightFont
+            }
         }
-        if cursor < string.endIndex { out = out + Text(string[cursor..<string.endIndex]) }
-        return out
+        return Text(attributed)
     }
 
     private func matchesAll(_ candidate: String) -> Bool {

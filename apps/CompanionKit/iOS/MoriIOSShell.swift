@@ -177,17 +177,55 @@ private struct MoriIOSTopBarView: View {
     }
 
     var body: some View {
+        MoriIOSTopBarContent(
+            page: pageState.page,
+            zh: zh,
+            activeMood: activeMood,
+            accent: store.accent,
+            containerWidth: containerWidth,
+            onOpenLeft: {
+                ChromaticHaptics.soft()
+                drawerController.open(.left, reduceMotion: still, router: router)
+            },
+            onOpenSearch: {
+                NativeKeyboard.dismiss()
+                router.push(.search(sideOnly: false))
+            },
+            onOpenRight: {
+                drawerController.open(.right, reduceMotion: still, router: router)
+            }
+        )
+        .equatable()
+    }
+}
+
+private struct MoriIOSTopBarContent: View, Equatable {
+    let page: MoriIOSPage
+    let zh: Bool
+    let activeMood: MoriMark.Mood
+    let accent: ChromaticAccent
+    let containerWidth: CGFloat
+    let onOpenLeft: () -> Void
+    let onOpenSearch: () -> Void
+    let onOpenRight: () -> Void
+
+    static func == (lhs: MoriIOSTopBarContent, rhs: MoriIOSTopBarContent) -> Bool {
+        lhs.page == rhs.page
+            && lhs.zh == rhs.zh
+            && lhs.activeMood == rhs.activeMood
+            && lhs.accent == rhs.accent
+            && lhs.containerWidth == rhs.containerWidth
+    }
+
+    var body: some View {
         let narrow = containerWidth < 357
-        let isChat = pageState.page == .chat
+        let isChat = page == .chat
         let barHeight: CGFloat = isChat ? 52 : 60
         let veilHeight: CGFloat = isChat ? 9 : 6
 
         ZStack {
             HStack(spacing: isChat ? 0 : (narrow ? 4 : 7)) {
-                Button {
-                    ChromaticHaptics.soft()
-                    drawerController.open(.left, reduceMotion: still, router: router)
-                } label: {
+                Button(action: onOpenLeft) {
                     MoriMenuGlyph()
                         .foregroundStyle(MoriStyle.ink)
                         .frame(width: 22, height: 22)
@@ -198,7 +236,7 @@ private struct MoriIOSTopBarView: View {
                 .accessibilityLabel(zh ? "打开导航" : "Open navigation")
 
                 if !isChat {
-                    Text(pageState.page.title(zh))
+                    Text(page.title(zh))
                         .font(.system(size: narrow ? 21 : 23, weight: .semibold))
                         .tracking(-0.55)
                         .foregroundStyle(MoriStyle.ink)
@@ -211,32 +249,26 @@ private struct MoriIOSTopBarView: View {
                     MoriIconButton(
                         symbol: "magnifyingglass",
                         label: zh ? "全局搜索" : "Search",
-                        size: narrow ? 39 : 44
-                    ) {
-                        NativeKeyboard.dismiss()
-                        router.push(.search(sideOnly: false))
-                    }
+                        size: narrow ? 39 : 44,
+                        action: onOpenSearch
+                    )
 
                     MoriIconButton(
                         symbol: "sidebar.right",
                         label: zh ? "最近使用" : "Recent",
-                        size: narrow ? 39 : 44
-                    ) {
-                        drawerController.open(.right, reduceMotion: still, router: router)
-                    }
+                        size: narrow ? 39 : 44,
+                        action: onOpenRight
+                    )
                 }
             }
             .padding(.leading, isChat ? (narrow ? 5 : 11) : (narrow ? 5 : 12))
             .padding(.trailing, narrow ? 5 : 11)
 
-            // Centered MoriMark + "Mori" on Main Chat
+            // Centered MoriMark + "Alcor" on Main Chat
             if isChat {
-                Button {
-                    ChromaticHaptics.soft()
-                    drawerController.open(.left, reduceMotion: still, router: router)
-                } label: {
+                Button(action: onOpenLeft) {
                     HStack(spacing: 3) {
-                        MoriMark(mood: activeMood, accent: store.accent.color, orbital: true)
+                        MoriMark(mood: activeMood, accent: accent.color, orbital: true)
                             .frame(width: narrow ? 40 : 48, height: 44)
                         Text("Alcor")
                             .font(.system(size: narrow ? 17 : 19, weight: .semibold))
@@ -395,51 +427,70 @@ private struct MoriIOSModalLayer<CaptureSection: View>: View {
 
 #if DEBUG
 private struct MoriIOSDebugThinkingPreviewHost: View {
-    @ObservedObject var store: CompanionStore
+    let store: CompanionStore
     @ObservedObject var modalState: MoriIOSModalState
 
     var body: some View {
         if let style = modalState.debugThinkingPreviewStyle {
-            let modeLabel: String = {
-                switch style {
-                case 0: return "流动 · Flow (style 0)"
-                case 1: return "生长 · Grow (style 1)"
-                default: return "共振 · Resonate (style 2)"
-                }
-            }()
-            ZStack {
-                MoriStyle.canvas.ignoresSafeArea()
-                VStack(spacing: 38) {
-                    VStack(spacing: 18) {
-                        Text("1× CHAT SCALE · \(modeLabel)")
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundStyle(MoriStyle.quiet)
-                        MoriThinking(style: style, accent: store.accent.color, file: nil, compact: false)
-                            .id("dbg-1x-\(style)")
-                            .frame(height: 54)
-                    }
-
-                    VStack(spacing: 24) {
-                        Text("2.4× CLOSE-UP INSPECTION")
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundStyle(MoriStyle.quiet)
-                        MoriThinking(style: style, accent: store.accent.color, file: nil, compact: false)
-                            .id("dbg-24x-\(style)")
-                            .scaleEffect(2.4)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 150)
-                    }
-                }
-                .padding(.horizontal, 24)
-            }
-            .environment(\.moriSurfaceVisible, true)
+            MoriIOSDebugThinkingPreviewBody(store: store, style: style)
         }
     }
 }
 
-private struct MoriIOSDebugDepthModesHost: View {
+private struct MoriIOSDebugThinkingPreviewBody: View {
     @ObservedObject var store: CompanionStore
+    let style: Int
+
+    var body: some View {
+        let modeLabel: String = {
+            switch style {
+            case 0: return "流动 · Flow (style 0)"
+            case 1: return "生长 · Grow (style 1)"
+            default: return "共振 · Resonate (style 2)"
+            }
+        }()
+        ZStack {
+            MoriStyle.canvas.ignoresSafeArea()
+            VStack(spacing: 38) {
+                VStack(spacing: 18) {
+                    Text("1× CHAT SCALE · \(modeLabel)")
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(MoriStyle.quiet)
+                    MoriThinking(style: style, accent: store.accent.color, file: nil, compact: false)
+                        .id("dbg-1x-\(style)")
+                        .frame(height: 54)
+                }
+
+                VStack(spacing: 24) {
+                    Text("2.4× CLOSE-UP INSPECTION")
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(MoriStyle.quiet)
+                    MoriThinking(style: style, accent: store.accent.color, file: nil, compact: false)
+                        .id("dbg-24x-\(style)")
+                        .scaleEffect(2.4)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 150)
+                }
+            }
+            .padding(.horizontal, 24)
+        }
+        .environment(\.moriSurfaceVisible, true)
+    }
+}
+
+private struct MoriIOSDebugDepthModesHost: View {
+    let store: CompanionStore
     @ObservedObject var modalState: MoriIOSModalState
+
+    var body: some View {
+        if modalState.showDebugDepthModes {
+            MoriIOSDebugDepthModesBody(store: store)
+        }
+    }
+}
+
+private struct MoriIOSDebugDepthModesBody: View {
+    @ObservedObject var store: CompanionStore
 
     @State private var minimalSelection = 1
     @State private var noOffLowSelection = 0
@@ -448,76 +499,74 @@ private struct MoriIOSDebugDepthModesHost: View {
     private var zh: Bool { store.language == .zh }
 
     var body: some View {
-        if modalState.showDebugDepthModes {
-            let noOffCap = MoriReasoningCapability(
-                mode: "levels",
-                supported: ["low", "medium", "high"],
-                defaultEffort: "medium",
-                source: "inferred"
-            )
-            let sixStopCap = MoriReasoningCapability(
-                mode: "levels",
-                supported: ["off", "minimal", "low", "medium", "high", "xhigh"],
-                defaultEffort: "medium",
-                source: "inferred"
-            )
+        let noOffCap = MoriReasoningCapability(
+            mode: "levels",
+            supported: ["low", "medium", "high"],
+            defaultEffort: "medium",
+            source: "inferred"
+        )
+        let sixStopCap = MoriReasoningCapability(
+            mode: "levels",
+            supported: ["off", "minimal", "low", "medium", "high", "xhigh"],
+            defaultEffort: "medium",
+            source: "inferred"
+        )
 
-            ZStack {
-                MoriStyle.canvas.ignoresSafeArea()
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 20) {
-                        Text(zh ? "思考深度 · 多档位预览" : "Thinking Depth · Multi-Stop Modes")
-                            .font(.system(size: 20, weight: .semibold))
-                            .tracking(-0.5)
-                            .foregroundStyle(MoriStyle.ink)
-                            .padding(.top, 8)
+        ZStack {
+            MoriStyle.canvas.ignoresSafeArea()
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 20) {
+                    Text(zh ? "思考深度 · 多档位预览" : "Thinking Depth · Multi-Stop Modes")
+                        .font(.system(size: 20, weight: .semibold))
+                        .tracking(-0.5)
+                        .foregroundStyle(MoriStyle.ink)
+                        .padding(.top, 8)
 
-                        previewBlock(
-                            title: zh ? "6 档 · minimal" : "6-Stop · minimal",
-                            subtitle: nil
-                        ) {
-                            MoriDepthWave(
-                                labels: MoriEffortCatalog.labels(for: sixStopCap, zh: zh),
-                                accent: store.accent.color,
-                                selected: $minimalSelection,
-                                zh: zh,
-                                labelColor: store.accent.textColor
-                            )
-                        }
-
-                        previewBlock(
-                            title: zh ? "3 档无关闭 · low" : "3-Stop Always-On · low",
-                            subtitle: zh ? "当前模型不支持关闭思考" : "This model always uses thinking"
-                        ) {
-                            MoriDepthWave(
-                                labels: MoriEffortCatalog.labels(for: noOffCap, zh: zh),
-                                accent: store.accent.color,
-                                selected: $noOffLowSelection,
-                                zh: zh,
-                                labelColor: store.accent.textColor
-                            )
-                        }
-
-                        previewBlock(
-                            title: zh ? "6 档 · xhigh" : "6-Stop · xhigh",
-                            subtitle: nil
-                        ) {
-                            MoriDepthWave(
-                                labels: MoriEffortCatalog.labels(for: sixStopCap, zh: zh),
-                                accent: store.accent.color,
-                                selected: $xhighSelection,
-                                zh: zh,
-                                labelColor: store.accent.textColor
-                            )
-                        }
+                    previewBlock(
+                        title: zh ? "6 档 · minimal" : "6-Stop · minimal",
+                        subtitle: nil
+                    ) {
+                        MoriDepthWave(
+                            labels: MoriEffortCatalog.labels(for: sixStopCap, zh: zh),
+                            accent: store.accent.color,
+                            selected: $minimalSelection,
+                            zh: zh,
+                            labelColor: store.accent.textColor
+                        )
                     }
-                    .padding(.horizontal, 18)
-                    .padding(.bottom, 24)
+
+                    previewBlock(
+                        title: zh ? "3 档无关闭 · low" : "3-Stop Always-On · low",
+                        subtitle: zh ? "当前模型不支持关闭思考" : "This model always uses thinking"
+                    ) {
+                        MoriDepthWave(
+                            labels: MoriEffortCatalog.labels(for: noOffCap, zh: zh),
+                            accent: store.accent.color,
+                            selected: $noOffLowSelection,
+                            zh: zh,
+                            labelColor: store.accent.textColor
+                        )
+                    }
+
+                    previewBlock(
+                        title: zh ? "6 档 · xhigh" : "6-Stop · xhigh",
+                        subtitle: nil
+                    ) {
+                        MoriDepthWave(
+                            labels: MoriEffortCatalog.labels(for: sixStopCap, zh: zh),
+                            accent: store.accent.color,
+                            selected: $xhighSelection,
+                            zh: zh,
+                            labelColor: store.accent.textColor
+                        )
+                    }
                 }
-                .scrollIndicators(.hidden)
+                .padding(.horizontal, 18)
+                .padding(.bottom, 24)
             }
-            .environment(\.moriSurfaceVisible, true)
+            .scrollIndicators(.hidden)
         }
+        .environment(\.moriSurfaceVisible, true)
     }
 
     private func previewBlock<Content: View>(
@@ -548,8 +597,18 @@ private struct MoriIOSDebugDepthModesHost: View {
 }
 
 private struct MoriIOSDebugMascotCompareHost: View {
-    @ObservedObject var store: CompanionStore
+    let store: CompanionStore
     @ObservedObject var modalState: MoriIOSModalState
+
+    var body: some View {
+        if modalState.showDebugMascotCompare {
+            MoriIOSDebugMascotCompareBody(store: store)
+        }
+    }
+}
+
+private struct MoriIOSDebugMascotCompareBody: View {
+    @ObservedObject var store: CompanionStore
 
     private var zh: Bool { store.language == .zh }
 
@@ -561,29 +620,27 @@ private struct MoriIOSDebugMascotCompareHost: View {
     ]
 
     var body: some View {
-        if modalState.showDebugMascotCompare {
-            ZStack {
-                MoriStyle.canvas.ignoresSafeArea()
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text(zh ? "Alcor 形象对照" : "Alcor Mascot Styles")
-                            .font(.system(size: 18, weight: .semibold))
-                            .tracking(-0.4)
-                            .foregroundStyle(MoriStyle.ink)
-                            .padding(.top, 4)
-                            .padding(.horizontal, 2)
+        ZStack {
+            MoriStyle.canvas.ignoresSafeArea()
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(zh ? "Alcor 形象对照" : "Alcor Mascot Styles")
+                        .font(.system(size: 18, weight: .semibold))
+                        .tracking(-0.4)
+                        .foregroundStyle(MoriStyle.ink)
+                        .padding(.top, 4)
+                        .padding(.horizontal, 2)
 
-                        ForEach(MoriMascotStyle.allCases, id: \.rawValue) { style in
-                            styleCard(style)
-                        }
+                    ForEach(MoriMascotStyle.allCases, id: \.rawValue) { style in
+                        styleCard(style)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 18)
                 }
-                .scrollIndicators(.hidden)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 18)
             }
-            .environment(\.moriSurfaceVisible, true)
+            .scrollIndicators(.hidden)
         }
+        .environment(\.moriSurfaceVisible, true)
     }
 
     private func styleCard(_ style: MoriMascotStyle) -> some View {
@@ -656,29 +713,21 @@ private struct MoriIOSDebugMascotCompareHost: View {
 // MARK: - Settings FullScreenCover Host (Silently Resets Drawer After Cover Presents)
 
 private struct MoriIOSSettingsHost<CaptureSection: View>: View {
-    @ObservedObject var store: CompanionStore
+    let store: CompanionStore
     @ObservedObject var router: MoriIOSRouter
     let drawerController: MoriIOSDrawerController
     @ViewBuilder let captureSection: () -> CaptureSection
-
-    private var zh: Bool { store.language == .zh }
 
     var body: some View {
         Color.clear
             .frame(width: 0, height: 0)
             .allowsHitTesting(false)
             .fullScreenCover(isPresented: $router.isSettingsPresented) {
-                MoriIOSSettingsRoot(
+                MoriIOSSettingsCoverContent(
                     store: store,
                     router: router,
-                    sourceTitle: router.page.title(zh),
-                    onClose: { router.closeSettings() },
                     captureSection: captureSection
                 )
-                .overlay(alignment: .top) {
-                    MoriIOSToastPill(message: store.toastMessage)
-                }
-                .scrollIndicators(.hidden)
             }
             .onChange(of: router.isSettingsPresented) { _, presented in
                 guard presented, drawerController.activeSide != nil else { return }
@@ -691,26 +740,38 @@ private struct MoriIOSSettingsHost<CaptureSection: View>: View {
     }
 }
 
+private struct MoriIOSSettingsCoverContent<CaptureSection: View>: View {
+    @ObservedObject var store: CompanionStore
+    let router: MoriIOSRouter
+    @ViewBuilder let captureSection: () -> CaptureSection
+
+    private var zh: Bool { store.language == .zh }
+
+    var body: some View {
+        MoriIOSSettingsRoot(
+            store: store,
+            router: router,
+            sourceTitle: router.page.title(zh),
+            onClose: { router.closeSettings() },
+            captureSection: captureSection
+        )
+        .overlay(alignment: .top) {
+            MoriIOSToastPill(message: store.toastMessage)
+        }
+        .scrollIndicators(.hidden)
+    }
+}
+
 // MARK: - Active Bottom Sheet Host (Model / Depth / Thinking / AttachFile / Delegated Sheets)
 
 private struct MoriIOSActiveSheetHost: View {
-    @ObservedObject var store: CompanionStore
+    let store: CompanionStore
     @ObservedObject var router: MoriIOSRouter
-    @ObservedObject var composerSheetHub: MoriIOSComposerSheetHub
+    let composerSheetHub: MoriIOSComposerSheetHub
     let containerWidth: CGFloat
     let containerHeight: CGFloat
     let safeBottom: CGFloat
     let still: Bool
-
-    @State private var thinkingPreviewStyle = 0
-    @State private var attachFiles: [WorkspaceFileItemDTO] = []
-    @State private var isLoadingAttachFiles = false
-
-    private var zh: Bool { store.language == .zh }
-
-    private var activePickerSessionID: String {
-        composerSheetHub.activeSessionID ?? store.mainSession?.id ?? ""
-    }
 
     var body: some View {
         Group {
@@ -725,7 +786,13 @@ private struct MoriIOSActiveSheetHost: View {
                         router.dismissSheet()
                     }
                 ) {
-                    sheetBody(for: sheet)
+                    MoriIOSActiveSheetBody(
+                        store: store,
+                        router: router,
+                        composerSheetHub: composerSheetHub,
+                        sheet: sheet,
+                        containerWidth: containerWidth
+                    )
                 }
                 .transition(.opacity)
             }
@@ -737,6 +804,28 @@ private struct MoriIOSActiveSheetHost: View {
                 composerSheetHub.attachFileQuoteHandler = nil
             }
         }
+    }
+}
+
+private struct MoriIOSActiveSheetBody: View {
+    @ObservedObject var store: CompanionStore
+    let router: MoriIOSRouter
+    @ObservedObject var composerSheetHub: MoriIOSComposerSheetHub
+    let sheet: MoriIOSOverlay
+    let containerWidth: CGFloat
+
+    @State private var thinkingPreviewStyle = 0
+    @State private var attachFiles: [WorkspaceFileItemDTO] = []
+    @State private var isLoadingAttachFiles = false
+
+    private var zh: Bool { store.language == .zh }
+
+    private var activePickerSessionID: String {
+        composerSheetHub.activeSessionID ?? store.mainSession?.id ?? ""
+    }
+
+    var body: some View {
+        sheetBody(for: sheet)
     }
 
     @ViewBuilder
@@ -1061,13 +1150,11 @@ private struct MoriIOSActiveSheetHost: View {
 // MARK: - Composer `+` Action Sheet Host
 
 private struct MoriIOSAttachMenuHost: View {
-    @ObservedObject var store: CompanionStore
+    let store: CompanionStore
     @ObservedObject var composerSheetHub: MoriIOSComposerSheetHub
     let containerHeight: CGFloat
     let safeBottom: CGFloat
     let still: Bool
-
-    private var zh: Bool { store.language == .zh }
 
     var body: some View {
         Group {
@@ -1079,36 +1166,10 @@ private struct MoriIOSAttachMenuHost: View {
                     still: still,
                     onDismiss: { composerSheetHub.dismissAttachMenu() }
                 ) {
-                    HStack(spacing: 8) {
-                        Text(zh ? "添加内容" : "Add")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(MoriStyle.ink)
-                        Spacer(minLength: 0)
-                        Button {
-                            ChromaticHaptics.soft()
-                            composerSheetHub.dismissAttachMenu()
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(MoriStyle.secondary)
-                                .frame(width: 29, height: 29)
-                                .background(MoriStyle.bubble, in: Circle())
-                                .frame(width: 44, height: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.trailing, -7)
-                        .accessibilityLabel(zh ? "关闭" : "Close")
-                    }
-                    .padding(.leading, 20)
-                    .padding(.trailing, 15)
-                    .frame(height: 52)
-
-                    MoriIOSComposerActionSheetContent(
-                        context: menuContext,
-                        isCreatingSideChat: store.isCreatingSideChat,
-                        zh: zh,
-                        onDismiss: { composerSheetHub.dismissAttachMenu() }
+                    MoriIOSAttachMenuSheetBody(
+                        store: store,
+                        composerSheetHub: composerSheetHub,
+                        menuContext: menuContext
                     )
                 }
                 .transition(.opacity)
@@ -1118,11 +1179,53 @@ private struct MoriIOSAttachMenuHost: View {
     }
 }
 
+private struct MoriIOSAttachMenuSheetBody: View {
+    @ObservedObject var store: CompanionStore
+    let composerSheetHub: MoriIOSComposerSheetHub
+    let menuContext: MoriIOSAttachMenuContext
+
+    private var zh: Bool { store.language == .zh }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(zh ? "添加内容" : "Add")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(MoriStyle.ink)
+            Spacer(minLength: 0)
+            Button {
+                ChromaticHaptics.soft()
+                composerSheetHub.dismissAttachMenu()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(MoriStyle.secondary)
+                    .frame(width: 29, height: 29)
+                    .background(MoriStyle.bubble, in: Circle())
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.trailing, -7)
+            .accessibilityLabel(zh ? "关闭" : "Close")
+        }
+        .padding(.leading, 20)
+        .padding(.trailing, 15)
+        .frame(height: 52)
+
+        MoriIOSComposerActionSheetContent(
+            context: menuContext,
+            isCreatingSideChat: store.isCreatingSideChat,
+            zh: zh,
+            onDismiss: { composerSheetHub.dismissAttachMenu() }
+        )
+    }
+}
+
 // MARK: - Compact Mori Mood Sheet Host
 
 private struct MoriIOSMoodSheetHost: View {
     let store: CompanionStore
-    @ObservedObject var celebrationState: MoriIOSCelebrationState
+    let celebrationState: MoriIOSCelebrationState
     @ObservedObject var modalState: MoriIOSModalState
     let containerHeight: CGFloat
     let safeBottom: CGFloat
@@ -1138,9 +1241,9 @@ private struct MoriIOSMoodSheetHost: View {
                     still: still,
                     onDismiss: { modalState.isMoodSheetPresented = false }
                 ) {
-                    MoriIOSMoodSheetContent(
+                    MoriIOSMoodSheetPresentedBody(
                         store: store,
-                        celebrating: celebrationState.celebrating,
+                        celebrationState: celebrationState,
                         onDismiss: { modalState.isMoodSheetPresented = false }
                     )
                 }
@@ -1148,6 +1251,20 @@ private struct MoriIOSMoodSheetHost: View {
             }
         }
         .animation(still ? nil : .timingCurve(0.24, 0.84, 0.23, 1.0, duration: modalState.isMoodSheetPresented ? 0.26 : 0.19), value: modalState.isMoodSheetPresented)
+    }
+}
+
+private struct MoriIOSMoodSheetPresentedBody: View {
+    let store: CompanionStore
+    @ObservedObject var celebrationState: MoriIOSCelebrationState
+    let onDismiss: () -> Void
+
+    var body: some View {
+        MoriIOSMoodSheetContent(
+            store: store,
+            celebrating: celebrationState.celebrating,
+            onDismiss: onDismiss
+        )
     }
 }
 
@@ -1260,7 +1377,6 @@ private struct MoriIOSBackSwipeContainer<Content: View>: View {
 
     var body: some View {
         content
-            .compositingGroup()
             .offset(x: isTop ? offset : 0)
             .simultaneousGesture(
                 DragGesture(minimumDistance: 10, coordinateSpace: .local)
@@ -1309,7 +1425,23 @@ private struct MoriIOSBottomSheetFrame<Content: View>: View {
     let bottomPadding: CGFloat
     let still: Bool
     let onDismiss: () -> Void
-    @ViewBuilder let content: () -> Content
+    let content: Content
+
+    init(
+        containerHeight: CGFloat,
+        safeBottom: CGFloat,
+        bottomPadding: CGFloat,
+        still: Bool,
+        onDismiss: @escaping () -> Void,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.containerHeight = containerHeight
+        self.safeBottom = safeBottom
+        self.bottomPadding = bottomPadding
+        self.still = still
+        self.onDismiss = onDismiss
+        self.content = content()
+    }
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var dragOffset: CGFloat = 0
@@ -1364,7 +1496,7 @@ private struct MoriIOSBottomSheetFrame<Content: View>: View {
                             }
                     )
 
-                    content()
+                    content
                 }
                 .padding(.bottom, safeBottom + bottomPadding)
                 .frame(maxWidth: .infinity)
@@ -1375,7 +1507,6 @@ private struct MoriIOSBottomSheetFrame<Content: View>: View {
                     .fill(MoriStyle.canvas)
                     .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.10), radius: 24, x: 0, y: -6)
             )
-            .compositingGroup()
             .offset(y: max(0, dragOffset))
             .transition(still ? .opacity : .move(edge: .bottom).combined(with: .opacity))
         }

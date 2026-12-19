@@ -355,8 +355,14 @@ public struct MessageDTO: Codable, Identifiable, Equatable, Sendable {
         return (lead.hasPrefix("[用户主动附带文件") ? "" : lead, attachments)
     }
 
-    public var attachedImages: [MessageImageAttachmentDTO] { decodeMetadataArray("images") }
-    public var inlineApprovals: [ApprovalDTO] { decodeMetadataArray("inlineApprovals") }
+    public var attachedImages: [MessageImageAttachmentDTO] {
+        guard let arr = metadata?["images"]?.arrayValue, !arr.isEmpty else { return [] }
+        return arr.compactMap(MessageImageAttachmentDTO.from(jsonValue:))
+    }
+    public var inlineApprovals: [ApprovalDTO] {
+        guard let arr = metadata?["inlineApprovals"]?.arrayValue, !arr.isEmpty else { return [] }
+        return arr.compactMap(ApprovalDTO.from(jsonValue:))
+    }
     public var reasoningSummary: String? {
         let s = metadata?["reasoningSummary"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return s.isEmpty ? nil : s
@@ -422,15 +428,6 @@ public struct MessageDTO: Codable, Identifiable, Equatable, Sendable {
         }
         return steps
     }
-
-    private func decodeMetadataArray<T: Decodable>(_ key: String) -> [T] {
-        guard let arr = metadata?[key]?.arrayValue, !arr.isEmpty else { return [] }
-        let enc = JSONEncoder(), dec = JSONDecoder()
-        return arr.compactMap { item in
-            guard let data = try? enc.encode(item) else { return nil }
-            return try? dec.decode(T.self, from: data)
-        }
-    }
 }
 
 public struct MessageImageAttachmentDTO: Codable, Identifiable, Equatable, Sendable {
@@ -442,6 +439,23 @@ public struct MessageImageAttachmentDTO: Codable, Identifiable, Equatable, Senda
 
     public init(workspacePath: String, basename: String, mimeType: String, sizeBytes: Int) {
         self.workspacePath = workspacePath; self.basename = basename; self.mimeType = mimeType; self.sizeBytes = sizeBytes
+    }
+
+    public static func from(jsonValue: JSONValue) -> MessageImageAttachmentDTO? {
+        guard let obj = jsonValue.objectValue,
+              let workspacePath = obj["workspacePath"]?.stringValue,
+              let basename = obj["basename"]?.stringValue,
+              let mimeType = obj["mimeType"]?.stringValue,
+              let sizeNum = obj["sizeBytes"]?.numberValue,
+              let sizeBytes = Int(exactly: sizeNum) else {
+            return nil
+        }
+        return MessageImageAttachmentDTO(
+            workspacePath: workspacePath,
+            basename: basename,
+            mimeType: mimeType,
+            sizeBytes: sizeBytes
+        )
     }
 
     public var formattedSize: String { ByteFormatHelper.format(sizeBytes) }
@@ -489,6 +503,56 @@ public struct ApprovalDTO: Codable, Identifiable, Equatable, Sendable {
     public let details: [String: JSONValue]?
     public var status: String
     public let createdAt: String?
+
+    public static func from(jsonValue: JSONValue) -> ApprovalDTO? {
+        guard let obj = jsonValue.objectValue,
+              let id = obj["id"]?.stringValue,
+              let kind = obj["kind"]?.stringValue,
+              let title = obj["title"]?.stringValue,
+              let summary = obj["summary"]?.stringValue,
+              let status = obj["status"]?.stringValue else {
+            return nil
+        }
+        let sessionId: String?
+        if let v = obj["sessionId"], v != .null {
+            guard let s = v.stringValue else { return nil }
+            sessionId = s
+        } else {
+            sessionId = nil
+        }
+        let toolExecutionId: String?
+        if let v = obj["toolExecutionId"], v != .null {
+            guard let s = v.stringValue else { return nil }
+            toolExecutionId = s
+        } else {
+            toolExecutionId = nil
+        }
+        let details: [String: JSONValue]?
+        if let v = obj["details"], v != .null {
+            guard let d = v.objectValue else { return nil }
+            details = d
+        } else {
+            details = nil
+        }
+        let createdAt: String?
+        if let v = obj["createdAt"], v != .null {
+            guard let s = v.stringValue else { return nil }
+            createdAt = s
+        } else {
+            createdAt = nil
+        }
+        return ApprovalDTO(
+            id: id,
+            kind: kind,
+            sessionId: sessionId,
+            toolExecutionId: toolExecutionId,
+            title: title,
+            summary: summary,
+            details: details,
+            status: status,
+            createdAt: createdAt
+        )
+    }
 
     public var reminderDraft: [String: JSONValue]? { details?["reminderDraft"]?.objectValue }
     public var isAcpPermission: Bool { details?["acpPermission"] != nil }
@@ -608,7 +672,7 @@ public struct WorkspaceFileListResponseDTO: Codable, Sendable {
     public let files: [WorkspaceFileItemDTO]
 }
 
-public struct WorkspaceFileItemDTO: Codable, Identifiable, Sendable {
+public struct WorkspaceFileItemDTO: Codable, Identifiable, Equatable, Sendable {
     public var id: String { path }
     public let path: String
     public let basename: String
@@ -758,7 +822,7 @@ public struct WorkSessionDetailDTO: Codable, Sendable {
     public let factCard: WorkFactCardDTO?
 }
 
-public struct WorkTaskSpecDTO: Codable, Sendable {
+public struct WorkTaskSpecDTO: Codable, Equatable, Sendable {
     public let goal: String?
     public let parentSessionId: String?
     public let profile: String?
@@ -769,12 +833,12 @@ public struct WorkTaskSpecDTO: Codable, Sendable {
     public let pauseReason: String?
 }
 
-public struct WorkPendingUpdateDTO: Codable, Sendable {
+public struct WorkPendingUpdateDTO: Codable, Equatable, Sendable {
     public let text: String?
     public let createdAt: String?
 }
 
-public struct WorkPendingClarificationDTO: Codable, Sendable {
+public struct WorkPendingClarificationDTO: Codable, Equatable, Sendable {
     public let question: String?
     public let requestedAt: String?
 }
@@ -992,29 +1056,136 @@ public enum ByteFormatHelper {
 }
 
 public enum LocalTimestampFormatter {
-    private static let isoFrac: ISO8601DateFormatter = { let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f }()
-    private static let isoStd: ISO8601DateFormatter = { let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime]; return f }()
+    private final class CachedDate: NSObject {
+        let date: Date?
+        init(_ date: Date?) { self.date = date }
+    }
+
+    private static let lock = NSLock()
+    private static let isoFrac: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private static let isoStd: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+    private static let zhSameYearFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "M月d日 HH:mm"
+        return f
+    }()
+    private static let zhFullFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "yyyy年M月d日 HH:mm"
+        return f
+    }()
+    private static let enSameYearFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US")
+        f.dateFormat = "MMM d, HH:mm"
+        return f
+    }()
+    private static let enFullFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US")
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f
+    }()
+
+    private static let parseCache: NSCache<NSString, CachedDate> = {
+        let c = NSCache<NSString, CachedDate>()
+        c.countLimit = 1024
+        return c
+    }()
+    private static let timeCache: NSCache<NSString, NSString> = {
+        let c = NSCache<NSString, NSString>()
+        c.countLimit = 1024
+        return c
+    }()
+    private static let headerCache: NSCache<NSString, NSString> = {
+        let c = NSCache<NSString, NSString>()
+        c.countLimit = 1024
+        return c
+    }()
 
     public static func parse(_ raw: String?) -> Date? {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
-        return isoFrac.date(from: raw) ?? isoStd.date(from: raw)
+        let key = raw as NSString
+        if let cached = parseCache.object(forKey: key) { return cached.date }
+        lock.lock()
+        let parsed = isoFrac.date(from: raw) ?? isoStd.date(from: raw)
+        lock.unlock()
+        parseCache.setObject(CachedDate(parsed), forKey: key)
+        return parsed
+    }
+
+    public static func isoString(from date: Date) -> String {
+        lock.lock()
+        let formatted = isoStd.string(from: date)
+        lock.unlock()
+        return formatted
+    }
+
+    public static func clockHHMM(from date: Date) -> String {
+        let tz = TimeZone.current
+        lock.lock()
+        if timeFormatter.timeZone != tz { timeFormatter.timeZone = tz }
+        let formatted = timeFormatter.string(from: date)
+        lock.unlock()
+        return formatted
     }
 
     public static func timeOnly(from raw: String?) -> String {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return "" }
+        let tz = TimeZone.current
+        let key = "\(raw)|\(tz.identifier)" as NSString
+        if let cached = timeCache.object(forKey: key) { return cached as String }
         guard let d = parse(raw) else { return "" }
-        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "HH:mm"
-        return f.string(from: d)
+        let formatted = clockHHMM(from: d)
+        timeCache.setObject(formatted as NSString, forKey: key)
+        return formatted
     }
 
     public static func dialogueHeader(from raw: String?, isZh: Bool) -> String {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return "" }
+        let cal = Calendar.current
+        let now = Date()
+        let dayEpoch = Int(cal.startOfDay(for: now).timeIntervalSince1970)
+        let tz = TimeZone.current
+        let key = "\(raw)|\(dayEpoch)|\(isZh ? 1 : 0)|\(tz.identifier)" as NSString
+        if let cached = headerCache.object(forKey: key) { return cached as String }
         guard let d = parse(raw) else { return "" }
-        let cal = Calendar.current, hhmm = timeOnly(from: raw)
-        if cal.isDateInToday(d) { return "\(isZh ? "今天" : "Today") \(hhmm)" }
-        if cal.isDateInYesterday(d) { return "\(isZh ? "昨天" : "Yesterday") \(hhmm)" }
-        let f = DateFormatter(); let sameYear = cal.component(.year, from: d) == cal.component(.year, from: Date())
-        f.locale = Locale(identifier: isZh ? "zh_CN" : "en_US")
-        f.dateFormat = isZh ? (sameYear ? "M月d日 HH:mm" : "yyyy年M月d日 HH:mm") : (sameYear ? "MMM d, HH:mm" : "yyyy-MM-dd HH:mm")
-        return f.string(from: d)
+        let formatted: String
+        if cal.isDateInToday(d) {
+            formatted = "\(isZh ? "今天" : "Today") \(clockHHMM(from: d))"
+        } else if cal.isDateInYesterday(d) {
+            formatted = "\(isZh ? "昨天" : "Yesterday") \(clockHHMM(from: d))"
+        } else {
+            let sameYear = cal.component(.year, from: d) == cal.component(.year, from: now)
+            lock.lock()
+            let f: DateFormatter
+            if isZh {
+                f = sameYear ? zhSameYearFormatter : zhFullFormatter
+            } else {
+                f = sameYear ? enSameYearFormatter : enFullFormatter
+            }
+            if f.timeZone != tz { f.timeZone = tz }
+            formatted = f.string(from: d)
+            lock.unlock()
+        }
+        headerCache.setObject(formatted as NSString, forKey: key)
+        return formatted
     }
 }
 

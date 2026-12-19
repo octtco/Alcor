@@ -240,8 +240,7 @@ enum MoriMoodResolver {
             guard session.status == "paused",
                   let raw = session.taskSpecJson,
                   raw.contains("pendingClarification"),
-                  let data = raw.data(using: .utf8),
-                  let spec = try? JSONDecoder().decode(WorkTaskSpecDTO.self, from: data),
+                  let spec = MoriJSONCache.decodeTaskSpec(raw),
                   let question = spec.pendingClarification?.question?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !question.isEmpty else {
                 continue
@@ -249,6 +248,70 @@ enum MoriMoodResolver {
             return true
         }
         return false
+    }
+}
+
+// MARK: - Thread-Safe JSON & File Snippet Caches
+
+enum MoriJSONCache {
+    private final class TaskSpecEntry: NSObject {
+        let value: WorkTaskSpecDTO?
+        init(_ value: WorkTaskSpecDTO?) { self.value = value }
+    }
+
+    private final class ToolArgsEntry: NSObject {
+        let value: [String: JSONValue]?
+        init(_ value: [String: JSONValue]?) { self.value = value }
+    }
+
+    private static let taskSpecCache: NSCache<NSString, TaskSpecEntry> = {
+        let c = NSCache<NSString, TaskSpecEntry>()
+        c.countLimit = 256
+        return c
+    }()
+
+    private static let toolArgsCache: NSCache<NSString, ToolArgsEntry> = {
+        let c = NSCache<NSString, ToolArgsEntry>()
+        c.countLimit = 512
+        return c
+    }()
+
+    static func decodeTaskSpec(_ raw: String?) -> WorkTaskSpecDTO? {
+        guard let raw, !raw.isEmpty else { return nil }
+        let key = raw as NSString
+        if let hit = taskSpecCache.object(forKey: key) { return hit.value }
+        let decoded = try? JSONDecoder().decode(WorkTaskSpecDTO.self, from: Data(raw.utf8))
+        taskSpecCache.setObject(TaskSpecEntry(decoded), forKey: key)
+        return decoded
+    }
+
+    static func decodeToolArgs(_ raw: String?) -> [String: JSONValue]? {
+        guard let raw, !raw.isEmpty else { return nil }
+        let key = raw as NSString
+        if let hit = toolArgsCache.object(forKey: key) { return hit.value }
+        let decoded = try? JSONDecoder().decode([String: JSONValue].self, from: Data(raw.utf8))
+        toolArgsCache.setObject(ToolArgsEntry(decoded), forKey: key)
+        return decoded
+    }
+}
+
+enum MoriFileSnippetCache {
+    private static let cache: NSCache<NSString, NSString> = {
+        let c = NSCache<NSString, NSString>()
+        c.countLimit = 256
+        return c
+    }()
+
+    private static func key(baseURL: String, path: String, updatedAt: String) -> NSString {
+        "\(baseURL)|\(path)|\(updatedAt)" as NSString
+    }
+
+    static func get(baseURL: String, path: String, updatedAt: String) -> String? {
+        cache.object(forKey: key(baseURL: baseURL, path: path, updatedAt: updatedAt)) as String?
+    }
+
+    static func set(_ snippet: String, baseURL: String, path: String, updatedAt: String) {
+        cache.setObject(snippet as NSString, forKey: key(baseURL: baseURL, path: path, updatedAt: updatedAt))
     }
 }
 
@@ -314,27 +377,18 @@ struct MoriIconButton: View {
     }
 }
 
-struct MoriReplyHeader: View {
-    let store: CompanionStore
-    let message: MessageDTO
-    var compact = false
-    var tilt: Double = 10
-    private static let fileTools: Set<String> = ["workspace_read", "workspace_write", "workspace_list", "workspace_delete", "workspace_undo"]
-    private var activity: String? {
-        guard let running = store.liveActivitiesByMessage[message.id]?.last(where: { $0.stepStatus == .running }) else { return nil }
-        guard Self.fileTools.contains(running.toolName) || running.toolName.hasPrefix("workspace_") else { return nil }
-        let zh = store.language == .zh
-        let raw = running.summary
-        if let sep = raw.firstIndex(of: "：") ?? raw.firstIndex(of: ":") {
-            let tail = raw[raw.index(after: sep)...].trimmingCharacters(in: .whitespacesAndNewlines)
-            let name = (tail as NSString).lastPathComponent
-            if !name.isEmpty { return (zh ? "正在处理 " : "Working on ") + name }
-        }
-        return nil
-    }
+struct MoriReplyHeaderContent: View, Equatable {
+    let isThinkingPlaceholder: Bool
+    let thinkingStyle: Int
+    let accent: Color
+    let fileActivity: String?
+    let compact: Bool
+    let tilt: Double
+    let messageId: String
+
     var body: some View {
-        if message.status == "streaming" && message.content.isEmpty && store.inlineApprovals(for: message).isEmpty {
-            MoriThinking(style: store.inkStyle(for: message.id), accent: store.accent.color, file: activity, compact: compact).id(message.id)
+        if isThinkingPlaceholder {
+            MoriThinking(style: thinkingStyle, accent: accent, file: fileActivity, compact: compact).id(messageId)
         } else {
             #if os(iOS)
             HStack(spacing: 8) {
@@ -353,14 +407,48 @@ struct MoriReplyHeader: View {
     }
 }
 
+struct MoriReplyHeader: View {
+    let store: CompanionStore
+    let message: MessageDTO
+    var compact = false
+    var tilt: Double = 10
+    private static let fileTools: Set<String> = ["workspace_read", "workspace_write", "workspace_list", "workspace_delete", "workspace_undo"]
+
+    static func fileActivity(from activities: [LiveToolActivityItem]?, isZh: Bool) -> String? {
+        guard let running = activities?.last(where: { $0.stepStatus == .running }) else { return nil }
+        guard Self.fileTools.contains(running.toolName) || running.toolName.hasPrefix("workspace_") else { return nil }
+        let raw = running.summary
+        if let sep = raw.firstIndex(of: "：") ?? raw.firstIndex(of: ":") {
+            let tail = raw[raw.index(after: sep)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = (tail as NSString).lastPathComponent
+            if !name.isEmpty { return (isZh ? "正在处理 " : "Working on ") + name }
+        }
+        return nil
+    }
+
+    var body: some View {
+        let isThinking = message.status == "streaming" && message.content.isEmpty && store.inlineApprovals(for: message).isEmpty
+        MoriReplyHeaderContent(
+            isThinkingPlaceholder: isThinking,
+            thinkingStyle: isThinking ? store.inkStyle(for: message.id) : 0,
+            accent: store.accent.color,
+            fileActivity: isThinking ? Self.fileActivity(from: store.liveActivitiesByMessage[message.id], isZh: store.language == .zh) : nil,
+            compact: compact,
+            tilt: tilt,
+            messageId: message.id
+        )
+        .equatable()
+    }
+}
+
 // MARK: - MessageDTO File-Result Helpers
 
 extension MessageDTO {
     func fileSnippet(_ path: String) -> String? {
         for entry in (metadata?["toolTrace"]?.arrayValue ?? []).reversed() {
             guard let tool = entry.objectValue, tool["toolName"]?.stringValue == "workspace_write",
-                  tool["status"]?.stringValue == "completed", let raw = tool["argumentsJson"]?.stringValue,
-                  let args = try? JSONDecoder().decode([String: JSONValue].self, from: Data(raw.utf8)),
+                  tool["status"]?.stringValue == "completed",
+                  let args = MoriJSONCache.decodeToolArgs(tool["argumentsJson"]?.stringValue),
                   args["path"]?.stringValue == path, let content = args["content"]?.stringValue else { continue }
             return Self.previewText(content, filename: (path as NSString).lastPathComponent)
         }
@@ -381,8 +469,8 @@ extension MessageDTO {
         return (metadata?["toolTrace"]?.arrayValue ?? []).compactMap { entry in
             guard let trace = entry.objectValue, trace["status"]?.stringValue == "completed",
                   trace["toolName"]?.stringValue == "workspace_write" else { return nil }
-            let raw = trace["argumentsJson"]?.stringValue ?? trace["argsPreview"]?.stringValue ?? ""
-            let args = try? JSONDecoder().decode([String: JSONValue].self, from: Data(raw.utf8))
+            let raw = trace["argumentsJson"]?.stringValue ?? trace["argsPreview"]?.stringValue
+            let args = MoriJSONCache.decodeToolArgs(raw)
             guard args?["action"]?.stringValue != "delete", let path = trace["workspacePath"]?.stringValue ?? args?["path"]?.stringValue,
                   !path.isEmpty, !path.hasPrefix("/"), path != "[redacted secret]", seen.insert(path).inserted else { return nil }
             return path
@@ -691,6 +779,8 @@ struct MoriWorkList {
 }
 
 struct MoriPulse: View {
+    private static let dotCounts = [1, 1, 2, 3, 4, 3, 2, 1, 2, 1]
+
     let accent: Color
     @Environment(\.accessibilityReduceMotion) private var sysReduce
     @AppStorage("mori.reduceMotion") private var appReduce = false
@@ -702,8 +792,8 @@ struct MoriPulse: View {
         TimelineView(.animation(minimumInterval: 1 / 16, paused: paused)) { timeline in
             Canvas { context, _ in
                 let t = paused ? 0 : timeline.date.timeIntervalSinceReferenceDate * 4
-                for i in 0..<10 {
-                    let n = [1, 1, 2, 3, 4, 3, 2, 1, 2, 1][i]
+                for i in 0..<Self.dotCounts.count {
+                    let n = Self.dotCounts[i]
                     let opacity = 0.54 + 0.34 * sin(t - Double(i) * 0.65)
                     for j in 0..<n {
                         let y = 9 + Double(j) * 4 - Double(n - 1) * 2
@@ -951,7 +1041,19 @@ struct MoriPaperText: View {
     let store: CompanionStore
     let file: WorkspaceFileItemDTO
     let ext: String
-    @State private var snippet = ""
+    @State private var snippet: String
+
+    init(store: CompanionStore, file: WorkspaceFileItemDTO, ext: String) {
+        self.store = store
+        self.file = file
+        self.ext = ext
+        self._snippet = State(initialValue: MoriFileSnippetCache.get(
+            baseURL: store.serverURL,
+            path: file.path,
+            updatedAt: file.updatedAt
+        ) ?? "")
+    }
+
     var body: some View {
         Group {
             if snippet.isEmpty {
@@ -963,11 +1065,18 @@ struct MoriPaperText: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).accessibilityHidden(true)
             }
         }
-        .task(id: file.path) {
+        .task(id: "\(store.serverURL)|\(file.path)|\(file.updatedAt)") {
+            let base = store.serverURL
+            if let cached = MoriFileSnippetCache.get(baseURL: base, path: file.path, updatedAt: file.updatedAt) {
+                snippet = cached
+                return
+            }
             guard file.isText, file.sizeBytes < 64000 else { return }
-            let detail = try? await store.api.getWorkspaceFile(baseURL: store.serverURL, path: file.path)
+            let detail = try? await store.api.getWorkspaceFile(baseURL: base, path: file.path)
             guard !Task.isCancelled, let body = detail?.content else { return }
-            snippet = MessageDTO.previewText(body, filename: file.basename) ?? ""
+            let preview = MessageDTO.previewText(body, filename: file.basename) ?? ""
+            MoriFileSnippetCache.set(preview, baseURL: base, path: file.path, updatedAt: file.updatedAt)
+            snippet = preview
         }
     }
 }

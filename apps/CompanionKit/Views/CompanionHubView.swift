@@ -750,12 +750,24 @@ struct WorkspaceFilePreviewSheet: View {
         detail = await store.loadWorkspaceFileDetail(path: file.path)
         guard let detail else { failure = store.toastMessage; return }
         if detail.isImage {
-            var data: Data?
+            let base = store.serverURL
+            var decoded: MoriPlatformImage?
             if file.path.hasPrefix("inbox_images/") {
-                data = try? await store.api.fetchImageData(baseURL: store.serverURL, workspacePath: file.path)
+                decoded = await WorkspaceImageCache.shared.loadDecodedImage(baseURL: base, workspacePath: file.path, maxPixelSize: 2048)
             }
-            if data == nil && !Task.isCancelled { data = await store.downloadWorkspaceFileData(path: file.path) }
-            image = data.flatMap(NativeImageCodec.makeSwiftUIImage)
+            if decoded == nil && !Task.isCancelled {
+                if let cached = WorkspaceImageCache.shared.cachedDecodedImage(baseURL: base, workspacePath: file.path, maxPixelSize: 2048) {
+                    decoded = cached
+                } else if let data = await store.downloadWorkspaceFileData(path: file.path), !Task.isCancelled {
+                    WorkspaceImageCache.shared.store(data: data, baseURL: base, workspacePath: file.path)
+                    decoded = await WorkspaceImageCache.shared.loadDecodedImage(baseURL: base, workspacePath: file.path, maxPixelSize: 2048)
+                    if decoded == nil && !Task.isCancelled {
+                        decoded = await WorkspaceImageCache.decodeImageOffMain(from: data, maxPixelSize: 2048)
+                    }
+                }
+            }
+            guard !Task.isCancelled else { return }
+            image = decoded.map(NativeImageCodec.makeSwiftUIImage(from:))
         }
     }
 }

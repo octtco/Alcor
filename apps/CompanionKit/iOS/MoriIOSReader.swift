@@ -4,8 +4,8 @@ import SwiftUI
 // MARK: - Unified Overlay & Sheet Router Entrypoint (Called by MoriIOSShell)
 
 struct MoriIOSPageOverlayView: View {
-    @ObservedObject var store: CompanionStore
-    @ObservedObject var router: MoriIOSRouter
+    let store: CompanionStore
+    let router: MoriIOSRouter
     let overlay: MoriIOSOverlay
 
     var body: some View {
@@ -122,13 +122,13 @@ private struct MoriIOSFinMark: View {
 
 struct MoriIOSFileReader: View {
     @ObservedObject var store: CompanionStore
-    @ObservedObject var router: MoriIOSRouter
+    let router: MoriIOSRouter
     let path: String
 
     @AppStorage("mori.fontSize") private var fontSize: Double = 16
     @AppStorage("mori.fontFamily") private var fontFamily: String = "system"
     @State private var detail: WorkspaceFileDetailDTO?
-    @State private var loadedImage: Image?
+    @State private var decodedImage: MoriPlatformImage?
     @State private var loading = true
     @State private var failed = false
     @State private var reloadToken = 0
@@ -359,8 +359,15 @@ struct MoriIOSFileReader: View {
                     let bodyText = text.hasPrefix(heading + "\n")
                         ? String(text.dropFirst(heading.count)).trimmingCharacters(in: .newlines)
                         : text
-                    RichMarkdownView(content: bodyText, accent: store.accent, isZh: zh)
-                        .textSelection(.enabled)
+                    RichMarkdownContentView(
+                        content: bodyText,
+                        accent: store.accent,
+                        isZh: zh,
+                        fontSize: CGFloat(fontSize),
+                        fontFamily: fontFamily
+                    )
+                    .equatable()
+                    .textSelection(.enabled)
                 } else if ["text/html", "image/svg+xml"].contains(detail.mimeType) {
                     HTMLArtifactCard(
                         rawHTML: text,
@@ -387,11 +394,11 @@ struct MoriIOSFileReader: View {
                         .textSelection(.enabled)
                 }
             }
-        } else if let loadedImage {
+        } else if let decodedImage {
             Button {
                 router.push(.photo(path: detail.path))
             } label: {
-                loadedImage
+                Image(uiImage: decodedImage)
                     .resizable()
                     .scaledToFit()
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -421,7 +428,11 @@ struct MoriIOSFileReader: View {
         if !silentRefresh {
             loading = true
             failed = false
-            loadedImage = nil
+            decodedImage = WorkspaceImageCache.shared.cachedDecodedImage(
+                baseURL: store.serverURL,
+                workspacePath: path,
+                maxPixelSize: 2048
+            )
         }
         if deferForTransition {
             try? await Task.sleep(for: .milliseconds(280))
@@ -436,84 +447,145 @@ struct MoriIOSFileReader: View {
             return
         }
         if loaded.isImage {
-            var data = await WorkspaceImageCache.shared.load(baseURL: store.serverURL, workspacePath: loaded.path)
-            if data == nil && !Task.isCancelled {
+            let base = store.serverURL
+            if let hit = WorkspaceImageCache.shared.cachedDecodedImage(
+                baseURL: base,
+                workspacePath: loaded.path,
+                maxPixelSize: 2048
+            ) {
+                decodedImage = hit
+                return
+            }
+            var decoded = await WorkspaceImageCache.shared.loadDecodedImage(
+                baseURL: base,
+                workspacePath: loaded.path,
+                maxPixelSize: 2048
+            )
+            if decoded == nil && !Task.isCancelled {
                 if let downloaded = await store.downloadWorkspaceFileData(path: loaded.path) {
-                    WorkspaceImageCache.shared.store(data: downloaded, baseURL: store.serverURL, workspacePath: loaded.path)
-                    data = downloaded
+                    WorkspaceImageCache.shared.store(data: downloaded, baseURL: base, workspacePath: loaded.path)
+                    decoded = await WorkspaceImageCache.shared.loadDecodedImage(
+                        baseURL: base,
+                        workspacePath: loaded.path,
+                        maxPixelSize: 2048
+                    )
+                    if decoded == nil && !Task.isCancelled {
+                        decoded = await WorkspaceImageCache.decodeImageOffMain(from: downloaded, maxPixelSize: 2048)
+                    }
                 }
             }
             guard !Task.isCancelled else { return }
-            loadedImage = data.flatMap(NativeImageCodec.makeSwiftUIImage)
+            decodedImage = decoded
         }
     }
 }
 
 // MARK: - Full-Screen Folder Browser (.folder(path:))
 
+private struct MoriIOSSubfolderEntry: Identifiable, Equatable {
+    let path: String
+    let name: String
+    let count: Int
+    var id: String { path }
+}
+
+@MainActor
+private final class MoriIOSFolderIndexCache {
+    private var lastSourceFiles: [WorkspaceFileItemDTO] = []
+    private var lastPrefix = ""
+    private var hasComputed = false
+    private var cachedSubfolders: [MoriIOSSubfolderEntry] = []
+    private var cachedDirectFiles: [WorkspaceFileItemDTO] = []
+    private var cachedAllImages = false
+
+    private func sameBuffer(_ a: [WorkspaceFileItemDTO], _ b: [WorkspaceFileItemDTO]) -> Bool {
+        guard a.count == b.count else { return false }
+        if a.isEmpty { return true }
+        let addrA = a.withUnsafeBufferPointer(\.baseAddress)
+        let addrB = b.withUnsafeBufferPointer(\.baseAddress)
+        return addrA != nil && addrA == addrB
+    }
+
+    func resolve(
+        files: [WorkspaceFileItemDTO],
+        prefix: String
+    ) -> (dirs: [MoriIOSSubfolderEntry], files: [WorkspaceFileItemDTO], allImages: Bool) {
+        if hasComputed && prefix == lastPrefix && sameBuffer(files, lastSourceFiles) {
+            return (cachedSubfolders, cachedDirectFiles, cachedAllImages)
+        }
+        if hasComputed && prefix == lastPrefix && files == lastSourceFiles {
+            lastSourceFiles = files
+            return (cachedSubfolders, cachedDirectFiles, cachedAllImages)
+        }
+        lastSourceFiles = files
+        lastPrefix = prefix
+        hasComputed = true
+
+        var counts: [String: Int] = [:]
+        var direct: [WorkspaceFileItemDTO] = []
+        for file in files where file.path.hasPrefix(prefix) {
+            let rel = file.path.dropFirst(prefix.count)
+            if let slash = rel.firstIndex(of: "/") {
+                let subName = String(rel[..<slash])
+                let full = prefix + subName
+                counts[full, default: 0] += 1
+            } else {
+                direct.append(file)
+            }
+        }
+        cachedSubfolders = counts.keys
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            .map { full in
+                MoriIOSSubfolderEntry(
+                    path: full,
+                    name: (full as NSString).lastPathComponent,
+                    count: counts[full] ?? 0
+                )
+            }
+        cachedDirectFiles = direct.sorted { a, b in
+            if a.updatedAt != b.updatedAt { return a.updatedAt > b.updatedAt }
+            return a.path.localizedStandardCompare(b.path) == .orderedAscending
+        }
+        cachedAllImages = !cachedDirectFiles.isEmpty && cachedDirectFiles.allSatisfy(\.isImage)
+        return (cachedSubfolders, cachedDirectFiles, cachedAllImages)
+    }
+}
+
 struct MoriIOSFolderView: View {
     @ObservedObject var store: CompanionStore
-    @ObservedObject var router: MoriIOSRouter
+    let router: MoriIOSRouter
     let folderPath: String
 
     @Environment(\.recordMoriVisit) private var recordVisit
     @State private var gridOverride: Bool? = nil
+    @State private var indexCache = MoriIOSFolderIndexCache()
 
     private var zh: Bool { store.language == .zh }
     private var folderTitle: String { (folderPath as NSString).lastPathComponent }
-    private var isGrid: Bool { gridOverride ?? allImages }
 
     private var prefix: String {
         folderPath.hasSuffix("/") ? folderPath : folderPath + "/"
-    }
-
-    private var subfolders: [(path: String, name: String, count: Int)] {
-        var counts: [String: Int] = [:]
-        for file in store.workspaceFiles where file.path.hasPrefix(prefix) {
-            let rel = file.path.dropFirst(prefix.count)
-            guard let slash = rel.firstIndex(of: "/") else { continue }
-            let subName = String(rel[..<slash])
-            let full = prefix + subName
-            counts[full, default: 0] += 1
-        }
-        return counts.keys
-            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-            .map { full in (path: full, name: (full as NSString).lastPathComponent, count: counts[full] ?? 0) }
-    }
-
-    private var directFiles: [WorkspaceFileItemDTO] {
-        store.workspaceFiles
-            .filter { file in
-                guard file.path.hasPrefix(prefix) else { return false }
-                let rel = file.path.dropFirst(prefix.count)
-                return !rel.contains("/")
-            }
-            .sorted { a, b in
-                if a.updatedAt != b.updatedAt { return a.updatedAt > b.updatedAt }
-                return a.path.localizedStandardCompare(b.path) == .orderedAscending
-            }
-    }
-
-    private var allImages: Bool {
-        !directFiles.isEmpty && directFiles.allSatisfy(\.isImage)
     }
 
     var body: some View {
         GeometryReader { geo in
             let gutter = MoriIOSMetrics.gutter(for: geo.size.width)
             let veryNarrow = MoriIOSMetrics.isVeryNarrow(geo.size.width)
-            let dirs = subfolders
-            let files = directFiles
+            let isZh = zh
+            let resolved = indexCache.resolve(files: store.workspaceFiles, prefix: prefix)
+            let dirs = resolved.dirs
+            let files = resolved.files
+            let isGrid = gridOverride ?? resolved.allImages
 
             VStack(spacing: 0) {
                 MoriIOSFullHeader(
                     title: folderTitle,
                     gutter: gutter,
-                    backLabel: zh ? "返回" : "Back",
+                    backLabel: isZh ? "返回" : "Back",
                     trailing: {
                         MoriIconButton(
                             symbol: isGrid ? "list.bullet" : "square.grid.2x2",
-                            label: zh ? "切换视图" : "Toggle grid"
+                            label: isZh ? "切换视图" : "Toggle grid"
                         ) {
                             gridOverride = !isGrid
                         }
@@ -526,16 +598,16 @@ struct MoriIOSFolderView: View {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         if dirs.isEmpty && files.isEmpty {
                             MoriIOSEmptyState(
-                                message: zh ? "这个文件夹是空的" : "This folder is empty",
+                                message: isZh ? "这个文件夹是空的" : "This folder is empty",
                                 accent: store.accent.color
                             )
                         } else {
                             if !dirs.isEmpty {
-                                MoriIOSSectionHeader(title: zh ? "子文件夹" : "Folders", isFirst: true)
-                                ForEach(dirs, id: \.path) { dir in
+                                MoriIOSSectionHeader(title: isZh ? "子文件夹" : "Folders", isFirst: true)
+                                ForEach(dirs) { dir in
                                     MoriIOSAiryRow(
                                         title: dir.name,
-                                        subtitle: zh ? "\(dir.count) 份文件" : "\(dir.count) items",
+                                        subtitle: isZh ? "\(dir.count) 份文件" : "\(dir.count) items",
                                         minHeight: 56,
                                         leading: {
                                             Image(systemName: "folder")
@@ -551,7 +623,7 @@ struct MoriIOSFolderView: View {
 
                             if !files.isEmpty {
                                 if !dirs.isEmpty {
-                                    MoriIOSSectionHeader(title: zh ? "文件" : "Files", count: files.count)
+                                    MoriIOSSectionHeader(title: isZh ? "文件" : "Files", count: files.count)
                                 }
                                 if isGrid {
                                     MoriIOSFileTileGrid(store: store, files: files) { file in
@@ -559,9 +631,10 @@ struct MoriIOSFolderView: View {
                                     }
                                 } else {
                                     ForEach(files) { file in
-                                        MoriIOSFileRow(store: store, file: file, veryNarrow: veryNarrow) {
+                                        MoriIOSFileRow(file: file, zh: isZh, veryNarrow: veryNarrow) {
                                             openFile(file)
                                         }
+                                        .equatable()
                                     }
                                 }
                             }
@@ -597,9 +670,11 @@ struct MoriIOSMemoryReader: View {
     }
 
     @ObservedObject var store: CompanionStore
-    @ObservedObject var router: MoriIOSRouter
+    let router: MoriIOSRouter
     let source: Source
 
+    @AppStorage("mori.fontSize") private var fontSize: Double = Double(MoriStyle.replySize)
+    @AppStorage("mori.fontFamily") private var fontFamily: String = "system"
     @State private var showSourcesSheet = false
     @State private var showVersionsSheet = false
     @State private var identityVersions: [IdentityVersionDTO] = []
@@ -726,9 +801,16 @@ struct MoriIOSMemoryReader: View {
 
                             metadataBar
 
-                            RichMarkdownView(content: text, accent: store.accent, isZh: zh)
-                                .textSelection(.enabled)
-                                .padding(.top, 10)
+                            RichMarkdownContentView(
+                                content: text,
+                                accent: store.accent,
+                                isZh: zh,
+                                fontSize: CGFloat(fontSize),
+                                fontFamily: fontFamily
+                            )
+                            .equatable()
+                            .textSelection(.enabled)
+                            .padding(.top, 10)
 
                             if case .memory(let id) = source, let mem = resolvedMemory {
                                 memoryActions(mem, busy: store.busyMemoryIds.contains(id))
@@ -1050,7 +1132,7 @@ struct MoriIOSMemoryReader: View {
 
 struct MoriIOSEditor: View {
     @ObservedObject var store: CompanionStore
-    @ObservedObject var router: MoriIOSRouter
+    let router: MoriIOSRouter
     let target: MoriEditTarget
 
     @AppStorage("mori.fontSize") private var fontSize: Double = 16
@@ -1600,35 +1682,67 @@ struct MoriIOSVaultConflictSheet: View {
 
 // MARK: - Full-Screen Photo Lightbox (.photo(path:))
 
+@MainActor
+private final class MoriIOSWorkspaceImagesCache {
+    private var lastFiles: [WorkspaceFileItemDTO] = []
+    private var hasComputed = false
+    private var cachedImages: [WorkspaceFileItemDTO] = []
+
+    private func sameBuffer(_ a: [WorkspaceFileItemDTO], _ b: [WorkspaceFileItemDTO]) -> Bool {
+        guard a.count == b.count else { return false }
+        if a.isEmpty { return true }
+        let addrA = a.withUnsafeBufferPointer(\.baseAddress)
+        let addrB = b.withUnsafeBufferPointer(\.baseAddress)
+        return addrA != nil && addrA == addrB
+    }
+
+    func images(from files: [WorkspaceFileItemDTO]) -> [WorkspaceFileItemDTO] {
+        if hasComputed && sameBuffer(files, lastFiles) {
+            return cachedImages
+        }
+        if hasComputed && files == lastFiles {
+            lastFiles = files
+            return cachedImages
+        }
+        lastFiles = files
+        hasComputed = true
+        cachedImages = files
+            .filter(\.isImage)
+            .sorted { $0.updatedAt > $1.updatedAt }
+        return cachedImages
+    }
+}
+
 struct MoriIOSPhotoViewer: View {
     @ObservedObject var store: CompanionStore
-    @ObservedObject var router: MoriIOSRouter
+    let router: MoriIOSRouter
     let initialPath: String
 
     @State private var currentPath: String
-    @State private var imageData: Data?
-    @State private var loading = true
+    @State private var decodedImage: MoriPlatformImage?
+    @State private var loading: Bool
     @State private var failed = false
     @State private var zoomScale: CGFloat = 1
     @State private var lastZoomScale: CGFloat = 1
     @State private var panOffset: CGSize = .zero
     @State private var lastPanOffset: CGSize = .zero
+    @State private var imagesCache = MoriIOSWorkspaceImagesCache()
 
     init(store: CompanionStore, router: MoriIOSRouter, initialPath: String) {
         self.store = store
         self.router = router
         self.initialPath = initialPath
         self._currentPath = State(initialValue: initialPath)
+        let preloaded = WorkspaceImageCache.shared.cachedDecodedImage(
+            baseURL: store.serverURL,
+            workspacePath: initialPath,
+            maxPixelSize: 2048
+        )
+        self._decodedImage = State(initialValue: preloaded)
+        self._loading = State(initialValue: preloaded == nil)
     }
 
     private var zh: Bool { store.language == .zh }
-
-    private var workspaceImages: [WorkspaceFileItemDTO] {
-        let imgs = store.workspaceFiles
-            .filter(\.isImage)
-            .sorted { $0.updatedAt > $1.updatedAt }
-        return imgs
-    }
 
     private var currentFile: WorkspaceFileItemDTO? {
         store.workspaceFiles.first { $0.path == currentPath }
@@ -1672,8 +1786,8 @@ struct MoriIOSPhotoViewer: View {
                 ZStack {
                     MoriStyle.canvas
 
-                    if let imageData, let img = NativeImageCodec.makeSwiftUIImage(from: imageData) {
-                        img
+                    if let decodedImage {
+                        Image(uiImage: decodedImage)
                             .resizable()
                             .scaledToFit()
                             .clipShape(RoundedRectangle(cornerRadius: zoomScale > 1.02 ? 0 : 16, style: .continuous))
@@ -1742,8 +1856,9 @@ struct MoriIOSPhotoViewer: View {
                 .clipped()
 
                 // Bottom Thumbnail Rail
-                let railItems = workspaceImages
+                let railItems = imagesCache.images(from: store.workspaceFiles)
                 if railItems.count > 1 {
+                    let serverURL = store.serverURL
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 10) {
                             ForEach(railItems) { item in
@@ -1757,7 +1872,8 @@ struct MoriIOSPhotoViewer: View {
                                     panOffset = .zero
                                     lastPanOffset = .zero
                                 } label: {
-                                    MoriIOSPhotoRailThumb(store: store, path: item.path)
+                                    MoriIOSPhotoRailThumb(serverURL: serverURL, path: item.path, api: store.api)
+                                        .equatable()
                                         .frame(width: 54, height: 54)
                                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                         .overlay(
@@ -1802,13 +1918,42 @@ struct MoriIOSPhotoViewer: View {
     }
 
     private func reloadCurrentImage() async {
+        let base = store.serverURL
+        let path = currentPath
+        if let hit = WorkspaceImageCache.shared.cachedDecodedImage(
+            baseURL: base,
+            workspacePath: path,
+            maxPixelSize: 2048
+        ) {
+            decodedImage = hit
+            loading = false
+            failed = false
+            return
+        }
         loading = true
         failed = false
-        let loaded = await loadRawData(for: currentPath)
+        var decoded = await WorkspaceImageCache.shared.loadDecodedImage(
+            baseURL: base,
+            workspacePath: path,
+            maxPixelSize: 2048
+        )
+        if decoded == nil && !Task.isCancelled {
+            if let downloaded = await store.downloadWorkspaceFileData(path: path) {
+                WorkspaceImageCache.shared.store(data: downloaded, baseURL: base, workspacePath: path)
+                decoded = await WorkspaceImageCache.shared.loadDecodedImage(
+                    baseURL: base,
+                    workspacePath: path,
+                    maxPixelSize: 2048
+                )
+                if decoded == nil && !Task.isCancelled {
+                    decoded = await WorkspaceImageCache.decodeImageOffMain(from: downloaded, maxPixelSize: 2048)
+                }
+            }
+        }
         guard !Task.isCancelled else { return }
-        imageData = loaded
+        decodedImage = decoded
         loading = false
-        failed = loaded == nil
+        failed = decoded == nil
     }
 
     private func loadRawData(for path: String) async -> Data? {
@@ -1823,32 +1968,68 @@ struct MoriIOSPhotoViewer: View {
     }
 }
 
-private struct MoriIOSPhotoRailThumb: View {
-    let store: CompanionStore
+private struct MoriIOSPhotoRailThumb: View, Equatable {
+    let serverURL: String
     let path: String
-    @State private var image: Image?
+    let api: AssistantAPIClient
+    @State private var decodedImage: MoriPlatformImage?
+
+    init(serverURL: String, path: String, api: AssistantAPIClient) {
+        self.serverURL = serverURL
+        self.path = path
+        self.api = api
+        let cached = WorkspaceImageCache.shared.cachedDecodedImage(
+            baseURL: serverURL,
+            workspacePath: path,
+            maxPixelSize: 180
+        )
+        self._decodedImage = State(initialValue: cached)
+    }
+
+    static func == (lhs: MoriIOSPhotoRailThumb, rhs: MoriIOSPhotoRailThumb) -> Bool {
+        lhs.serverURL == rhs.serverURL && lhs.path == rhs.path
+    }
 
     var body: some View {
         ZStack {
             MoriStyle.bubble
-            if let image {
-                image.resizable().scaledToFill()
+            if let decodedImage {
+                Image(uiImage: decodedImage).resizable().scaledToFill()
             } else {
                 Image(systemName: "photo")
                     .font(.system(size: 14, weight: .light))
                     .foregroundStyle(MoriStyle.dim)
             }
         }
-        .task(id: "\(store.serverURL)|\(path)") {
-            var data = await WorkspaceImageCache.shared.load(baseURL: store.serverURL, workspacePath: path)
-            if data == nil && !Task.isCancelled {
-                if let downloaded = try? await store.api.downloadWorkspaceFile(baseURL: store.serverURL, path: path) {
-                    WorkspaceImageCache.shared.store(data: downloaded, baseURL: store.serverURL, workspacePath: path)
-                    data = downloaded
+        .task(id: "\(serverURL)|\(path)") {
+            if let hit = WorkspaceImageCache.shared.cachedDecodedImage(
+                baseURL: serverURL,
+                workspacePath: path,
+                maxPixelSize: 180
+            ) {
+                decodedImage = hit
+                return
+            }
+            var decoded = await WorkspaceImageCache.shared.loadDecodedImage(
+                baseURL: serverURL,
+                workspacePath: path,
+                maxPixelSize: 180
+            )
+            if decoded == nil && !Task.isCancelled {
+                if let downloaded = try? await api.downloadWorkspaceFile(baseURL: serverURL, path: path) {
+                    WorkspaceImageCache.shared.store(data: downloaded, baseURL: serverURL, workspacePath: path)
+                    decoded = await WorkspaceImageCache.shared.loadDecodedImage(
+                        baseURL: serverURL,
+                        workspacePath: path,
+                        maxPixelSize: 180
+                    )
+                    if decoded == nil && !Task.isCancelled {
+                        decoded = await WorkspaceImageCache.decodeImageOffMain(from: downloaded, maxPixelSize: 180)
+                    }
                 }
             }
-            if !Task.isCancelled, let data {
-                image = NativeImageCodec.makeSwiftUIImage(from: data)
+            if !Task.isCancelled, let decoded {
+                decodedImage = decoded
             }
         }
     }
@@ -1858,7 +2039,7 @@ private struct MoriIOSPhotoRailThumb: View {
 
 struct MoriIOSMemoryChangesView: View {
     @ObservedObject var store: CompanionStore
-    @ObservedObject var router: MoriIOSRouter
+    let router: MoriIOSRouter
 
     @State private var events: [AuditEventDTO] = []
     @State private var loading = false
@@ -1872,6 +2053,7 @@ struct MoriIOSMemoryChangesView: View {
     var body: some View {
         GeometryReader { geo in
             let gutter = MoriIOSMetrics.gutter(for: geo.size.width)
+            let idEvents = identityEvents
             VStack(spacing: 0) {
                 MoriIOSFullHeader(
                     title: zh ? "记忆变化" : "Memory changes",
@@ -1883,11 +2065,11 @@ struct MoriIOSMemoryChangesView: View {
 
                 ScrollView(.vertical, showsIndicators: false) {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        if loading && store.memoryCorrections.isEmpty && identityEvents.isEmpty {
+                        if loading && store.memoryCorrections.isEmpty && idEvents.isEmpty {
                             ProgressView()
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 80)
-                        } else if store.memoryCorrections.isEmpty && identityEvents.isEmpty {
+                        } else if store.memoryCorrections.isEmpty && idEvents.isEmpty {
                             MoriIOSEmptyState(
                                 message: zh ? "还没有记忆或档案变化记录" : "No memory or profile changes yet",
                                 accent: store.accent.color
@@ -1916,12 +2098,12 @@ struct MoriIOSMemoryChangesView: View {
                                 }
                             }
 
-                            if !identityEvents.isEmpty {
+                            if !idEvents.isEmpty {
                                 MoriIOSSectionHeader(
                                     title: zh ? "档案变更记录" : "Profile revisions",
                                     isFirst: store.memoryCorrections.isEmpty
                                 )
-                                ForEach(identityEvents) { ev in
+                                ForEach(idEvents) { ev in
                                     VStack(alignment: .leading, spacing: 5) {
                                         Text(eventMeta(ev))
                                             .font(.system(size: 12.5))

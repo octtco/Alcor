@@ -2,9 +2,100 @@ import SwiftUI
 import CoreText
 #if os(iOS)
 import UIKit
+import QuartzCore
 #elseif os(macOS)
 import AppKit
 #endif
+
+/// VSync-aligned animation clock (120Hz ProMotion CADisplayLink on iOS, 8ms cadence on macOS).
+@MainActor
+final class MoriDisplayClock {
+    static func now() -> Double {
+        #if os(iOS)
+        return CACurrentMediaTime()
+        #else
+        return ProcessInfo.processInfo.systemUptime
+        #endif
+    }
+
+    var isRunning: Bool {
+        #if os(iOS)
+        return link != nil
+        #else
+        return task != nil
+        #endif
+    }
+
+    #if os(iOS)
+    nonisolated(unsafe) private var link: CADisplayLink?
+    private var proxy: DisplayLinkProxy?
+    private var onTick: ((Double) -> Bool)?
+
+    private final class DisplayLinkProxy: NSObject {
+        weak var owner: MoriDisplayClock?
+        init(owner: MoriDisplayClock) { self.owner = owner }
+        @objc func step(_ displayLink: CADisplayLink) {
+            MainActor.assumeIsolated {
+                owner?.handleTick(CACurrentMediaTime())
+            }
+        }
+    }
+
+    func start(tick: @escaping (Double) -> Bool) {
+        stop()
+        onTick = tick
+        let p = DisplayLinkProxy(owner: self)
+        let dl = CADisplayLink(target: p, selector: #selector(DisplayLinkProxy.step(_:)))
+        dl.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        dl.add(to: .main, forMode: .common)
+        proxy = p
+        link = dl
+    }
+
+    private func handleTick(_ timestamp: Double) {
+        guard let onTick else { stop(); return }
+        if !onTick(timestamp) {
+            stop()
+        }
+    }
+
+    func stop() {
+        link?.invalidate()
+        link = nil
+        proxy = nil
+        onTick = nil
+    }
+
+    deinit {
+        link?.invalidate()
+    }
+    #else
+    nonisolated(unsafe) private var task: Task<Void, Never>?
+
+    func start(tick: @escaping (Double) -> Bool) {
+        stop()
+        task = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                let keepGoing = tick(Self.now())
+                if !keepGoing {
+                    self?.task = nil
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(8))
+            }
+        }
+    }
+
+    func stop() {
+        task?.cancel()
+        task = nil
+    }
+
+    deinit {
+        task?.cancel()
+    }
+    #endif
+}
 
 private func unit(_ x: Double) -> Double { min(1, max(0, x)) }
 private func smooth(_ x: Double) -> Double { let t = unit(x); return t * t * (3 - 2 * t) }
@@ -85,6 +176,10 @@ enum MoriSkyWavePalette {
         ]
     }
 
+    private static let darkFgRGB = rgbFromHex(0xF3F2F8)
+    private static let multiBarColorLock = NSLock()
+    private static var multiBarColorCache: [String: [(upper: Color, alt: Color)]] = [:]
+
     static func hourColorRGB(_ t: Double) -> (Double, Double, Double) {
         let day = 1440.0
         let mod = (t.truncatingRemainder(dividingBy: day) + day).truncatingRemainder(dividingBy: day)
@@ -100,8 +195,50 @@ enum MoriSkyWavePalette {
         isDark: Bool
     ) -> Color {
         let base = multi ? hourColorRGB(t) : rampRGB(mono, u)
-        let darkFg = rgbFromHex(0xF3F2F8)
-        return colorFromRGB(isDark ? mixRGB(base, darkFg, 0.24) : base)
+        return colorFromRGB(isDark ? mixRGB(base, darkFgRGB, 0.24) : base)
+    }
+
+    static func fixedBarColors(
+        count: Int,
+        multi: Bool,
+        mono: [(Double, Double, Double)],
+        isDark: Bool
+    ) -> [(upper: Color, alt: Color)] {
+        guard count > 0 else { return [] }
+        if multi {
+            let key = "\(count)|\(isDark ? 1 : 0)"
+            multiBarColorLock.lock()
+            if let hit = multiBarColorCache[key] {
+                multiBarColorLock.unlock()
+                return hit
+            }
+            multiBarColorLock.unlock()
+            let built = buildFixedBarColors(count: count, multi: true, mono: [], isDark: isDark)
+            multiBarColorLock.lock()
+            multiBarColorCache[key] = built
+            multiBarColorLock.unlock()
+            return built
+        }
+        return buildFixedBarColors(count: count, multi: false, mono: mono, isDark: isDark)
+    }
+
+    private static func buildFixedBarColors(
+        count: Int,
+        multi: Bool,
+        mono: [(Double, Double, Double)],
+        isDark: Bool
+    ) -> [(upper: Color, alt: Color)] {
+        let denom = Double(max(1, count - 1))
+        var out: [(upper: Color, alt: Color)] = []
+        out.reserveCapacity(count)
+        for j in 0..<count {
+            let p = Double(j) / denom
+            let barTime = fixedBarTime(at: p)
+            let upper = ink(time: barTime, u: p, multi: multi, mono: mono, isDark: isDark)
+            let alt = ink(time: barTime + 94.0, u: min(1.0, p + 0.14), multi: multi, mono: mono, isDark: isDark)
+            out.append((upper, alt))
+        }
+        return out
     }
 
     static func drawStar(_ ctx: inout GraphicsContext, at pt: CGPoint, radius: Double, color: Color, opacity: Double = 1.0) {
@@ -234,7 +371,7 @@ struct MoriDepthWave: View {
     @AppStorage("mori.multi") private var multi = true
     @AppStorage("mori.minimal") private var simple = false
     @State private var pose: Pose
-    @State private var motion: Task<Void, Never>?
+    @State private var motionClock = MoriDisplayClock()
     @State private var contact: Int?
     @State private var wheelAt = 0.0
     @State private var barCount: Int
@@ -320,7 +457,13 @@ struct MoriDepthWave: View {
             let step = usable / Double(max(1, labels.count))
             let activeIndex = labels.isEmpty ? 0 : min(labels.count - 1, max(0, Int(pose.x.rounded())))
             let peakX = pad + (pose.x + 0.5) * step
-            let mono = MoriSkyWavePalette.monoRamp(accent: accent, isDark: isDark)
+            let mono = multi ? [] : MoriSkyWavePalette.monoRamp(accent: accent, isDark: isDark)
+            let barColors = MoriSkyWavePalette.fixedBarColors(
+                count: pose.bars.count,
+                multi: multi,
+                mono: mono,
+                isDark: isDark
+            )
 
             ZStack(alignment: .topLeading) {
                 // Layer 1: Single centered active-level readout in upper open space (never covered by thumb)
@@ -357,23 +500,11 @@ struct MoriDepthWave: View {
 
                         guard tone > 0.008 else { continue }
                         let barTime = MoriSkyWavePalette.fixedBarTime(at: p)
-                        let upperColor = MoriSkyWavePalette.ink(
-                            time: barTime,
-                            u: p,
-                            multi: multi,
-                            mono: mono,
-                            isDark: isDark
-                        )
+                        let upperColor = barColors[j].upper
                         ctx.fill(barPath, with: .color(upperColor.opacity(tone)))
 
                         if !simple {
-                            let altColor = MoriSkyWavePalette.ink(
-                                time: barTime + 94.0,
-                                u: min(1.0, p + 0.14),
-                                multi: multi,
-                                mono: mono,
-                                isDark: isDark
-                            )
+                            let altColor = barColors[j].alt
                             var clipped = ctx
                             clipped.clip(to: barPath)
                             let h1 = ht * (0.35 + 0.22 * cos(barTime * 0.037))
@@ -484,7 +615,7 @@ struct MoriDepthWave: View {
                 .onChanged { g in
                     isFocused = true
                     guard abs(g.translation.width) >= 3 || contact != nil else { return }
-                    if contact == nil { contact = selected; motion?.cancel(); motion = nil }
+                    if contact == nil { contact = selected; motionClock.stop() }
                     let x = min(Double(max(0, labels.count - 1)), max(0, (g.location.x - pad) / step - 0.5))
                     pose = rest(x, count: barCount); pose.lift = still ? 0 : Self.dragLift
                 }
@@ -514,7 +645,7 @@ struct MoriDepthWave: View {
                     onDragChanged: { loc, translation in
                         guard dragged || abs(translation.width) >= max(3, abs(translation.height)) else { return }
                         dragged = true
-                        if motion != nil { motion?.cancel(); motion = nil }
+                        if motionClock.isRunning { motionClock.stop() }
                         let x = min(Double(max(0, labels.count - 1)), max(0, (loc.x - pad) / step - 0.5))
                         let nearest = Int(x.rounded())
                         if nearest != lastDragStop {
@@ -549,7 +680,7 @@ struct MoriDepthWave: View {
             .onChange(of: width) { _, nextWidth in
                 let n = targetBarCount(for: nextWidth)
                 guard n != barCount else { return }
-                if contact == nil && motion == nil {
+                if contact == nil && !motionClock.isRunning {
                     syncPoseWithoutAnimation(Double(selected), count: n)
                 } else {
                     var tx = Transaction()
@@ -566,15 +697,15 @@ struct MoriDepthWave: View {
         .accessibilityValue(labels.indices.contains(selected) ? labels[selected] : "")
         .accessibilityAdjustableAction { choose(selected + ($0 == .increment ? 1 : -1)) }
         .onChange(of: selected) { _, value in
-            if contact == nil && motion == nil {
+            if contact == nil && !motionClock.isRunning {
                 syncPoseWithoutAnimation(Double(value), count: barCount)
             }
         }
         .onChange(of: labels.count) { _, _ in
-            motion?.cancel(); motion = nil
+            motionClock.stop()
             syncPoseWithoutAnimation(Double(selected), count: barCount)
         }
-        .onDisappear { motion?.cancel(); motion = nil }
+        .onDisappear { motionClock.stop() }
 
         #if os(macOS)
         base
@@ -641,8 +772,8 @@ struct MoriDepthWave: View {
         let target = min(labels.count - 1, max(0, index))
         guard snap || target != selected else { return }
         let count = max(2, barCount)
-        let start = pose, end = rest(Double(target), count: count), redirect = motion != nil
-        motion?.cancel(); motion = nil
+        let start = pose, end = rest(Double(target), count: count), redirect = motionClock.isRunning
+        motionClock.stop()
         let changed = target != selected
         selected = target
         #if os(iOS)
@@ -654,47 +785,48 @@ struct MoriDepthWave: View {
         let prep = redirect ? 0.0 : 44.0, flight = 185 + 36 * (distance - 1)
         let hop = min(12, 10 * (0.88 + 0.12 * distance)) * min(1, distance * 1.6)
         let tangent = dx * start.velocity > 0 ? min(1.7, start.velocity * flight / dx) : 0
-        let began = ProcessInfo.processInfo.systemUptime
+        let began = MoriDisplayClock.now()
         let hScale = Self.maxBarH / 26.5
-        motion = Task { @MainActor in
-            while !Task.isCancelled {
-                let ms = (ProcessInfo.processInfo.systemUptime - began) * 1000
-                let land = ms - prep - flight
-                if snap ? ms >= 125 : land >= 192 { pose = rest(Double(selected), count: barCount); motion = nil; return }
-                if snap {
-                    let t = ms / 125
-                    let r = pow(1 - t, 3)
-                    pose = rest(end.x - dx * r, count: count)
-                    pose.lift = start.lift * r
-                    pose.tilt = start.tilt * r
-                    pose.press = start.press * r + 0.038 * pulse((t - 0.75) * 4)
-                } else {
-                    let t = unit((ms - prep) / flight), r = 1 - t
-                    let load = prep > 0 ? smooth(ms / prep) * (1 - smooth(t / 0.16)) : 0
-                    let fall = pow(max(0, sin(.pi * unit(land / 95))), 1.5), spring = pulse((land - 79) / 103)
-                    let impact = 6 * fall - 1.7 * spring, arc = 4 * t * r, carry = start.lift * r * r
-                    var next = end
-                    next.x = min(Double(max(0, labels.count - 1)), max(0, start.x + dx * (0.38 * t + 0.62 * smooth(t) + tangent * t * r * r)))
-                    next.velocity = (t > 0 && t < 1) ? dx * (0.38 + 3.72 * t * r + tangent * r * (1 - 3 * t)) / flight : 0
-                    next.lift = carry + arc * max(0, hop - max(0, carry)) - 2.7 * load - impact
-                    next.tilt = start.tilt * r * r + (dx > 0 ? 11 : -11) * arc
-                    next.press = start.press * r * r + 0.11 * load - 0.047 * arc + 0.135 * fall - 0.04 * spring
-                    let release = 1 - smooth(t / 0.59), rise = smooth((t - 0.42) / 0.55)
-                    let catchUp = rise * (1 - smooth((land - 48) / 122)), wave = unit((land - 18) / 165)
-                    for j in next.bars.indices {
-                        let p = Double(j) / Double(count - 1), base = floorHeight(j)
-                        let d = abs(p - (end.x + 0.5) / Double(labels.count))
-                        let gap = p - (start.x + 0.5) / Double(labels.count)
-                        let old = start.bars[j] - base - 2.7 * hScale * load * exp(-gap * gap * 170)
-                        let cushion = ((Self.maxBarH - end.bars[j]) * catchUp - impact * hScale) * exp(-d * d * 240)
-                        let echo = 3.6 * hScale * pulse(wave) * exp(-465 * pow(d - 0.04 - 0.31 * wave, 2))
-                        next.bars[j] = max(Self.barMinH * 0.75, base + old * release + (end.bars[j] - base) * rise + cushion + echo)
-                        next.tones[j] = unit(start.tones[j] * release + end.tones[j] * rise + echo * 0.06)
-                    }
-                    pose = next
-                }
-                try? await Task.sleep(for: .milliseconds(12))
+        motionClock.start { now in
+            let ms = max(0, now - began) * 1000
+            let land = ms - prep - flight
+            if snap ? ms >= 125 : land >= 192 {
+                pose = rest(Double(selected), count: barCount)
+                return false
             }
+            if snap {
+                let t = ms / 125
+                let r = pow(1 - t, 3)
+                pose = rest(end.x - dx * r, count: count)
+                pose.lift = start.lift * r
+                pose.tilt = start.tilt * r
+                pose.press = start.press * r + 0.038 * pulse((t - 0.75) * 4)
+            } else {
+                let t = unit((ms - prep) / flight), r = 1 - t
+                let load = prep > 0 ? smooth(ms / prep) * (1 - smooth(t / 0.16)) : 0
+                let fall = pow(max(0, sin(.pi * unit(land / 95))), 1.5), spring = pulse((land - 79) / 103)
+                let impact = 6 * fall - 1.7 * spring, arc = 4 * t * r, carry = start.lift * r * r
+                var next = end
+                next.x = min(Double(max(0, labels.count - 1)), max(0, start.x + dx * (0.38 * t + 0.62 * smooth(t) + tangent * t * r * r)))
+                next.velocity = (t > 0 && t < 1) ? dx * (0.38 + 3.72 * t * r + tangent * r * (1 - 3 * t)) / flight : 0
+                next.lift = carry + arc * max(0, hop - max(0, carry)) - 2.7 * load - impact
+                next.tilt = start.tilt * r * r + (dx > 0 ? 11 : -11) * arc
+                next.press = start.press * r * r + 0.11 * load - 0.047 * arc + 0.135 * fall - 0.04 * spring
+                let release = 1 - smooth(t / 0.59), rise = smooth((t - 0.42) / 0.55)
+                let catchUp = rise * (1 - smooth((land - 48) / 122)), wave = unit((land - 18) / 165)
+                for j in next.bars.indices {
+                    let p = Double(j) / Double(count - 1), base = floorHeight(j)
+                    let d = abs(p - (end.x + 0.5) / Double(labels.count))
+                    let gap = p - (start.x + 0.5) / Double(labels.count)
+                    let old = start.bars[j] - base - 2.7 * hScale * load * exp(-gap * gap * 170)
+                    let cushion = ((Self.maxBarH - end.bars[j]) * catchUp - impact * hScale) * exp(-d * d * 240)
+                    let echo = 3.6 * hScale * pulse(wave) * exp(-465 * pow(d - 0.04 - 0.31 * wave, 2))
+                    next.bars[j] = max(Self.barMinH * 0.75, base + old * release + (end.bars[j] - base) * rise + cushion + echo)
+                    next.tones[j] = unit(start.tones[j] * release + end.tones[j] * rise + echo * 0.06)
+                }
+                pose = next
+            }
+            return true
         }
     }
 }
@@ -735,6 +867,7 @@ private struct MoriThinkingLayout: @unchecked Sendable {
     let visualCenterY: CGFloat
     let maskScale: CGFloat
     let maskImage: CGImage?
+    let maskSwiftUIImage: Image?
     let buds: [MoriThinkingBud]
 }
 
@@ -991,6 +1124,7 @@ private enum MoriThinkingGlyphCache {
             visualCenterY: visualCenterY,
             maskScale: scale,
             maskImage: cgImage,
+            maskSwiftUIImage: cgImage.map { Image(decorative: $0, scale: scale) },
             buds: buds
         )
     }
@@ -1027,6 +1161,9 @@ struct MoriThinking: View {
     }()
 
     private static let unitCenterPath = Path(ellipseIn: CGRect(x: -0.30, y: -0.30, width: 0.60, height: 0.60))
+    private static let unitCirclePath = Path(ellipseIn: CGRect(x: -1, y: -1, width: 2, height: 2))
+    private static let unitSquarePath = Path(CGRect(x: -0.5, y: -0.5, width: 1, height: 1))
+    private static let unitShedPetalPath = Path(ellipseIn: CGRect(x: -0.48, y: -0.94, width: 0.96, height: 1.88))
 
     private static let unitStarPath: Path = {
         var p = Path()
@@ -1044,17 +1181,19 @@ struct MoriThinking: View {
         Group {
             if running {
                 let layout = MoriThinkingGlyphCache.layout(compact: compact)
+                let tones = resolveTones()
+                let floral = resolveFloralPalette(tones: tones)
                 #if DEBUG
                 if let fixed = MoriThinkingDebugClock.fixedElapsed {
-                    animatedStage(layout: layout, elapsed: fixed)
+                    animatedStage(layout: layout, elapsed: fixed, tones: tones, floral: floral)
                 } else {
-                    TimelineView(.animation(minimumInterval: 1 / 40)) { tick in
-                        animatedStage(layout: layout, elapsed: max(0, tick.date.timeIntervalSince(began)))
+                    TimelineView(.animation(minimumInterval: 1 / 60)) { tick in
+                        animatedStage(layout: layout, elapsed: max(0, tick.date.timeIntervalSince(began)), tones: tones, floral: floral)
                     }
                 }
                 #else
-                TimelineView(.animation(minimumInterval: 1 / 40)) { tick in
-                    animatedStage(layout: layout, elapsed: max(0, tick.date.timeIntervalSince(began)))
+                TimelineView(.animation(minimumInterval: 1 / 60)) { tick in
+                    animatedStage(layout: layout, elapsed: max(0, tick.date.timeIntervalSince(began)), tones: tones, floral: floral)
                 }
                 #endif
             } else {
@@ -1073,7 +1212,7 @@ struct MoriThinking: View {
         .animation(still ? nil : .easeInOut(duration: 0.26), value: file)
     }
 
-    private func animatedStage(layout: MoriThinkingLayout, elapsed: Double) -> some View {
+    private func animatedStage(layout: MoriThinkingLayout, elapsed: Double, tones: [Color], floral: [Color]) -> some View {
         let kind = min(2, max(0, style))
         let iconLift = kind == 2 ? resonanceIconLift(elapsed: elapsed) : 0
         let gap: CGFloat = 7
@@ -1089,8 +1228,6 @@ struct MoriThinking: View {
             x: padH + iconSize + gap + extraWordBreathing - layout.padX,
             y: padV + iconSize / 2 - layout.visualCenterY
         )
-        let tones = resolveTones()
-        let floral = resolveFloralPalette(tones: tones)
 
         return HStack(spacing: gap) {
             MoriMark(mood: .thinking)
@@ -1223,10 +1360,9 @@ struct MoriThinking: View {
         guard opacity > 0.005, radius > 0.05 else { return }
         var d = ctx
         d.opacity *= opacity
-        d.fill(
-            Path(ellipseIn: CGRect(x: pt.x - radius, y: pt.y - radius, width: radius * 2, height: radius * 2)),
-            with: .color(color)
-        )
+        d.translateBy(x: pt.x, y: pt.y)
+        d.scaleBy(x: radius, y: radius)
+        d.fill(Self.unitCirclePath, with: .color(color))
     }
 
     private func drawFlower(
@@ -1286,7 +1422,9 @@ struct MoriThinking: View {
                 let sz = (1.35 + 1.35 * p) * haloScale
                 var sq = ctx
                 sq.opacity *= alpha
-                sq.fill(Path(CGRect(x: pt.x - sz / 2, y: pt.y - sz / 2, width: sz, height: sz)), with: .color(col))
+                sq.translateBy(x: pt.x, y: pt.y)
+                sq.scaleBy(x: sz, y: sz)
+                sq.fill(Self.unitSquarePath, with: .color(col))
             }
         }
     }
@@ -1334,8 +1472,7 @@ struct MoriThinking: View {
             ? (-12.0 + phase * (w + 24.0))
             : (5.0 + (w - 10.0) * (0.5 - 0.5 * cos(timeMs / 3100.0 * .pi * 2.0)))
 
-        if let cgMask = layout.maskImage {
-            let maskImg = Image(decorative: cgMask, scale: layout.maskScale)
+        if let maskImg = layout.maskSwiftUIImage {
             let baseText = MoriStyle.secondary
             let gradient = Gradient(stops: [
                 .init(color: baseText, location: 0.0),
@@ -1467,9 +1604,7 @@ struct MoriThinking: View {
             opens[i] = rise * (1.0 - fall)
         }
 
-        if let cgMask = layout.maskImage {
-            let maskImg = Image(decorative: cgMask, scale: layout.maskScale)
-
+        if let maskImg = layout.maskSwiftUIImage {
             // 1. Delicate low-opacity tinted trace strictly beneath open blooms
             ctx.drawLayer { stem in
                 stem.draw(maskImg, in: wordRect)
@@ -1481,10 +1616,11 @@ struct MoriThinking: View {
                     guard open < 0.995 else { continue }
                     let b = layout.buds[i]
                     let r = max(1.55, b.radius * 0.98)
-                    let cx = wordOrigin.x + b.x
-                    let cy = wordOrigin.y + b.y
-                    stem.opacity = 1.0 - open
-                    stem.fill(Path(ellipseIn: CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2)), with: .color(.black))
+                    var stamp = stem
+                    stamp.opacity = 1.0 - open
+                    stamp.translateBy(x: wordOrigin.x + b.x, y: wordOrigin.y + b.y)
+                    stamp.scaleBy(x: r, y: r)
+                    stamp.fill(Self.unitCirclePath, with: .color(.black))
                 }
             }
 
@@ -1499,10 +1635,11 @@ struct MoriThinking: View {
                     guard open > 0.004 else { continue }
                     let b = layout.buds[i]
                     let r = max(1.52, b.radius * 0.96)
-                    let cx = wordOrigin.x + b.x
-                    let cy = wordOrigin.y + b.y
-                    ink.opacity = smooth(open * 1.38)
-                    ink.fill(Path(ellipseIn: CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2)), with: .color(.black))
+                    var stamp = ink
+                    stamp.opacity = smooth(open * 1.38)
+                    stamp.translateBy(x: wordOrigin.x + b.x, y: wordOrigin.y + b.y)
+                    stamp.scaleBy(x: r, y: r)
+                    stamp.fill(Self.unitCirclePath, with: .color(.black))
                 }
             }
         }
@@ -1543,7 +1680,7 @@ struct MoriThinking: View {
                     sp.opacity *= shedAlpha
                     sp.translateBy(x: px, y: py)
                     sp.rotate(by: .radians(a + fall * 3.0))
-                    sp.fill(Path(ellipseIn: CGRect(x: -0.48, y: -0.94, width: 0.96, height: 1.88)), with: .color(petalColor))
+                    sp.fill(Self.unitShedPetalPath, with: .color(petalColor))
                 }
             }
         }
@@ -1619,6 +1756,7 @@ private struct MoriJump: View {
     @AppStorage("mori.reduceMotion") private var appReduce = false
     @State private var point: CGPoint?
     @State private var press = 0.0
+    @State private var clock = MoriDisplayClock()
     private var still: Bool { sysReduce || appReduce }
 
     var body: some View {
@@ -1626,29 +1764,34 @@ private struct MoriJump: View {
             .scaleEffect(x: 1 + press, y: 1 - press * 1.33, anchor: .bottom)
             .position(still ? target : point ?? target)
             .transaction { $0.animation = nil }
-            .task(id: target) {
-                guard !still, let start = point else { point = target; press = 0; return }
-                let dx = target.x - start.x, dy = target.y - start.y
-                let distance = abs(vertical ? dy : dx)
-                guard distance > 2 else { point = target; press = 0; return }
-                let duration = min(535, max(365, 300 + 0.78 * distance))
-                let height = 1.32 * (vertical ? min(7, max(4, distance * 0.062)) : min(26, max(11, distance * 0.18)))
-                let carry = vertical ? dx : dy
-                let redirect = abs(carry) > 0.5
-                let initialPress = press
-                let began = ProcessInfo.processInfo.systemUptime
-                while !Task.isCancelled {
-                    let t = unit((ProcessInfo.processInfo.systemUptime - began) * 1000 / duration)
-                    let u = redirect ? unit(t / 0.83) : unit((t - 0.1) / 0.73)
-                    let travel = smooth(u)
-                    let arc = 4 * u * (1 - u) * max(0, height - max(0, carry) * (1 - travel))
-                    point = CGPoint(x: start.x + dx * travel - (vertical ? arc : 0),
-                                    y: start.y + dy * travel - (vertical ? 0 : arc))
-                    let preparation = redirect ? 0 : 0.12 * pulse(t / 0.24)
-                    press = initialPress * (1 - smooth(t / 0.2)) + preparation + 0.12 * pulse((t - 0.73) / 0.16) - 0.04 * pulse((t - 0.82) / 0.18)
-                    if t == 1 { break }
-                    try? await Task.sleep(for: .milliseconds(12))
-                }
+            .onChange(of: target, initial: true) { _, nextTarget in
+                jump(to: nextTarget)
             }
+            .onDisappear { clock.stop() }
+    }
+
+    private func jump(to target: CGPoint) {
+        clock.stop()
+        guard !still, let start = point else { point = target; press = 0; return }
+        let dx = target.x - start.x, dy = target.y - start.y
+        let distance = abs(vertical ? dy : dx)
+        guard distance > 2 else { point = target; press = 0; return }
+        let duration = min(535, max(365, 300 + 0.78 * distance))
+        let height = 1.32 * (vertical ? min(7, max(4, distance * 0.062)) : min(26, max(11, distance * 0.18)))
+        let carry = vertical ? dx : dy
+        let redirect = abs(carry) > 0.5
+        let initialPress = press
+        let began = MoriDisplayClock.now()
+        clock.start { now in
+            let t = unit(max(0, now - began) * 1000 / duration)
+            let u = redirect ? unit(t / 0.83) : unit((t - 0.1) / 0.73)
+            let travel = smooth(u)
+            let arc = 4 * u * (1 - u) * max(0, height - max(0, carry) * (1 - travel))
+            point = CGPoint(x: start.x + dx * travel - (vertical ? arc : 0),
+                            y: start.y + dy * travel - (vertical ? 0 : arc))
+            let preparation = redirect ? 0 : 0.12 * pulse(t / 0.24)
+            press = initialPress * (1 - smooth(t / 0.2)) + preparation + 0.12 * pulse((t - 0.73) / 0.16) - 0.04 * pulse((t - 0.82) / 0.18)
+            return t < 1
+        }
     }
 }

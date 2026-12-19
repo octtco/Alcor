@@ -24,7 +24,7 @@ struct MoriSearch: View {
         if sideOnly { store.sideHistoryVisible = false; if store.activeSideChat == nil { store.isSideChatOpen = false } }
         else { store.isSearchOpen = false }
     }
-    private func highlighted(_ string: String) -> Text {
+    private func highlighted(_ string: String, fontSize: CGFloat) -> Text {
         let tokens = terms
         guard !tokens.isEmpty, !string.isEmpty else { return Text(string) }
         var ranges: [Range<String.Index>] = []
@@ -46,15 +46,17 @@ struct MoriSearch: View {
                 merged.append(r)
             }
         }
-        var result = Text("")
-        var pos = string.startIndex
+        var attr = AttributedString(string)
+        let highlightFont = Font.system(size: fontSize, weight: .semibold)
+        let highlightColor = store.accent.textColor
         for r in merged {
-            if pos < r.lowerBound { result = result + Text(string[pos..<r.lowerBound]) }
-            result = result + Text(string[r]).foregroundColor(store.accent.textColor).fontWeight(.semibold)
-            pos = r.upperBound
+            if let lower = AttributedString.Index(r.lowerBound, within: attr),
+               let upper = AttributedString.Index(r.upperBound, within: attr) {
+                attr[lower..<upper].foregroundColor = highlightColor
+                attr[lower..<upper].font = highlightFont
+            }
         }
-        if pos < string.endIndex { result = result + Text(string[pos..<string.endIndex]) }
-        return result
+        return Text(attr)
     }
     private func matchesAll(_ candidate: String) -> Bool {
         let tokens = terms
@@ -80,7 +82,7 @@ struct MoriSearch: View {
                     Task { await store.jumpToMainMessage(id: main.id) }
                 })
             }
-            if let file = store.workspaceFiles.sorted(by: { $0.updatedAt > $1.updatedAt }).first {
+            if let file = store.workspaceFiles.max(by: { $0.updatedAt < $1.updatedAt }) {
                 items.append(Result(id: "rf" + file.path, category: zh ? "最近" : "Recent", title: file.basename, detail: file.path, symbol: "doc") {
                     close(); store.isSideChatOpen = false; store.inspectorPath = file.path
                 })
@@ -171,8 +173,8 @@ struct MoriSearch: View {
                                     HStack(spacing: 11) {
                                         Image(systemName: item.symbol).font(.system(size: 13.5, weight: .light)).frame(width: 18).foregroundStyle(MoriStyle.secondary)
                                         VStack(alignment: .leading, spacing: 3) {
-                                            highlighted(item.title).font(.system(size: 13, weight: .medium)).lineLimit(1)
-                                            highlighted(item.detail).font(.system(size: 11.5)).lineLimit(1).foregroundStyle(MoriStyle.quiet)
+                                            highlighted(item.title, fontSize: 13).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                                            highlighted(item.detail, fontSize: 11.5).font(.system(size: 11.5)).lineLimit(1).foregroundStyle(MoriStyle.quiet)
                                         }
                                         Spacer(minLength: 0)
                                     }.frame(height: 50).padding(.horizontal, 10).contentShape(Rectangle())

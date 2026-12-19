@@ -177,29 +177,31 @@ struct MoriMark: View {
         }
     }
 
-    private func orbit(_ context: inout GraphicsContext, front: Bool, width: CGFloat = 90) {
+    private static let backOrbitPath: Path = {
         var arc = Path()
         arc.move(to: CGPoint(x: 30, y: 75))
-        arc.addCurve(
-            to: CGPoint(x: 211, y: 124),
-            control1: front ? CGPoint(x: 16, y: 105) : CGPoint(x: 41, y: 38),
-            control2: front ? CGPoint(x: 200, y: 166) : CGPoint(x: 228, y: 101)
-        )
-        context.stroke(arc, with: .color(accent.opacity(front ? 1 : 0.68)), lineWidth: front ? 2 : 1.65)
-        guard front else { return }
-        let sparkColors: [Color] = multi
-            ? [accent, MoriStyle.adaptive(0x5AA9F5, 0x97BBF3), MoriStyle.adaptive(0xE872A8, 0xEBA4BF)]
-            : [accent, accent, accent]
-        let sparks: [(CGFloat, CGFloat, CGFloat)] = [(34, 88, 6), (55, 50, 13), (182, 142, 6), (201, 128, 11)]
-        for (idx, item) in sparks.enumerated() {
-            drawSpark(&context, at: CGPoint(x: item.0, y: item.1), radius: item.2, color: sparkColors[idx % sparkColors.count])
-        }
-        context.fill(Path(ellipseIn: CGRect(x: 146, y: 15, width: 6, height: 6)), with: .color(sparkColors[2]))
-        context.fill(Path(ellipseIn: CGRect(x: 175, y: 132, width: 10, height: 10)), with: .color(sparkColors[0]))
-        drawMoodGlyph(&context, width: width, at: CGPoint(x: 183, y: 39))
-    }
+        arc.addCurve(to: CGPoint(x: 211, y: 124), control1: CGPoint(x: 41, y: 38), control2: CGPoint(x: 228, y: 101))
+        return arc
+    }()
 
-    private func drawSpark(_ context: inout GraphicsContext, at center: CGPoint, radius: CGFloat, color: Color) {
+    private static let frontOrbitPath: Path = {
+        var arc = Path()
+        arc.move(to: CGPoint(x: 30, y: 75))
+        arc.addCurve(to: CGPoint(x: 211, y: 124), control1: CGPoint(x: 16, y: 105), control2: CGPoint(x: 200, y: 166))
+        return arc
+    }()
+
+    private static let sparkPaths: [Path] = [
+        (CGFloat(34), CGFloat(88), CGFloat(6)),
+        (CGFloat(55), CGFloat(50), CGFloat(13)),
+        (CGFloat(182), CGFloat(142), CGFloat(6)),
+        (CGFloat(201), CGFloat(128), CGFloat(11)),
+    ].map { makeSparkPath(at: CGPoint(x: $0.0, y: $0.1), radius: $0.2) }
+
+    private static let dot1Path = Path(ellipseIn: CGRect(x: 146, y: 15, width: 6, height: 6))
+    private static let dot2Path = Path(ellipseIn: CGRect(x: 175, y: 132, width: 10, height: 10))
+
+    private static func makeSparkPath(at center: CGPoint, radius: CGFloat) -> Path {
         var spark = Path()
         spark.move(to: CGPoint(x: center.x, y: center.y - radius))
         for point in [
@@ -210,7 +212,21 @@ struct MoriMark: View {
         ] {
             spark.addQuadCurve(to: point, control: center)
         }
-        context.fill(spark, with: .color(color))
+        return spark
+    }
+
+    private func orbit(_ context: inout GraphicsContext, front: Bool, width: CGFloat = 90) {
+        context.stroke(front ? Self.frontOrbitPath : Self.backOrbitPath, with: .color(accent.opacity(front ? 1 : 0.68)), lineWidth: front ? 2 : 1.65)
+        guard front else { return }
+        let sparkColors: [Color] = multi
+            ? [accent, MoriStyle.adaptive(0x5AA9F5, 0x97BBF3), MoriStyle.adaptive(0xE872A8, 0xEBA4BF)]
+            : [accent, accent, accent]
+        for (idx, sparkPath) in Self.sparkPaths.enumerated() {
+            context.fill(sparkPath, with: .color(sparkColors[idx % sparkColors.count]))
+        }
+        context.fill(Self.dot1Path, with: .color(sparkColors[2]))
+        context.fill(Self.dot2Path, with: .color(sparkColors[0]))
+        drawMoodGlyph(&context, width: width, at: CGPoint(x: 183, y: 39))
     }
 
     private func drawMoodGlyph(_ context: inout GraphicsContext, width: CGFloat, at point: CGPoint) {

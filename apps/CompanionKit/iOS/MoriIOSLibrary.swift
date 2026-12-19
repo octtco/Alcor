@@ -3,6 +3,92 @@ import SwiftUI
 
 // MARK: - iPhone 05 Files Page (文件)
 
+private struct MoriIOSFolderEntry: Identifiable, Equatable {
+    let path: String
+    let count: Int
+    let allImages: Bool
+    var id: String { path }
+}
+
+@MainActor
+private final class MoriIOSFilesIndexCache {
+    private var lastSourceFiles: [WorkspaceFileItemDTO] = []
+    private var hasComputedSource = false
+    private var sortedFiles: [WorkspaceFileItemDTO] = []
+    private var cachedTopFolders: [MoriIOSFolderEntry] = []
+    private var sourceVersion = 0
+
+    private var lastFilteredVersion = -1
+    private var lastTab = -1
+    private var lastQuery = ""
+    private var cachedFilteredFiles: [WorkspaceFileItemDTO] = []
+
+    private func sameBuffer(_ a: [WorkspaceFileItemDTO], _ b: [WorkspaceFileItemDTO]) -> Bool {
+        guard a.count == b.count else { return false }
+        if a.isEmpty { return true }
+        let addrA = a.withUnsafeBufferPointer(\.baseAddress)
+        let addrB = b.withUnsafeBufferPointer(\.baseAddress)
+        return addrA != nil && addrA == addrB
+    }
+
+    func resolve(
+        files: [WorkspaceFileItemDTO],
+        tab: Int,
+        query: String
+    ) -> (items: [WorkspaceFileItemDTO], folders: [MoriIOSFolderEntry]) {
+        if !hasComputedSource || (!sameBuffer(files, lastSourceFiles) && files != lastSourceFiles) {
+            lastSourceFiles = files
+            hasComputedSource = true
+            sourceVersion &+= 1
+            sortedFiles = files.sorted { a, b in
+                if a.updatedAt != b.updatedAt { return a.updatedAt > b.updatedAt }
+                return a.path.localizedStandardCompare(b.path) == .orderedAscending
+            }
+            var counts: [String: (count: Int, allImages: Bool)] = [:]
+            for file in files {
+                guard let slash = file.path.firstIndex(of: "/") else { continue }
+                let dir = String(file.path[..<slash])
+                if let existing = counts[dir] {
+                    counts[dir] = (existing.count + 1, existing.allImages && file.isImage)
+                } else {
+                    counts[dir] = (1, file.isImage)
+                }
+            }
+            cachedTopFolders = counts.keys
+                .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+                .map { key in
+                    let info = counts[key] ?? (0, false)
+                    return MoriIOSFolderEntry(path: key, count: info.count, allImages: info.allImages)
+                }
+        } else if !sameBuffer(files, lastSourceFiles) {
+            lastSourceFiles = files
+        }
+
+        let folders = (query.isEmpty && tab == 0) ? cachedTopFolders : []
+
+        if lastFilteredVersion != sourceVersion || lastTab != tab || lastQuery != query {
+            lastFilteredVersion = sourceVersion
+            lastTab = tab
+            lastQuery = query
+            if !query.isEmpty {
+                cachedFilteredFiles = sortedFiles.filter {
+                    (tab == 0 || $0.category == tab)
+                    && ($0.path.localizedCaseInsensitiveContains(query) || $0.basename.localizedCaseInsensitiveContains(query))
+                }
+            } else if tab != 0 {
+                cachedFilteredFiles = sortedFiles.filter { $0.category == tab }
+            } else {
+                // On 「全部」 without search, prefer top-level files alongside folders; if all files live inside folders,
+                // surface the 2 most recently modified files so the Recent visual tiles remain meaningful.
+                let rootOnly = sortedFiles.filter { !$0.path.contains("/") }
+                cachedFilteredFiles = rootOnly.isEmpty ? Array(sortedFiles.prefix(2)) : rootOnly
+            }
+        }
+
+        return (cachedFilteredFiles, folders)
+    }
+}
+
 struct MoriIOSFilesView: View {
     @ObservedObject var store: CompanionStore
     @ObservedObject var router: MoriIOSRouter
@@ -10,6 +96,7 @@ struct MoriIOSFilesView: View {
     @Environment(\.recordMoriVisit) private var recordVisit
     @State private var isSearching = false
     @State private var fileQuery = ""
+    @State private var indexCache = MoriIOSFilesIndexCache()
     @FocusState private var searchFocused: Bool
 
     private var zh: Bool { store.language == .zh }
@@ -22,56 +109,15 @@ struct MoriIOSFilesView: View {
         fileQuery.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Root-level folders (only shown on 「全部」 with empty query, matching iPhone 05 `studio.js`).
-    private var topFolders: [(path: String, count: Int, allImages: Bool)] {
-        guard cleanQuery.isEmpty && router.filesTab == 0 else { return [] }
-        var counts: [String: (count: Int, allImages: Bool)] = [:]
-        for file in store.workspaceFiles {
-            guard let slash = file.path.firstIndex(of: "/") else { continue }
-            let dir = String(file.path[..<slash])
-            if let existing = counts[dir] {
-                counts[dir] = (existing.count + 1, existing.allImages && file.isImage)
-            } else {
-                counts[dir] = (1, file.isImage)
-            }
-        }
-        return counts.keys
-            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-            .map { key in
-                let info = counts[key] ?? (0, false)
-                return (path: key, count: info.count, allImages: info.allImages)
-            }
-    }
-
-    private var filteredFiles: [WorkspaceFileItemDTO] {
-        let q = cleanQuery
-        let cat = router.filesTab
-        let allSorted = store.workspaceFiles.sorted { a, b in
-            if a.updatedAt != b.updatedAt { return a.updatedAt > b.updatedAt }
-            return a.path.localizedStandardCompare(b.path) == .orderedAscending
-        }
-        if !q.isEmpty {
-            return allSorted.filter {
-                (cat == 0 || $0.category == cat)
-                && ($0.path.localizedCaseInsensitiveContains(q) || $0.basename.localizedCaseInsensitiveContains(q))
-            }
-        }
-        if cat != 0 {
-            return allSorted.filter { $0.category == cat }
-        }
-        // On 「全部」 without search, prefer top-level files alongside folders; if all files live inside folders,
-        // surface the 2 most recently modified files so the Recent visual tiles remain meaningful.
-        let rootOnly = allSorted.filter { !$0.path.contains("/") }
-        return rootOnly.isEmpty ? Array(allSorted.prefix(2)) : rootOnly
-    }
-
     var body: some View {
         GeometryReader { geo in
             let gutter = MoriIOSMetrics.gutter(for: geo.size.width)
             let narrow = MoriIOSMetrics.isNarrow(geo.size.width)
             let veryNarrow = MoriIOSMetrics.isVeryNarrow(geo.size.width)
-            let items = filteredFiles
-            let folders = topFolders
+            let isZh = zh
+            let resolved = indexCache.resolve(files: store.workspaceFiles, tab: router.filesTab, query: cleanQuery)
+            let items = resolved.items
+            let folders = resolved.folders
 
             VStack(spacing: 0) {
                 MoriIOSJumpTabs(
@@ -142,9 +188,10 @@ struct MoriIOSFilesView: View {
                                     MoriIOSFileTileGrid(store: store, files: items, onOpen: openFile)
                                 } else {
                                     ForEach(items) { file in
-                                        MoriIOSFileRow(store: store, file: file, veryNarrow: veryNarrow) {
+                                        MoriIOSFileRow(file: file, zh: isZh, veryNarrow: veryNarrow) {
                                             openFile(file)
                                         }
+                                        .equatable()
                                     }
                                 }
                             } else if router.filesTab != 0 {
@@ -157,9 +204,10 @@ struct MoriIOSFilesView: View {
                                     MoriIOSFileTileGrid(store: store, files: items, onOpen: openFile)
                                 } else {
                                     ForEach(items) { file in
-                                        MoriIOSFileRow(store: store, file: file, veryNarrow: veryNarrow) {
+                                        MoriIOSFileRow(file: file, zh: isZh, veryNarrow: veryNarrow) {
                                             openFile(file)
                                         }
+                                        .equatable()
                                     }
                                 }
                             } else {
@@ -179,9 +227,10 @@ struct MoriIOSFilesView: View {
                                         if !rest.isEmpty {
                                             MoriIOSSectionHeader(title: zh ? "其他文件" : "Other files")
                                             ForEach(rest) { file in
-                                                MoriIOSFileRow(store: store, file: file, veryNarrow: veryNarrow) {
+                                                MoriIOSFileRow(file: file, zh: isZh, veryNarrow: veryNarrow) {
                                                     openFile(file)
                                                 }
+                                                .equatable()
                                             }
                                         }
                                     }
@@ -360,9 +409,33 @@ struct MoriIOSFileTile: View {
     let showPaperclip: Bool
     let action: () -> Void
 
-    @State private var snippet: String = ""
-    @State private var loadedImage: Image?
+    @State private var snippet: String
+    @State private var decodedImage: MoriPlatformImage?
     @State private var imageFailed = false
+
+    init(
+        store: CompanionStore,
+        file: WorkspaceFileItemDTO,
+        showPaperclip: Bool,
+        action: @escaping () -> Void
+    ) {
+        self.store = store
+        self.file = file
+        self.showPaperclip = showPaperclip
+        self.action = action
+        let cachedSnippet = file.isText
+            ? (MoriFileSnippetCache.get(baseURL: store.serverURL, path: file.path, updatedAt: file.updatedAt) ?? "")
+            : ""
+        let cachedImage: MoriPlatformImage? = (file.isImage && !file.path.hasPrefix("inbox_images/"))
+            ? WorkspaceImageCache.shared.cachedDecodedImage(
+                baseURL: store.serverURL,
+                workspacePath: file.path,
+                maxPixelSize: 640
+            )
+            : nil
+        self._snippet = State(initialValue: cachedSnippet)
+        self._decodedImage = State(initialValue: cachedImage)
+    }
 
     private var zh: Bool { store.language == .zh }
     private var ext: String { file.suffix.isEmpty ? "FILE" : file.suffix.uppercased() }
@@ -429,8 +502,8 @@ struct MoriIOSFileTile: View {
                 height: max(1, size.height),
                 cornerRadius: 15
             )
-        } else if let loadedImage {
-            loadedImage
+        } else if let decodedImage {
+            Image(uiImage: decodedImage)
                 .resizable()
                 .aspectRatio(contentMode: .fill)
                 .frame(width: size.width, height: size.height)
@@ -508,38 +581,70 @@ struct MoriIOSFileTile: View {
         let base = store.serverURL
         if file.isImage {
             guard !file.path.hasPrefix("inbox_images/") else { return }
-            guard file.sizeBytes <= 10_000_000 else { imageFailed = true; return }
+            guard file.sizeBytes <= 10_000_000 else {
+                decodedImage = nil
+                imageFailed = true
+                return
+            }
             imageFailed = false
-            var data = await WorkspaceImageCache.shared.load(baseURL: base, workspacePath: file.path)
-            if data == nil && !Task.isCancelled {
+            if let hit = WorkspaceImageCache.shared.cachedDecodedImage(
+                baseURL: base,
+                workspacePath: file.path,
+                maxPixelSize: 640
+            ) {
+                decodedImage = hit
+                return
+            }
+            var decoded = await WorkspaceImageCache.shared.loadDecodedImage(
+                baseURL: base,
+                workspacePath: file.path,
+                maxPixelSize: 640
+            )
+            if decoded == nil && !Task.isCancelled {
                 if let downloaded = try? await store.api.downloadWorkspaceFile(baseURL: base, path: file.path) {
                     WorkspaceImageCache.shared.store(data: downloaded, baseURL: base, workspacePath: file.path)
-                    data = downloaded
+                    decoded = await WorkspaceImageCache.shared.loadDecodedImage(
+                        baseURL: base,
+                        workspacePath: file.path,
+                        maxPixelSize: 640
+                    )
+                    if decoded == nil && !Task.isCancelled {
+                        decoded = await WorkspaceImageCache.decodeImageOffMain(from: downloaded, maxPixelSize: 640)
+                    }
                 }
             }
             guard !Task.isCancelled else { return }
-            if let data, let img = NativeImageCodec.makeSwiftUIImage(from: data) {
-                loadedImage = img
+            if let decoded {
+                decodedImage = decoded
             } else {
                 imageFailed = true
             }
         } else if file.isText, file.sizeBytes < 64_000 {
+            if let cached = MoriFileSnippetCache.get(baseURL: base, path: file.path, updatedAt: file.updatedAt) {
+                snippet = cached
+                return
+            }
             if let detail = try? await store.api.getWorkspaceFile(baseURL: base, path: file.path),
                !Task.isCancelled,
                let text = detail.content {
-                snippet = MessageDTO.previewText(text, filename: file.basename) ?? ""
+                let preview = MessageDTO.previewText(text, filename: file.basename) ?? ""
+                MoriFileSnippetCache.set(preview, baseURL: base, path: file.path, updatedAt: file.updatedAt)
+                snippet = preview
             }
         }
     }
 }
 
-struct MoriIOSFileRow: View {
-    let store: CompanionStore
+struct MoriIOSFileRow: View, Equatable {
     let file: WorkspaceFileItemDTO
+    let zh: Bool
     var veryNarrow: Bool = false
     let action: () -> Void
 
-    private var zh: Bool { store.language == .zh }
+    static func == (lhs: MoriIOSFileRow, rhs: MoriIOSFileRow) -> Bool {
+        lhs.file == rhs.file && lhs.zh == rhs.zh && lhs.veryNarrow == rhs.veryNarrow
+    }
+
     private var ext: String { file.suffix.isEmpty ? "FILE" : file.suffix.uppercased() }
 
     private var subtitle: String {
@@ -579,6 +684,171 @@ struct MoriIOSFileRow: View {
 
 // MARK: - iPhone 05 Memory Page (记忆)
 
+private enum MoriIOSMemoryFeedEntry: Identifiable, Equatable {
+    case cognitiveDoc(CognitiveDocDTO)
+    case memory(MemoryDTO)
+
+    var id: String {
+        switch self {
+        case .cognitiveDoc(let doc): return "doc:\(doc.id)"
+        case .memory(let mem): return "mem:\(mem.id)"
+        }
+    }
+
+    var sortStamp: String {
+        switch self {
+        case .cognitiveDoc(let doc): return doc.updatedAt
+        case .memory(let mem): return mem.updatedAt ?? mem.createdAt ?? ""
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .cognitiveDoc(let doc):
+            switch doc.kind {
+            case "rule": return "checkmark.shield"
+            case "episode": return "book.pages"
+            case "note": return "note.text"
+            case "candidate": return "sparkles"
+            case "skill": return "wrench.and.screwdriver"
+            default: return "doc.text"
+            }
+        case .memory(let mem):
+            switch mem.kind {
+            case "preference": return "fanblades"
+            case "fact": return "leaf"
+            case "task_lesson": return "lightbulb"
+            default: return "text.alignleft"
+            }
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .cognitiveDoc(let doc):
+            return doc.title.isEmpty ? doc.relPath : doc.title
+        case .memory(let mem):
+            let first = mem.content
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "#-*•> "))) }
+                .first { !$0.isEmpty } ?? mem.content
+            return first.count <= 32 ? first : String(first.prefix(32)) + "…"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .cognitiveDoc(let doc):
+            let flat = doc.body
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "#-*•> "))) }
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            return flat.isEmpty ? doc.relPath : flat
+        case .memory(let mem):
+            return mem.content
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    func timestampLabel(zh: Bool) -> String {
+        let raw: String?
+        switch self {
+        case .cognitiveDoc(let doc): raw = doc.updatedAt
+        case .memory(let mem): raw = mem.updatedAt ?? mem.createdAt
+        }
+        guard let date = LocalTimestampFormatter.parse(raw) else { return "" }
+        if Calendar.current.isDateInToday(date) {
+            return LocalTimestampFormatter.timeOnly(from: raw)
+        }
+        return LocalTimestampFormatter.dialogueHeader(from: raw, isZh: zh)
+    }
+}
+
+@MainActor
+private final class MoriIOSMemoryFeedCache {
+    private var lastDocs: [CognitiveDocDTO] = []
+    private var lastMemories: [MemoryDTO] = []
+    private var hasComputed = false
+    private var cachedEntries: [MoriIOSMemoryFeedEntry] = []
+
+    private func sameBuffer<T>(_ a: [T], _ b: [T]) -> Bool {
+        guard a.count == b.count else { return false }
+        if a.isEmpty { return true }
+        let addrA = a.withUnsafeBufferPointer(\.baseAddress)
+        let addrB = b.withUnsafeBufferPointer(\.baseAddress)
+        return addrA != nil && addrA == addrB
+    }
+
+    func entries(docs: [CognitiveDocDTO], memories: [MemoryDTO]) -> [MoriIOSMemoryFeedEntry] {
+        let docsSameBuf = sameBuffer(docs, lastDocs)
+        let memsSameBuf = sameBuffer(memories, lastMemories)
+        if hasComputed && docsSameBuf && memsSameBuf {
+            return cachedEntries
+        }
+        let docsEqual = docsSameBuf || docs == lastDocs
+        let memsEqual = memsSameBuf || memories == lastMemories
+        if hasComputed && docsEqual && memsEqual {
+            lastDocs = docs
+            lastMemories = memories
+            return cachedEntries
+        }
+        lastDocs = docs
+        lastMemories = memories
+        hasComputed = true
+
+        let docIds = Set(docs.map(\.id))
+        let docEntries = docs.map(MoriIOSMemoryFeedEntry.cognitiveDoc)
+        // Deduplicate projected 1C rules already present in `store.cognitiveDocs`
+        let extraMems = memories
+            .filter { !docIds.contains($0.id) }
+            .map(MoriIOSMemoryFeedEntry.memory)
+        cachedEntries = (docEntries + extraMems).sorted { $0.sortStamp > $1.sortStamp }
+        return cachedEntries
+    }
+}
+
+private struct MoriIOSMemoryFeedRow: View, Equatable {
+    let entry: MoriIOSMemoryFeedEntry
+    let isFirst: Bool
+    let accent: ChromaticAccent
+    let zh: Bool
+    let veryNarrow: Bool
+    let action: () -> Void
+
+    static func == (lhs: MoriIOSMemoryFeedRow, rhs: MoriIOSMemoryFeedRow) -> Bool {
+        lhs.entry == rhs.entry
+            && lhs.isFirst == rhs.isFirst
+            && lhs.accent == rhs.accent
+            && lhs.zh == rhs.zh
+            && lhs.veryNarrow == rhs.veryNarrow
+    }
+
+    var body: some View {
+        MoriIOSAiryRow(
+            title: entry.title,
+            subtitle: entry.summary,
+            topRightMeta: entry.timestampLabel(zh: zh),
+            minHeight: 79,
+            titleSize: veryNarrow ? 14.5 : 15.5,
+            titleWeight: .medium,
+            subtitleSize: 13,
+            subtitleLines: 1,
+            spacing: 12,
+            topAligned: true,
+            showChevron: false,
+            leading: {
+                Image(systemName: entry.symbol)
+                    .font(.system(size: 18, weight: .light))
+                    .foregroundStyle(isFirst ? accent.color : MoriStyle.secondary)
+                    .frame(width: 24)
+            },
+            action: action
+        )
+    }
+}
+
 struct MoriIOSMemoryView: View {
     @ObservedObject var store: CompanionStore
     @ObservedObject var router: MoriIOSRouter
@@ -587,6 +857,7 @@ struct MoriIOSMemoryView: View {
     @AppStorage("mori.fontSize") private var fontSize: Double = 16
     @AppStorage("mori.fontFamily") private var fontFamily: String = "system"
     @State private var activeConflict: CognitiveConflictDTO?
+    @State private var feedCache = MoriIOSMemoryFeedCache()
 
     private var zh: Bool { store.language == .zh }
 
@@ -594,103 +865,12 @@ struct MoriIOSMemoryView: View {
         zh ? ["关于你", "关于 Alcor", "长期记忆"] : ["About you", "About Alcor", "Long-term"]
     }
 
-    private enum MemoryFeedEntry: Identifiable {
-        case cognitiveDoc(CognitiveDocDTO)
-        case memory(MemoryDTO)
-
-        var id: String {
-            switch self {
-            case .cognitiveDoc(let doc): return "doc:\(doc.id)"
-            case .memory(let mem): return "mem:\(mem.id)"
-            }
-        }
-
-        var sortStamp: String {
-            switch self {
-            case .cognitiveDoc(let doc): return doc.updatedAt
-            case .memory(let mem): return mem.updatedAt ?? mem.createdAt ?? ""
-            }
-        }
-
-        var symbol: String {
-            switch self {
-            case .cognitiveDoc(let doc):
-                switch doc.kind {
-                case "rule": return "checkmark.shield"
-                case "episode": return "book.pages"
-                case "note": return "note.text"
-                case "candidate": return "sparkles"
-                case "skill": return "wrench.and.screwdriver"
-                default: return "doc.text"
-                }
-            case .memory(let mem):
-                switch mem.kind {
-                case "preference": return "fanblades"
-                case "fact": return "leaf"
-                case "task_lesson": return "lightbulb"
-                default: return "text.alignleft"
-                }
-            }
-        }
-
-        var title: String {
-            switch self {
-            case .cognitiveDoc(let doc):
-                return doc.title.isEmpty ? doc.relPath : doc.title
-            case .memory(let mem):
-                let first = mem.content
-                    .components(separatedBy: .newlines)
-                    .map { $0.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "#-*•> "))) }
-                    .first { !$0.isEmpty } ?? mem.content
-                return first.count <= 32 ? first : String(first.prefix(32)) + "…"
-            }
-        }
-
-        var summary: String {
-            switch self {
-            case .cognitiveDoc(let doc):
-                let flat = doc.body
-                    .components(separatedBy: .newlines)
-                    .map { $0.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "#-*•> "))) }
-                    .filter { !$0.isEmpty }
-                    .joined(separator: " ")
-                return flat.isEmpty ? doc.relPath : flat
-            case .memory(let mem):
-                return mem.content
-                    .replacingOccurrences(of: "\n", with: " ")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-        }
-
-        func timestampLabel(zh: Bool) -> String {
-            let raw: String?
-            switch self {
-            case .cognitiveDoc(let doc): raw = doc.updatedAt
-            case .memory(let mem): raw = mem.updatedAt ?? mem.createdAt
-            }
-            guard let date = LocalTimestampFormatter.parse(raw) else { return "" }
-            if Calendar.current.isDateInToday(date) {
-                return LocalTimestampFormatter.timeOnly(from: raw)
-            }
-            return LocalTimestampFormatter.dialogueHeader(from: raw, isZh: zh)
-        }
-    }
-
-    private var feedEntries: [MemoryFeedEntry] {
-        let docIds = Set(store.cognitiveDocs.map(\.id))
-        let docs = store.cognitiveDocs.map(MemoryFeedEntry.cognitiveDoc)
-        // Deduplicate projected 1C rules already present in `store.cognitiveDocs`
-        let extraMems = store.memories
-            .filter { !docIds.contains($0.id) }
-            .map(MemoryFeedEntry.memory)
-        return (docs + extraMems).sorted { $0.sortStamp > $1.sortStamp }
-    }
-
     var body: some View {
         GeometryReader { geo in
             let gutter = MoriIOSMetrics.gutter(for: geo.size.width)
             let narrow = MoriIOSMetrics.isNarrow(geo.size.width)
             let veryNarrow = MoriIOSMetrics.isVeryNarrow(geo.size.width)
+            let entries = feedCache.entries(docs: store.cognitiveDocs, memories: store.memories)
 
             VStack(spacing: 0) {
                 MoriIOSJumpTabs(
@@ -718,11 +898,11 @@ struct MoriIOSMemoryView: View {
 
                             switch router.memoryTab {
                             case 0:
-                                profileTab(.user, includeStyleAndRules: false)
+                                profileTab(.user, includeStyleAndRules: false, entries: entries)
                             case 1:
-                                profileTab(.soul, includeStyleAndRules: true)
+                                profileTab(.soul, includeStyleAndRules: true, entries: entries)
                             default:
-                                longTermTab(veryNarrow: veryNarrow)
+                                longTermTab(veryNarrow: veryNarrow, entries: entries)
                             }
                         }
                         .padding(.horizontal, gutter)
@@ -760,7 +940,11 @@ struct MoriIOSMemoryView: View {
     // MARK: Tab 0 (关于你) & Tab 1 (关于 Mori)
 
     @ViewBuilder
-    private func profileTab(_ profile: MoriProfile, includeStyleAndRules: Bool) -> some View {
+    private func profileTab(
+        _ profile: MoriProfile,
+        includeStyleAndRules: Bool,
+        entries: [MoriIOSMemoryFeedEntry]
+    ) -> some View {
         let doc = store.identityDocs.first { $0.docKey == profile.rawValue }
 
         HStack(spacing: 12) {
@@ -780,10 +964,17 @@ struct MoriIOSMemoryView: View {
         .frame(minHeight: 44)
 
         if let text = doc?.content, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            RichMarkdownView(content: text, accent: store.accent, isZh: zh)
-                .textSelection(.enabled)
-                .padding(.top, 4)
-                .padding(.bottom, 12)
+            RichMarkdownContentView(
+                content: text,
+                accent: store.accent,
+                isZh: zh,
+                fontSize: CGFloat(fontSize),
+                fontFamily: fontFamily
+            )
+            .equatable()
+            .textSelection(.enabled)
+            .padding(.top, 4)
+            .padding(.bottom, 12)
         } else {
             Text(zh ? "暂时无法读取档案" : "Profile unavailable")
                 .font(MoriStyle.readingFont(size: CGFloat(fontSize), family: fontFamily))
@@ -821,7 +1012,7 @@ struct MoriIOSMemoryView: View {
             }
         }
 
-        let related = relatedEntries(for: profile)
+        let related = relatedEntries(for: profile, from: entries)
         if !related.isEmpty {
             MoriIOSSectionHeader(title: zh ? "相关记忆" : "Related memory")
             ForEach(related) { entry in
@@ -842,8 +1033,7 @@ struct MoriIOSMemoryView: View {
         }
     }
 
-    private func relatedEntries(for profile: MoriProfile) -> [MemoryFeedEntry] {
-        let all = feedEntries
+    private func relatedEntries(for profile: MoriProfile, from all: [MoriIOSMemoryFeedEntry]) -> [MoriIOSMemoryFeedEntry] {
         if profile == .user {
             let prefs = all.filter { entry in
                 switch entry {
@@ -866,9 +1056,7 @@ struct MoriIOSMemoryView: View {
     // MARK: Tab 2 (长期记忆)
 
     @ViewBuilder
-    private func longTermTab(veryNarrow: Bool) -> some View {
-        let entries = feedEntries
-
+    private func longTermTab(veryNarrow: Bool, entries: [MoriIOSMemoryFeedEntry]) -> some View {
         MoriIOSSectionHeader(title: zh ? "最近整理" : "Recently organized", isFirst: true) {
             MoriIconButton(
                 symbol: "plus",
@@ -899,28 +1087,19 @@ struct MoriIOSMemoryView: View {
                 }
             }
         } else {
+            let accent = store.accent
+            let isZh = zh
             ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
-                MoriIOSAiryRow(
-                    title: entry.title,
-                    subtitle: entry.summary,
-                    topRightMeta: entry.timestampLabel(zh: zh),
-                    minHeight: 79,
-                    titleSize: veryNarrow ? 14.5 : 15.5,
-                    titleWeight: .medium,
-                    subtitleSize: 13,
-                    subtitleLines: 1,
-                    spacing: 12,
-                    topAligned: true,
-                    showChevron: false,
-                    leading: {
-                        Image(systemName: entry.symbol)
-                            .font(.system(size: 18, weight: .light))
-                            .foregroundStyle(index == 0 ? store.accent.color : MoriStyle.secondary)
-                            .frame(width: 24)
-                    }
+                MoriIOSMemoryFeedRow(
+                    entry: entry,
+                    isFirst: index == 0,
+                    accent: accent,
+                    zh: isZh,
+                    veryNarrow: veryNarrow
                 ) {
                     openEntry(entry)
                 }
+                .equatable()
             }
         }
     }
@@ -971,7 +1150,7 @@ struct MoriIOSMemoryView: View {
         )
     }
 
-    private func openEntry(_ entry: MemoryFeedEntry) {
+    private func openEntry(_ entry: MoriIOSMemoryFeedEntry) {
         switch entry {
         case .cognitiveDoc(let doc):
             recordVisit(.memory(doc.id))

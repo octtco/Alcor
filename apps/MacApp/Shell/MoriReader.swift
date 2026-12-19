@@ -239,7 +239,7 @@ struct MoriProfilePage: View {
             VStack(alignment: .leading, spacing: 19) {
                 if let text = store.identityDocs.first(where: { $0.id == profile.id })?.content {
                     if !text.hasPrefix("# ") { Text(profile.title(zh)).font(.system(size: 21, weight: .semibold)) }
-                    RichMarkdownView(content: text, accent: store.accent, isZh: zh).textSelection(.enabled)
+                    RichMarkdownView(content: text, accent: store.accent, isZh: zh).equatable().textSelection(.enabled)
                 } else {
                     Text(zh ? "暂时无法读取档案" : "Profile unavailable").foregroundStyle(MoriStyle.quiet)
                 }
@@ -290,11 +290,11 @@ struct MoriReader: View {
                                     Button(zh ? "编辑" : "Edit", action: onEdit).buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(store.accent.textColor)
                                 }
                             }
-                            RichMarkdownView(content: doc.body, accent: store.accent, isZh: zh, compact: compact).textSelection(.enabled)
+                            RichMarkdownView(content: doc.body, accent: store.accent, isZh: zh, compact: compact).equatable().textSelection(.enabled)
                         }
                     } else if let memory = shelf.memory {
                         Text(LocalTimestampFormatter.dialogueHeader(from: memory.createdAt, isZh: zh)).font(.caption).foregroundStyle(MoriStyle.quiet)
-                        RichMarkdownView(content: memory.content, accent: store.accent, isZh: zh, compact: compact).textSelection(.enabled)
+                        RichMarkdownView(content: memory.content, accent: store.accent, isZh: zh, compact: compact).equatable().textSelection(.enabled)
                         HStack(spacing: 16) {
                             if let onEdit {
                                 Button(zh ? "纠正" : "Correct", action: onEdit)
@@ -322,16 +322,26 @@ struct MoriReader: View {
                 }.buttonStyle(.plain).font(.system(size: 12)).frame(maxWidth: MoriStyle.readingWidth).frame(height: 62)
             }
         }
-        .task(id: "\(retry)|\(shelf.file?.updatedAt ?? "")") {
+        .task(id: "\(retry)|\(shelf.file?.path ?? "")|\(shelf.file?.updatedAt ?? "")") {
             guard let file = shelf.file else { return }
             failed = false; detail = nil; image = nil
             let loaded = await store.loadWorkspaceFileDetail(path: file.path)
             guard !Task.isCancelled else { return }
             detail = loaded; failed = loaded == nil
             if loaded?.isImage == true {
-                let data = await store.downloadWorkspaceFileData(path: file.path)
+                let base = store.serverURL
+                var decoded = await WorkspaceImageCache.shared.loadDecodedImage(baseURL: base, workspacePath: file.path, maxPixelSize: 2048)
+                if decoded == nil && !Task.isCancelled,
+                   let data = await store.downloadWorkspaceFileData(path: file.path),
+                   !Task.isCancelled {
+                    WorkspaceImageCache.shared.store(data: data, baseURL: base, workspacePath: file.path)
+                    decoded = await WorkspaceImageCache.shared.loadDecodedImage(baseURL: base, workspacePath: file.path, maxPixelSize: 2048)
+                    if decoded == nil && !Task.isCancelled {
+                        decoded = await WorkspaceImageCache.decodeImageOffMain(from: data, maxPixelSize: 2048)
+                    }
+                }
                 guard !Task.isCancelled else { return }
-                image = data.flatMap(NativeImageCodec.makeSwiftUIImage); failed = image == nil
+                image = decoded.map(NativeImageCodec.makeSwiftUIImage(from:)); failed = image == nil
             }
         }
         .alert(item: $confirmation) { op in
@@ -375,7 +385,7 @@ struct MoriReader: View {
             if file.mimeType == "text/markdown" {
                 let title = "# " + (file.basename as NSString).deletingPathExtension
                 let body = text.hasPrefix(title + "\n") ? String(text.dropFirst(title.count)).trimmingCharacters(in: .newlines) : text
-                RichMarkdownView(content: body, accent: store.accent, isZh: zh, compact: compact).textSelection(.enabled)
+                RichMarkdownView(content: body, accent: store.accent, isZh: zh, compact: compact).equatable().textSelection(.enabled)
             } else if !compact && ["text/html", "image/svg+xml"].contains(file.mimeType) {
                 HTMLArtifactCard(rawHTML: text, isSVG: file.mimeType == "image/svg+xml", accent: store.accent, isZh: zh)
             } else {

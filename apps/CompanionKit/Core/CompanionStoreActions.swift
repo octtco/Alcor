@@ -147,8 +147,8 @@ public extension CompanionStore {
         do {
             let result = try await api.listWorkspaceFiles(baseURL: serverURL, query: query)
             guard seq == workspaceSeq, !Task.isCancelled else { return }
-            workspaceRoot = result.workspaceRoot
-            workspaceFiles = result.files
+            setIfChanged(\.workspaceRoot, result.workspaceRoot)
+            setIfChanged(\.workspaceFiles, result.files)
         } catch {
             if seq == workspaceSeq && !Task.isCancelled { showToast(error.localizedDescription) }
         }
@@ -352,7 +352,7 @@ public extension CompanionStore {
         upsertMessage(sessionId: sessionId, message: MessageDTO(
             id: id, sessionId: sessionId, role: "system", content: detail, status: "error", dataClass: "personal",
             metadata: ["systemError": .bool(true), "errorCode": .string("CLIENT_ERROR"), "errorMessage": .string(detail)],
-            createdAt: ISO8601DateFormatter().string(from: Date()), updatedAt: nil
+            createdAt: LocalTimestampFormatter.isoString(from: Date()), updatedAt: nil
         ))
         return id
     }
@@ -514,7 +514,10 @@ public extension CompanionStore {
         if hubSection == .inbox { unseenWorkNoticeIds.removeAll() }
         isHubOpen = true
         Task {
-            if let work = try? await api.listWorkSessions(baseURL: serverURL) { workSessions = work.sessions; workArtifacts = work.artifacts ?? [] }
+            if let work = try? await api.listWorkSessions(baseURL: serverURL) {
+                setIfChanged(\.workSessions, work.sessions)
+                setIfChanged(\.workArtifacts, work.artifacts ?? [])
+            }
             await refreshInbox()
         }
     }
@@ -620,8 +623,8 @@ public extension CompanionStore {
         workListSeq &+= 1
         let seq = workListSeq
         if let work = try? await api.listWorkSessions(baseURL: serverURL), seq == workListSeq {
-            workSessions = work.sessions
-            workArtifacts = work.artifacts ?? []
+            setIfChanged(\.workSessions, work.sessions)
+            setIfChanged(\.workArtifacts, work.artifacts ?? [])
         }
         if let id, openWorkSessionId == id { await loadWorkSessionDetail(id) }
     }
@@ -866,9 +869,9 @@ public extension CompanionStore {
     // MARK: - Browser & Tool Permissions
 
     private func applyBrowserPolicies(_ tools: [ToolDescriptorSummaryDTO]) {
-        allToolPolicies = tools
-        browserReadPolicy = tools.first { $0.name == "browser_read" }
-        browserActPolicy = tools.first { $0.name == "browser_act" }
+        setIfChanged(\.allToolPolicies, tools)
+        setIfChanged(\.browserReadPolicy, tools.first { $0.name == "browser_read" })
+        setIfChanged(\.browserActPolicy, tools.first { $0.name == "browser_act" })
     }
 
     func refreshBrowserSettings() async {
@@ -879,7 +882,7 @@ public extension CompanionStore {
         async let tools = try? api.fetchTools(baseURL: base)
         let (current, policies) = await (status, tools)
         guard seq == browserSettingsSeq, base == serverURL else { return }
-        browserStatus = current
+        setIfChanged(\.browserStatus, current)
         applyBrowserPolicies(policies ?? [])
     }
 
@@ -911,7 +914,7 @@ public extension CompanionStore {
     func refreshBackups() async {
         let base = serverURL
         guard let list = try? await api.listBackups(baseURL: base), base == serverURL else { return }
-        backups = list
+        setIfChanged(\.backups, list)
     }
 
     @discardableResult
@@ -996,7 +999,7 @@ public extension CompanionStore {
         routineRefreshBase = base
         defer { if routineRefreshBase == base { routineRefreshBase = nil } }
         if let list = try? await api.listRoutines(baseURL: base), base == serverURL, revision == routineRevision {
-            routines = list
+            setIfChanged(\.routines, list)
         }
     }
 
@@ -1149,8 +1152,8 @@ public extension CompanionStore {
         isLoadingCognitiveVault = true
         defer { isLoadingCognitiveVault = false }
         if let bundle = try? await api.listCognitiveVault(baseURL: base), base == serverURL {
-            cognitiveDocs = bundle.docs
-            cognitiveConflicts = bundle.conflicts
+            setIfChanged(\.cognitiveDocs, bundle.docs)
+            setIfChanged(\.cognitiveConflicts, bundle.conflicts)
         }
     }
 
@@ -1189,8 +1192,8 @@ public extension CompanionStore {
     func refreshLearningSettings() async {
         let base = serverURL
         if let res = try? await api.getLearningSettings(baseURL: base), base == serverURL {
-            autoLearningEnabled = res.autoLearningEnabled
-            learningOutboxPending = res.outboxPending ?? 0
+            setIfChanged(\.autoLearningEnabled, res.autoLearningEnabled)
+            setIfChanged(\.learningOutboxPending, res.outboxPending ?? 0)
         }
     }
 
@@ -1213,8 +1216,8 @@ public extension CompanionStore {
     func refreshRailPrefs() async {
         let base = serverURL
         if let res = try? await api.getRailPrefs(baseURL: base), base == serverURL {
-            railPrefs = res.prefs
-            registeredObjects = res.objects
+            setIfChanged(\.railPrefs, res.prefs)
+            setIfChanged(\.registeredObjects, res.objects)
         }
     }
 
@@ -1227,15 +1230,15 @@ public extension CompanionStore {
             baseURL: base, objectId: objectId, kind: kind, stableKey: stableKey, currentPath: currentPath,
             title: title, pinned: pinned, hidden: hidden, markVisited: markVisited
         ), base == serverURL {
-            railPrefs = res.prefs
-            registeredObjects = res.objects
+            setIfChanged(\.railPrefs, res.prefs)
+            setIfChanged(\.registeredObjects, res.objects)
         }
     }
 
     func refreshSyncStatus() async {
         let base = serverURL
         if let st = try? await api.getSyncStatus(baseURL: base), base == serverURL {
-            syncStatus = st
+            setIfChanged(\.syncStatus, st)
         }
     }
 
@@ -1258,9 +1261,9 @@ public extension CompanionStore {
     func refreshExecutorSettings() async {
         let base = serverURL
         if let snap = try? await api.getExecutorSettings(baseURL: base), base == serverURL {
-            executorSettings = snap.settings
-            acpExecutorStatus = snap.acpStatus
-            if let presets = snap.acpPresets { acpPresets = presets }
+            setIfChanged(\.executorSettings, snap.settings)
+            setIfChanged(\.acpExecutorStatus, snap.acpStatus)
+            if let presets = snap.acpPresets { setIfChanged(\.acpPresets, presets) }
         }
     }
 
@@ -1270,9 +1273,9 @@ public extension CompanionStore {
         defer { isSavingExecutorSettings = false }
         do {
             let snap = try await api.updateExecutorSettings(baseURL: serverURL, patch: patch)
-            executorSettings = snap.settings
-            acpExecutorStatus = snap.acpStatus
-            if let presets = snap.acpPresets { acpPresets = presets }
+            setIfChanged(\.executorSettings, snap.settings)
+            setIfChanged(\.acpExecutorStatus, snap.acpStatus)
+            if let presets = snap.acpPresets { setIfChanged(\.acpPresets, presets) }
         } catch {
             showToast(error.localizedDescription)
         }
@@ -1281,7 +1284,7 @@ public extension CompanionStore {
     func probeAcpExecutor(agentId: String? = nil) async {
         let base = serverURL
         if let st = try? await api.probeAcpExecutor(baseURL: base, agentId: agentId), base == serverURL {
-            acpExecutorStatus = st
+            setIfChanged(\.acpExecutorStatus, st)
         }
     }
 }

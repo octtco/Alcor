@@ -12,7 +12,11 @@ struct MoriWorkspace: View {
     private var zh: Bool { store.language == .zh }
 
     var body: some View {
-        VStack(spacing: 0) {
+        let artifactsBySessionId: [String: WorkArtifactDTO] = Dictionary(
+            store.workArtifacts.map { ($0.sessionId, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return VStack(spacing: 0) {
             HStack(spacing: 0) {
                 filters
                 Spacer(minLength: 6)
@@ -28,7 +32,11 @@ struct MoriWorkspace: View {
                             VStack(alignment: .leading, spacing: 0) {
                                 caption(section).frame(height: 29)
                                 ForEach(section.rows) { item in
-                                    MoriWorkRow(store: store, item: item, selected: inspecting && list.current?.id == item.id) {
+                                    let artifactTitle: String? = {
+                                        if case .task(let task) = item { return artifactsBySessionId[task.id]?.title }
+                                        return nil
+                                    }()
+                                    MoriWorkRow(store: store, item: item, selected: inspecting && list.current?.id == item.id, artifactTitle: artifactTitle) {
                                         board.selection = item.id
                                         if case .task(let id) = item.id { visit(.work(id)) }
                                         reveal()
@@ -113,6 +121,7 @@ private struct MoriWorkRow: View {
     @ObservedObject var store: CompanionStore
     let item: MoriWorkItem
     let selected: Bool
+    let artifactTitle: String?
     let open: () -> Void
     @State private var hover = false
     @Environment(\.accessibilityReduceMotion) private var sysReduce
@@ -135,13 +144,13 @@ private struct MoriWorkRow: View {
         }
     }
     private func taskSummary(_ task: SessionDTO) -> String? {
-        if task.dataClass != "restricted", let json = task.taskSpecJson,
-           let spec = try? JSONDecoder().decode(WorkTaskSpecDTO.self, from: Data(json.utf8)) {
+        if task.dataClass != "restricted",
+           let spec = MoriJSONCache.decodeTaskSpec(task.taskSpecJson) {
             if item.paused, let reason = spec.pendingClarification?.question ?? spec.pauseReason { return reason }
             if let goal = spec.goal, goal != task.title, !goal.isEmpty { return goal }
         }
-        if let file = store.workArtifacts.first(where: { $0.sessionId == task.id }) {
-            return file.title.hasPrefix(task.title) ? (zh ? "查看产出报告" : "View report") : file.title
+        if let title = artifactTitle {
+            return title.hasPrefix(task.title) ? (zh ? "查看产出报告" : "View report") : title
         }
         guard item.phase != .history else { return nil }
         return LocalTimestampFormatter.dialogueHeader(from: item.timestamp, isZh: zh)

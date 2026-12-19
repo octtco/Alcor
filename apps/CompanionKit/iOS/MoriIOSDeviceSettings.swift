@@ -10,19 +10,13 @@ struct MoriIOSDeviceSettingsView<CaptureSection: View>: View {
 
     @Environment(\.moriSettingsInset) private var inset
 
-    @State private var serverDraft = ""
-    @State private var tokenDraft = ""
-    @State private var confirmClearToken = false
     @State private var backupMessage: String?
     @State private var backupVerifications: [String: BackupVerificationDTO] = [:]
     @State private var verifyingFilenames: Set<String> = []
     @State private var restoreTarget: BackupInfoDTO?
 
     private var zh: Bool { store.language == .zh }
-
-    private var canConnect: Bool {
-        !serverDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && store.connectionState != .connecting
-    }
+    private var localDeviceId: String { MoriIOSDeviceIdentityCache.deviceId }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -43,10 +37,6 @@ struct MoriIOSDeviceSettingsView<CaptureSection: View>: View {
         }
         .background(MoriStyle.canvas)
         .scrollIndicators(.hidden)
-        .onAppear {
-            serverDraft = store.serverURL
-            tokenDraft = ""
-        }
         .task(id: store.serverURL) {
             guard store.connectionState.isConnected else { return }
             try? await Task.sleep(for: .milliseconds(280))
@@ -55,21 +45,9 @@ struct MoriIOSDeviceSettingsView<CaptureSection: View>: View {
             guard !Task.isCancelled, store.connectionState.isConnected else { return }
             await store.refreshBackups()
         }
-        .onChange(of: store.serverURL) { _, next in
-            serverDraft = next
-            tokenDraft = ""
+        .onChange(of: store.serverURL) { _, _ in
             backupMessage = nil
             backupVerifications = [:]
-        }
-        .alert(zh ? "清除本机保存的访问密钥？" : "Clear the saved access token?", isPresented: $confirmClearToken) {
-            Button(zh ? "取消" : "Cancel", role: .cancel) {}
-            Button(zh ? "清除密钥" : "Clear token", role: .destructive) {
-                tokenDraft = ""
-                store.apiToken = ""
-                Task { await store.bootstrapAndConnect() }
-            }
-        } message: {
-            Text(zh ? "清除后将从钥匙串移除 API Token 并尝试重新连接。" : "Removes the API token from Keychain and reconnects.")
         }
         .alert(
             zh ? "从备份恢复数据？" : "Restore from backup?",
@@ -105,7 +83,7 @@ struct MoriIOSDeviceSettingsView<CaptureSection: View>: View {
                     Text(zh ? "这台 \(ClientDeviceIdentity.deviceName)" : "This \(ClientDeviceIdentity.deviceName)")
                         .font(.system(size: 16, weight: .medium))
                         .foregroundStyle(MoriStyle.ink)
-                    Text(ClientDeviceIdentity.deviceId)
+                    Text(localDeviceId)
                         .font(.system(size: 11.5, design: .monospaced))
                         .foregroundStyle(MoriStyle.quiet)
                         .lineLimit(1)
@@ -147,7 +125,7 @@ struct MoriIOSDeviceSettingsView<CaptureSection: View>: View {
                     subtitle: sync.latestSyncClock.map { (zh ? "同步时钟：" : "Sync clock: ") + $0 }
                 )
 
-                let peerDevices = sync.connectedDevices.filter { $0.device.deviceId != ClientDeviceIdentity.deviceId }
+                let peerDevices = sync.connectedDevices.filter { $0.device.deviceId != localDeviceId }
                 if !peerDevices.isEmpty {
                     ForEach(peerDevices) { peer in
                         HStack(spacing: 12) {
@@ -176,80 +154,11 @@ struct MoriIOSDeviceSettingsView<CaptureSection: View>: View {
                 }
             }
 
-            // Server URL & Keychain Token Form
-            MoriSettingsField(
-                label: zh ? "服务端地址 (Backend URL)" : "Backend URL",
-                subtitle: connectionDetailSubtitle
-            ) {
-                TextField("http://127.0.0.1:3789", text: $serverDraft)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 14, design: .monospaced))
-                    .keyboardType(.URL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .submitLabel(.go)
-                    .onSubmit { saveAndConnect() }
-            }
-            .padding(.top, 8)
-
-            MoriSettingsField(
-                label: zh ? "访问密钥 (API Token)" : "API Token",
-                subtitle: store.apiToken.isEmpty
-                    ? (zh ? "本机调试可留空；公网隧道必填（安全存入钥匙串）" : "Optional locally; required for tunnel (saved in Keychain)")
-                    : (zh ? "已安全保存在本机钥匙串，留空保持不变" : "Saved in Keychain; leave blank to keep")
-            ) {
-                SecureField(
-                    store.apiToken.isEmpty
-                        ? (zh ? "与 ASSISTANT_API_TOKEN 一致" : "Bearer token")
-                        : "••••••••",
-                    text: $tokenDraft
-                )
-                .textFieldStyle(.plain)
-                .font(.system(size: 14, design: .monospaced))
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.go)
-                .onSubmit { saveAndConnect() }
-            }
-
-            HStack(spacing: 12) {
-                Button {
-                    saveAndConnect()
-                } label: {
-                    HStack(spacing: 6) {
-                        if store.connectionState == .connecting {
-                            ProgressView().controlSize(.small).tint(MoriStyle.canvas)
-                        }
-                        Text(store.connectionState == .connecting ? (zh ? "连接中…" : "Connecting…") : (zh ? "连接" : "Connect"))
-                            .font(.system(size: 15, weight: .medium))
-                    }
-                    .foregroundStyle(canConnect ? MoriStyle.canvas : MoriStyle.quiet)
-                    .frame(maxWidth: .infinity, minHeight: 46)
-                    .background(canConnect ? MoriStyle.ink : MoriStyle.bubble, in: Capsule())
-                }
-                .buttonStyle(MoriSettingsPressStyle())
-                .disabled(!canConnect)
-
-                if !store.apiToken.isEmpty || !tokenDraft.isEmpty {
-                    Button {
-                        ChromaticHaptics.soft()
-                        if store.apiToken.isEmpty {
-                            tokenDraft = ""
-                        } else {
-                            confirmClearToken = true
-                        }
-                    } label: {
-                        Text(zh ? "清除密钥" : "Clear key")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(MoriStyle.danger)
-                            .padding(.horizontal, 18)
-                            .frame(minHeight: 46)
-                            .background(MoriStyle.surface, in: Capsule())
-                    }
-                    .buttonStyle(MoriSettingsPressStyle())
-                }
-            }
-            .padding(.top, 10)
+            // Server URL & Keychain Token Form (isolated so keystrokes don't re-render Capture/Backups)
+            MoriIOSConnectionFormSection(
+                store: store,
+                connectionDetailSubtitle: connectionDetailSubtitle
+            )
         }
     }
 
@@ -438,6 +347,120 @@ struct MoriIOSDeviceSettingsView<CaptureSection: View>: View {
             let clean = reason.trimmingCharacters(in: .whitespacesAndNewlines)
             if clean.isEmpty { return zh ? "当前离线，未同步" : "Offline, not synced" }
             return zh ? "已离线 · \(clean)" : "Offline · \(clean)"
+        }
+    }
+}
+
+private enum MoriIOSDeviceIdentityCache {
+    static let deviceId: String = ClientDeviceIdentity.deviceId
+}
+
+private struct MoriIOSConnectionFormSection: View {
+    @ObservedObject var store: CompanionStore
+    let connectionDetailSubtitle: String
+
+    @State private var serverDraft = ""
+    @State private var tokenDraft = ""
+    @State private var confirmClearToken = false
+
+    private var zh: Bool { store.language == .zh }
+    private var canConnect: Bool {
+        !serverDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && store.connectionState != .connecting
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            MoriSettingsField(
+                label: zh ? "服务端地址 (Backend URL)" : "Backend URL",
+                subtitle: connectionDetailSubtitle
+            ) {
+                TextField("http://127.0.0.1:3789", text: $serverDraft)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 14, design: .monospaced))
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.go)
+                    .onSubmit { saveAndConnect() }
+            }
+            .padding(.top, 8)
+
+            MoriSettingsField(
+                label: zh ? "访问密钥 (API Token)" : "API Token",
+                subtitle: store.apiToken.isEmpty
+                    ? (zh ? "本机调试可留空；公网隧道必填（安全存入钥匙串）" : "Optional locally; required for tunnel (saved in Keychain)")
+                    : (zh ? "已安全保存在本机钥匙串，留空保持不变" : "Saved in Keychain; leave blank to keep")
+            ) {
+                SecureField(
+                    store.apiToken.isEmpty
+                        ? (zh ? "与 ASSISTANT_API_TOKEN 一致" : "Bearer token")
+                        : "••••••••",
+                    text: $tokenDraft
+                )
+                .textFieldStyle(.plain)
+                .font(.system(size: 14, design: .monospaced))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.go)
+                .onSubmit { saveAndConnect() }
+            }
+
+            HStack(spacing: 12) {
+                Button {
+                    saveAndConnect()
+                } label: {
+                    HStack(spacing: 6) {
+                        if store.connectionState == .connecting {
+                            ProgressView().controlSize(.small).tint(MoriStyle.canvas)
+                        }
+                        Text(store.connectionState == .connecting ? (zh ? "连接中…" : "Connecting…") : (zh ? "连接" : "Connect"))
+                            .font(.system(size: 15, weight: .medium))
+                    }
+                    .foregroundStyle(canConnect ? MoriStyle.canvas : MoriStyle.quiet)
+                    .frame(maxWidth: .infinity, minHeight: 46)
+                    .background(canConnect ? MoriStyle.ink : MoriStyle.bubble, in: Capsule())
+                }
+                .buttonStyle(MoriSettingsPressStyle())
+                .disabled(!canConnect)
+
+                if !store.apiToken.isEmpty || !tokenDraft.isEmpty {
+                    Button {
+                        ChromaticHaptics.soft()
+                        if store.apiToken.isEmpty {
+                            tokenDraft = ""
+                        } else {
+                            confirmClearToken = true
+                        }
+                    } label: {
+                        Text(zh ? "清除密钥" : "Clear key")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(MoriStyle.danger)
+                            .padding(.horizontal, 18)
+                            .frame(minHeight: 46)
+                            .background(MoriStyle.surface, in: Capsule())
+                    }
+                    .buttonStyle(MoriSettingsPressStyle())
+                }
+            }
+            .padding(.top, 10)
+        }
+        .onAppear {
+            serverDraft = store.serverURL
+            tokenDraft = ""
+        }
+        .onChange(of: store.serverURL) { _, next in
+            serverDraft = next
+            tokenDraft = ""
+        }
+        .alert(zh ? "清除本机保存的访问密钥？" : "Clear the saved access token?", isPresented: $confirmClearToken) {
+            Button(zh ? "取消" : "Cancel", role: .cancel) {}
+            Button(zh ? "清除密钥" : "Clear token", role: .destructive) {
+                tokenDraft = ""
+                store.apiToken = ""
+                Task { await store.bootstrapAndConnect() }
+            }
+        } message: {
+            Text(zh ? "清除后将从钥匙串移除 API Token 并尝试重新连接。" : "Removes the API token from Keychain and reconnects.")
         }
     }
 

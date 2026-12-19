@@ -341,7 +341,93 @@ public enum NativeKeyboard {
     }
 }
 
+// MARK: - Isolated Scroll Bottom Tracker (Zero Stream Re-Evaluation During 120Hz Scroll)
+
+@MainActor
+public final class DialogueScrollTracker: ObservableObject {
+    @Published public private(set) var showScrollToBottomButton: Bool = false
+
+    public var autoFollowBottom: Bool = true {
+        didSet {
+            let shouldShow = !autoFollowBottom
+            if showScrollToBottomButton != shouldShow {
+                showScrollToBottomButton = shouldShow
+            }
+        }
+    }
+
+    public var isUserScrolling: Bool = false
+    public var lastFollowScrollAt: TimeInterval = 0
+    public var didInitialScroll: Bool = false
+    public var onUserScrollBegan: (() -> Void)?
+    fileprivate var isAwayFromBottom: Bool = false
+
+    public init() {}
+}
+
+private enum ScrollBottomZone: Equatable {
+    case nearBottom
+    case buffer
+    case away
+}
+
 public extension View {
+    /// Tracks bottom proximity and user scroll interaction via an isolated tracker so streaming
+    /// never fights manual scrolling and crossing the bottom threshold never re-evaluates the stream.
+    @ViewBuilder
+    func streamingScrollTracking(tracker: DialogueScrollTracker) -> some View {
+        if #available(iOS 18.0, macOS 15.0, *) {
+            self
+                .onScrollPhaseChange { _, newPhase in
+                    let active = (newPhase == .interacting || newPhase == .decelerating)
+                    let wasActive = tracker.isUserScrolling
+                    if wasActive != active {
+                        tracker.isUserScrolling = active
+                    }
+                    if active {
+                        if !wasActive {
+                            tracker.onUserScrollBegan?()
+                        }
+                        if tracker.isAwayFromBottom && tracker.autoFollowBottom {
+                            tracker.autoFollowBottom = false
+                        }
+                    }
+                }
+                .onScrollGeometryChange(for: ScrollBottomZone.self, of: { geo in
+                    let distance = max(0, geo.contentSize.height - geo.visibleRect.maxY)
+                    if distance <= 32 { return .nearBottom }
+                    if distance > 40 { return .away }
+                    return .buffer
+                }, action: { _, newZone in
+                    tracker.isAwayFromBottom = (newZone == .away)
+                    switch newZone {
+                    case .nearBottom:
+                        if !tracker.autoFollowBottom { tracker.autoFollowBottom = true }
+                    case .away:
+                        if tracker.isUserScrolling && tracker.autoFollowBottom {
+                            tracker.autoFollowBottom = false
+                        }
+                    case .buffer:
+                        break
+                    }
+                })
+        } else {
+            self
+        }
+    }
+
+    /// Attaches legacy bottom-anchor visibility tracking only on OS versions without `onScrollGeometryChange`.
+    @ViewBuilder
+    func legacyBottomAnchorTracking(tracker: DialogueScrollTracker) -> some View {
+        if #unavailable(iOS 18.0, macOS 15.0) {
+            self
+                .onAppear { tracker.autoFollowBottom = true }
+                .onDisappear { tracker.autoFollowBottom = false }
+        } else {
+            self
+        }
+    }
+
     /// Tracks bottom proximity and user scroll interaction so streaming never fights manual scrolling.
     @ViewBuilder
     func streamingScrollTracking(autoFollow: Binding<Bool>, isUserScrolling: Binding<Bool>) -> some View {
@@ -351,13 +437,21 @@ public extension View {
                     let active = (newPhase == .interacting || newPhase == .decelerating)
                     if isUserScrolling.wrappedValue != active { isUserScrolling.wrappedValue = active }
                 }
-                .onScrollGeometryChange(for: CGFloat.self, of: { geo in
-                    max(0, geo.contentSize.height - geo.visibleRect.maxY)
-                }, action: { _, newDistance in
-                    if newDistance <= 32 {
+                .onScrollGeometryChange(for: ScrollBottomZone.self, of: { geo in
+                    let distance = max(0, geo.contentSize.height - geo.visibleRect.maxY)
+                    if distance <= 32 { return .nearBottom }
+                    if distance > 40 { return .away }
+                    return .buffer
+                }, action: { _, newZone in
+                    switch newZone {
+                    case .nearBottom:
                         if !autoFollow.wrappedValue { autoFollow.wrappedValue = true }
-                    } else if isUserScrolling.wrappedValue && newDistance > 40 {
-                        if autoFollow.wrappedValue { autoFollow.wrappedValue = false }
+                    case .away:
+                        if isUserScrolling.wrappedValue && autoFollow.wrappedValue {
+                            autoFollow.wrappedValue = false
+                        }
+                    case .buffer:
+                        break
                     }
                 })
         } else {

@@ -134,7 +134,6 @@ enum BackendSessionRouter {
 public final class AssistantAPIClient: @unchecked Sendable {
     private let directSession: URLSession
     private let remoteSession: URLSession
-    private let decoder = JSONDecoder()
     private let tokenLock = NSLock()
     private var apiToken: String = ""
 
@@ -179,7 +178,7 @@ public final class AssistantAPIClient: @unchecked Sendable {
         baseURL: String, path: String, method: String = "GET", body: [String: Any]? = nil, extraHeaders: [String: String] = [:]
     ) async throws -> T {
         let data = try await authorizedRequest(baseURL: baseURL, path: path, method: method, body: body, extraHeaders: extraHeaders)
-        do { return try decoder.decode(T.self, from: data) }
+        do { return try JSONDecoder().decode(T.self, from: data) }
         catch { throw AssistantAPIError.decodingError(error.localizedDescription) }
     }
 
@@ -207,7 +206,7 @@ public final class AssistantAPIClient: @unchecked Sendable {
         let (data, response) = try await session(for: url).data(for: req)
         guard let http = response as? HTTPURLResponse else { throw AssistantAPIError.httpError(statusCode: 0, message: "无响应") }
         if http.statusCode == 409,
-           let payload = try? decoder.decode(ConflictPayloadDTO.self, from: data),
+           let payload = try? JSONDecoder().decode(ConflictPayloadDTO.self, from: data),
            payload.conflict == true {
             throw AssistantAPIError.conflict(payload)
         }
@@ -320,7 +319,7 @@ public final class AssistantAPIClient: @unchecked Sendable {
 
     func proposeReminder(baseURL: String, title: String, date: Date) async throws -> MessageDTO {
         try await request(baseURL: baseURL, path: "/api/chat/reminder-draft", method: "POST",
-                          body: ["title": title, "dueIso": ISO8601DateFormatter().string(from: date)])
+                          body: ["title": title, "dueIso": LocalTimestampFormatter.isoString(from: date)])
     }
 
     public func distillSideChat(baseURL: String, sessionId: String, summary: String, toMemory: Bool) async throws -> SideChatDTO {
@@ -346,7 +345,7 @@ public final class AssistantAPIClient: @unchecked Sendable {
         var body: [String: Any] = (approve && continueInChat) ? ["continueInChat": true] : [:]
         if approve && allowSimilar { body["allowSimilar"] = true }
         if approve, let optionId, !optionId.isEmpty { body["optionId"] = optionId }
-        if let due, approve, approval.reminderDraft != nil { body["dueIso"] = ISO8601DateFormatter().string(from: due) }
+        if let due, approve, approval.reminderDraft != nil { body["dueIso"] = LocalTimestampFormatter.isoString(from: due) }
         if approve {
             return try await request(baseURL: baseURL, path: "/api/inbox/\(encodePath(approval.id))/approve", method: "POST", body: body)
         }
@@ -663,6 +662,12 @@ public final class AssistantWebSocketClient: @unchecked Sendable {
 
     private func isCurrent(_ id: UInt64) -> Bool { lock.lock(); defer { lock.unlock() }; return activeConnectionId == id }
 
+    private func recordEventSeq(_ seq: Int) {
+        lock.lock()
+        if seq > lastEventSeq { lastEventSeq = seq }
+        lock.unlock()
+    }
+
     public func resetCursor() { lock.lock(); lastEventSeq = 0; lock.unlock() }
 
     public func sendPresence(focused: Bool, activeSessionId: String? = nil) {
@@ -716,13 +721,11 @@ public final class AssistantWebSocketClient: @unchecked Sendable {
                     let message = try await wsTask.receive()
                     guard self.isCurrent(myId) else { break }
                     let text: String? = switch message { case .string(let s): s; case .data(let d): String(data: d, encoding: .utf8); @unknown default: nil }
-                    if let data = text?.data(using: .utf8) {
-                        if let seq = Self.extractEventSeq(data: data), seq > 0 {
-                            self.lock.lock()
-                            if seq > self.lastEventSeq { self.lastEventSeq = seq }
-                            self.lock.unlock()
+                    if let data = text?.data(using: .utf8), let root = Self.parseRoot(data: data) {
+                        if let seq = Self.extractEventSeq(from: root), seq > 0 {
+                            self.recordEventSeq(seq)
                         }
-                        if let event = Self.parseEvent(data: data, decoder: decoder) { onEvent(event) }
+                        if let event = Self.parseEvent(root: root, decoder: decoder) { onEvent(event) }
                     }
                 } catch {
                     if self.isCurrent(myId) { onDisconnect() }
@@ -736,8 +739,11 @@ public final class AssistantWebSocketClient: @unchecked Sendable {
         wsTask.resume()
     }
 
-    private static func extractEventSeq(data: Data) -> Int? {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+    private static func parseRoot(data: Data) -> [String: Any]? {
+        try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+
+    private static func extractEventSeq(from root: [String: Any]) -> Int? {
         if let seq = root["eventSeq"] as? Int { return seq }
         if let status = root["status"] as? [String: Any], let seq = status["latestEventSeq"] as? Int { return seq }
         return nil
@@ -753,8 +759,8 @@ public final class AssistantWebSocketClient: @unchecked Sendable {
         oldTask?.cancel(with: .normalClosure, reason: nil)
     }
 
-    private static func parseEvent(data: Data, decoder: JSONDecoder) -> RuntimeStreamEvent? {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let type = root["type"] as? String else { return nil }
+    private static func parseEvent(root: [String: Any], decoder: JSONDecoder) -> RuntimeStreamEvent? {
+        guard let type = root["type"] as? String else { return nil }
         func decode<T: Decodable>(_ key: String, as _: T.Type) -> T? {
             guard let obj = root[key], let sub = try? JSONSerialization.data(withJSONObject: obj) else { return nil }
             return try? decoder.decode(T.self, from: sub)

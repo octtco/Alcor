@@ -391,8 +391,28 @@ private struct MoriLibraryFile: View {
     let grid: Bool
     let selected: Bool
     let multiple: Bool
-    @State private var snippet = ""
+    @State private var snippet: String
     @State private var image: Image?
+
+    init(store: CompanionStore, file: WorkspaceFileItemDTO, grid: Bool, selected: Bool, multiple: Bool) {
+        self.store = store
+        self.file = file
+        self.grid = grid
+        self.selected = selected
+        self.multiple = multiple
+        let server = store.serverURL
+        if file.isImage {
+            self._snippet = State(initialValue: "")
+            let cached = WorkspaceImageCache.shared.cachedDecodedImage(baseURL: server, workspacePath: file.path, maxPixelSize: 640)
+            self._image = State(initialValue: cached.map(NativeImageCodec.makeSwiftUIImage(from:)))
+        } else if file.isText {
+            self._snippet = State(initialValue: MoriFileSnippetCache.get(baseURL: server, path: file.path, updatedAt: file.updatedAt) ?? "")
+            self._image = State(initialValue: nil)
+        } else {
+            self._snippet = State(initialValue: "")
+            self._image = State(initialValue: nil)
+        }
+    }
     private var date: String { LocalTimestampFormatter.dialogueHeader(from: file.updatedAt, isZh: store.language == .zh) }
     private var tint: Color { selected ? store.accent.color : MoriStyle.secondary }
     var body: some View {
@@ -439,12 +459,35 @@ private struct MoriLibraryFile: View {
             } else {
                 Image(systemName: file.symbol).font(.system(size: 26, weight: .thin)).foregroundStyle(tint)
             }
-        }.accessibilityHidden(true).task(id: file.path) {
+        }.accessibilityHidden(true).task(id: "\(store.serverURL)|\(file.path)|\(file.updatedAt)") {
             let server = store.serverURL
-            if file.isImage, file.sizeBytes <= 8_000_000, let data = try? await store.api.downloadWorkspaceFile(baseURL: server, path: file.path), !Task.isCancelled {
-                image = NativeImageCodec.makeSwiftUIImage(from: data)
-            } else if file.isText, file.sizeBytes < 64000, let text = try? await store.api.getWorkspaceFile(baseURL: server, path: file.path).content, !Task.isCancelled {
-                snippet = MessageDTO.previewText(text, filename: file.basename) ?? ""
+            if file.isImage, file.sizeBytes <= 8_000_000 {
+                if let cached = WorkspaceImageCache.shared.cachedDecodedImage(baseURL: server, workspacePath: file.path, maxPixelSize: 640) {
+                    image = NativeImageCodec.makeSwiftUIImage(from: cached)
+                    return
+                }
+                var decoded = await WorkspaceImageCache.shared.loadDecodedImage(baseURL: server, workspacePath: file.path, maxPixelSize: 640)
+                if decoded == nil && !Task.isCancelled,
+                   let data = try? await store.api.downloadWorkspaceFile(baseURL: server, path: file.path),
+                   !Task.isCancelled {
+                    WorkspaceImageCache.shared.store(data: data, baseURL: server, workspacePath: file.path)
+                    decoded = await WorkspaceImageCache.shared.loadDecodedImage(baseURL: server, workspacePath: file.path, maxPixelSize: 640)
+                    if decoded == nil && !Task.isCancelled {
+                        decoded = await WorkspaceImageCache.decodeImageOffMain(from: data, maxPixelSize: 640)
+                    }
+                }
+                guard !Task.isCancelled else { return }
+                image = decoded.map(NativeImageCodec.makeSwiftUIImage(from:))
+            } else if file.isText, file.sizeBytes < 64000 {
+                if let cached = MoriFileSnippetCache.get(baseURL: server, path: file.path, updatedAt: file.updatedAt) {
+                    snippet = cached
+                    return
+                }
+                if let text = try? await store.api.getWorkspaceFile(baseURL: server, path: file.path).content, !Task.isCancelled {
+                    let preview = MessageDTO.previewText(text, filename: file.basename) ?? ""
+                    MoriFileSnippetCache.set(preview, baseURL: server, path: file.path, updatedAt: file.updatedAt)
+                    snippet = preview
+                }
             }
         }
     }

@@ -15,9 +15,7 @@ enum MoriIOSSideChatHelper {
                 return firstLine.count <= 18 ? firstLine : String(firstLine.prefix(18)) + "…"
             }
         }
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm"
-        let clock = formatter.string(from: Date())
+        let clock = LocalTimestampFormatter.clockHHMM(from: Date())
         return zh ? "旁聊 · \(clock)" : "Side chat · \(clock)"
     }
 
@@ -329,13 +327,17 @@ struct MoriIOSComposer: View {
         hasDraftContent || hasPendingAttachments
     }
 
+    @MainActor private static let singleLineFontAttributes: [NSAttributedString.Key: Any] = [
+        .font: UIFont.systemFont(ofSize: 16),
+    ]
+
     private var singleLineOverflow: Bool {
         guard !draftText.isEmpty else { return false }
         if draftText.contains("\n") { return true }
         let trailingReserve: CGFloat = controls.supportsDepth ? 94 : 52
         let availableWidth = max(80, composerWidth - 49 - trailingReserve - 6)
-        let attrs: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 16)]
-        let width = (draftText as NSString).size(withAttributes: attrs).width
+        if draftText.count <= 8 && availableWidth >= 140 { return false }
+        let width = (draftText as NSString).size(withAttributes: Self.singleLineFontAttributes).width
         return width > availableWidth
     }
 
@@ -730,7 +732,7 @@ private struct MoriIOSComposerTextView: UIViewRepresentable {
         tv.returnKeyType = enterSends ? .send : .default
         tv.enablesReturnKeyAutomatically = false
         tv.font = .systemFont(ofSize: fontSize)
-        tv.textColor = UIColor(MoriStyle.ink)
+        tv.textColor = Self.inkUIColor
         tv.tintColor = accentColor
         tv.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         tv.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -739,27 +741,38 @@ private struct MoriIOSComposerTextView: UIViewRepresentable {
         tv.onHardwareEscape = { tv.resignFirstResponder() }
         tv.typingAttributes = Self.textAttributes(fontSize: fontSize)
         tv.text = text
+        context.coordinator.lastAppliedFontSize = fontSize
+        context.coordinator.lastAppliedAccent = accentColor
         return tv
     }
 
     func updateUIView(_ tv: MoriGrowingUITextView, context: Context) {
-        context.coordinator.parent = self
-        tv.tintColor = accentColor
-        tv.textColor = UIColor(MoriStyle.ink)
+        let coordinator = context.coordinator
+        coordinator.parent = self
+        if coordinator.lastAppliedAccent != accentColor {
+            tv.tintColor = accentColor
+            coordinator.lastAppliedAccent = accentColor
+        }
         let desiredReturn: UIReturnKeyType = enterSends ? .send : .default
         if tv.returnKeyType != desiredReturn {
             tv.returnKeyType = desiredReturn
             if tv.isFirstResponder { tv.reloadInputViews() }
         }
 
+        let fontSizeChanged = coordinator.lastAppliedFontSize != fontSize
         // Preserve active CJK IME markedTextRange — never overwrite text mid-composition!
-        if tv.markedTextRange == nil && tv.text != text {
+        if tv.markedTextRange == nil && (tv.text != text || fontSizeChanged) {
             let selected = tv.selectedRange
-            tv.attributedText = NSAttributedString(string: text, attributes: Self.textAttributes(fontSize: fontSize))
+            let attrs = Self.textAttributes(fontSize: fontSize)
+            tv.attributedText = NSAttributedString(string: text, attributes: attrs)
             let maxLoc = (text as NSString).length
             tv.selectedRange = NSRange(location: min(selected.location, maxLoc), length: 0)
+            tv.typingAttributes = attrs
+            coordinator.lastAppliedFontSize = fontSize
+        } else if fontSizeChanged {
+            tv.typingAttributes = Self.textAttributes(fontSize: fontSize)
+            coordinator.lastAppliedFontSize = fontSize
         }
-        tv.typingAttributes = Self.textAttributes(fontSize: fontSize)
 
         if isFocused && !tv.isFirstResponder && tv.window != nil {
             DispatchQueue.main.async {
@@ -775,22 +788,40 @@ private struct MoriIOSComposerTextView: UIViewRepresentable {
             }
         }
 
-        context.coordinator.recalculateHeight(for: tv)
+        coordinator.recalculateHeight(for: tv)
     }
 
-    private static func textAttributes(fontSize: CGFloat) -> [NSAttributedString.Key: Any] {
+    @MainActor private static let inkUIColor: UIColor = UIColor(MoriStyle.ink)
+    @MainActor private static let sharedParagraphStyle: NSParagraphStyle = {
         let style = NSMutableParagraphStyle()
         style.minimumLineHeight = 24
         style.maximumLineHeight = 24
-        return [
+        return style
+    }()
+    @MainActor private static var cachedTextAttributes: [CGFloat: [NSAttributedString.Key: Any]] = [:]
+
+    @MainActor
+    private static func textAttributes(fontSize: CGFloat) -> [NSAttributedString.Key: Any] {
+        if let cached = cachedTextAttributes[fontSize] {
+            return cached
+        }
+        let attrs: [NSAttributedString.Key: Any] = [
             .font: UIFont.systemFont(ofSize: fontSize),
-            .foregroundColor: UIColor(MoriStyle.ink),
-            .paragraphStyle: style,
+            .foregroundColor: inkUIColor,
+            .paragraphStyle: sharedParagraphStyle,
         ]
+        cachedTextAttributes[fontSize] = attrs
+        return attrs
     }
 
     final class Coordinator: NSObject, UITextViewDelegate {
         var parent: MoriIOSComposerTextView
+        var lastAppliedFontSize: CGFloat = -1
+        var lastAppliedAccent: UIColor?
+        private var lastMeasuredText: String?
+        private var lastMeasuredWidth: CGFloat = -1
+        private var lastMeasuredFontSize: CGFloat = -1
+        private var lastMeasuredExpanded: Bool?
 
         init(parent: MoriIOSComposerTextView) {
             self.parent = parent
@@ -847,6 +878,17 @@ private struct MoriIOSComposerTextView: UIViewRepresentable {
         func recalculateHeight(for textView: UITextView) {
             let width = textView.bounds.width
             guard width > 10 else { return }
+            let currentText = textView.text ?? ""
+            if lastMeasuredText == currentText
+                && abs(lastMeasuredWidth - width) < 0.5
+                && lastMeasuredFontSize == parent.fontSize
+                && lastMeasuredExpanded == parent.isExpanded {
+                return
+            }
+            lastMeasuredText = currentText
+            lastMeasuredWidth = width
+            lastMeasuredFontSize = parent.fontSize
+            lastMeasuredExpanded = parent.isExpanded
             let fitting = textView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
             let clamped = min(96, max(24, ceil(fitting)))
             let shouldScroll = parent.isExpanded && fitting > 97

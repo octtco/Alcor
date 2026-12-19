@@ -10,30 +10,25 @@ public struct SideChatSheetView: View {
     public let onClose: () -> Void
 
     @State private var editingMessage: MessageDTO?
-    @State private var importSessionId: String?
-    @State private var isFileImporterPresented = false
     @State private var expandedContinuationIds: Set<String> = []
-    @State private var autoFollowBottom = true
-    @State private var isUserScrolling = false
-    @State private var lastFollowScrollAt: TimeInterval = 0
+    @State private var scrollTracker = DialogueScrollTracker()
+    @AppStorage("mori.fontSize") private var moriFontSize: Double = Double(MoriStyle.replySize)
+    @AppStorage("mori.fontFamily") private var moriFontFamily: String = "system"
     #if os(iOS)
     private let iosRouter: MoriIOSRouter?
     private let iosSheetHub: MoriIOSComposerSheetHub?
     @AppStorage("mori.showTimestamps") private var showTimestamps = true
-    @AppStorage("mori.fontSize") private var moriFontSize: Double = 16
-    @AppStorage("mori.fontFamily") private var moriFontFamily: String = "system"
     @AppStorage("mori.reduceMotion") private var appReduceMotion = false
     @Environment(\.accessibilityReduceMotion) private var sysReduceMotion
     @State private var iosStreamWidth: CGFloat = 393
-    @State private var iosComposerFocused = false
     @State private var sideQuotedText: String? = nil
     @State private var heldMessage: MoriIOSHeldMessage? = nil
     @State private var scrollToBottomTrigger: Int = 0
-    @State private var isDropTargeted = false
-    @State private var isPhotoPickerPresented = false
-    @State private var selectedPhotoItem: PhotosPickerItem?
+    @State private var focusComposerNonce: Int = 0
+    @State private var dismissFocusNonce: Int = 0
+    @State private var restoreDraftNonce: Int = 0
+    @State private var restoreDraftText: String? = nil
     #endif
-    @FocusState private var composerFocused: Bool
 
     public init(store: CompanionStore, headerHeight: CGFloat = 60, onClose: @escaping () -> Void) {
         self.store = store
@@ -58,12 +53,6 @@ public struct SideChatSheetView: View {
 
     #if os(iOS)
     private var still: Bool { sysReduceMotion || appReduceMotion }
-    private var sideQueuedFollowUps: [QueuedFollowUpItem] {
-        store.activeSideChat.flatMap { store.queuedFollowUpsBySession[$0.sessionId] } ?? []
-    }
-    private var sidePendingSteers: Int {
-        store.activeSideChat.flatMap { store.pendingSteerCountBySession[$0.sessionId] } ?? 0
-    }
     #endif
 
     public var body: some View {
@@ -75,11 +64,11 @@ public struct SideChatSheetView: View {
             } else {
                 if store.isDistillOpen, let id = store.activeSideChatId { MoriTakeaway(store: store, id: id).id(id) }
                 messagesStream.id(store.activeSideChatId)
-                pendingChipsBar
+                SidePendingChipsBar(store: store)
                 if let id = store.activeSideChatId {
                     MoriModelControls(store: store, sessionID: id).frame(maxWidth: .infinity, alignment: .trailing).padding(.horizontal, 18)
                 }
-                bottomComposer
+                SideChatMacComposerDock(store: store)
             }
             #else
             headerBar
@@ -100,8 +89,17 @@ public struct SideChatSheetView: View {
             }
             iosMessagesStream
                 .zIndex(0)
-            iosComposerDock
-                .zIndex(2)
+            SideChatComposerDock(
+                store: store,
+                iosRouter: iosRouter,
+                iosSheetHub: iosSheetHub,
+                quotedText: $sideQuotedText,
+                focusComposerNonce: focusComposerNonce,
+                dismissFocusNonce: dismissFocusNonce,
+                restoreDraftNonce: restoreDraftNonce,
+                restoreDraftText: restoreDraftText
+            )
+            .zIndex(2)
             #endif
         }
         .background(MoriStyle.canvas)
@@ -116,37 +114,23 @@ public struct SideChatSheetView: View {
                 callbacks: iosSideMessageCallbacks
             )
         }
-        .onChange(of: isUserScrolling) { _, scrolling in
-            if scrolling && heldMessage != nil { heldMessage = nil }
+        .onAppear {
+            scrollTracker.onUserScrollBegan = {
+                if heldMessage != nil { heldMessage = nil }
+            }
         }
         .onDisappear {
+            scrollTracker.onUserScrollBegan = nil
             heldMessage = nil
         }
         #endif
         .sheet(item: $editingMessage) { message in
             MessageEditSheet(store: store, message: message, isSide: true)
         }
+        #if os(iOS)
         .onChange(of: store.activeSideChatId) { _, _ in
-            #if os(iOS)
             sideQuotedText = nil
             heldMessage = nil
-            #else
-            if store.activeSideMessages.isEmpty {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { composerFocused = true }
-            }
-            #endif
-        }
-        .fileImporter(isPresented: $isFileImporterPresented, allowedContentTypes: [.image, .plainText, .sourceCode, .json, .xml, .html, .data], allowsMultipleSelection: false) { result in
-            if case .success(let urls) = result, let url = urls.first, let sid = importSessionId {
-                Task { await store.importFileURL(url, forSideChat: true, sessionId: sid) }
-            }
-        }
-        #if os(iOS)
-        .photosPicker(isPresented: $isPhotoPickerPresented, selection: $selectedPhotoItem, matching: .images)
-        .onChange(of: selectedPhotoItem) { _, item in
-            guard let item, let sid = importSessionId else { return }
-            selectedPhotoItem = nil
-            Task { if let data = try? await item.loadTransferable(type: Data.self) { await store.importImageData(data, filename: "side-\(Int(Date().timeIntervalSince1970)).jpg", forSideChat: true, sessionId: sid) } }
         }
         #endif
     }
@@ -198,9 +182,8 @@ public struct SideChatSheetView: View {
         .zIndex(1)
     }
 
-    private func shouldShowSideTimestamp(at index: Int) -> Bool {
+    private func shouldShowSideTimestamp(at index: Int, in messages: [MessageDTO]) -> Bool {
         guard showTimestamps else { return false }
-        let messages = store.activeSideMessages
         guard messages.indices.contains(index) else { return false }
         let msg = messages[index]
         guard !msg.displayTime.isEmpty else { return false }
@@ -216,6 +199,7 @@ public struct SideChatSheetView: View {
         let messages = store.activeSideMessages
         let narrowStream = iosStreamWidth < 375
         let horizontalPad: CGFloat = iosStreamWidth < 357 ? 16 : 20
+        let hasLiveApprovals = !store.liveApprovalsByMessage.isEmpty
 
         return ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: false) {
@@ -256,46 +240,20 @@ public struct SideChatSheetView: View {
                         .padding(.top, 12)
                     } else {
                         ForEach(Array(messages.enumerated()), id: \.element.id) { idx, msg in
-                            let hasTimestamp = shouldShowSideTimestamp(at: idx)
-                            let prevMessage: MessageDTO? = idx > 0 ? messages[idx - 1] : nil
-                            let precededByAssistant = prevMessage.map { !$0.isUser && !$0.isSystemContinuation } ?? false
-                            let showConsecutiveAssistantSeparator = precededByAssistant
-                                && !msg.isUser
-                                && !msg.isSystemContinuation
-                                && !msg.isSystemError
-                                && !hasTimestamp
-                            let rowTopGap: CGFloat = {
-                                guard let prev = prevMessage else { return 0 }
-                                if prev.isUser && !msg.isUser { return narrowStream ? 15 : 18 }
-                                if !prev.isUser && !msg.isUser { return narrowStream ? 24 : 30 }
-                                if !prev.isUser && msg.isUser { return narrowStream ? 24 : 30 }
-                                return narrowStream ? 16 : 22
-                            }()
-                            VStack(alignment: .leading, spacing: 12) {
-                                if hasTimestamp {
-                                    Text(msg.displayDateHeader(isZh: isZh))
-                                        .font(.system(size: 12)).monospacedDigit()
-                                        .foregroundStyle(MoriStyle.quiet)
-                                        .frame(maxWidth: .infinity, alignment: .center)
-                                        .padding(.top, idx == 0 ? 0 : 4)
-                                        .padding(.bottom, narrowStream ? 2 : 5)
-                                }
-                                iosSideMessageRow(msg, index: idx, showHeaderTimestamp: showConsecutiveAssistantSeparator)
-                            }
-                            .padding(.top, rowTopGap)
-                            .background(store.sideSearchTarget == msg.id ? store.accent.soft : Color.clear, in: RoundedRectangle(cornerRadius: 14))
-                            .id(msg.id)
+                            iosSideRowCell(
+                                idx: idx,
+                                msg: msg,
+                                prevMessage: idx > 0 ? messages[idx - 1] : nil,
+                                messages: messages,
+                                narrowStream: narrowStream,
+                                hasLiveApprovals: hasLiveApprovals
+                            )
                         }
                     }
 
                     Color.clear.frame(height: 12)
                     Color.clear.frame(height: 1).id("side-bottom-anchor")
-                        .onAppear {
-                            if #unavailable(iOS 18.0, macOS 15.0) { autoFollowBottom = true }
-                        }
-                        .onDisappear {
-                            if #unavailable(iOS 18.0, macOS 15.0) { autoFollowBottom = false }
-                        }
+                        .legacyBottomAnchorTracking(tracker: scrollTracker)
                 }
                 .padding(.top, 9)
                 .padding(.horizontal, horizontalPad)
@@ -304,14 +262,13 @@ public struct SideChatSheetView: View {
                 .contentShape(Rectangle())
                 .onTapGesture {
                     if heldMessage != nil { heldMessage = nil }
-                    iosComposerFocused = false
-                    composerFocused = false
+                    dismissFocusNonce &+= 1
                     NativeKeyboard.dismiss()
                 }
             }
             .scrollIndicators(.hidden)
             .scrollDismissesKeyboard(.interactively)
-            .streamingScrollTracking(autoFollow: $autoFollowBottom, isUserScrolling: $isUserScrolling)
+            .streamingScrollTracking(tracker: scrollTracker)
             .defaultScrollAnchor(messages.isEmpty ? .top : .bottom)
             .background(
                 GeometryReader { geo in
@@ -321,35 +278,14 @@ public struct SideChatSheetView: View {
                 }
             )
             .overlay(alignment: .bottom) {
-                ZStack(alignment: .bottom) {
-                    LinearGradient(
-                        colors: [MoriStyle.canvas.opacity(0), MoriStyle.canvas],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .frame(height: 13)
-                    .allowsHitTesting(false)
-
-                    if !autoFollowBottom && !messages.isEmpty {
-                        Button {
-                            ChromaticHaptics.light()
-                            scrollToBottomTrigger &+= 1
-                        } label: {
-                            Image(systemName: "arrow.down")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(MoriStyle.secondary)
-                                .frame(width: 34, height: 34)
-                                .background(MoriStyle.elevated, in: Circle())
-                                .overlay(Circle().strokeBorder(MoriStyle.line, lineWidth: 0.65))
-                                .shadow(color: Color.black.opacity(0.08), radius: 6, y: 2)
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.bottom, 10)
-                        .transition(.opacity.combined(with: .scale(scale: 0.85)))
-                    }
-                }
+                DialogueIOSScrollBottomOverlay(
+                    tracker: scrollTracker,
+                    hasMessages: !messages.isEmpty,
+                    veilHeight: 13,
+                    reduceMotion: still,
+                    onScrollToBottom: { scrollToBottomTrigger &+= 1 }
+                )
             }
-            .animation(still ? nil : .easeOut(duration: 0.18), value: autoFollowBottom)
             .onAppear {
                 DispatchQueue.main.async {
                     var tx = Transaction(); tx.disablesAnimations = true
@@ -357,7 +293,7 @@ public struct SideChatSheetView: View {
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
-                guard autoFollowBottom else { return }
+                guard scrollTracker.autoFollowBottom else { return }
                 DispatchQueue.main.async {
                     withAnimation(still ? nil : .easeOut(duration: 0.22)) {
                         proxy.scrollTo("side-bottom-anchor", anchor: .bottom)
@@ -365,20 +301,20 @@ public struct SideChatSheetView: View {
                 }
             }
             .onChange(of: scrollToBottomTrigger) { _, _ in
-                autoFollowBottom = true
+                scrollTracker.autoFollowBottom = true
                 withAnimation(still ? nil : .easeOut(duration: 0.22)) {
                     proxy.scrollTo("side-bottom-anchor", anchor: .bottom)
                 }
             }
             .task(id: store.sideSearchTarget.flatMap { id in store.activeSideMessages.contains { $0.id == id } ? id : nil }) {
                 guard let id = store.sideSearchTarget, store.activeSideMessages.contains(where: { $0.id == id }) else { return }
-                await Task.yield(); autoFollowBottom = false; proxy.scrollTo(id, anchor: .center)
+                await Task.yield(); scrollTracker.autoFollowBottom = false; proxy.scrollTo(id, anchor: .center)
                 try? await Task.sleep(for: .milliseconds(1500))
                 if !Task.isCancelled && store.sideSearchTarget == id { store.sideSearchTarget = nil }
             }
             .onChange(of: store.activeSideMessages.last?.id) { _, _ in
                 if store.activeSideMessages.last?.isUser == true {
-                    autoFollowBottom = true
+                    scrollTracker.autoFollowBottom = true
                     DispatchQueue.main.async { proxy.scrollTo("side-bottom-anchor", anchor: .bottom) }
                 } else {
                     followSideBottomIfNeeded(proxy: proxy)
@@ -397,17 +333,6 @@ public struct SideChatSheetView: View {
         .background(MoriStyle.canvas)
     }
 
-    private func sideCopyableText(for msg: MessageDTO) -> String {
-        if msg.isUser {
-            let p = msg.parsedUserAttachments.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-            return p.isEmpty ? msg.content.trimmingCharacters(in: .whitespacesAndNewlines) : p
-        }
-        if msg.isSystemError {
-            return msg.partialAssistantContent.isEmpty ? msg.systemErrorDetail : msg.partialAssistantContent
-        }
-        return msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
     private var iosSideMessageCallbacks: MoriIOSMessageActionCallbacks {
         MoriIOSMessageActionCallbacks(
             onCopy: { text in
@@ -416,7 +341,7 @@ public struct SideChatSheetView: View {
             },
             onQuote: { text in
                 sideQuotedText = text
-                iosComposerFocused = true
+                focusComposerNonce &+= 1
             },
             onBranch: { _ in },
             onEdit: { msg in
@@ -436,347 +361,99 @@ public struct SideChatSheetView: View {
         )
     }
 
-    @ViewBuilder
-    private func iosSideMessageRow(_ msg: MessageDTO, index: Int, showHeaderTimestamp: Bool = false) -> some View {
-        let isHeld = heldMessage?.id == msg.id
-        let copyable = sideCopyableText(for: msg)
-        let narrowStream = iosStreamWidth < 375
-        let bubbleFontSize = max(12.5, (narrowStream ? CGFloat(moriFontSize) - 1 : CGFloat(moriFontSize)) - 0.5)
+    private func iosSideRowCell(
+        idx: Int,
+        msg: MessageDTO,
+        prevMessage: MessageDTO?,
+        messages: [MessageDTO],
+        narrowStream: Bool,
+        hasLiveApprovals: Bool
+    ) -> some View {
+        let hasTimestamp = shouldShowSideTimestamp(at: idx, in: messages)
+        let dateHeaderText = hasTimestamp ? msg.displayDateHeader(isZh: isZh) : ""
+        let precededByAssistant = prevMessage.map { !$0.isUser && !$0.isSystemContinuation } ?? false
+        let showHeaderTimestamp = precededByAssistant
+            && !msg.isUser
+            && !msg.isSystemContinuation
+            && !msg.isSystemError
+            && !hasTimestamp
+        let rowTopGap: CGFloat = {
+            guard let prev = prevMessage else { return 0 }
+            if prev.isUser && !msg.isUser { return narrowStream ? 15 : 18 }
+            if !prev.isUser && !msg.isUser { return narrowStream ? 24 : 30 }
+            if !prev.isUser && msg.isUser { return narrowStream ? 24 : 30 }
+            return narrowStream ? 16 : 22
+        }()
+        let hasInline = msg.metadata?["inlineApprovals"] != nil || (hasLiveApprovals && store.liveApprovalsByMessage[msg.id] != nil)
+        let approvals = hasInline ? store.inlineApprovals(for: msg) : []
+        let rowApprovalLayers: [String: ApprovalLayer] = approvals.isEmpty
+            ? [:]
+            : Dictionary(uniqueKeysWithValues: approvals.map { ($0.id, store.approvalLayer(for: $0.id)) })
+        let rowBusyApprovalIds: Set<String> = approvals.isEmpty
+            ? []
+            : Set(approvals.map(\.id).filter { store.busyApprovalIds.contains($0) })
+        let isThinkingPlaceholder = !msg.isUser && !msg.isSystemError && !msg.isSystemContinuation
+            && msg.status == "streaming" && msg.content.isEmpty && approvals.isEmpty
+        let thinkingStyle = isThinkingPlaceholder ? store.inkStyle(for: msg.id) : 0
+        let liveFileActivity: String? = isThinkingPlaceholder
+            ? MoriReplyHeader.fileActivity(from: store.liveActivitiesByMessage[msg.id], isZh: isZh)
+            : nil
+        let restorePrompt: String? = msg.isSystemError
+            ? (prevMessage?.isUser == true ? prevMessage?.parsedUserAttachments.prompt : nil)
+            : nil
 
-        if msg.isSystemContinuation {
-            sideMessageRow(msg)
-        } else if msg.isUser {
-            let parsed = msg.parsedUserAttachments, imgs = msg.attachedImages
-            VStack(alignment: .trailing, spacing: 5) {
-                if msg.isSteered {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.turn.down.right").font(.system(size: 9.5, weight: .semibold))
-                        Text(isZh ? "已插话转向" : "Steered").font(.system(size: 10.5, weight: .medium))
-                    }
-                    .foregroundStyle(store.accent.textColor).padding(.horizontal, 4)
-                }
-                VStack(alignment: .trailing, spacing: 8) {
-                    if !imgs.isEmpty { MessageImageStrip(images: imgs, serverURL: store.serverURL, accent: store.accent, compact: false) }
-                    if !parsed.attachments.isEmpty {
-                        HStack(spacing: 6) {
-                            ForEach(parsed.attachments) { att in
-                                HStack(spacing: 4) {
-                                    Image(systemName: "doc.text").font(.system(size: 10.5))
-                                    Text(att.name).font(.system(size: 11.5, weight: .medium)).lineLimit(1)
-                                }
-                                .foregroundStyle(MoriStyle.secondary)
-                            }
-                        }
-                    }
-                    if !parsed.prompt.isEmpty {
-                        Text(parsed.prompt)
-                            .font(MoriStyle.readingFont(size: bubbleFontSize, family: moriFontFamily))
-                            .lineSpacing(5.5)
-                            .foregroundStyle(isHeld ? store.accent.textColor : MoriStyle.ink)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .padding(.horizontal, iosStreamWidth < 337 ? 12 : 15)
-                .padding(.vertical, 9)
-                .background {
-                    let shape = UnevenRoundedRectangle(
-                        topLeadingRadius: 19,
-                        bottomLeadingRadius: 19,
-                        bottomTrailingRadius: 6,
-                        topTrailingRadius: 19,
-                        style: .continuous
-                    )
-                    if isHeld {
-                        shape.fill(MoriStyle.canvas).overlay(shape.fill(store.accent.color.opacity(0.10)))
+        return SideChatMessageRowView(
+            store: store,
+            message: msg,
+            serverURL: store.serverURL,
+            inlineApprovals: approvals,
+            approvalLayers: rowApprovalLayers,
+            busyApprovalIds: rowBusyApprovalIds,
+            accent: store.accent,
+            isZh: isZh,
+            isSending: store.isSendingSide,
+            isHeld: heldMessage?.id == msg.id,
+            isSearchTarget: store.sideSearchTarget == msg.id,
+            isContinuationExpanded: expandedContinuationIds.contains(msg.id),
+            isThinkingPlaceholder: isThinkingPlaceholder,
+            thinkingStyle: thinkingStyle,
+            liveFileActivity: liveFileActivity,
+            restorePrompt: restorePrompt,
+            rowIndex: idx,
+            streamWidth: iosStreamWidth,
+            fontSize: CGFloat(moriFontSize),
+            fontFamily: moriFontFamily,
+            hasTimestamp: hasTimestamp,
+            dateHeaderText: dateHeaderText,
+            showHeaderTimestamp: showHeaderTimestamp,
+            rowTopGap: rowTopGap,
+            iosRouter: iosRouter,
+            heldMessageBinding: $heldMessage,
+            holdCallbacks: iosSideMessageCallbacks,
+            onToggleContinuation: {
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+                    if expandedContinuationIds.contains(msg.id) {
+                        expandedContinuationIds.remove(msg.id)
                     } else {
-                        shape.fill(MoriStyle.bubble)
+                        expandedContinuationIds.insert(msg.id)
                     }
                 }
-                .moriIOSMessageHold(
-                    message: msg,
-                    copyableText: copyable,
-                    isUser: true,
-                    canEdit: !msg.isSystemContinuation,
-                    canRetry: false,
-                    allowBranch: false,
-                    isZh: isZh,
-                    isBusy: store.isSendingSide,
-                    heldMessage: $heldMessage,
-                    callbacks: iosSideMessageCallbacks
-                )
+            },
+            onOpenSettings: {
+                if let iosRouter { iosRouter.openSettings(.models) }
+                else { onClose(); store.openHub(section: .settings) }
+            },
+            onRestoreToComposer: { prompt in
+                restoreDraftText = prompt
+                restoreDraftNonce &+= 1
+            },
+            onQuoteFile: { ref in
+                sideQuotedText = ref
+                focusComposerNonce &+= 1
             }
-            .frame(maxWidth: narrowStream ? .infinity : max(220, (iosStreamWidth - 40) * 0.93), alignment: .trailing)
-            .frame(maxWidth: .infinity, alignment: .trailing)
-        } else if msg.isSystemError {
-            let sid = store.activeSideChat?.sessionId
-            let restorePrompt: String? = {
-                let rows = store.activeSideMessages
-                if let idx = rows.firstIndex(where: { $0.id == msg.id }), idx > 0 {
-                    let prev = rows[idx - 1]
-                    if prev.isUser { return prev.parsedUserAttachments.prompt }
-                }
-                return nil
-            }()
-            VStack(alignment: .leading, spacing: 10) {
-                if !msg.partialAssistantContent.isEmpty {
-                    RichMarkdownView(content: msg.partialAssistantContent, accent: store.accent, isZh: isZh, isStreaming: false, compact: false)
-                        .equatable()
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                SystemErrorNoticeView(
-                    code: msg.systemErrorCode,
-                    detail: msg.systemErrorDetail,
-                    providerModel: msg.errorProviderModel,
-                    timestamp: msg.displayTime,
-                    isZh: isZh,
-                    compact: false,
-                    accent: store.accent,
-                    onOpenSettings: {
-                        if let iosRouter { iosRouter.openSettings(.models) }
-                        else { onClose(); store.openHub(section: .settings) }
-                    },
-                    onRetry: store.isSendingSide ? nil : { Task { await store.retryMessage(msg, isSide: true) } },
-                    onRestoreToComposer: restorePrompt.flatMap { prompt in
-                        sid.map { activeId in
-                            {
-                                let current = store.sideDraftTextBySession[activeId] ?? ""
-                                store.sideDraftTextBySession[activeId] = current.isEmpty ? prompt : current + "\n" + prompt
-                                iosComposerFocused = true
-                            }
-                        }
-                    }
-                )
-                .moriIOSMessageHold(
-                    message: msg,
-                    copyableText: copyable,
-                    isUser: false,
-                    canEdit: false,
-                    canRetry: true,
-                    isPureSystemError: msg.partialAssistantContent.isEmpty,
-                    allowBranch: false,
-                    isZh: isZh,
-                    isBusy: store.isSendingSide,
-                    heldMessage: $heldMessage,
-                    callbacks: iosSideMessageCallbacks
-                )
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        } else {
-            let msgApprovals = store.inlineApprovals(for: msg)
-            let tilt: Double = index.isMultiple(of: 2) ? -9 : 9
-            VStack(alignment: .leading, spacing: 11) {
-                HStack(alignment: .center, spacing: 8) {
-                    Button {
-                        ChromaticHaptics.soft()
-                        iosRouter?.presentSheet(.thinkingPreview)
-                    } label: {
-                        MoriReplyHeader(store: store, message: msg, compact: false, tilt: tilt)
-                            .opacity(isHeld ? 0.5 : 1)
-                            .frame(minHeight: 26, alignment: .leading)
-                    }
-                    .buttonStyle(.plain)
-                    if showHeaderTimestamp && !msg.displayTime.isEmpty {
-                        Spacer(minLength: 8)
-                        Text(msg.displayTime)
-                            .font(.system(size: 11.5))
-                            .monospacedDigit()
-                            .foregroundStyle(MoriStyle.quiet)
-                    }
-                }
-                .padding(.bottom, -5)
-
-                if !msg.content.isEmpty {
-                    let streaming = msg.status == "streaming"
-                    RichMarkdownView(content: msg.content, accent: store.accent, isZh: isZh, isStreaming: streaming, compact: false)
-                        .equatable()
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(isHeld ? 6 : 0)
-                        .background(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .fill(isHeld ? store.accent.color.opacity(0.10) : Color.clear)
-                        )
-                        .moriIOSMessageHold(
-                            message: msg,
-                            copyableText: copyable,
-                            isUser: false,
-                            canEdit: false,
-                            canRetry: msg.canRegenerate,
-                            allowBranch: false,
-                            isZh: isZh,
-                            isBusy: store.isSendingSide,
-                            heldMessage: $heldMessage,
-                            callbacks: iosSideMessageCallbacks
-                        )
-                }
-
-                ForEach(msg.resultPaths, id: \.self) { path in
-                    let snippet = msg.fileSnippet(path)
-                    MoriFileResult(
-                        store: store,
-                        path: path,
-                        snippet: snippet,
-                        onOpen: {
-                            if let iosRouter { iosRouter.push(.file(path: path)) }
-                        },
-                        onQuote: {
-                            sideQuotedText = (isZh ? "工作区文件：\(path)\n" : "Workspace file: \(path)\n") + (snippet ?? "")
-                            iosComposerFocused = true
-                        }
-                    )
-                }
-
-                ForEach(msgApprovals) { app in sideApprovalCard(app) }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-
-    private var iosComposerDock: some View {
-        let sid = store.activeSideChat?.sessionId ?? ""
-        let draftBinding = Binding<String>(
-            get: { sid.isEmpty ? "" : (store.sideDraftTextBySession[sid] ?? "") },
-            set: { text in if !sid.isEmpty { store.sideDraftTextBySession[sid] = text } }
         )
-        let hasPending = !store.pendingSideAttachments.isEmpty || !store.pendingSideImages.isEmpty
-
-        return VStack(spacing: 8) {
-            if store.isSendingSide && sidePendingSteers > 0 {
-                HStack(spacing: 6) {
-                    Circle().fill(store.accent.color).frame(width: 5, height: 5)
-                    Text(isZh ? "已排队 \(sidePendingSteers) 条插话，当前步骤结束后立即切入" : "\(sidePendingSteers) steer queued for next step")
-                        .font(.system(size: 11, weight: .medium)).foregroundStyle(MoriStyle.secondary)
-                }
-                .padding(.vertical, 4)
-            }
-
-            if !sideQueuedFollowUps.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(sideQueuedFollowUps) { item in
-                        HStack(spacing: 8) {
-                            Image(systemName: "text.append").font(.system(size: 10.5, weight: .medium)).foregroundStyle(store.accent.textColor)
-                            Text(isZh ? "排队接力" : "Follow-up")
-                                .font(.system(size: 10.5, weight: .semibold)).foregroundStyle(store.accent.textColor)
-                            Text(item.content).font(.system(size: 12)).foregroundStyle(MoriStyle.secondary).lineLimit(1)
-                            Spacer(minLength: 4)
-                            Button {
-                                Task { await store.promoteFollowUpToSteer(id: item.id, sessionId: sid) }
-                            } label: {
-                                Image(systemName: "arrow.turn.down.right").font(.system(size: 10.5, weight: .medium)).foregroundStyle(store.accent.textColor)
-                            }
-                            .buttonStyle(.plain)
-                            Button {
-                                if let pulled = store.pullQueuedFollowUpForEdit(id: item.id, sessionId: sid) {
-                                    let current = store.sideDraftTextBySession[sid] ?? ""
-                                    store.sideDraftTextBySession[sid] = current.isEmpty ? pulled : current + "\n" + pulled
-                                    iosComposerFocused = true
-                                }
-                            } label: {
-                                Image(systemName: "arrow.uturn.backward").font(.system(size: 10.5, weight: .medium)).foregroundStyle(MoriStyle.quiet)
-                            }
-                            .buttonStyle(.plain)
-                            Button {
-                                store.removeQueuedFollowUp(id: item.id, sessionId: sid)
-                            } label: {
-                                Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(MoriStyle.quiet)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .padding(.horizontal, 12).padding(.vertical, 6)
-                        .background(MoriStyle.surface, in: Capsule())
-                        .overlay(Capsule().strokeBorder(MoriStyle.line, lineWidth: 0.7))
-                    }
-                }
-                .frame(maxWidth: MoriStyle.readingWidth).padding(.horizontal, 15)
-            }
-
-            pendingChipsBar
-
-            MoriIOSComposer(
-                store: store,
-                router: iosRouter,
-                sessionID: sid,
-                isSideChat: true,
-                isSending: store.isSendingSide,
-                hasPendingAttachments: hasPending,
-                draftText: draftBinding,
-                quotedText: $sideQuotedText,
-                isFocused: $iosComposerFocused,
-                isDropTargeted: isDropTargeted,
-                onSubmit: sendSide,
-                onQueueFollowUp: queueSideFollowUp,
-                onAbort: { Task { await store.abortSideStream() } },
-                onOpenAttachSheet: {
-                    if let hub = iosSheetHub {
-                        hub.presentAttachMenu(
-                            isSideChat: true,
-                            onWorkspaceFiles: {
-                                hub.activeSessionID = sid
-                                hub.attachFileQuoteHandler = { ref in
-                                    sideQuotedText = ref
-                                    iosComposerFocused = true
-                                }
-                                iosRouter?.presentSheet(.attachFile)
-                            },
-                            onLocalFile: {
-                                importSessionId = sid
-                                isFileImporterPresented = true
-                            },
-                            onPhotoLibrary: {
-                                importSessionId = sid
-                                isPhotoPickerPresented = true
-                            },
-                            onNewSideChat: nil
-                        )
-                    } else {
-                        importSessionId = sid
-                        isFileImporterPresented = true
-                    }
-                },
-                onOpenModelPicker: {
-                    iosSheetHub?.activeSessionID = sid
-                    iosRouter?.presentSheet(.modelPicker)
-                },
-                onOpenDepthPicker: {
-                    iosSheetHub?.activeSessionID = sid
-                    iosRouter?.presentSheet(.depthPicker)
-                }
-            )
-            .frame(maxWidth: MoriStyle.readingWidth)
-            .onDrop(of: [.fileURL, .image], isTargeted: $isDropTargeted) { providers in
-                guard !sid.isEmpty else { return false }
-                for provider in providers {
-                    if provider.canLoadObject(ofClass: URL.self) {
-                        _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                            guard let url else { return }
-                            Task { @MainActor in await store.importFileURL(url, forSideChat: true, sessionId: sid) }
-                        }
-                    } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
-                        provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
-                            guard let data else { return }
-                            Task { @MainActor in await store.importImageData(data, filename: "side-\(Int(Date().timeIntervalSince1970)).png", forSideChat: true, sessionId: sid) }
-                        }
-                    }
-                }
-                return !providers.isEmpty
-            }
-            .padding(.horizontal, 15)
-            .padding(.top, 8)
-            .padding(.bottom, 8)
-        }
-        .frame(maxWidth: .infinity)
-        .background(MoriStyle.canvas)
-    }
-
-    private func queueSideFollowUp() {
-        guard let sid = store.activeSideChat?.sessionId else { return }
-        let content = (store.sideDraftTextBySession[sid] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !content.isEmpty else { return }
-        let quote = sideQuotedText
-        let payload = quote.map { "> " + $0.replacingOccurrences(of: "\n", with: "\n> ") + "\n\n" + content } ?? content
-        sideQuotedText = nil
-        store.sideDraftTextBySession[sid] = nil
-        ChromaticHaptics.light()
-        store.enqueueFollowUp(payload, sessionId: sid)
+        .equatable()
+        .id(msg.id)
     }
     #endif
 
@@ -832,12 +509,7 @@ public struct SideChatSheetView: View {
                         }
                         Color.clear.frame(height: 8)
                         Color.clear.frame(height: 1).id("side-bottom-anchor")
-                            .onAppear {
-                                if #unavailable(iOS 18.0, macOS 15.0) { autoFollowBottom = true }
-                            }
-                            .onDisappear {
-                                if #unavailable(iOS 18.0, macOS 15.0) { autoFollowBottom = false }
-                            }
+                            .legacyBottomAnchorTracking(tracker: scrollTracker)
                     }
                     #if os(iOS)
                     .padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 16)
@@ -848,25 +520,25 @@ public struct SideChatSheetView: View {
                     .contentShape(Rectangle())
                     #if os(iOS)
                     .onTapGesture {
-                        composerFocused = false
+                        dismissFocusNonce &+= 1
                         NativeKeyboard.dismiss()
                     }
                     #endif
                 }
                 .scrollIndicators(.hidden)
                 .scrollDismissesKeyboard(.interactively)
-                .streamingScrollTracking(autoFollow: $autoFollowBottom, isUserScrolling: $isUserScrolling)
+                .streamingScrollTracking(tracker: scrollTracker)
                 .defaultScrollAnchor(.bottom)
                 .onAppear { var tx = Transaction(); tx.disablesAnimations = true; withTransaction(tx) { proxy.scrollTo("side-bottom-anchor", anchor: .bottom) } }
                 .task(id: store.sideSearchTarget.flatMap { id in store.activeSideMessages.contains { $0.id == id } ? id : nil }) {
                     guard let id = store.sideSearchTarget, store.activeSideMessages.contains(where: { $0.id == id }) else { return }
-                    await Task.yield(); autoFollowBottom = false; proxy.scrollTo(id, anchor: .center)
+                    await Task.yield(); scrollTracker.autoFollowBottom = false; proxy.scrollTo(id, anchor: .center)
                     try? await Task.sleep(for: .milliseconds(1500))
                     if !Task.isCancelled && store.sideSearchTarget == id { store.sideSearchTarget = nil }
                 }
                 .onChange(of: store.activeSideMessages.last?.id) { _, _ in
                     if store.activeSideMessages.last?.isUser == true {
-                        autoFollowBottom = true
+                        scrollTracker.autoFollowBottom = true
                         DispatchQueue.main.async { proxy.scrollTo("side-bottom-anchor", anchor: .bottom) }
                     } else {
                         followSideBottomIfNeeded(proxy: proxy)
@@ -881,10 +553,10 @@ public struct SideChatSheetView: View {
     }
 
     private func followSideBottomIfNeeded(proxy: ScrollViewProxy) {
-        guard autoFollowBottom && !isUserScrolling else { return }
+        guard scrollTracker.autoFollowBottom && !scrollTracker.isUserScrolling else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastFollowScrollAt >= 0.09 else { return }
-        lastFollowScrollAt = now
+        guard now - scrollTracker.lastFollowScrollAt >= 0.09 else { return }
+        scrollTracker.lastFollowScrollAt = now
         var tx = Transaction(); tx.disablesAnimations = true
         withTransaction(tx) { proxy.scrollTo("side-bottom-anchor", anchor: .bottom) }
     }
@@ -968,7 +640,18 @@ public struct SideChatSheetView: View {
         } else if msg.isSystemError {
             VStack(alignment: .leading, spacing: 8) {
                 if !msg.partialAssistantContent.isEmpty {
-                    RichMarkdownView(content: msg.partialAssistantContent, accent: store.accent, isZh: isZh, isStreaming: false, compact: true).equatable().textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    RichMarkdownContentView(
+                        content: msg.partialAssistantContent,
+                        accent: store.accent,
+                        isZh: isZh,
+                        isStreaming: false,
+                        compact: true,
+                        fontSize: CGFloat(moriFontSize),
+                        fontFamily: moriFontFamily
+                    )
+                    .equatable()
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 SystemErrorNoticeView(code: msg.systemErrorCode, detail: msg.systemErrorDetail, providerModel: msg.errorProviderModel, timestamp: msg.displayTime, isZh: isZh, compact: true, accent: store.accent,
                                       onOpenSettings: {
@@ -983,15 +666,42 @@ public struct SideChatSheetView: View {
             }
         } else {
             let msgApprovals = store.inlineApprovals(for: msg)
+            let isThinking = msg.status == "streaming" && msg.content.isEmpty && msgApprovals.isEmpty
             VStack(alignment: .leading, spacing: 8) {
                 #if os(macOS)
-                MoriReplyHeader(store: store, message: msg, compact: true)
+                MoriReplyHeaderContent(
+                    isThinkingPlaceholder: isThinking,
+                    thinkingStyle: isThinking ? store.inkStyle(for: msg.id) : 0,
+                    accent: store.accent.color,
+                    fileActivity: isThinking ? MoriReplyHeader.fileActivity(from: store.liveActivitiesByMessage[msg.id], isZh: isZh) : nil,
+                    compact: true,
+                    tilt: 10,
+                    messageId: msg.id
+                )
+                .equatable()
                 #else
-                MoriReplyHeader(store: store, message: msg, compact: true, tilt: -10)
+                MoriReplyHeaderContent(
+                    isThinkingPlaceholder: isThinking,
+                    thinkingStyle: isThinking ? store.inkStyle(for: msg.id) : 0,
+                    accent: store.accent.color,
+                    fileActivity: isThinking ? MoriReplyHeader.fileActivity(from: store.liveActivitiesByMessage[msg.id], isZh: isZh) : nil,
+                    compact: true,
+                    tilt: -10,
+                    messageId: msg.id
+                )
+                .equatable()
                 #endif
                 if !msg.content.isEmpty {
                     let streaming = msg.status == "streaming"
-                    let md = RichMarkdownView(content: msg.content, accent: store.accent, isZh: isZh, isStreaming: streaming, compact: true)
+                    let md = RichMarkdownContentView(
+                        content: msg.content,
+                        accent: store.accent,
+                        isZh: isZh,
+                        isStreaming: streaming,
+                        compact: true,
+                        fontSize: CGFloat(moriFontSize),
+                        fontFamily: moriFontFamily
+                    )
                         .equatable()
                         .frame(maxWidth: .infinity, alignment: .leading)
                     if streaming { md } else { md.textSelection(.enabled) }
@@ -1040,8 +750,14 @@ public struct SideChatSheetView: View {
         )
     }
 
-    @ViewBuilder
-    private var pendingChipsBar: some View {
+}
+
+// MARK: - Shared Side Pending Attachments Strip
+
+private struct SidePendingChipsBar: View {
+    @ObservedObject var store: CompanionStore
+
+    var body: some View {
         if !store.pendingSideImages.isEmpty || !store.pendingSideAttachments.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -1069,37 +785,606 @@ public struct SideChatSheetView: View {
             .padding(.horizontal, 14).padding(.bottom, 4)
         }
     }
+}
 
-    private var bottomComposer: some View {
+#if os(iOS)
+// MARK: - Equatable iOS Side Chat Message Row
+
+private struct SideChatMessageRowView: View, Equatable {
+    let store: CompanionStore
+    let message: MessageDTO
+    let serverURL: String
+    let inlineApprovals: [ApprovalDTO]
+    let approvalLayers: [String: ApprovalLayer]
+    let busyApprovalIds: Set<String>
+    let accent: ChromaticAccent
+    let isZh: Bool
+    let isSending: Bool
+    let isHeld: Bool
+    let isSearchTarget: Bool
+    let isContinuationExpanded: Bool
+    let isThinkingPlaceholder: Bool
+    let thinkingStyle: Int
+    let liveFileActivity: String?
+    let restorePrompt: String?
+    let rowIndex: Int
+    let streamWidth: CGFloat
+    let fontSize: CGFloat
+    let fontFamily: String
+    let hasTimestamp: Bool
+    let dateHeaderText: String
+    let showHeaderTimestamp: Bool
+    let rowTopGap: CGFloat
+    let iosRouter: MoriIOSRouter?
+    let heldMessageBinding: Binding<MoriIOSHeldMessage?>
+    let holdCallbacks: MoriIOSMessageActionCallbacks
+    let onToggleContinuation: () -> Void
+    let onOpenSettings: () -> Void
+    let onRestoreToComposer: (String) -> Void
+    let onQuoteFile: (String) -> Void
+
+    static func == (lhs: SideChatMessageRowView, rhs: SideChatMessageRowView) -> Bool {
+        lhs.message == rhs.message
+            && lhs.serverURL == rhs.serverURL
+            && lhs.inlineApprovals == rhs.inlineApprovals
+            && lhs.approvalLayers == rhs.approvalLayers
+            && lhs.busyApprovalIds == rhs.busyApprovalIds
+            && lhs.accent == rhs.accent
+            && lhs.isZh == rhs.isZh
+            && lhs.isSending == rhs.isSending
+            && lhs.isHeld == rhs.isHeld
+            && lhs.isSearchTarget == rhs.isSearchTarget
+            && lhs.isContinuationExpanded == rhs.isContinuationExpanded
+            && lhs.isThinkingPlaceholder == rhs.isThinkingPlaceholder
+            && lhs.thinkingStyle == rhs.thinkingStyle
+            && lhs.liveFileActivity == rhs.liveFileActivity
+            && lhs.restorePrompt == rhs.restorePrompt
+            && lhs.rowIndex == rhs.rowIndex
+            && lhs.streamWidth == rhs.streamWidth
+            && lhs.fontSize == rhs.fontSize
+            && lhs.fontFamily == rhs.fontFamily
+            && lhs.hasTimestamp == rhs.hasTimestamp
+            && lhs.dateHeaderText == rhs.dateHeaderText
+            && lhs.showHeaderTimestamp == rhs.showHeaderTimestamp
+            && lhs.rowTopGap == rhs.rowTopGap
+    }
+
+    private var copyableText: String {
+        if message.isUser {
+            let p = message.parsedUserAttachments.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            return p.isEmpty ? message.content.trimmingCharacters(in: .whitespacesAndNewlines) : p
+        }
+        if message.isSystemError {
+            return message.partialAssistantContent.isEmpty ? message.systemErrorDetail : message.partialAssistantContent
+        }
+        return message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        let narrowStream = streamWidth < 375
+        VStack(alignment: .leading, spacing: 12) {
+            if hasTimestamp {
+                Text(dateHeaderText)
+                    .font(.system(size: 12)).monospacedDigit()
+                    .foregroundStyle(MoriStyle.quiet)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.top, rowIndex == 0 ? 0 : 4)
+                    .padding(.bottom, narrowStream ? 2 : 5)
+            }
+            rowContent(narrowStream: narrowStream)
+        }
+        .padding(.top, rowTopGap)
+        .background(isSearchTarget ? accent.soft : Color.clear, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    @ViewBuilder
+    private func rowContent(narrowStream: Bool) -> some View {
+        let bubbleFontSize = max(12.5, (narrowStream ? fontSize - 1 : fontSize) - 0.5)
+        if message.isSystemContinuation {
+            let st = message.systemContinuationStatus
+            let icon = st == "failed" ? "exclamationmark.triangle" : (st == "unknown" ? "questionmark.circle" : "checkmark.shield")
+            let tool = message.systemContinuationToolName ?? (isZh ? "受控操作" : "action")
+            let label = st == "failed" ? (isZh ? "已批准 \(tool)，执行失败" : "Approved \(tool), failed")
+                : (st == "unknown" ? (isZh ? "已批准 \(tool)，结果未知待核实" : "Approved \(tool), outcome unknown")
+                : (isZh ? "已批准 \(tool) 并继续" : "Approved \(tool)"))
+            VStack(alignment: .leading, spacing: 6) {
+                Button(action: onToggleContinuation) {
+                    HStack(spacing: 6) {
+                        Image(systemName: icon).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(st == "failed" ? ChromaticPalette.diffDelFg : accent.color)
+                        Text(label).font(.system(size: 11, weight: .medium)).foregroundStyle(ChromaticPalette.fgSecondary)
+                        Image(systemName: isContinuationExpanded ? "chevron.up" : "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(ChromaticPalette.fgMuted)
+                    }
+                    .padding(.vertical, 5)
+                }
+                .buttonStyle(.plain)
+                if isContinuationExpanded {
+                    Text(String(message.content.prefix(1200))).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(MoriStyle.secondary)
+                        .textSelection(.enabled).padding(9).frame(maxWidth: .infinity, alignment: .leading)
+                        .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                }
+            }
+        } else if message.isUser {
+            let parsed = message.parsedUserAttachments, imgs = message.attachedImages
+            VStack(alignment: .trailing, spacing: 5) {
+                if message.isSteered {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.turn.down.right").font(.system(size: 9.5, weight: .semibold))
+                        Text(isZh ? "已插话转向" : "Steered").font(.system(size: 10.5, weight: .medium))
+                    }
+                    .foregroundStyle(accent.textColor).padding(.horizontal, 4)
+                }
+                VStack(alignment: .trailing, spacing: 8) {
+                    if !imgs.isEmpty { MessageImageStrip(images: imgs, serverURL: serverURL, accent: accent, compact: false) }
+                    if !parsed.attachments.isEmpty {
+                        HStack(spacing: 6) {
+                            ForEach(parsed.attachments) { att in
+                                HStack(spacing: 4) {
+                                    Image(systemName: "doc.text").font(.system(size: 10.5))
+                                    Text(att.name).font(.system(size: 11.5, weight: .medium)).lineLimit(1)
+                                }
+                                .foregroundStyle(MoriStyle.secondary)
+                            }
+                        }
+                    }
+                    if !parsed.prompt.isEmpty {
+                        Text(parsed.prompt)
+                            .font(MoriStyle.readingFont(size: bubbleFontSize, family: fontFamily))
+                            .lineSpacing(5.5)
+                            .foregroundStyle(isHeld ? accent.textColor : MoriStyle.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.horizontal, streamWidth < 337 ? 12 : 15)
+                .padding(.vertical, 9)
+                .background {
+                    let shape = UnevenRoundedRectangle(
+                        topLeadingRadius: 19,
+                        bottomLeadingRadius: 19,
+                        bottomTrailingRadius: 6,
+                        topTrailingRadius: 19,
+                        style: .continuous
+                    )
+                    if isHeld {
+                        shape.fill(MoriStyle.canvas).overlay(shape.fill(accent.color.opacity(0.10)))
+                    } else {
+                        shape.fill(MoriStyle.bubble)
+                    }
+                }
+                .moriIOSMessageHold(
+                    message: message,
+                    copyableText: copyableText,
+                    isUser: true,
+                    canEdit: !message.isSystemContinuation,
+                    canRetry: false,
+                    allowBranch: false,
+                    isZh: isZh,
+                    isBusy: isSending,
+                    heldMessage: heldMessageBinding,
+                    callbacks: holdCallbacks
+                )
+            }
+            .frame(maxWidth: narrowStream ? .infinity : max(220, (streamWidth - 40) * 0.93), alignment: .trailing)
+            .frame(maxWidth: .infinity, alignment: .trailing)
+        } else if message.isSystemError {
+            VStack(alignment: .leading, spacing: 10) {
+                if !message.partialAssistantContent.isEmpty {
+                    RichMarkdownContentView(
+                        content: message.partialAssistantContent,
+                        accent: accent,
+                        isZh: isZh,
+                        isStreaming: false,
+                        compact: false,
+                        fontSize: fontSize,
+                        fontFamily: fontFamily
+                    )
+                    .equatable()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                SystemErrorNoticeView(
+                    code: message.systemErrorCode,
+                    detail: message.systemErrorDetail,
+                    providerModel: message.errorProviderModel,
+                    timestamp: message.displayTime,
+                    isZh: isZh,
+                    compact: false,
+                    accent: accent,
+                    onOpenSettings: onOpenSettings,
+                    onRetry: isSending ? nil : { Task { await store.retryMessage(message, isSide: true) } },
+                    onRestoreToComposer: restorePrompt.map { prompt in { onRestoreToComposer(prompt) } }
+                )
+                .moriIOSMessageHold(
+                    message: message,
+                    copyableText: copyableText,
+                    isUser: false,
+                    canEdit: false,
+                    canRetry: true,
+                    isPureSystemError: message.partialAssistantContent.isEmpty,
+                    allowBranch: false,
+                    isZh: isZh,
+                    isBusy: isSending,
+                    heldMessage: heldMessageBinding,
+                    callbacks: holdCallbacks
+                )
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            let tilt: Double = rowIndex.isMultiple(of: 2) ? -9 : 9
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(alignment: .center, spacing: 8) {
+                    Button {
+                        ChromaticHaptics.soft()
+                        iosRouter?.presentSheet(.thinkingPreview)
+                    } label: {
+                        MoriReplyHeaderContent(
+                            isThinkingPlaceholder: isThinkingPlaceholder,
+                            thinkingStyle: thinkingStyle,
+                            accent: accent.color,
+                            fileActivity: liveFileActivity,
+                            compact: false,
+                            tilt: tilt,
+                            messageId: message.id
+                        )
+                        .equatable()
+                        .opacity(isHeld ? 0.5 : 1)
+                        .frame(minHeight: 26, alignment: .leading)
+                    }
+                    .buttonStyle(.plain)
+                    if showHeaderTimestamp && !message.displayTime.isEmpty {
+                        Spacer(minLength: 8)
+                        Text(message.displayTime)
+                            .font(.system(size: 11.5))
+                            .monospacedDigit()
+                            .foregroundStyle(MoriStyle.quiet)
+                    }
+                }
+                .padding(.bottom, -5)
+
+                if !message.content.isEmpty {
+                    let streaming = message.status == "streaming"
+                    RichMarkdownContentView(
+                        content: message.content,
+                        accent: accent,
+                        isZh: isZh,
+                        isStreaming: streaming,
+                        compact: false,
+                        fontSize: fontSize,
+                        fontFamily: fontFamily
+                    )
+                    .equatable()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(isHeld ? 6 : 0)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(isHeld ? accent.color.opacity(0.10) : Color.clear)
+                    )
+                    .moriIOSMessageHold(
+                        message: message,
+                        copyableText: copyableText,
+                        isUser: false,
+                        canEdit: false,
+                        canRetry: message.canRegenerate,
+                        allowBranch: false,
+                        isZh: isZh,
+                        isBusy: isSending,
+                        heldMessage: heldMessageBinding,
+                        callbacks: holdCallbacks
+                    )
+                }
+
+                ForEach(message.resultPaths, id: \.self) { path in
+                    let snippet = message.fileSnippet(path)
+                    MoriFileResult(
+                        store: store,
+                        path: path,
+                        snippet: snippet,
+                        onOpen: {
+                            if let iosRouter { iosRouter.push(.file(path: path)) }
+                        },
+                        onQuote: {
+                            onQuoteFile((isZh ? "工作区文件：\(path)\n" : "Workspace file: \(path)\n") + (snippet ?? ""))
+                        }
+                    )
+                }
+
+                ForEach(inlineApprovals) { app in
+                    let onContinue: (() -> Void)? = app.supportsContinueInChat ? { Task { await store.resolveApproval(app, approve: true, continueInChat: true, surface: "side_chat") } } : nil
+                    let onSimilar: (() -> Void)? = app.isAcpPermission ? { Task { await store.resolveApproval(app, approve: true, continueInChat: false, surface: "side_chat", allowSimilar: true) } } : nil
+                    let onResolveUnknown: ((String) -> Void)? = app.isUnknownSideEffect ? { outcome in Task { await store.resolveUnknownApproval(app, outcome: outcome) } } : nil
+                    InlineApprovalCard(
+                        store: store,
+                        approval: app,
+                        layer: approvalLayers[app.id] ?? .summary,
+                        accent: accent,
+                        isZh: isZh,
+                        isBusy: busyApprovalIds.contains(app.id),
+                        onSelectLayer: { store.setApprovalLayer($0, for: app.id, surface: "side_chat") },
+                        onApprove: { Task { await store.resolveApproval(app, approve: true, continueInChat: false, surface: "side_chat") } },
+                        onApproveAndContinue: onContinue,
+                        onReject: { Task { await store.resolveApproval(app, approve: false, continueInChat: false, surface: "side_chat") } },
+                        onResolveUnknown: onResolveUnknown,
+                        onApproveSimilar: onSimilar
+                    )
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+// MARK: - Isolated iOS Side Chat Composer Dock (Local Draft State — Zero Per-Keystroke Store Publishes)
+
+private struct SideChatComposerDock: View {
+    @ObservedObject var store: CompanionStore
+    let iosRouter: MoriIOSRouter?
+    let iosSheetHub: MoriIOSComposerSheetHub?
+    @Binding var quotedText: String?
+    let focusComposerNonce: Int
+    let dismissFocusNonce: Int
+    let restoreDraftNonce: Int
+    let restoreDraftText: String?
+
+    @State private var localDraftText: String = ""
+    @State private var loadedSessionId: String = ""
+    @State private var iosComposerFocused = false
+    @State private var isDropTargeted = false
+    @State private var importSessionId: String?
+    @State private var isFileImporterPresented = false
+    @State private var isPhotoPickerPresented = false
+    @State private var selectedPhotoItem: PhotosPickerItem?
+
+    private var isZh: Bool { store.language == .zh }
+    private var activeSessionId: String { store.activeSideChat?.sessionId ?? "" }
+    private var sideQueuedFollowUps: [QueuedFollowUpItem] {
+        store.activeSideChat.flatMap { store.queuedFollowUpsBySession[$0.sessionId] } ?? []
+    }
+    private var sidePendingSteers: Int {
+        store.activeSideChat.flatMap { store.pendingSteerCountBySession[$0.sessionId] } ?? 0
+    }
+
+    var body: some View {
+        let sid = activeSessionId
+        let hasPending = !store.pendingSideAttachments.isEmpty || !store.pendingSideImages.isEmpty
+
+        VStack(spacing: 8) {
+            if store.isSendingSide && sidePendingSteers > 0 {
+                HStack(spacing: 6) {
+                    Circle().fill(store.accent.color).frame(width: 5, height: 5)
+                    Text(isZh ? "已排队 \(sidePendingSteers) 条插话，当前步骤结束后立即切入" : "\(sidePendingSteers) steer queued for next step")
+                        .font(.system(size: 11, weight: .medium)).foregroundStyle(MoriStyle.secondary)
+                }
+                .padding(.vertical, 4)
+            }
+
+            if !sideQueuedFollowUps.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(sideQueuedFollowUps) { item in
+                        HStack(spacing: 8) {
+                            Image(systemName: "text.append").font(.system(size: 10.5, weight: .medium)).foregroundStyle(store.accent.textColor)
+                            Text(isZh ? "排队接力" : "Follow-up")
+                                .font(.system(size: 10.5, weight: .semibold)).foregroundStyle(store.accent.textColor)
+                            Text(item.content).font(.system(size: 12)).foregroundStyle(MoriStyle.secondary).lineLimit(1)
+                            Spacer(minLength: 4)
+                            Button {
+                                Task { await store.promoteFollowUpToSteer(id: item.id, sessionId: sid) }
+                            } label: {
+                                Image(systemName: "arrow.turn.down.right").font(.system(size: 10.5, weight: .medium)).foregroundStyle(store.accent.textColor)
+                            }
+                            .buttonStyle(.plain)
+                            Button {
+                                if let pulled = store.pullQueuedFollowUpForEdit(id: item.id, sessionId: sid) {
+                                    localDraftText = localDraftText.isEmpty ? pulled : localDraftText + "\n" + pulled
+                                    iosComposerFocused = true
+                                }
+                            } label: {
+                                Image(systemName: "arrow.uturn.backward").font(.system(size: 10.5, weight: .medium)).foregroundStyle(MoriStyle.quiet)
+                            }
+                            .buttonStyle(.plain)
+                            Button {
+                                store.removeQueuedFollowUp(id: item.id, sessionId: sid)
+                            } label: {
+                                Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(MoriStyle.quiet)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(MoriStyle.surface, in: Capsule())
+                        .overlay(Capsule().strokeBorder(MoriStyle.line, lineWidth: 0.7))
+                    }
+                }
+                .frame(maxWidth: MoriStyle.readingWidth).padding(.horizontal, 15)
+            }
+
+            SidePendingChipsBar(store: store)
+
+            MoriIOSComposer(
+                store: store,
+                router: iosRouter,
+                sessionID: sid,
+                isSideChat: true,
+                isSending: store.isSendingSide,
+                hasPendingAttachments: hasPending,
+                draftText: $localDraftText,
+                quotedText: $quotedText,
+                isFocused: $iosComposerFocused,
+                isDropTargeted: isDropTargeted,
+                onSubmit: sendSide,
+                onQueueFollowUp: queueSideFollowUp,
+                onAbort: { Task { await store.abortSideStream() } },
+                onOpenAttachSheet: {
+                    if let hub = iosSheetHub {
+                        hub.presentAttachMenu(
+                            isSideChat: true,
+                            onWorkspaceFiles: {
+                                hub.activeSessionID = sid
+                                hub.attachFileQuoteHandler = { ref in
+                                    quotedText = ref
+                                    iosComposerFocused = true
+                                }
+                                iosRouter?.presentSheet(.attachFile)
+                            },
+                            onLocalFile: {
+                                importSessionId = sid
+                                isFileImporterPresented = true
+                            },
+                            onPhotoLibrary: {
+                                importSessionId = sid
+                                isPhotoPickerPresented = true
+                            },
+                            onNewSideChat: nil
+                        )
+                    } else {
+                        importSessionId = sid
+                        isFileImporterPresented = true
+                    }
+                },
+                onOpenModelPicker: {
+                    iosSheetHub?.activeSessionID = sid
+                    iosRouter?.presentSheet(.modelPicker)
+                },
+                onOpenDepthPicker: {
+                    iosSheetHub?.activeSessionID = sid
+                    iosRouter?.presentSheet(.depthPicker)
+                }
+            )
+            .frame(maxWidth: MoriStyle.readingWidth)
+            .onDrop(of: [.fileURL, .image], isTargeted: $isDropTargeted) { providers in
+                guard !sid.isEmpty else { return false }
+                for provider in providers {
+                    if provider.canLoadObject(ofClass: URL.self) {
+                        _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                            guard let url else { return }
+                            Task { @MainActor in await store.importFileURL(url, forSideChat: true, sessionId: sid) }
+                        }
+                    } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                        provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                            guard let data else { return }
+                            Task { @MainActor in await store.importImageData(data, filename: "side-\(Int(Date().timeIntervalSince1970)).png", forSideChat: true, sessionId: sid) }
+                        }
+                    }
+                }
+                return !providers.isEmpty
+            }
+            .padding(.horizontal, 15)
+            .padding(.top, 8)
+            .padding(.bottom, 8)
+        }
+        .frame(maxWidth: .infinity)
+        .background(MoriStyle.canvas)
+        .onAppear {
+            loadDraft(for: sid)
+        }
+        .onChange(of: sid) { _, nextSid in
+            flushDraft(for: loadedSessionId)
+            loadDraft(for: nextSid)
+        }
+        .onDisappear {
+            flushDraft(for: loadedSessionId)
+        }
+        .onChange(of: focusComposerNonce) { _, _ in
+            iosComposerFocused = true
+        }
+        .onChange(of: dismissFocusNonce) { _, _ in
+            iosComposerFocused = false
+        }
+        .onChange(of: restoreDraftNonce) { _, _ in
+            if let prompt = restoreDraftText, !prompt.isEmpty {
+                localDraftText = localDraftText.isEmpty ? prompt : localDraftText + "\n" + prompt
+                iosComposerFocused = true
+            }
+        }
+        .fileImporter(isPresented: $isFileImporterPresented, allowedContentTypes: [.image, .plainText, .sourceCode, .json, .xml, .html, .data], allowsMultipleSelection: false) { result in
+            if case .success(let urls) = result, let url = urls.first, let targetSid = importSessionId {
+                Task { await store.importFileURL(url, forSideChat: true, sessionId: targetSid) }
+            }
+        }
+        .photosPicker(isPresented: $isPhotoPickerPresented, selection: $selectedPhotoItem, matching: .images)
+        .onChange(of: selectedPhotoItem) { _, item in
+            guard let item, let targetSid = importSessionId else { return }
+            selectedPhotoItem = nil
+            Task { if let data = try? await item.loadTransferable(type: Data.self) { await store.importImageData(data, filename: "side-\(Int(Date().timeIntervalSince1970)).jpg", forSideChat: true, sessionId: targetSid) } }
+        }
+    }
+
+    private func loadDraft(for sessionId: String) {
+        loadedSessionId = sessionId
+        localDraftText = sessionId.isEmpty ? "" : (store.sideDraftTextBySession[sessionId] ?? "")
+    }
+
+    private func flushDraft(for sessionId: String) {
+        guard !sessionId.isEmpty else { return }
+        let existing = store.sideDraftTextBySession[sessionId] ?? ""
+        if existing != localDraftText {
+            store.sideDraftTextBySession[sessionId] = localDraftText.isEmpty ? nil : localDraftText
+        }
+    }
+
+    private func queueSideFollowUp() {
+        guard let sid = store.activeSideChat?.sessionId else { return }
+        let content = localDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !content.isEmpty else { return }
+        let quote = quotedText
+        let payload = quote.map { "> " + $0.replacingOccurrences(of: "\n", with: "\n> ") + "\n\n" + content } ?? content
+        quotedText = nil
+        localDraftText = ""
+        if store.sideDraftTextBySession[sid] != nil {
+            store.sideDraftTextBySession[sid] = nil
+        }
+        ChromaticHaptics.light()
+        store.enqueueFollowUp(payload, sessionId: sid)
+    }
+
+    private func sendSide() {
+        guard let sid = store.activeSideChat?.sessionId else { return }
+        let content = localDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !content.isEmpty || !store.pendingSideAttachments.isEmpty || !store.pendingSideImages.isEmpty else { return }
+        let quote = quotedText
+        let payload = quote.map { "> " + $0.replacingOccurrences(of: "\n", with: "\n> ") + "\n\n" + content } ?? content
+        quotedText = nil
+        localDraftText = ""
+        if store.sideDraftTextBySession[sid] != nil {
+            store.sideDraftTextBySession[sid] = nil
+        }
+        ChromaticHaptics.light()
+        Task {
+            let ok = await store.sendSideMessage(payload, sessionId: sid)
+            if !ok && quotedText == nil { quotedText = quote }
+            if !ok && !content.isEmpty {
+                if loadedSessionId == sid && localDraftText.isEmpty {
+                    localDraftText = content
+                } else if (store.sideDraftTextBySession[sid] ?? "").isEmpty {
+                    store.sideDraftTextBySession[sid] = content
+                }
+            }
+        }
+    }
+}
+#else
+// MARK: - Isolated macOS Side Chat Composer Dock (Local Draft State)
+
+private struct SideChatMacComposerDock: View {
+    @ObservedObject var store: CompanionStore
+
+    @State private var localDraftText: String = ""
+    @State private var loadedSessionId: String = ""
+    @State private var importSessionId: String?
+    @State private var isFileImporterPresented = false
+    @FocusState private var composerFocused: Bool
+
+    private var isZh: Bool { store.language == .zh }
+    private var activeSessionId: String { store.activeSideChat?.sessionId ?? "" }
+
+    var body: some View {
         let sid = store.activeSideChat?.sessionId
-        let draftText = Binding<String>(
-            get: { sid.flatMap { store.sideDraftTextBySession[$0] } ?? "" },
-            set: { text in if let sid { store.sideDraftTextBySession[sid] = text } }
-        )
-        let canSend = (!draftText.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.pendingSideAttachments.isEmpty || !store.pendingSideImages.isEmpty) && store.activeSideChat != nil
-        return HStack(spacing: 6) {
-            #if os(macOS)
+        let canSend = (!localDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.pendingSideAttachments.isEmpty || !store.pendingSideImages.isEmpty) && store.activeSideChat != nil
+        HStack(spacing: 6) {
             MoriAddMenu(store: store, side: true) {
                 importSessionId = sid
                 isFileImporterPresented = true
             }
-            #else
-            Menu {
-                Button { ChromaticHaptics.light(); importSessionId = store.activeSideChat?.sessionId; isFileImporterPresented = true } label: { Label(isZh ? "附带图片或文件" : "Attach Image or File", systemImage: "paperclip") }
-                Button { ChromaticHaptics.light(); importSessionId = store.activeSideChat?.sessionId; isPhotoPickerPresented = true } label: { Label(isZh ? "从相册选取图片" : "Photo Library", systemImage: "photo") }
-            } label: {
-                let hasPending = !store.pendingSideAttachments.isEmpty || !store.pendingSideImages.isEmpty
-                Image(systemName: "plus").font(.system(size: 18, weight: .regular))
-                    .foregroundStyle(hasPending ? store.accent.textColor : MoriStyle.secondary)
-                    .frame(width: 36, height: 36).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            #endif
 
             let prompt = isZh ? "继续旁聊…" : "Continue side chat…"
-            TextField(store.isSendingSide ? (isZh ? "回复中，输入可直接插话…" : "Replying — type to steer…") : prompt, text: draftText, axis: .vertical)
+            TextField(store.isSendingSide ? (isZh ? "回复中，输入可直接插话…" : "Replying — type to steer…") : prompt, text: $localDraftText, axis: .vertical)
                 .lineLimit(1...5).textFieldStyle(.plain)
-                #if os(macOS)
                 .font(.system(size: 13.5)).foregroundStyle(MoriStyle.ink)
                 .focused($composerFocused).padding(.vertical, 6)
                 .onKeyPress(keys: [.return]) { key in
@@ -1110,10 +1395,6 @@ public struct SideChatSheetView: View {
                     return .ignored
                 }
                 .onSubmit { sendSide() }
-                #else
-                .font(.system(size: 16)).foregroundStyle(MoriStyle.ink)
-                .focused($composerFocused).padding(.vertical, 5).onSubmit { sendSide() }
-                #endif
 
             if store.isSendingSide {
                 if canSend {
@@ -1131,56 +1412,68 @@ public struct SideChatSheetView: View {
                 .buttonStyle(.plain)
             } else {
                 Button { sendSide() } label: {
-                    #if os(macOS)
                     Image(systemName: "arrow.up").font(.system(size: 13, weight: .medium))
                         .foregroundStyle(canSend ? MoriStyle.canvas : MoriStyle.quiet)
                         .frame(width: 30, height: 30).background(canSend ? store.accent.color : MoriStyle.bubble, in: Circle())
-                    #else
-                    Image(systemName: "arrow.up").font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(canSend ? MoriStyle.canvas : MoriStyle.quiet)
-                        .frame(width: 34, height: 34)
-                        .background(canSend ? store.accent.color : MoriStyle.mixed(0.08), in: Circle())
-                    #endif
                 }
                 .buttonStyle(.plain).disabled(!canSend)
             }
         }
-        #if os(macOS)
         .padding(.leading, 8).padding(.trailing, 5).padding(.vertical, 4).frame(minHeight: 40)
         .moriComposer(active: composerFocused, radius: 15)
         .padding(.horizontal, 14).padding(.bottom, 14).padding(.top, 4)
-        #else
-        .padding(.leading, 10).padding(.trailing, 7).padding(.vertical, 6).frame(minHeight: 48)
-        .background(MoriStyle.composer, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .padding(.horizontal, 18).padding(.bottom, 10).padding(.top, 6)
-        .background(MoriStyle.canvas)
-        .overlay(alignment: .top) {
-            LinearGradient(colors: [MoriStyle.canvas.opacity(0), MoriStyle.canvas], startPoint: .top, endPoint: .bottom)
-                .frame(height: 12)
-                .offset(y: -11)
-                .allowsHitTesting(false)
+        .onAppear {
+            loadDraft(for: activeSessionId)
         }
-        #endif
+        .onChange(of: activeSessionId) { _, nextSid in
+            flushDraft(for: loadedSessionId)
+            loadDraft(for: nextSid)
+            if store.activeSideMessages.isEmpty {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { composerFocused = true }
+            }
+        }
+        .onDisappear {
+            flushDraft(for: loadedSessionId)
+        }
+        .fileImporter(isPresented: $isFileImporterPresented, allowedContentTypes: [.image, .plainText, .sourceCode, .json, .xml, .html, .data], allowsMultipleSelection: false) { result in
+            if case .success(let urls) = result, let url = urls.first, let targetSid = importSessionId {
+                Task { await store.importFileURL(url, forSideChat: true, sessionId: targetSid) }
+            }
+        }
+    }
+
+    private func loadDraft(for sessionId: String) {
+        loadedSessionId = sessionId
+        localDraftText = sessionId.isEmpty ? "" : (store.sideDraftTextBySession[sessionId] ?? "")
+    }
+
+    private func flushDraft(for sessionId: String) {
+        guard !sessionId.isEmpty else { return }
+        let existing = store.sideDraftTextBySession[sessionId] ?? ""
+        if existing != localDraftText {
+            store.sideDraftTextBySession[sessionId] = localDraftText.isEmpty ? nil : localDraftText
+        }
     }
 
     private func sendSide() {
         guard let sid = store.activeSideChat?.sessionId else { return }
-        let content = (store.sideDraftTextBySession[sid] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let content = localDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !content.isEmpty || !store.pendingSideAttachments.isEmpty || !store.pendingSideImages.isEmpty else { return }
-        #if os(iOS)
-        let quote = sideQuotedText
-        let payload = quote.map { "> " + $0.replacingOccurrences(of: "\n", with: "\n> ") + "\n\n" + content } ?? content
-        sideQuotedText = nil
-        #else
-        let payload = content
-        #endif
-        store.sideDraftTextBySession[sid] = nil; ChromaticHaptics.light()
+        localDraftText = ""
+        if store.sideDraftTextBySession[sid] != nil {
+            store.sideDraftTextBySession[sid] = nil
+        }
+        ChromaticHaptics.light()
         Task {
-            let ok = await store.sendSideMessage(payload, sessionId: sid)
-            #if os(iOS)
-            if !ok && sideQuotedText == nil { sideQuotedText = quote }
-            #endif
-            if !ok && (store.sideDraftTextBySession[sid] ?? "").isEmpty && !content.isEmpty { store.sideDraftTextBySession[sid] = content }
+            let ok = await store.sendSideMessage(content, sessionId: sid)
+            if !ok && !content.isEmpty {
+                if loadedSessionId == sid && localDraftText.isEmpty {
+                    localDraftText = content
+                } else if (store.sideDraftTextBySession[sid] ?? "").isEmpty {
+                    store.sideDraftTextBySession[sid] = content
+                }
+            }
         }
     }
 }
+#endif

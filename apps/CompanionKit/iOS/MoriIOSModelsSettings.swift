@@ -332,9 +332,31 @@ struct MoriIOSModelsSettingsView: View {
     // MARK: - Group 2: 服务商 (Always Visible)
 
     private var providersGroup: some View {
-        MoriSettingsGroup(title: zh ? "服务商" : "Providers", topSpacing: 34) {
+        var presentSlotSecrets = Set<String>()
+        var assignedLists: [MoriIOSProviderEntry: [String]] = [:]
+        for info in store.modelSlots.values where info.secretPresent == true {
+            if let sec = info.secretName {
+                presentSlotSecrets.insert(sec)
+            }
+        }
+        for role in MoriIOSModelRole.allCases {
+            guard let info = store.modelSlots[role.id],
+                  info.inherited != true,
+                  info.protocolName != "mock",
+                  let entry = providerEntry(for: info) else {
+                continue
+            }
+            let label = info.model.map { "\(role.title(zh)) · \($0)" } ?? role.title(zh)
+            assignedLists[entry, default: []].append(label)
+        }
+
+        return MoriSettingsGroup(title: zh ? "服务商" : "Providers", topSpacing: 34) {
             ForEach(MoriIOSProviderEntry.allCases) { entry in
-                providerRow(entry)
+                providerRow(
+                    entry,
+                    slotHasSecret: presentSlotSecrets.contains(entry.secretName),
+                    assigned: (assignedLists[entry] ?? []).joined(separator: " / ")
+                )
             }
 
             MoriSettingsActionRow(
@@ -348,12 +370,9 @@ struct MoriIOSModelsSettingsView: View {
         }
     }
 
-    private func providerRow(_ entry: MoriIOSProviderEntry) -> some View {
+    private func providerRow(_ entry: MoriIOSProviderEntry, slotHasSecret: Bool, assigned: String) -> some View {
         let secretStatus = store.providerSecrets[entry.secretName]
-        let hasKey = secretStatus?.present == true || store.modelSlots.values.contains {
-            $0.secretName == entry.secretName && $0.secretPresent == true
-        }
-        let assigned = assignedSlotsSummary(for: entry)
+        let hasKey = secretStatus?.present == true || slotHasSecret
         let subText = assigned.isEmpty ? entry.subtitle(zh) : assigned
         let statusText: String = {
             if hasKey {
@@ -380,24 +399,25 @@ struct MoriIOSModelsSettingsView: View {
         }
     }
 
-    private func assignedSlotsSummary(for entry: MoriIOSProviderEntry) -> String {
-        let matched: [String] = MoriIOSModelRole.allCases.compactMap { role in
-            guard let info = store.modelSlots[role.id], info.inherited != true, info.protocolName != "mock" else {
-                return nil
+    private func providerEntry(for info: ModelSlotInfoDTO) -> MoriIOSProviderEntry? {
+        if let sec = info.secretName {
+            switch sec {
+            case MoriIOSProviderEntry.openai.secretName: return .openai
+            case MoriIOSProviderEntry.anthropic.secretName: return .anthropic
+            case MoriIOSProviderEntry.gemini.secretName: return .gemini
+            case MoriIOSProviderEntry.custom.secretName: return .custom
+            default: return nil
             }
-            let belongs: Bool = {
-                if let sec = info.secretName { return sec == entry.secretName }
-                if entry == .anthropic { return info.protocolName == "anthropic" }
-                if entry == .gemini { return info.vendor == "gemini" }
-                if entry == .custom {
-                    return (info.baseUrl?.isEmpty == false) || ["deepseek", "openrouter", "custom_relay"].contains(info.vendor ?? "")
-                }
-                return info.protocolName == "openai_responses" || info.vendor == "openai"
-            }()
-            guard belongs else { return nil }
-            return info.model.map { "\(role.title(zh)) · \($0)" } ?? role.title(zh)
         }
-        return matched.joined(separator: " / ")
+        if info.protocolName == "anthropic" { return .anthropic }
+        if info.vendor == "gemini" { return .gemini }
+        if (info.baseUrl?.isEmpty == false) || ["deepseek", "openrouter", "custom_relay"].contains(info.vendor ?? "") {
+            return .custom
+        }
+        if info.protocolName == "openai_responses" || info.vendor == "openai" {
+            return .openai
+        }
+        return nil
     }
 
     // MARK: - Group 3: 数据范围与成本
@@ -1043,7 +1063,6 @@ private struct MoriIOSModelSlotSheet: View {
         .background(MoriStyle.canvas)
         .foregroundStyle(MoriStyle.ink)
         .scrollIndicators(.hidden)
-        .compositingGroup()
         .preferredColorScheme(preferredScheme)
         .interactiveDismissDisabled(saving)
         .onAppear(perform: load)
@@ -1158,20 +1177,7 @@ private struct MoriIOSModelSlotSheet: View {
     }
 
     private var reasoningLevelsSection: some View {
-        let orderedCustom = MoriEffortCatalog.normalize(Array(customReasoningEfforts))
-        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        let matchesSavedModel = !trimmedModel.isEmpty && trimmedModel == (info?.model ?? "")
-        let inferredSummary: String = {
-            if matchesSavedModel, let info, info.reasoningCapability?.source != "custom" {
-                let cap = MoriEffortCatalog.capability(for: info)
-                return cap.isSupported
-                    ? (zh ? "当前识别：\(MoriEffortCatalog.summary(for: cap, zh: zh))" : "Inferred: \(MoriEffortCatalog.summary(for: cap, zh: zh))")
-                    : (zh ? "当前识别：不支持思考深度调节" : "Inferred: thinking depth not supported")
-            }
-            return zh ? "保存后按模型 ID 自动识别可用思考档位" : "Supported levels will be inferred from model ID on save"
-        }()
-
-        return VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center) {
                 Text(zh ? "思考档位" : "Thinking levels")
                     .font(.system(size: 13))
@@ -1192,12 +1198,26 @@ private struct MoriIOSModelSlotSheet: View {
             }
 
             if !customReasoningMode {
+                let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+                let matchesSavedModel = !trimmedModel.isEmpty && trimmedModel == (info?.model ?? "")
+                let inferredSummary: String = {
+                    if matchesSavedModel, let info, info.reasoningCapability?.source != "custom" {
+                        let cap = MoriEffortCatalog.capability(for: info)
+                        return cap.isSupported
+                            ? (zh ? "当前识别：\(MoriEffortCatalog.summary(for: cap, zh: zh))" : "Inferred: \(MoriEffortCatalog.summary(for: cap, zh: zh))")
+                            : (zh ? "当前识别：不支持思考深度调节" : "Inferred: thinking depth not supported")
+                    }
+                    return zh ? "保存后按模型 ID 自动识别可用思考档位" : "Supported levels will be inferred from model ID on save"
+                }()
+
                 Text(inferredSummary)
                     .font(.system(size: 12.5))
                     .lineSpacing(3)
                     .foregroundStyle(MoriStyle.quiet)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
+                let orderedCustom = MoriEffortCatalog.normalize(Array(customReasoningEfforts))
+
                 LazyVGrid(
                     columns: [GridItem(.adaptive(minimum: 68), spacing: 8)],
                     alignment: .leading,
@@ -1377,7 +1397,16 @@ private struct MoriIOSProviderDetailSheet: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        let savedKeyPresent = hasSavedKey
+        let maskedPreview = secretStatus?.maskedPreview ?? "••••"
+        let trimmedModel = cleanModel
+        let trimmedKey = cleanKey
+        let connected = store.connectionState.isConnected
+        let keyOnlyEnabled = !trimmedKey.isEmpty && connected
+        let applyEnabled = !trimmedModel.isEmpty && trimmedModel.count <= 120 && urlValid && (savedKeyPresent || !trimmedKey.isEmpty) && connected
+        let primaryEnabled = trimmedModel.isEmpty ? keyOnlyEnabled : applyEnabled
+
+        return VStack(spacing: 0) {
             MoriSettingsSheetHeader(
                 title: entry.title(zh),
                 doneLabel: zh ? "完成" : "Done",
@@ -1396,16 +1425,16 @@ private struct MoriIOSProviderDetailSheet: View {
                     MoriSettingsGroup(title: zh ? "钥匙串 API Key" : "Keychain API Key") {
                         MoriSettingsField(
                             label: entry.secretName,
-                            subtitle: hasSavedKey
-                                ? (zh ? "已配置：\(secretStatus?.maskedPreview ?? "••••")（仅显示掩码）" : "Configured: \(secretStatus?.maskedPreview ?? "••••")")
+                            subtitle: savedKeyPresent
+                                ? (zh ? "已配置：\(maskedPreview)（仅显示掩码）" : "Configured: \(maskedPreview)")
                                 : (zh ? "尚未配置密钥" : "Not configured yet")
                         ) {
                             HStack(spacing: 8) {
                                 Group {
                                     if revealKey {
-                                        TextField(hasSavedKey ? (zh ? "输入新密钥以替换" : "New key to replace") : (zh ? "输入 API Key" : "Enter API key"), text: $apiKey)
+                                        TextField(savedKeyPresent ? (zh ? "输入新密钥以替换" : "New key to replace") : (zh ? "输入 API Key" : "Enter API key"), text: $apiKey)
                                     } else {
-                                        SecureField(hasSavedKey ? (zh ? "输入新密钥以替换" : "New key to replace") : (zh ? "输入 API Key" : "Enter API key"), text: $apiKey)
+                                        SecureField(savedKeyPresent ? (zh ? "输入新密钥以替换" : "New key to replace") : (zh ? "输入 API Key" : "Enter API key"), text: $apiKey)
                                     }
                                 }
                                 .textFieldStyle(.plain)
@@ -1423,7 +1452,7 @@ private struct MoriIOSProviderDetailSheet: View {
                         }
 
                         HStack(spacing: 14) {
-                            if canSaveKeyOnly {
+                            if keyOnlyEnabled {
                                 Button {
                                     saveKeyOnly()
                                 } label: {
@@ -1436,7 +1465,7 @@ private struct MoriIOSProviderDetailSheet: View {
                                 .disabled(saving)
                             }
                             Spacer()
-                            if hasSavedKey {
+                            if savedKeyPresent {
                                 Button {
                                     confirmClear = true
                                 } label: {
@@ -1482,7 +1511,7 @@ private struct MoriIOSProviderDetailSheet: View {
                         if entry == .custom {
                             MoriSettingsField(
                                 label: "Base URL",
-                                subtitle: (!cleanModel.isEmpty && !urlValid)
+                                subtitle: (!trimmedModel.isEmpty && !urlValid)
                                     ? (zh ? "自定义中转需填写有效的 https://（或本机 http://）地址" : "Custom relay requires a valid https:// (or local http://) Base URL")
                                     : nil
                             ) {
@@ -1502,7 +1531,7 @@ private struct MoriIOSProviderDetailSheet: View {
                         }
                     }
 
-                    if !store.connectionState.isConnected {
+                    if !connected {
                         Text(zh ? "当前未连接服务，请先在「设备与同步」确认连接。" : "Backend offline. Check Devices & Sync.")
                             .font(.system(size: 12.5))
                             .foregroundStyle(MoriStyle.danger)
@@ -1512,11 +1541,10 @@ private struct MoriIOSProviderDetailSheet: View {
                             .foregroundStyle(isError ? MoriStyle.danger : store.accent.textColor)
                     }
 
-                    let primaryEnabled = cleanModel.isEmpty ? canSaveKeyOnly : canApplyModel
                     Button { applyToSlot() } label: {
                         HStack(spacing: 8) {
                             if saving { ProgressView().controlSize(.small).tint(MoriStyle.canvas) }
-                            Text(cleanModel.isEmpty
+                            Text(trimmedModel.isEmpty
                                  ? (zh ? "保存密钥到钥匙串" : "Save key to Keychain")
                                  : (zh ? "保存并应用到\(targetRole.title(zh))" : "Save & apply to \(targetRole.title(zh))"))
                                 .font(.system(size: 15.5, weight: .medium))
@@ -1536,7 +1564,6 @@ private struct MoriIOSProviderDetailSheet: View {
         .background(MoriStyle.canvas)
         .foregroundStyle(MoriStyle.ink)
         .scrollIndicators(.hidden)
-        .compositingGroup()
         .preferredColorScheme(preferredScheme)
         .interactiveDismissDisabled(saving)
         .onAppear {

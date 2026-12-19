@@ -308,8 +308,16 @@ public final class CompanionStore: ObservableObject {
     public var pendingSideAttachments: [ImportedWorkspaceFileDTO] { activeSideChat.flatMap { pendingSideAttachmentsBySession[$0.sessionId] } ?? [] }
     public var pendingSideImages: [MessageImageAttachmentDTO] { activeSideChat.flatMap { pendingSideImagesBySession[$0.sessionId] } ?? [] }
 
+    func setIfChanged<T: Equatable>(_ kp: ReferenceWritableKeyPath<CompanionStore, T>, _ value: T) {
+        if self[keyPath: kp] != value { self[keyPath: kp] = value }
+    }
+
     func setSendingSide(_ sending: Bool, for sessionId: String) {
-        if sending { sendingSideSessionIds.insert(sessionId) } else { sendingSideSessionIds.remove(sessionId) }
+        if sending {
+            if !sendingSideSessionIds.contains(sessionId) { sendingSideSessionIds.insert(sessionId) }
+        } else {
+            if sendingSideSessionIds.contains(sessionId) { sendingSideSessionIds.remove(sessionId) }
+        }
     }
 
     // MARK: - Lifecycle & Sync
@@ -352,7 +360,7 @@ public final class CompanionStore: ObservableObject {
             guard myGen == scopeGeneration else { return }
 
             applyStatus(st)
-            mainSession = main.session
+            setIfChanged(\.mainSession, main.session)
             for message in mainMessages where message.systemErrorCode == "CLIENT_ERROR" { failedSends[message.id] = nil }
             applyMainPage(main)
             applyActiveTurnSnapshot(sessionId: main.session.id, active: main.active, snapshot: main.activeTurn)
@@ -360,23 +368,26 @@ public final class CompanionStore: ObservableObject {
                 pendingDeepLinkMessageId = nil
                 Task { await jumpToMainMessage(id: deepLinkMessageId) }
             }
-            sideChats = loadedSides
+            setIfChanged(\.sideChats, loadedSides)
             if let cur = activeSideChatId, !sideChats.contains(where: { $0.sessionId == cur }) { activeSideChatId = nil }
-            if activeSideChatId == nil { activeSideChatId = sideChats.first?.sessionId }
+            if activeSideChatId == nil, let firstSideId = sideChats.first?.sessionId { activeSideChatId = firstSideId }
             if let list = loadedInbox, inboxSeq == inboxRefreshSeq {
                 hasLoadedInbox = true
-                approvals = applyLocalApprovalOutcomes(list)
+                setIfChanged(\.approvals, applyLocalApprovalOutcomes(list))
             }
-            if let work = loadedWork { workSessions = work.sessions; workArtifacts = work.artifacts ?? [] }
-            identityDocs = loadedDocs
-            memories = loadedMems
-            memoryCorrections = loadedCorrections
+            if let work = loadedWork {
+                setIfChanged(\.workSessions, work.sessions)
+                setIfChanged(\.workArtifacts, work.artifacts ?? [])
+            }
+            setIfChanged(\.identityDocs, loadedDocs)
+            setIfChanged(\.memories, loadedMems)
+            setIfChanged(\.memoryCorrections, loadedCorrections)
             hydrateCompanionProfile(from: identityDocs)
             if let models = loadedModels { applyModelSettings(models, fallbackStatus: st) }
-            else { primaryModelName = st.provider?.model ?? st.provider?.name ?? "mock" }
+            else { setIfChanged(\.primaryModelName, st.provider?.model ?? st.provider?.name ?? "mock") }
 
             reconnectAttempt = 0
-            connectionState = .connected
+            setIfChanged(\.connectionState, .connected)
             startWebSocket(generation: myGen, baseURL: base, apiToken: token)
             #if os(macOS)
             ws.sendPresence(focused: NSApp?.isActive == true, activeSessionId: main.session.id)
@@ -392,7 +403,7 @@ public final class CompanionStore: ObservableObject {
                 let previous = barkSettings
                 if let settings = try? await api.getNotificationSettings(baseURL: base),
                    myGen == scopeGeneration, base == serverURL, !isSavingNotifications, previous == barkSettings {
-                    barkSettings = settings
+                    setIfChanged(\.barkSettings, settings)
                 }
             }
             if let activeSideId = activeSideChat?.sessionId { await loadSideChatMessages(sessionId: activeSideId) }
@@ -405,17 +416,17 @@ public final class CompanionStore: ObservableObject {
 
     func applyMainPage(_ page: MainChatResponseDTO) {
         historySeq &+= 1
-        mainMessages = page.messages
-        mainHasMoreMessages = page.hasMore ?? false
-        mainOldestMessageId = page.oldestMessageId ?? page.messages.first?.id
+        setIfChanged(\.mainMessages, page.messages)
+        setIfChanged(\.mainHasMoreMessages, page.hasMore ?? false)
+        setIfChanged(\.mainOldestMessageId, page.oldestMessageId ?? page.messages.first?.id)
     }
 
     func applyStatus(_ st: StatusResponseDTO) {
-        status = st
-        backgroundPaused = st.pauseAllBackground ?? false
-        restorePaused = st.restorePaused ?? false
-        restorePausedReason = st.restorePausedReason
-        if let model = st.provider?.model, !model.isEmpty { primaryModelName = model }
+        setIfChanged(\.status, st)
+        setIfChanged(\.backgroundPaused, st.pauseAllBackground ?? false)
+        setIfChanged(\.restorePaused, st.restorePaused ?? false)
+        setIfChanged(\.restorePausedReason, st.restorePausedReason)
+        if let model = st.provider?.model, !model.isEmpty { setIfChanged(\.primaryModelName, model) }
     }
 
     func reasoningCapability(forSlot slot: String) -> MoriReasoningCapability {
@@ -432,20 +443,20 @@ public final class CompanionStore: ObservableObject {
     }
 
     func applyModelSettings(_ models: ModelSettingsInnerDTO, fallbackStatus: StatusResponseDTO? = nil) {
-        modelSlots = models.slots ?? [:]
-        if let sec = models.secrets { providerSecrets = sec }
+        setIfChanged(\.modelSlots, models.slots ?? [:])
+        if let sec = models.secrets { setIfChanged(\.providerSecrets, sec) }
         if let comp = models.slots?["companion"] {
-            primaryModelName = comp.model ?? comp.name ?? (fallbackStatus?.provider?.model ?? "local")
+            setIfChanged(\.primaryModelName, comp.model ?? comp.name ?? (fallbackStatus?.provider?.model ?? "local"))
             let compCap = MoriEffortCatalog.capability(for: comp)
             let rawComp = comp.reasoningEffort ?? compCap.defaultEffort
-            companionReasoningEffort = compCap.isSupported ? MoriEffortCatalog.clampedEffort(rawComp, in: compCap) : "off"
+            setIfChanged(\.companionReasoningEffort, compCap.isSupported ? MoriEffortCatalog.clampedEffort(rawComp, in: compCap) : "off")
         } else if let st = fallbackStatus {
-            primaryModelName = st.provider?.model ?? st.provider?.name ?? "mock"
+            setIfChanged(\.primaryModelName, st.provider?.model ?? st.provider?.name ?? "mock")
         }
         if let worker = models.slots?["worker"] {
             let workerCap = MoriEffortCatalog.capability(for: worker)
             let rawWorker = worker.reasoningEffort ?? workerCap.defaultEffort
-            workerReasoningEffort = workerCap.isSupported ? MoriEffortCatalog.clampedEffort(rawWorker, in: workerCap) : "off"
+            setIfChanged(\.workerReasoningEffort, workerCap.isSupported ? MoriEffortCatalog.clampedEffort(rawWorker, in: workerCap) : "off")
         }
         for (sid, opts) in conversationOptions {
             guard let effort = opts["effort"] else { continue }
@@ -459,12 +470,13 @@ public final class CompanionStore: ObservableObject {
                 let clamped = MoriEffortCatalog.clampedEffort(effort, in: cap)
                 updated["effort"] = clamped == slotDefault ? nil : clamped
             }
-            conversationOptions[sid] = updated.isEmpty ? nil : updated
+            let nextOpts: [String: String]? = updated.isEmpty ? nil : updated
+            if conversationOptions[sid] != nextOpts { conversationOptions[sid] = nextOpts }
         }
-        if let budget = models.researchDailyBudgetUsd { researchDailyBudgetUsd = budget }
-        if let outreach = models.proactiveOutreachEnabled { proactiveOutreachEnabled = outreach }
-        if let cap = models.proactiveDailyCap { proactiveDailyCap = cap }
-        if let distill = models.webUtilityDistillationEnabled { webUtilityDistillationEnabled = distill }
+        if let budget = models.researchDailyBudgetUsd { setIfChanged(\.researchDailyBudgetUsd, budget) }
+        if let outreach = models.proactiveOutreachEnabled { setIfChanged(\.proactiveOutreachEnabled, outreach) }
+        if let cap = models.proactiveDailyCap { setIfChanged(\.proactiveDailyCap, cap) }
+        if let distill = models.webUtilityDistillationEnabled { setIfChanged(\.webUtilityDistillationEnabled, distill) }
     }
 
     func hydrateCompanionProfile(from docs: [IdentityDocDTO]) {
@@ -472,11 +484,11 @@ public final class CompanionStore: ObservableObject {
         let lines = soul.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         if let heading = lines.first(where: { $0.hasPrefix("#") }) {
             let clean = heading.trimmingCharacters(in: CharacterSet(charactersIn: "# ")).components(separatedBy: "·").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !clean.isEmpty && clean.count <= 16 { companionName = clean }
+            if !clean.isEmpty && clean.count <= 16 { setIfChanged(\.companionName, clean) }
         }
         if let body = lines.first(where: { !$0.hasPrefix("#") }) {
             let sentence = body.components(separatedBy: CharacterSet(charactersIn: "。；.!")).first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? body
-            companionBio = sentence.count <= 36 ? sentence : String(sentence.prefix(34)) + "…"
+            setIfChanged(\.companionBio, sentence.count <= 36 ? sentence : String(sentence.prefix(34)) + "…")
         }
     }
 
@@ -607,7 +619,7 @@ public final class CompanionStore: ObservableObject {
             }
         case .messagesSuperseded(let sid, let ids):
             removeMessages(sessionId: sid, ids: ids)
-            pendingSteerCountBySession[sid] = nil
+            if pendingSteerCountBySession[sid] != nil { pendingSteerCountBySession[sid] = nil }
         case .messageCreated(let sid, let msg):
             flushPendingDeltas()
             upsertMessage(sessionId: sid, message: msg)
@@ -628,7 +640,7 @@ public final class CompanionStore: ObservableObject {
                 #endif
             }
             if msg.role == "assistant" && msg.status == "streaming" {
-                if sid == mainSession?.id { isSendingMain = true }
+                if sid == mainSession?.id { setIfChanged(\.isSendingMain, true) }
                 else if isTrackedSide(sid) { setSendingSide(true, for: sid) }
             }
         case .messageDelta(let sid, let mid, let delta):
@@ -639,7 +651,8 @@ public final class CompanionStore: ObservableObject {
             upsertMessage(sessionId: sid, message: msg)
             pendingSteerCountBySession[sid, default: 0] += 1
         case .turnSteerApplied(let sid, _, let ids):
-            pendingSteerCountBySession[sid] = max(0, (pendingSteerCountBySession[sid] ?? 0) - max(1, ids.count))
+            let nextSteer = max(0, (pendingSteerCountBySession[sid] ?? 0) - max(1, ids.count))
+            if (pendingSteerCountBySession[sid] ?? 0) != nextSteer { pendingSteerCountBySession[sid] = nextSteer }
         case .messageCompleted(let sid, let msg), .messageInterrupted(let sid, let msg):
             flushPendingDeltas()
             finishTurnMessage(sessionId: sid, message: msg)
@@ -651,11 +664,16 @@ public final class CompanionStore: ObservableObject {
             }
         case .sideChatUpdated(let sc):
             guard sc.parentSessionId == mainSession?.id || sideChats.contains(where: { $0.sessionId == sc.sessionId }) else { return }
-            if let i = sideChats.firstIndex(where: { $0.sessionId == sc.sessionId }) { sideChats[i] = sc } else { sideChats.insert(sc, at: 0) }
+            if let i = sideChats.firstIndex(where: { $0.sessionId == sc.sessionId }) {
+                if sideChats[i] != sc { sideChats[i] = sc }
+            } else {
+                sideChats.insert(sc, at: 0)
+            }
         case .identityUpdated:
             Task {
                 if let docs = try? await api.listIdentity(baseURL: serverURL) {
-                    identityDocs = docs; hydrateCompanionProfile(from: docs)
+                    setIfChanged(\.identityDocs, docs)
+                    hydrateCompanionProfile(from: docs)
                 }
             }
         case .inboxUpdated:
@@ -673,13 +691,13 @@ public final class CompanionStore: ObservableObject {
 
     private func finishTurnMessage(sessionId: String, message: MessageDTO) {
         upsertMessage(sessionId: sessionId, message: message)
-        waitingStyles.removeValue(forKey: message.id)
-        liveActivitiesByMessage.removeValue(forKey: message.id)
-        liveReasoningByMessage.removeValue(forKey: message.id)
-        liveApprovalsByMessage.removeValue(forKey: message.id)
-        pendingSteerCountBySession[sessionId] = 0
+        if waitingStyles[message.id] != nil { waitingStyles.removeValue(forKey: message.id) }
+        if liveActivitiesByMessage[message.id] != nil { liveActivitiesByMessage.removeValue(forKey: message.id) }
+        if liveReasoningByMessage[message.id] != nil { liveReasoningByMessage.removeValue(forKey: message.id) }
+        if liveApprovalsByMessage[message.id] != nil { liveApprovalsByMessage.removeValue(forKey: message.id) }
+        if (pendingSteerCountBySession[sessionId] ?? 0) != 0 { pendingSteerCountBySession[sessionId] = 0 }
         turnFinishSeqBySession[sessionId, default: 0] &+= 1
-        if sessionId == mainSession?.id { isSendingMain = false }
+        if sessionId == mainSession?.id { setIfChanged(\.isSendingMain, false) }
         else { setSendingSide(false, for: sessionId) }
 
         // Auto-dispatch next queued Follow-Up item cleanly when a turn completes normally (not on error).
@@ -698,7 +716,7 @@ public final class CompanionStore: ObservableObject {
         let seq = inboxRefreshSeq, gen = scopeGeneration, base = serverURL
         guard let list = try? await api.listInbox(baseURL: base), seq == inboxRefreshSeq, gen == scopeGeneration else { return }
         hasLoadedInbox = true
-        approvals = applyLocalApprovalOutcomes(list)
+        setIfChanged(\.approvals, applyLocalApprovalOutcomes(list))
     }
 
     func applyLocalApprovalOutcomes(_ list: [ApprovalDTO]) -> [ApprovalDTO] {
@@ -723,22 +741,32 @@ public final class CompanionStore: ObservableObject {
 
     func applyActiveTurnSnapshot(sessionId: String, active: Bool?, snapshot: ActiveTurnSnapshotDTO?) {
         let running = (active == true) || (snapshot != nil)
-        if sessionId == mainSession?.id { isSendingMain = running }
+        if sessionId == mainSession?.id { setIfChanged(\.isSendingMain, running) }
         else if isTrackedSide(sessionId) { setSendingSide(running, for: sessionId) }
         guard let snapshot else {
-            if !running { pendingSteerCountBySession[sessionId] = 0 }
+            if !running, (pendingSteerCountBySession[sessionId] ?? 0) != 0 { pendingSteerCountBySession[sessionId] = 0 }
             return
         }
         ensureStreamingPlaceholder(sessionId: sessionId, messageId: snapshot.messageId)
         if !snapshot.tools.isEmpty {
-            liveActivitiesByMessage[snapshot.messageId] = snapshot.tools.map {
+            let nextTools = snapshot.tools.map {
                 LiveToolActivityItem(callId: $0.callId, toolName: $0.toolName, summary: $0.summary, status: $0.status, detail: $0.detail, approval: $0.approval)
             }
+            if liveActivitiesByMessage[snapshot.messageId] != nextTools {
+                liveActivitiesByMessage[snapshot.messageId] = nextTools
+            }
             let apps = snapshot.tools.compactMap(\.approval)
-            if !apps.isEmpty { liveApprovalsByMessage[snapshot.messageId] = apps }
+            if !apps.isEmpty, liveApprovalsByMessage[snapshot.messageId] != apps {
+                liveApprovalsByMessage[snapshot.messageId] = apps
+            }
         }
-        if let rs = snapshot.reasoningSummary, !rs.isEmpty { liveReasoningByMessage[snapshot.messageId] = rs }
-        pendingSteerCountBySession[sessionId] = snapshot.pendingSteerCount ?? 0
+        if let rs = snapshot.reasoningSummary, !rs.isEmpty, liveReasoningByMessage[snapshot.messageId] != rs {
+            liveReasoningByMessage[snapshot.messageId] = rs
+        }
+        let nextSteer = snapshot.pendingSteerCount ?? 0
+        if (pendingSteerCountBySession[sessionId] ?? 0) != nextSteer {
+            pendingSteerCountBySession[sessionId] = nextSteer
+        }
     }
 
     public func effectiveTraceSteps(for message: MessageDTO) -> (steps: [TraceStepItem], isLive: Bool) {
@@ -792,12 +820,14 @@ public final class CompanionStore: ObservableObject {
     private func isTrackedSide(_ sessionId: String) -> Bool { sessionId == activeSideChatId || sideChats.contains(where: { $0.sessionId == sessionId }) }
 
     private func ensureStreamingPlaceholder(sessionId: String, messageId: String) {
-        let placeholder = MessageDTO(id: messageId, sessionId: sessionId, role: "assistant", content: "", status: "streaming", dataClass: "personal", metadata: nil, createdAt: ISO8601DateFormatter().string(from: Date()), updatedAt: nil)
         if sessionId == mainSession?.id {
-            if !mainMessages.contains(where: { $0.id == messageId }) { mainMessages.append(placeholder) }
+            guard !mainMessages.contains(where: { $0.id == messageId }) else { return }
+            mainMessages.append(MessageDTO(id: messageId, sessionId: sessionId, role: "assistant", content: "", status: "streaming", dataClass: "personal", metadata: nil, createdAt: LocalTimestampFormatter.isoString(from: Date()), updatedAt: nil))
         } else if isTrackedSide(sessionId) {
             var arr = sideMessagesBySession[sessionId] ?? []
-            if !arr.contains(where: { $0.id == messageId }) { arr.append(placeholder); sideMessagesBySession[sessionId] = arr }
+            guard !arr.contains(where: { $0.id == messageId }) else { return }
+            arr.append(MessageDTO(id: messageId, sessionId: sessionId, role: "assistant", content: "", status: "streaming", dataClass: "personal", metadata: nil, createdAt: LocalTimestampFormatter.isoString(from: Date()), updatedAt: nil))
+            sideMessagesBySession[sessionId] = arr
         }
     }
 
@@ -811,9 +841,9 @@ public final class CompanionStore: ObservableObject {
         for id in removed {
             pendingTextDeltas["\(sessionId)|\(id)"] = nil
             pendingReasoningDeltas[id] = nil
-            liveActivitiesByMessage[id] = nil
-            liveReasoningByMessage[id] = nil
-            liveApprovalsByMessage[id] = nil
+            if liveActivitiesByMessage[id] != nil { liveActivitiesByMessage[id] = nil }
+            if liveReasoningByMessage[id] != nil { liveReasoningByMessage[id] = nil }
+            if liveApprovalsByMessage[id] != nil { liveApprovalsByMessage[id] = nil }
             failedSends[id] = nil
         }
     }
@@ -879,7 +909,7 @@ public final class CompanionStore: ObservableObject {
                 #if os(iOS)
                 liveReasoningByMessage[entry.messageId, default: ""] += entry.text
                 #endif
-                if entry.sessionId == mainSession?.id { isSendingMain = true }
+                if entry.sessionId == mainSession?.id { if !isSendingMain { isSendingMain = true } }
                 else if isTrackedSide(entry.sessionId) { setSendingSide(true, for: entry.sessionId) }
             }
         }

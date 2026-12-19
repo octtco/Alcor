@@ -54,20 +54,85 @@ public enum RichMarkdownParser {
     }()
 
     public static func parseCached(_ raw: String, cacheable: Bool) -> [RichMarkdownBlock] {
-        guard cacheable else { return parse(raw) }
+        if !cacheable {
+            if raw.utf8.count > 240 {
+                let normalized = raw.contains("\r") ? raw.replacingOccurrences(of: "\r\n", with: "\n") : raw
+                if let splitIdx = findLastSafeStreamingSplit(in: normalized),
+                   splitIdx > normalized.startIndex,
+                   splitIdx < normalized.endIndex {
+                    let prefix = String(normalized[..<splitIdx])
+                    let tail = String(normalized[splitIdx...])
+                    let prefixBlocks = parseCached(prefix, cacheable: true)
+                    let tailBlocks = parseInternal(tail, startId: prefixBlocks.count)
+                    return prefixBlocks + tailBlocks
+                }
+            }
+            return parseInternal(raw, startId: 0)
+        }
         let key = raw as NSString
         if let hit = blockCache.object(forKey: key) { return hit.value }
-        let parsed = parse(raw)
+        let parsed = parseInternal(raw, startId: 0)
         blockCache.setObject(MarkdownCacheBox(parsed), forKey: key)
         return parsed
     }
 
+    private static func findLastSafeStreamingSplit(in text: String) -> String.Index? {
+        var inFence = false
+        var openHTMLClosingTag: String? = nil
+        var prevLineNonEmpty = false
+        var lastSafeSplit: String.Index? = nil
+
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            let lineEnd = text[idx...].firstIndex(of: "\n") ?? text.endIndex
+            let nextIdx = lineEnd < text.endIndex ? text.index(after: lineEnd) : text.endIndex
+            let line = text[idx..<lineEnd]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+
+            if inFence {
+                if trimmed.hasPrefix("```") {
+                    inFence = false
+                }
+            } else if let closing = openHTMLClosingTag {
+                if line.lowercased().contains(closing) {
+                    openHTMLClosingTag = nil
+                }
+            } else {
+                if trimmed.isEmpty {
+                    if prevLineNonEmpty && nextIdx < text.endIndex {
+                        lastSafeSplit = nextIdx
+                    }
+                } else if trimmed.hasPrefix("```") {
+                    inFence = true
+                } else {
+                    let lowerTrim = trimmed.lowercased()
+                    if lowerTrim.hasPrefix("<!doctype html") || lowerTrim.hasPrefix("<html") {
+                        if !lowerTrim.contains("</html>") { openHTMLClosingTag = "</html>" }
+                    } else if lowerTrim.hasPrefix("<svg") {
+                        if !lowerTrim.contains("</svg>") { openHTMLClosingTag = "</svg>" }
+                    } else if let tag = detectBlockHTMLTag(lowerTrim) {
+                        let closing = "</\(tag)>"
+                        if !lowerTrim.contains(closing) { openHTMLClosingTag = closing }
+                    }
+                }
+            }
+
+            prevLineNonEmpty = !trimmed.isEmpty
+            idx = nextIdx
+        }
+        return lastSafeSplit
+    }
+
     public static func parse(_ raw: String) -> [RichMarkdownBlock] {
-        let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        parseInternal(raw, startId: 0)
+    }
+
+    private static func parseInternal(_ raw: String, startId: Int) -> [RichMarkdownBlock] {
+        let normalized = raw.contains("\r") ? raw.replacingOccurrences(of: "\r\n", with: "\n") : raw
         let lines = normalized.components(separatedBy: "\n")
         var blocks: [RichMarkdownBlock] = []
         var idx = 0
-        var nextId = 0
+        var nextId = startId
 
         func allocId() -> Int {
             defer { nextId += 1 }
@@ -368,6 +433,57 @@ public enum RichMarkdownParser {
 
 // MARK: - Native SwiftUI Rich Markdown + Table + Code + H5 Renderer
 
+public struct RichMarkdownContentView: View, Equatable {
+    public let content: String
+    public let accent: ChromaticAccent
+    public let isZh: Bool
+    public let isStreaming: Bool
+    public let compact: Bool
+    public let fontSize: CGFloat
+    public let fontFamily: String
+
+    public init(
+        content: String,
+        accent: ChromaticAccent,
+        isZh: Bool = true,
+        isStreaming: Bool = false,
+        compact: Bool = false,
+        fontSize: CGFloat? = nil,
+        fontFamily: String = "system"
+    ) {
+        self.content = content
+        self.accent = accent
+        self.isZh = isZh
+        self.isStreaming = isStreaming
+        self.compact = compact
+        self.fontSize = fontSize ?? CGFloat(MoriStyle.replySize)
+        self.fontFamily = fontFamily
+    }
+
+    public var body: some View {
+        let blocks = RichMarkdownParser.parseCached(content, cacheable: !isStreaming)
+        let resolvedSize = max(13, min(18, fontSize))
+        VStack(alignment: .leading, spacing: compact ? 8 : 11) {
+            ForEach(blocks) { block in
+                let streamingBlock: Bool = {
+                    if case .htmlBlock(_, _, _, let isClosed) = block { return isStreaming && !isClosed }
+                    return false
+                }()
+                MarkdownBlockView(
+                    block: block,
+                    accent: accent,
+                    isZh: isZh,
+                    isStreamingHTML: streamingBlock,
+                    compact: compact,
+                    bodySize: resolvedSize,
+                    fontFamily: fontFamily
+                )
+                .equatable()
+            }
+        }
+    }
+}
+
 public struct RichMarkdownView: View, Equatable {
     public let content: String
     public let accent: ChromaticAccent
@@ -386,27 +502,36 @@ public struct RichMarkdownView: View, Equatable {
     }
 
     public var body: some View {
-        let blocks = RichMarkdownParser.parseCached(content, cacheable: !isStreaming)
-        VStack(alignment: .leading, spacing: compact ? 8 : 11) {
-            ForEach(blocks) { block in
-                renderBlock(block)
-            }
-        }
+        RichMarkdownContentView(
+            content: content,
+            accent: accent,
+            isZh: isZh,
+            isStreaming: isStreaming,
+            compact: compact,
+            fontSize: CGFloat(prefFontSize),
+            fontFamily: prefFontFamily
+        )
+        .equatable()
     }
+}
 
-    private var bodySize: CGFloat {
-        CGFloat(max(13, min(18, prefFontSize)))
-    }
+private struct MarkdownBlockView: View, Equatable {
+    let block: RichMarkdownBlock
+    let accent: ChromaticAccent
+    let isZh: Bool
+    let isStreamingHTML: Bool
+    let compact: Bool
+    let bodySize: CGFloat
+    let fontFamily: String
 
-    @ViewBuilder
-    private func renderBlock(_ block: RichMarkdownBlock) -> some View {
+    var body: some View {
         switch block {
         case .heading(_, let level, let text):
-            inlineMarkdownText(text, size: headingSize(level), weight: .semibold, color: ChromaticPalette.fgPrimary)
+            inlineMarkdownText(text, size: headingSize(level), weight: .semibold, color: ChromaticPalette.fgPrimary, colorTag: "fgP")
                 .padding(.top, level <= 2 ? 6 : 3)
 
         case .paragraph(_, let text):
-            inlineMarkdownText(text, size: compact ? 13 : bodySize, weight: .regular, color: ChromaticPalette.fgPrimary)
+            inlineMarkdownText(text, size: compact ? 13 : bodySize, weight: .regular, color: ChromaticPalette.fgPrimary, colorTag: "fgP")
                 .lineSpacing(compact ? 3.5 : max(5, bodySize * 0.42))
 
         case .bulletList(_, let items):
@@ -436,7 +561,8 @@ public struct RichMarkdownView: View, Equatable {
                             item.text,
                             size: compact ? 13 : bodySize,
                             weight: .regular,
-                            color: item.checked == true ? ChromaticPalette.fgMuted : ChromaticPalette.fgPrimary
+                            color: item.checked == true ? ChromaticPalette.fgMuted : ChromaticPalette.fgPrimary,
+                            colorTag: item.checked == true ? "fgM" : "fgP"
                         )
                         .strikethrough(item.checked == true)
                         .lineSpacing(compact ? 3.5 : max(4.5, bodySize * 0.36))
@@ -453,7 +579,7 @@ public struct RichMarkdownView: View, Equatable {
                             .font(.system(size: compact ? 12 : bodySize - 1.5, weight: .medium).monospacedDigit())
                             .foregroundStyle(MoriStyle.quiet)
                             .frame(minWidth: 18, alignment: .trailing)
-                        inlineMarkdownText(item.text, size: compact ? 13 : bodySize, weight: .regular, color: ChromaticPalette.fgPrimary)
+                        inlineMarkdownText(item.text, size: compact ? 13 : bodySize, weight: .regular, color: ChromaticPalette.fgPrimary, colorTag: "fgP")
                             .lineSpacing(compact ? 3.5 : max(4.5, bodySize * 0.36))
                     }
                     .padding(.leading, CGFloat(item.indentLevel) * 14)
@@ -465,7 +591,7 @@ public struct RichMarkdownView: View, Equatable {
                 RoundedRectangle(cornerRadius: 1.5)
                     .fill(MoriStyle.line)
                     .frame(width: 2)
-                inlineMarkdownText(text, size: compact ? 12.5 : bodySize - 1, weight: .regular, color: ChromaticPalette.fgSecondary)
+                inlineMarkdownText(text, size: compact ? 12.5 : bodySize - 1, weight: .regular, color: ChromaticPalette.fgSecondary, colorTag: "fgS")
                     .lineSpacing(4)
             }
             .padding(.vertical, 2)
@@ -479,12 +605,14 @@ public struct RichMarkdownView: View, Equatable {
                 accent: accent,
                 compact: compact
             )
+            .equatable()
 
         case .codeBlock(_, let language, let code, _):
             MarkdownCodeBlockView(language: language, code: code, accent: accent, isZh: isZh)
+                .equatable()
 
-        case .htmlBlock(_, let html, let isSVG, let isClosed):
-            HTMLArtifactCard(rawHTML: html, isSVG: isSVG, accent: accent, isZh: isZh, isStreaming: isStreaming && !isClosed)
+        case .htmlBlock(_, let html, let isSVG, _):
+            HTMLArtifactCard(rawHTML: html, isSVG: isSVG, accent: accent, isZh: isZh, isStreaming: isStreamingHTML)
 
         case .divider:
             Rectangle()
@@ -504,14 +632,16 @@ public struct RichMarkdownView: View, Equatable {
         }
     }
 
-    private func inlineMarkdownText(_ raw: String, size: CGFloat, weight: Font.Weight, color: Color) -> Text {
+    private func inlineMarkdownText(_ raw: String, size: CGFloat, weight: Font.Weight, color: Color, colorTag: String) -> Text {
         Text(RichInlineMarkdown.render(
             raw,
             size: size,
             weight: weight,
             color: color,
             accent: accent.textColor,
-            fontFamily: prefFontFamily
+            fontFamily: fontFamily,
+            colorTag: colorTag,
+            accentTag: accent.rawValue
         ))
     }
 }
@@ -537,20 +667,45 @@ public enum RichInlineMarkdown {
         var linkURL: URL? = nil
     }
 
+    private static func hasInlineMarkdownTrigger(_ raw: String) -> Bool {
+        for byte in raw.utf8 {
+            switch byte {
+            case 0x2A, 0x5F, 0x60, 0x5B, 0x7E, 0x3C, 0x5C:
+                return true
+            default:
+                continue
+            }
+        }
+        return false
+    }
+
+    private static func weightTag(_ weight: Font.Weight) -> String {
+        switch weight {
+        case .regular: return "r"
+        case .medium: return "m"
+        case .semibold: return "s"
+        case .bold: return "b"
+        case .light: return "l"
+        default: return "\(weight)"
+        }
+    }
+
     public static func render(
         _ raw: String,
         size: CGFloat,
         weight: Font.Weight,
         color: Color,
         accent: Color,
-        fontFamily: String = "system"
+        fontFamily: String = "system",
+        colorTag: String? = nil,
+        accentTag: String? = nil
     ) -> AttributedString {
-        let cacheKey = "\(size)|\(weight)|\(fontFamily)|\(color.description)|\(accent.description)|\(raw)" as NSString
+        let cTag = colorTag ?? color.description
+        let aTag = accentTag ?? accent.description
+        let cacheKey = "\(size)|\(weightTag(weight))|\(fontFamily)|\(cTag)|\(aTag)|\(raw)" as NSString
         if let cached = inlineCache.object(forKey: cacheKey) {
             return cached.value
         }
-        let chars = Array(raw)
-        var result = AttributedString()
         let baseStyle = InlineStyle(
             size: size,
             baseWeight: weight,
@@ -558,7 +713,13 @@ public enum RichInlineMarkdown {
             accentColor: accent,
             fontFamily: fontFamily
         )
-        parseSegment(chars, from: 0, to: chars.count, style: baseStyle, into: &result)
+        var result = AttributedString()
+        if !hasInlineMarkdownTrigger(raw) {
+            appendStyled(raw, style: baseStyle, into: &result)
+        } else {
+            let chars = Array(raw)
+            parseSegment(chars, from: 0, to: chars.count, style: baseStyle, into: &result)
+        }
         inlineCache.setObject(MarkdownCacheBox(result), forKey: cacheKey)
         return result
     }
@@ -1073,7 +1234,7 @@ public enum RichInlineMarkdown {
 
 // MARK: - Containerless Gallery Hairline Ledger Table (Demo 3 Signature!)
 
-private struct MarkdownLedgerTableView: View {
+private struct MarkdownLedgerTableView: View, Equatable {
     let headers: [String]
     let alignments: [MarkdownTableAlign]
     let rows: [[String]]
@@ -1090,7 +1251,9 @@ private struct MarkdownLedgerTableView: View {
                             size: 11,
                             weight: .semibold,
                             color: ChromaticPalette.fgMuted,
-                            accent: accent.color
+                            accent: accent.color,
+                            colorTag: "fgM",
+                            accentTag: "\(accent.rawValue).c"
                         ))
                         .gridColumnAlignment(gridAlignment(for: col))
                         .padding(.vertical, 8)
@@ -1114,7 +1277,9 @@ private struct MarkdownLedgerTableView: View {
                                         size: compact ? 12.5 : 13,
                                         weight: col == 0 ? .medium : .regular,
                                         color: col == 0 ? ChromaticPalette.fgPrimary : ChromaticPalette.fgSecondary,
-                                        accent: accent.textColor
+                                        accent: accent.textColor,
+                                        colorTag: col == 0 ? "fgP" : "fgS",
+                                        accentTag: accent.rawValue
                                     ))
                                 }
                             }
@@ -1154,13 +1319,17 @@ private struct MarkdownLedgerTableView: View {
 
 // MARK: - Sculpted Porcelain Code Block with 1-Click Copy
 
-private struct MarkdownCodeBlockView: View {
+private struct MarkdownCodeBlockView: View, Equatable {
     let language: String
     let code: String
     let accent: ChromaticAccent
     let isZh: Bool
 
     @State private var copied = false
+
+    static func == (lhs: MarkdownCodeBlockView, rhs: MarkdownCodeBlockView) -> Bool {
+        lhs.language == rhs.language && lhs.code == rhs.code && lhs.accent == rhs.accent && lhs.isZh == rhs.isZh
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {

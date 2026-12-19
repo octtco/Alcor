@@ -1,8 +1,11 @@
 import SwiftUI
+import ImageIO
 #if os(macOS)
 import AppKit
+public typealias MoriPlatformImage = NSImage
 #else
 import UIKit
+public typealias MoriPlatformImage = UIImage
 #endif
 
 // MARK: - Proxy-Bypassing Local Workspace Image Cache
@@ -11,6 +14,7 @@ public final class WorkspaceImageCache: @unchecked Sendable {
     public static let shared = WorkspaceImageCache()
 
     private let cache = NSCache<NSString, NSData>()
+    private let decodedCache = NSCache<NSString, MoriPlatformImage>()
     private let directSession: URLSession
     private let remoteSession: URLSession
     private let tokenLock = NSLock()
@@ -22,7 +26,10 @@ public final class WorkspaceImageCache: @unchecked Sendable {
         let changed = apiToken != clean
         apiToken = clean
         tokenLock.unlock()
-        if changed { cache.removeAllObjects() }
+        if changed {
+            cache.removeAllObjects()
+            decodedCache.removeAllObjects()
+        }
     }
 
     private func currentToken() -> String {
@@ -34,6 +41,8 @@ public final class WorkspaceImageCache: @unchecked Sendable {
     private init() {
         cache.countLimit = 80
         cache.totalCostLimit = 64 * 1024 * 1024
+        decodedCache.countLimit = 120
+        decodedCache.totalCostLimit = 48 * 1024 * 1024
         let pair = BackendSessionRouter.makeSessions(requestTimeout: 15, resourceTimeout: 30)
         self.directSession = pair.direct
         self.remoteSession = pair.remote
@@ -42,6 +51,77 @@ public final class WorkspaceImageCache: @unchecked Sendable {
     public func store(data: Data, baseURL: String, workspacePath: String) {
         let key = "\(baseURL)|\(workspacePath)" as NSString
         cache.setObject(data as NSData, forKey: key, cost: data.count)
+    }
+
+    private func decodedCacheKey(baseURL: String, workspacePath: String, maxPixelSize: Int?) -> NSString {
+        "\(baseURL)|\(workspacePath)|\(maxPixelSize ?? 0)" as NSString
+    }
+
+    private static func decodedCost(for image: MoriPlatformImage) -> Int {
+        #if os(macOS)
+        if let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            return max(1, cg.width * cg.height * 4)
+        }
+        return max(1, Int(image.size.width) * Int(image.size.height) * 4)
+        #else
+        if let cg = image.cgImage {
+            return max(1, cg.width * cg.height * 4)
+        }
+        let scale = max(1, image.scale)
+        return max(1, Int(image.size.width * scale) * Int(image.size.height * scale) * 4)
+        #endif
+    }
+
+    public static func decodeImageOffMain(from data: Data, maxPixelSize: Int?) async -> MoriPlatformImage? {
+        await Task.detached(priority: .userInitiated) {
+            Self.decodeImageSync(from: data, maxPixelSize: maxPixelSize)
+        }.value
+    }
+
+    private static func decodeImageSync(from data: Data, maxPixelSize: Int?) -> MoriPlatformImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            return MoriPlatformImage(data: data)
+        }
+        let cgImage: CGImage?
+        if let maxPixelSize, maxPixelSize > 0 {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            ]
+            cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        } else {
+            let options: [CFString: Any] = [
+                kCGImageSourceShouldCacheImmediately: true,
+            ]
+            cgImage = CGImageSourceCreateImageAtIndex(source, 0, options as CFDictionary)
+        }
+        guard let cgImage else { return MoriPlatformImage(data: data) }
+        #if os(macOS)
+        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        #else
+        return UIImage(cgImage: cgImage)
+        #endif
+    }
+
+    public func cachedDecodedImage(baseURL: String, workspacePath: String, maxPixelSize: Int?) -> MoriPlatformImage? {
+        decodedCache.object(forKey: decodedCacheKey(baseURL: baseURL, workspacePath: workspacePath, maxPixelSize: maxPixelSize))
+    }
+
+    public func loadDecodedImage(baseURL: String, workspacePath: String, maxPixelSize: Int?) async -> MoriPlatformImage? {
+        let dKey = decodedCacheKey(baseURL: baseURL, workspacePath: workspacePath, maxPixelSize: maxPixelSize)
+        if let hit = decodedCache.object(forKey: dKey) {
+            return hit
+        }
+        guard let data = await load(baseURL: baseURL, workspacePath: workspacePath) else {
+            return nil
+        }
+        guard let decoded = await Self.decodeImageOffMain(from: data, maxPixelSize: maxPixelSize) else {
+            return nil
+        }
+        decodedCache.setObject(decoded, forKey: dKey, cost: Self.decodedCost(for: decoded))
+        return decoded
     }
 
     public func load(baseURL: String, workspacePath: String) async -> Data? {
@@ -138,6 +218,14 @@ public enum NativeImageCodec {
         #endif
     }
 
+    public static func makeSwiftUIImage(from image: MoriPlatformImage) -> Image {
+        #if os(macOS)
+        return Image(nsImage: image)
+        #else
+        return Image(uiImage: image)
+        #endif
+    }
+
     public static func makeSwiftUIImage(from data: Data) -> Image? {
         #if os(macOS)
         guard let nsImage = NSImage(data: data) else { return nil }
@@ -183,7 +271,7 @@ public extension NativeClipboard {
 
 // MARK: - Message Inline Image Strip + Fullscreen Lightbox
 
-public struct MessageImageStrip: View {
+public struct MessageImageStrip: View, Equatable {
     public let images: [MessageImageAttachmentDTO]
     public let serverURL: String
     public let accent: ChromaticAccent
@@ -201,6 +289,10 @@ public struct MessageImageStrip: View {
         self.serverURL = serverURL
         self.accent = accent
         self.compact = compact
+    }
+
+    public static func == (lhs: MessageImageStrip, rhs: MessageImageStrip) -> Bool {
+        lhs.images == rhs.images && lhs.serverURL == rhs.serverURL && lhs.accent == rhs.accent && lhs.compact == rhs.compact
     }
 
     public var body: some View {
@@ -285,17 +377,45 @@ public struct WorkspaceAsyncThumbnail: View {
     public let cornerRadius: CGFloat
     public var fit: Bool = false
 
-    @State private var imageData: Data? = nil
+    @State private var decodedImage: MoriPlatformImage?
     @State private var failed: Bool = false
 
+    private static func thumbnailPixelCap(width: CGFloat, height: CGFloat) -> Int {
+        max(120, Int(ceil(max(width, height) * 3)))
+    }
+
+    public init(
+        workspacePath: String,
+        serverURL: String,
+        width: CGFloat,
+        height: CGFloat,
+        cornerRadius: CGFloat,
+        fit: Bool = false
+    ) {
+        self.workspacePath = workspacePath
+        self.serverURL = serverURL
+        self.width = width
+        self.height = height
+        self.cornerRadius = cornerRadius
+        self.fit = fit
+        let cap = Self.thumbnailPixelCap(width: width, height: height)
+        self._decodedImage = State(initialValue: WorkspaceImageCache.shared.cachedDecodedImage(
+            baseURL: serverURL,
+            workspacePath: workspacePath,
+            maxPixelSize: cap
+        ))
+    }
+
     public var body: some View {
+        let pixelCap = Self.thumbnailPixelCap(width: width, height: height)
         ZStack {
             if !fit {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(ChromaticPalette.bgWell)
             }
 
-            if let imageData, let img = NativeImageCodec.makeSwiftUIImage(from: imageData) {
+            if let decodedImage {
+                let img = NativeImageCodec.makeSwiftUIImage(from: decodedImage)
                 if fit {
                     img
                         .resizable()
@@ -323,11 +443,23 @@ public struct WorkspaceAsyncThumbnail: View {
         }
         .frame(width: fit ? nil : width, height: fit ? nil : height)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .task(id: "\(serverURL)|\(workspacePath)") {
+        .task(id: "\(serverURL)|\(workspacePath)|\(pixelCap)") {
             failed = false
-            let loaded = await WorkspaceImageCache.shared.load(baseURL: serverURL, workspacePath: workspacePath)
-            if let loaded {
-                imageData = loaded
+            if let cached = WorkspaceImageCache.shared.cachedDecodedImage(
+                baseURL: serverURL,
+                workspacePath: workspacePath,
+                maxPixelSize: pixelCap
+            ) {
+                decodedImage = cached
+                return
+            }
+            decodedImage = nil
+            if let loaded = await WorkspaceImageCache.shared.loadDecodedImage(
+                baseURL: serverURL,
+                workspacePath: workspacePath,
+                maxPixelSize: pixelCap
+            ) {
+                decodedImage = loaded
             } else {
                 failed = true
             }
@@ -341,7 +473,20 @@ private struct WorkspaceImageLightbox: View {
     let accent: ChromaticAccent
 
     @Environment(\.dismiss) private var dismiss
-    @State private var imageData: Data? = nil
+    @State private var decodedImage: MoriPlatformImage?
+
+    private static let lightboxMaxPixelSize = 2048
+
+    init(image: MessageImageAttachmentDTO, serverURL: String, accent: ChromaticAccent) {
+        self.image = image
+        self.serverURL = serverURL
+        self.accent = accent
+        self._decodedImage = State(initialValue: WorkspaceImageCache.shared.cachedDecodedImage(
+            baseURL: serverURL,
+            workspacePath: image.workspacePath,
+            maxPixelSize: Self.lightboxMaxPixelSize
+        ))
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -376,8 +521,8 @@ private struct WorkspaceImageLightbox: View {
 
             ZStack {
                 ChromaticPalette.bgCanvas.ignoresSafeArea()
-                if let imageData, let img = NativeImageCodec.makeSwiftUIImage(from: imageData) {
-                    img
+                if let decodedImage {
+                    NativeImageCodec.makeSwiftUIImage(from: decodedImage)
                         .resizable()
                         .aspectRatio(contentMode: .fit)
                         .padding(20)
@@ -390,8 +535,20 @@ private struct WorkspaceImageLightbox: View {
         #if os(macOS)
         .frame(minWidth: 560, idealWidth: 720, minHeight: 440, idealHeight: 560)
         #endif
-        .task {
-            imageData = await WorkspaceImageCache.shared.load(baseURL: serverURL, workspacePath: image.workspacePath)
+        .task(id: "\(serverURL)|\(image.workspacePath)") {
+            if let cached = WorkspaceImageCache.shared.cachedDecodedImage(
+                baseURL: serverURL,
+                workspacePath: image.workspacePath,
+                maxPixelSize: Self.lightboxMaxPixelSize
+            ) {
+                decodedImage = cached
+                return
+            }
+            decodedImage = await WorkspaceImageCache.shared.loadDecodedImage(
+                baseURL: serverURL,
+                workspacePath: image.workspacePath,
+                maxPixelSize: Self.lightboxMaxPixelSize
+            )
         }
     }
 }
