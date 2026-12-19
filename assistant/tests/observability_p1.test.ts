@@ -8,6 +8,7 @@ import { TraceStore } from "../src/agent/observability/trace_store.ts";
 import { providerStreamError } from "../src/agent/providers/http_retry.ts";
 import { MockModelProvider } from "../src/agent/providers/mock.ts";
 import { OpenAIResponsesProvider } from "../src/agent/providers/openai.ts";
+import { LocalFileSecretStore } from "../src/kernel/cred_broker.ts";
 import { bootstrapAssistant, loadConfig } from "../src/main.ts";
 import type { ContextManifest, ModelProvider, ModelStreamChunk } from "../src/types.ts";
 
@@ -433,6 +434,7 @@ describe("Observability P1: Full 6-Hop Traceability, Crash-Safe ACP NDJSON, T5/T
 
     const app = bootstrapAssistant(loadConfig(["--data-dir", dataDir, "--port", "0"]), {
       provider: new MockModelProvider(),
+      secretStore: new LocalFileSecretStore(dataDir),
       disableBackgroundTimers: true,
       env: { ...process.env, AGY_BIN: mockBin },
     });
@@ -551,6 +553,7 @@ describe("Observability P1: Full 6-Hop Traceability, Crash-Safe ACP NDJSON, T5/T
     let fetchCalls = 0;
     const app = bootstrapAssistant(loadConfig(["--data-dir", dataDir, "--port", "0"]), {
       provider: new MockModelProvider(),
+      secretStore: new LocalFileSecretStore(dataDir),
       disableBackgroundTimers: true,
       learningProposalExtractor: async (packet) => ({
         decisions: [
@@ -638,6 +641,7 @@ describe("Observability P1: Full 6-Hop Traceability, Crash-Safe ACP NDJSON, T5/T
     const dataDir = makeTempDir("mori-p1-t5-");
     const app = bootstrapAssistant(loadConfig(["--data-dir", dataDir, "--port", "0"]), {
       provider: new MockModelProvider(),
+      secretStore: new LocalFileSecretStore(dataDir),
       disableBackgroundTimers: true,
       debugWireCapture: "24h",
     });
@@ -733,6 +737,7 @@ describe("Observability P1: Full 6-Hop Traceability, Crash-Safe ACP NDJSON, T5/T
     const dataDir = makeTempDir("mori-p1-t6-gc-");
     const app = bootstrapAssistant(loadConfig(["--data-dir", dataDir, "--port", "0"]), {
       provider: new MockModelProvider(),
+      secretStore: new LocalFileSecretStore(dataDir),
       disableBackgroundTimers: true,
     });
     try {
@@ -881,6 +886,7 @@ describe("Observability P1: Full 6-Hop Traceability, Crash-Safe ACP NDJSON, T5/T
     const dataDir = makeTempDir("mori-p1-review-a-");
     const app = bootstrapAssistant(loadConfig(["--data-dir", dataDir, "--port", "0"]), {
       provider: new MockModelProvider(),
+      secretStore: new LocalFileSecretStore(dataDir),
       disableBackgroundTimers: true,
       debugWireCapture: "24h",
     });

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { CredentialBroker } from "../src/kernel/cred_broker.ts";
 import { KernelDatabase } from "../src/kernel/db.ts";
 
 const assistantDir = path.resolve(import.meta.dir, "..");
@@ -326,6 +327,26 @@ describe("Architecture Guard (kernel <- agent & TS <-> Swift contract)", () => {
         const forbidden = relTarget.startsWith(`agent${path.sep}server${path.sep}`) || relTarget === "main.ts";
         expect({ file: rel, spec, forbidden }).toEqual({ file: rel, spec, forbidden: false });
       }
+    }
+  });
+
+  test("tests never touch real macOS Keychain (CredentialBroker defaults to local_file under bun test)", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-arch-keychain-guard-"));
+    try {
+      const broker = new CredentialBroker({}, { dataDir: tmpDir });
+      expect(broker.getStoreKind()).toBe("local_file");
+      const defaultBroker = new CredentialBroker({});
+      expect(defaultBroker.getStoreKind()).toBe("local_file");
+
+      const testsDir = path.join(assistantDir, "tests");
+      for (const file of walkTs(testsDir)) {
+        if (path.basename(file) === "arch_guard.test.ts") continue;
+        const content = fs.readFileSync(file, "utf8");
+        expect({ file: path.basename(file), instantiatesKeychain: /\bnew\s+MacKeychainSecretStore\b/.test(content) })
+          .toEqual({ file: path.basename(file), instantiatesKeychain: false });
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });
