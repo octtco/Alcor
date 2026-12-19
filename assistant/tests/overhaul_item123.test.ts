@@ -106,6 +106,7 @@ describe("Core flows: Side Chat anchor & auto-distill, Worker clarification & In
     await app.runtime.waitForSessionIdle(workSession.id);
     expect(app.db.getSession(workSession.id)?.status).not.toBe("paused");
 
+    app.toolGateway.policy.setRule(app.toolGateway.getDescriptor("calendar_create_event")!, { mode: "single_approval", enabled: true });
     const queued = await app.toolGateway.invoke(
       "calendar_create_event",
       { calendarName: "Work", title: "架构评审", startIso: "2026-12-09T10:00:00+08:00", endIso: "2026-12-09T11:00:00+08:00" },
