@@ -846,6 +846,47 @@ describe("Phase 2A — DreamingService (Offline Consolidation, No-Op Gating & Ta
       h.cleanup();
     }
   });
+
+  test("P1-3: global tail notices are strictly restricted to primary bot sessions and never leak to A06 side chats, restricted, non-primary, or work sessions", () => {
+    const h = createHarness();
+    try {
+      const dreaming = new DreamingService({
+        dataDir: h.dataDir,
+        db: h.db,
+        cognitiveIndex: h.cognitiveIndex,
+        feedbackLedger: h.feedbackLedger,
+        acpCapabilityStore: h.acpCapabilityStore,
+      });
+
+      const primaryBot = h.db.getOrCreatePrimaryBotSession();
+      const sideChat = seedSideChat(h.db, primaryBot.id, "私密旁聊");
+      const nonPrimaryBot = h.db.createSession({ kind: "bot", channel: "native", title: "次级对话" });
+      const restrictedBot = h.db.createSession({ kind: "bot", channel: "native", title: "受限对话", dataClass: "restricted" });
+      const workSession = h.db.createSession({ kind: "work", channel: "work", title: "后台任务", parentSessionId: primaryBot.id });
+
+      dreaming.enqueueTailNotice({ id: "g_dream_1", source: "dreaming", text: "主会话偏好「先给结论」已晋升" });
+      dreaming.enqueueTailNotice({ id: "g_evo_1", source: "evolution", text: "自演进提案 evo_demo 已合并" });
+
+      // Side chat, non-primary bot, restricted bot, and work sessions NEVER see or consume global tail notices.
+      for (const blocked of [sideChat, nonPrimaryBot, restrictedBot, workSession]) {
+        expect(dreaming.peekPendingTailNotices(blocked.id)).toEqual([]);
+        expect(dreaming.consumePendingTailNotices(blocked.id)).toEqual([]);
+      }
+
+      // Primary bot session STILL receives all global tail notices once, then drains to [].
+      expect(dreaming.peekPendingTailNotices(primaryBot.id)).toEqual([
+        "[dreaming] 主会话偏好「先给结论」已晋升",
+        "[evolution] 自演进提案 evo_demo 已合并",
+      ]);
+      expect(dreaming.consumePendingTailNotices(primaryBot.id)).toEqual([
+        "[dreaming] 主会话偏好「先给结论」已晋升",
+        "[evolution] 自演进提案 evo_demo 已合并",
+      ]);
+      expect(dreaming.consumePendingTailNotices(primaryBot.id)).toEqual([]);
+    } finally {
+      h.cleanup();
+    }
+  });
 });
 
 describe("Phase 2A — WorkDistillationService & work_distill Tool (Evidence, A06, V05 & Redaction)", () => {

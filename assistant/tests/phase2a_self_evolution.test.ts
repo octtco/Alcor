@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  buildSanitizedVerifyEnv,
   createSelfEvolutionTool,
   SELF_EVOLUTION_APPROVAL_KIND,
   SELF_EVOLUTION_STATE_KEY,
@@ -58,7 +59,9 @@ function createTempGitRepo(): string {
 
 function createHarness(options: {
   verifyCommandRunner?: NonNullable<ConstructorParameters<typeof SelfEvolutionService>[0]["verifyCommandRunner"]>;
+  useDefaultVerifyRunner?: boolean;
   postMergeHealthCheck?: ConstructorParameters<typeof SelfEvolutionService>[0]["postMergeHealthCheck"];
+  getDynamicSecrets?: ConstructorParameters<typeof SelfEvolutionService>[0]["getDynamicSecrets"];
   onInboxUpdated?: (approvalId: string) => void;
   onProposalApplied?: ConstructorParameters<typeof SelfEvolutionService>[0]["onProposalApplied"];
 } = {}) {
@@ -81,13 +84,16 @@ function createHarness(options: {
     ledger,
     onInboxUpdated: options.onInboxUpdated,
     onProposalApplied: options.onProposalApplied,
-    verifyCommandRunner: options.verifyCommandRunner ?? (async () => ({
-      ok: true,
-      exitCode: 0,
-      output: "ALL VERIFY GATES PASSED",
-      durationMs: 12,
-    })),
+    verifyCommandRunner: options.useDefaultVerifyRunner
+      ? undefined
+      : (options.verifyCommandRunner ?? (async () => ({
+          ok: true,
+          exitCode: 0,
+          output: "ALL VERIFY GATES PASSED",
+          durationMs: 12,
+        }))),
     postMergeHealthCheck: options.postMergeHealthCheck,
+    getDynamicSecrets: options.getDynamicSecrets,
   });
 
   return { dataDir, repoRoot, db, ledger, toolGateway, service, credBroker };
@@ -507,9 +513,12 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
     expect(rolledBack.rollbackReason).toContain("health probe crashed");
     expect(git(repoRoot, ["rev-parse", "HEAD"])).toBe(preMergeHead);
     expect(fs.existsSync(path.join(repoRoot, "assistant/src/agent/throw_rb.ts"))).toBe(false);
+    // P2-1: Worktree and evo/* branch are cleaned up after successful auto-rollback.
+    expect(fs.existsSync(p.worktreePath!)).toBe(false);
+    expect(git(repoRoot, ["branch", "--list", p.branchName!])).toBe("");
   });
 
-  test("automatic rollback: postMergeHealthCheck failure resets main repo HEAD to exact preMergeHeadSha", async () => {
+  test("automatic rollback: postMergeHealthCheck failure resets main repo HEAD to exact preMergeHeadSha and cleans up worktree & evo/* branch", async () => {
     const appliedEvents: string[] = [];
     const { repoRoot, db, ledger, service } = createHarness({
       postMergeHealthCheck: async () => ({ ok: false, detail: "Post-merge smoke test failed: boot regression" }),
@@ -545,6 +554,9 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
     expect(rolledBack.rollbackReason).toContain("boot regression");
     expect(git(repoRoot, ["rev-parse", "HEAD"])).toBe(preMergeHead);
     expect(fs.existsSync(path.join(repoRoot, "assistant/src/agent/regressed.ts"))).toBe(false);
+    // P2-1: Worktree and evo/* branch must not leak on disk after auto-rollback.
+    expect(fs.existsSync(p.worktreePath!)).toBe(false);
+    expect(git(repoRoot, ["branch", "--list", p.branchName!])).toBe("");
     expect(appliedEvents).toEqual([]);
     expect(db.listAuditEvents(30).some((ev) => ev.eventType === "evolution.rolled_back")).toBe(true);
   });
@@ -679,5 +691,348 @@ describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () 
     );
     expect(listRes.execution.status).toBe("completed");
     expect((listRes.execution.result as { proposals: Array<{ id: string }> }).proposals.some((p) => p.id === createdId)).toBe(true);
+  });
+
+  test("P1-1: buildSanitizedVerifyEnv & default verify subprocess strip host secrets and redact verify output before persistence", async () => {
+    // 1. Allowlist env builder strips all secret/proxy/unknown variables while preserving minimal safe vars.
+    const sanitized = buildSanitizedVerifyEnv({
+      PATH: "/usr/bin:/bin",
+      HOME: "/tmp/home",
+      USER: "tester",
+      SHELL: "/bin/zsh",
+      TMPDIR: "/tmp",
+      LANG: "en_US.UTF-8",
+      LC_ALL: "en_US.UTF-8",
+      TERM: "xterm-256color",
+      BUN_INSTALL: "/tmp/bun",
+      OPENAI_API_KEY: "sk-proj-host1234567890abcdef",
+      ANTHROPIC_API_KEY: "sk-ant-host1234567890abcdef",
+      GITHUB_TOKEN: "ghp_1234567890abcdefghij1234567890",
+      AWS_SECRET_ACCESS_KEY: "super-secret-aws",
+      DB_PASSWORD: "super-secret-password",
+      CUSTOM_AUTH_HEADER: "Bearer secret",
+      SESSION_COOKIE: "sid=secret",
+      SSH_PRIVATE_KEY: "private-pem",
+      GOOGLE_CREDENTIAL: "cred-val",
+      HTTP_PROXY: "http://user:pass@proxy.local:8080",
+      RANDOM_HOST_VAR: "should-not-leak",
+    });
+    expect(sanitized.PATH).toBe("/usr/bin:/bin");
+    expect(sanitized.HOME).toBe("/tmp/home");
+    expect(sanitized.ASSISTANT_DISABLE_KEYCHAIN).toBe("1");
+    expect(sanitized.NODE_ENV).toBe("test");
+    expect(sanitized.NO_PROXY).toBe("127.0.0.1,localhost,::1");
+    expect(sanitized.no_proxy).toBe("127.0.0.1,localhost,::1");
+    for (const stripped of [
+      "OPENAI_API_KEY",
+      "ANTHROPIC_API_KEY",
+      "GITHUB_TOKEN",
+      "AWS_SECRET_ACCESS_KEY",
+      "DB_PASSWORD",
+      "CUSTOM_AUTH_HEADER",
+      "SESSION_COOKIE",
+      "SSH_PRIVATE_KEY",
+      "GOOGLE_CREDENTIAL",
+      "HTTP_PROXY",
+      "RANDOM_HOST_VAR",
+    ]) {
+      expect(sanitized[stripped]).toBeUndefined();
+    }
+
+    // 2. End-to-end default verify subprocess does NOT inherit host secrets.
+    const hDefault = createHarness({ useDefaultVerifyRunner: true });
+    writeFileRel(
+      hDefault.repoRoot,
+      "assistant/package.json",
+      JSON.stringify({
+        name: "verify-env-test",
+        scripts: {
+          verify: "bun -e 'console.log(JSON.stringify({ openai: process.env.OPENAI_API_KEY ?? null, tok: process.env.ALCOR_TEST_TOKEN ?? null, keychain: process.env.ASSISTANT_DISABLE_KEYCHAIN ?? null, nodeEnv: process.env.NODE_ENV ?? null }))'",
+        },
+      }),
+    );
+    git(hDefault.repoRoot, ["add", "assistant/package.json"]);
+    git(hDefault.repoRoot, ["commit", "-m", "add test package.json for default verify runner"]);
+
+    const prevOpenAI = process.env.OPENAI_API_KEY;
+    const prevCustomTok = process.env.ALCOR_TEST_TOKEN;
+    process.env.OPENAI_API_KEY = "sk-proj-hostleakguard1234567890";
+    process.env.ALCOR_TEST_TOKEN = "ghp_hostleakguard1234567890abcdef";
+    try {
+      const pSub = hDefault.service.prepareWorktree(hDefault.service.createProposal({
+        title: "Verify subprocess env isolation",
+        summary: "Ensure default verify runner strips host secrets",
+        rationale: "P1-1 regression test",
+        evidenceRefs: ["trace:p1_1_sub"],
+        implementerAgentId: "codex",
+      }).id);
+      writeFileRel(pSub.worktreePath!, "assistant/src/agent/env_probe.ts", "export const ENV_OK = true;\n");
+      git(pSub.worktreePath!, ["add", "assistant/src/agent/env_probe.ts"]);
+      git(pSub.worktreePath!, ["commit", "-m", "add env_probe"]);
+
+      const vSub = await hDefault.service.verifyWorktree(pSub.id);
+      expect(vSub.status).toBe("reviewing");
+      expect(vSub.verifyPassed).toBe(true);
+      const jsonLine = vSub.verifySummary!.outputPreview
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find((l) => l.startsWith("{") && l.endsWith("}"));
+      expect(jsonLine).toBeTruthy();
+      const parsedOut = JSON.parse(jsonLine!) as Record<string, string | null>;
+      expect(parsedOut).toEqual({
+        openai: null,
+        tok: null,
+        keychain: "1",
+        nodeEnv: "test",
+      });
+      expect(vSub.verifySummary!.outputPreview).not.toContain("sk-proj-hostleakguard1234567890");
+      expect(vSub.verifySummary!.outputPreview).not.toContain("ghp_hostleakguard1234567890abcdef");
+    } finally {
+      if (prevOpenAI === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = prevOpenAI;
+      if (prevCustomTok === undefined) delete process.env.ALCOR_TEST_TOKEN;
+      else process.env.ALCOR_TEST_TOKEN = prevCustomTok;
+    }
+
+    // 3. Even if a custom runner emits secrets, verify.json and verifySummary.outputPreview are redacted before persistence.
+    const liveRelaySecret = "relay-live-secret-canary-987654";
+    const hRedact = createHarness({
+      getDynamicSecrets: () => [liveRelaySecret],
+      verifyCommandRunner: async () => ({
+        ok: true,
+        exitCode: 0,
+        output: [
+          "OPENAI_API_KEY=sk-proj-leakedoutput1234567890abcd",
+          "Authorization: Bearer leaked_bearer_token_abcdef123456",
+          "GH=ghp_1234567890abcdefghij1234567890",
+          `RELAY=${liveRelaySecret}`,
+        ].join("\n"),
+        durationMs: 15,
+      }),
+    });
+    const pRed = hRedact.service.prepareWorktree(hRedact.service.createProposal({
+      title: "Verify output redaction",
+      summary: "Redact secret patterns and dynamic secrets",
+      rationale: "P1-1 output persistence guard",
+      evidenceRefs: ["trace:p1_1_redact"],
+      implementerAgentId: "codex",
+    }).id);
+    writeFileRel(pRed.worktreePath!, "assistant/src/agent/redacted_ok.ts", "export const R = 1;\n");
+    git(pRed.worktreePath!, ["add", "assistant/src/agent/redacted_ok.ts"]);
+    git(pRed.worktreePath!, ["commit", "-m", "add redacted_ok"]);
+
+    const vRed = await hRedact.service.verifyWorktree(pRed.id);
+    expect(vRed.status).toBe("reviewing");
+    const persistedVerifyJson = fs.readFileSync(vRed.verifySummary!.artifactPath, "utf8");
+    const persistedProposal = JSON.stringify(hRedact.service.getProposal(pRed.id));
+    for (const secret of [
+      "sk-proj-leakedoutput1234567890abcd",
+      "leaked_bearer_token_abcdef123456",
+      "ghp_1234567890abcdefghij1234567890",
+      liveRelaySecret,
+    ]) {
+      expect(vRed.verifySummary!.outputPreview).not.toContain(secret);
+      expect(persistedVerifyJson).not.toContain(secret);
+      expect(persistedProposal).not.toContain(secret);
+    }
+    expect(vRed.verifySummary!.outputPreview).toContain("[REDACTED:");
+    expect(persistedVerifyJson).toContain("[REDACTED:LIVE_SECRET]");
+  });
+
+  test("P1-2: closes cross-model self-review bypass when implementerAgentId is omitted or allowSameAgentFallback is passed", async () => {
+    let verifyInvocations = 0;
+    const { dataDir, repoRoot, db, ledger, service } = createHarness({
+      verifyCommandRunner: async () => {
+        verifyInvocations += 1;
+        return { ok: true, exitCode: 0, output: "ok", durationMs: 5 };
+      },
+    });
+
+    // 1. Omitting implementerAgentId blocks verifyWorktree BEFORE running verifyCommandRunner.
+    const pMissingImpl = service.prepareWorktree(service.createProposal({
+      title: "Omitted implementer bypass attempt",
+      summary: "Tries to skip implementerAgentId",
+      rationale: "P1-2 regression test",
+      evidenceRefs: ["trace:p1_2_no_impl"],
+    }).id);
+    writeFileRel(pMissingImpl.worktreePath!, "assistant/src/agent/no_impl.ts", "export const X = 1;\n");
+    git(pMissingImpl.worktreePath!, ["add", "assistant/src/agent/no_impl.ts"]);
+    git(pMissingImpl.worktreePath!, ["commit", "-m", "add no_impl"]);
+
+    const vMissing = await service.verifyWorktree(pMissingImpl.id);
+    expect(vMissing.status).toBe("failed");
+    expect(vMissing.verifyPassed).toBe(false);
+    expect(vMissing.failureReason).toMatch(/implementerAgentId/i);
+    expect(verifyInvocations).toBe(0);
+
+    // 2. Passing allowSameAgentFallback: true is strictly rejected even on valid proposals.
+    const pValid = service.prepareWorktree(service.createProposal({
+      title: "Same agent fallback bypass attempt",
+      summary: "Tries allowSameAgentFallback",
+      rationale: "P1-2 regression test",
+      evidenceRefs: ["trace:p1_2_fallback"],
+      implementerAgentId: "codex",
+    }).id);
+    writeFileRel(pValid.worktreePath!, "assistant/src/agent/fallback_test.ts", "export const Y = 1;\n");
+    git(pValid.worktreePath!, ["add", "assistant/src/agent/fallback_test.ts"]);
+    git(pValid.worktreePath!, ["commit", "-m", "add fallback_test"]);
+
+    const vValid = await service.verifyWorktree(pValid.id);
+    expect(vValid.status).toBe("reviewing");
+    expect(verifyInvocations).toBe(1);
+
+    expect(() => service.recordCrossReview(pValid.id, {
+      reviewerAgentId: "codex",
+      verdict: "approved",
+      summary: "Self approval via fallback",
+      allowSameAgentFallback: true,
+    })).toThrow(/allowSameAgentFallback|forbidden/i);
+
+    // 3. Defense-in-depth: even if persisted state had null implementerAgentId in reviewing state, recordCrossReview & requestMergeApproval reject.
+    const rawState = JSON.parse(db.getState(SELF_EVOLUTION_STATE_KEY)!) as { proposals: Array<Record<string, unknown>> };
+    const tampered = rawState.proposals.find((p) => p.id === pValid.id)!;
+    tampered.implementerAgentId = null;
+    db.setState(SELF_EVOLUTION_STATE_KEY, JSON.stringify(rawState));
+
+    const reloaded = new SelfEvolutionService({ dataDir, repoRoot, db, ledger });
+    expect(() => reloaded.recordCrossReview(pValid.id, {
+      reviewerAgentId: "claude-code",
+      verdict: "approved",
+      summary: "Cannot review without implementerAgentId",
+    })).toThrow(/implementerAgentId/i);
+
+    tampered.crossReview = {
+      reviewerAgentId: "claude-code",
+      verdict: "approved",
+      summary: "Forged persisted review",
+      findings: [],
+      workSessionId: null,
+      allowSameAgentFallback: false,
+      reviewedAt: new Date().toISOString(),
+    };
+    db.setState(SELF_EVOLUTION_STATE_KEY, JSON.stringify(rawState));
+    const reloaded2 = new SelfEvolutionService({ dataDir, repoRoot, db, ledger });
+    expect(() => reloaded2.requestMergeApproval(pValid.id)).toThrow(/implementerAgentId/i);
+
+    // Tool execute() directly rejects allowSameAgentFallback if injected outside schema.
+    const tool = createSelfEvolutionTool(service);
+    await expect(
+      tool.execute(
+        {
+          action: "record_review",
+          proposalId: pValid.id,
+          reviewerAgentId: "codex",
+          verdict: "approved",
+          summary: "Injected fallback",
+          allowSameAgentFallback: true,
+        },
+        { sessionId: db.getOrCreatePrimaryBotSession().id, idempotencyKey: "k_fallback" },
+      ),
+    ).rejects.toThrow(/allowSameAgentFallback/i);
+  });
+
+  test("P1-4: blocks automatic git reset --hard when concurrent user edits or new commits appear during postMergeHealthCheck", async () => {
+    // Case A: Concurrent user edit to tracked file during async postMergeHealthCheck -> MUST NOT reset --hard!
+    const concurrentEditContent = "export const SAMPLE = 4242; // concurrent user edit during health check\n";
+    let capturedPostMergeHead = "";
+    const hEdit = createHarness({
+      postMergeHealthCheck: async (candidate) => {
+        capturedPostMergeHead = candidate.mergedCommitSha ?? "";
+        writeFileRel(hEdit.repoRoot, "assistant/src/agent/sample.ts", concurrentEditContent);
+        return { ok: false, detail: "Post-merge health check failed after user edited file" };
+      },
+    });
+    const pEdit = hEdit.service.prepareWorktree(hEdit.service.createProposal({
+      title: "Patch with concurrent user edit during health check",
+      summary: "Tests safe rollback guard against user edit loss",
+      rationale: "P1-4 regression test (dirty tree)",
+      evidenceRefs: ["trace:p1_4_edit"],
+      implementerAgentId: "codex",
+    }).id);
+    writeFileRel(pEdit.worktreePath!, "assistant/src/agent/p14_edit.ts", "export const E = 1;\n");
+    git(pEdit.worktreePath!, ["add", "assistant/src/agent/p14_edit.ts"]);
+    git(pEdit.worktreePath!, ["commit", "-m", "add p14_edit"]);
+    await hEdit.service.verifyWorktree(pEdit.id);
+    hEdit.service.recordCrossReview(pEdit.id, { reviewerAgentId: "claude-code", verdict: "approved", summary: "ok" });
+    const { approval: apprEdit } = hEdit.service.requestMergeApproval(pEdit.id);
+    hEdit.ledger.resolveApproval(apprEdit.id, "approved");
+
+    const blockedEdit = await hEdit.service.applyApprovedProposal(pEdit.id, apprEdit.id);
+    expect(blockedEdit.status).toBe("rollback_failed");
+    expect(blockedEdit.requiresManualIntervention).toBe(true);
+    expect(blockedEdit.rollbackBlockedReason).toMatch(/concurrent user edits/i);
+    expect(blockedEdit.mergedCommitSha).toBe(capturedPostMergeHead);
+    expect(git(hEdit.repoRoot, ["rev-parse", "HEAD"])).toBe(capturedPostMergeHead);
+    // User's concurrent tracked edit MUST be 100% preserved!
+    expect(fs.readFileSync(path.join(hEdit.repoRoot, "assistant/src/agent/sample.ts"), "utf8")).toBe(concurrentEditContent);
+    expect(hEdit.service.getProposal(pEdit.id)?.status).toBe("rollback_failed");
+    expect(hEdit.db.listAuditEvents(30).some((ev) => ev.eventType === "evolution.rollback_blocked")).toBe(true);
+
+    // Case B: Concurrent new commit on main during async postMergeHealthCheck -> MUST NOT reset --hard!
+    let concurrentCommitSha = "";
+    const hCommit = createHarness({
+      postMergeHealthCheck: async () => {
+        writeFileRel(hCommit.repoRoot, "assistant/src/agent/user_commit.ts", "export const USER_WORK = true;\n");
+        git(hCommit.repoRoot, ["add", "assistant/src/agent/user_commit.ts"]);
+        git(hCommit.repoRoot, ["commit", "-m", "user concurrent commit"]);
+        concurrentCommitSha = git(hCommit.repoRoot, ["rev-parse", "HEAD"]);
+        return { ok: false, detail: "Health check failed after concurrent commit" };
+      },
+    });
+    const pCommit = hCommit.service.prepareWorktree(hCommit.service.createProposal({
+      title: "Patch with concurrent commit during health check",
+      summary: "Tests safe rollback guard against new commits",
+      rationale: "P1-4 regression test (HEAD moved)",
+      evidenceRefs: ["trace:p1_4_commit"],
+      implementerAgentId: "codex",
+    }).id);
+    writeFileRel(pCommit.worktreePath!, "assistant/src/agent/p14_commit.ts", "export const C = 1;\n");
+    git(pCommit.worktreePath!, ["add", "assistant/src/agent/p14_commit.ts"]);
+    git(pCommit.worktreePath!, ["commit", "-m", "add p14_commit"]);
+    await hCommit.service.verifyWorktree(pCommit.id);
+    hCommit.service.recordCrossReview(pCommit.id, { reviewerAgentId: "claude-code", verdict: "approved", summary: "ok" });
+    const { approval: apprCommit } = hCommit.service.requestMergeApproval(pCommit.id);
+    hCommit.ledger.resolveApproval(apprCommit.id, "approved");
+
+    const blockedCommit = await hCommit.service.applyApprovedProposal(pCommit.id, apprCommit.id);
+    expect(blockedCommit.status).toBe("rollback_failed");
+    expect(blockedCommit.requiresManualIntervention).toBe(true);
+    expect(blockedCommit.rollbackBlockedReason).toMatch(/HEAD moved/i);
+    expect(git(hCommit.repoRoot, ["rev-parse", "HEAD"])).toBe(concurrentCommitSha);
+    expect(fs.existsSync(path.join(hCommit.repoRoot, "assistant/src/agent/user_commit.ts"))).toBe(true);
+    expect(hCommit.db.listAuditEvents(30).some((ev) => ev.eventType === "evolution.rollback_blocked")).toBe(true);
+
+    // Case C: git reset --hard itself exits non-zero (simulated via .git/index.lock) -> persists rollback_failed (never stuck in merging!).
+    const hResetFail = createHarness({
+      postMergeHealthCheck: async () => {
+        fs.writeFileSync(path.join(hResetFail.repoRoot, ".git", "index.lock"), "locked", "utf8");
+        return { ok: false, detail: "Health check failed while index locked" };
+      },
+    });
+    const pResetFail = hResetFail.service.prepareWorktree(hResetFail.service.createProposal({
+      title: "Patch where git reset --hard fails",
+      summary: "Tests rollback_failed persistence when reset exits non-zero",
+      rationale: "P1-4 regression test (reset failure)",
+      evidenceRefs: ["trace:p1_4_reset_fail"],
+      implementerAgentId: "codex",
+    }).id);
+    writeFileRel(pResetFail.worktreePath!, "assistant/src/agent/p14_lock.ts", "export const L = 1;\n");
+    git(pResetFail.worktreePath!, ["add", "assistant/src/agent/p14_lock.ts"]);
+    git(pResetFail.worktreePath!, ["commit", "-m", "add p14_lock"]);
+    await hResetFail.service.verifyWorktree(pResetFail.id);
+    hResetFail.service.recordCrossReview(pResetFail.id, { reviewerAgentId: "claude-code", verdict: "approved", summary: "ok" });
+    const { approval: apprResetFail } = hResetFail.service.requestMergeApproval(pResetFail.id);
+    hResetFail.ledger.resolveApproval(apprResetFail.id, "approved");
+
+    try {
+      const failedReset = await hResetFail.service.applyApprovedProposal(pResetFail.id, apprResetFail.id);
+      expect(failedReset.status).toBe("rollback_failed");
+      expect(failedReset.requiresManualIntervention).toBe(true);
+      expect(failedReset.failureReason).toMatch(/git reset --hard/i);
+      expect(hResetFail.service.getProposal(pResetFail.id)?.status).toBe("rollback_failed");
+      expect(hResetFail.db.listAuditEvents(30).some((ev) => ev.eventType === "evolution.rollback_failed")).toBe(true);
+    } finally {
+      fs.rmSync(path.join(hResetFail.repoRoot, ".git", "index.lock"), { force: true });
+    }
   });
 });

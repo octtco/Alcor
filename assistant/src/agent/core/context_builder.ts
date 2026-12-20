@@ -230,11 +230,32 @@ export function formatDreamNoticeBlock(notices: readonly string[] | null | undef
   return `[BACKGROUND MEMORY & DREAM UPDATES]\n${lines.join("\n")}\n[/BACKGROUND MEMORY & DREAM UPDATES]`;
 }
 
-export function createDreamNoticeContextContributor(source: DreamNoticeSource): ContextContributor {
+export function isSessionEligibleForDreamNotices(session: SessionRecord, db?: KernelDatabase): boolean {
+  if (session.kind !== "bot") return false;
+  if (session.channel === "web_sidechat") return false;
+  if (session.dataClass === "restricted") return false;
+  if (!session.isPrimary) return false;
+  if (db) {
+    try {
+      const side = db.raw
+        .query<{ session_id: string }, [string]>("SELECT session_id FROM side_chats WHERE session_id = ?")
+        .get(session.id);
+      if (side) return false;
+    } catch {
+      // Fallback to channel/isPrimary guard if side_chats table is unavailable.
+    }
+  }
+  return true;
+}
+
+export function createDreamNoticeContextContributor(
+  source: DreamNoticeSource,
+  options?: { db?: KernelDatabase },
+): ContextContributor {
   return {
     name: "dream_notices",
     contribute: ({ session, scope }) => {
-      if (session.kind !== "bot" || scope === "public_only") return null;
+      if (scope === "public_only" || !isSessionEligibleForDreamNotices(session, options?.db)) return null;
       let raw: readonly string[] | null | undefined;
       try {
         raw = typeof source === "function" ? source(session.id) : source.consumePendingTailNotices(session.id);
@@ -394,7 +415,7 @@ export function collectDynamicTurnContext(params: {
         });
       }
     }
-    if (session.kind === "bot") {
+    if (isSessionEligibleForDreamNotices(session, db)) {
       let rawDreamNotices: readonly string[] | null | undefined = params.dreamNotices;
       if (rawDreamNotices === undefined && params.consumeDreamNotices) {
         try {

@@ -407,6 +407,7 @@ export type SelfEvolutionStatus =
   | "merging"
   | "applied"
   | "rolled_back"
+  | "rollback_failed"
   | "rejected"
   | "failed";
 

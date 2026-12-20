@@ -1726,8 +1726,8 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       if (b.workSessionId !== undefined && typeof b.workSessionId !== "string") {
         return err("`workSessionId` must be a string.", 400);
       }
-      if (b.allowSameAgentFallback !== undefined && typeof b.allowSameAgentFallback !== "boolean") {
-        return err("`allowSameAgentFallback` must be a boolean.", 400);
+      if (b.allowSameAgentFallback !== undefined) {
+        return err("`allowSameAgentFallback` is not permitted on the REST review endpoint; an independent reviewerAgentId is required.", 400);
       }
       const secretBlock = rejectIfSecretText(
         [b.summary, ...(Array.isArray(b.findings) ? (b.findings as string[]) : [])],
@@ -1740,7 +1740,6 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
         summary: b.summary,
         findings: b.findings as string[] | undefined,
         workSessionId: b.workSessionId,
-        allowSameAgentFallback: b.allowSameAgentFallback,
       });
       return json({ proposal });
     }

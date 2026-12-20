@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { AcpCapabilityStore } from "./agent/orchestration/acp_capability_store.ts";
 import { CompanionOrchestrator } from "./agent/orchestration/companion_orchestrator.ts";
-import { DreamingService, type DreamGitDiffSummary } from "./agent/orchestration/dreaming_service.ts";
+import { DreamingService, type DreamGitDiffSummary, type DreamRunResult } from "./agent/orchestration/dreaming_service.ts";
 import { AcpExecutor, type AcpExecutorConfig } from "./agent/orchestration/executors/acp_executor.ts";
 import { WorkExecutorRouter } from "./agent/orchestration/executors/executor_router.ts";
 import { ForgetAndBackupService } from "./agent/orchestration/forget_and_backup.ts";
@@ -42,6 +42,7 @@ import { createConversationHistoryTools } from "./agent/tools/conversation_histo
 import { createPimTools, InMemoryPimBackend, MacOSPimBackend, type PimBackend } from "./agent/tools/macos_pim.ts";
 import { createRuntimeInspectTools } from "./agent/tools/runtime_inspect.ts";
 import { recoverOrphanedAcpRuns } from "./agent/observability/acp_frame_recorder.ts";
+import { redactSecretString } from "./agent/observability/redaction.ts";
 import { getCurrentTraceContext } from "./agent/observability/trace_context.ts";
 import { TraceQueryService } from "./agent/observability/trace_queries.ts";
 import { TraceStore, type DebugWireCaptureMode } from "./agent/observability/trace_store.ts";
@@ -111,7 +112,9 @@ export interface MaintenanceTickReport {
   traceGcDeletedRuns: number;
   traceGcDeletedBlobs: number;
   traceGcDeletedRunFiles: number;
+  dreamTriggered?: boolean;
   dreamRan?: boolean;
+  dreamTask?: Promise<DreamRunResult | null>;
 }
 
 export interface BootstrappedAssistant<Server = RunningAssistantServer> {
@@ -193,18 +196,19 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   let gatewayRef: KernelGateway | null = null;
   let executorRouterRef: WorkExecutorRouter | null = null;
   const rawDebugWire = overrides.debugWireCapture ?? (env.MORI_TRACE_CAPTURE_WIRE === "off" || env.MORI_TRACE_CAPTURE_WIRE === "24h" ? env.MORI_TRACE_CAPTURE_WIRE : "errors_only");
+  const getDynamicSecrets = (): string[] => {
+    const vals: string[] = [];
+    for (const name of ["OPENAI_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "CUSTOM_RELAY_API_KEY", "BARK_DEVICE_KEY"] as const) {
+      const v = credBroker.getManagedSecret(name);
+      if (v) vals.push(v);
+    }
+    if (env.ASSISTANT_API_TOKEN?.trim()) vals.push(env.ASSISTANT_API_TOKEN.trim());
+    return vals;
+  };
   const traceStore = new TraceStore({
     dataDir: config.dataDir,
     debugWireCapture: rawDebugWire,
-    getDynamicSecrets: () => {
-      const vals: string[] = [];
-      for (const name of ["OPENAI_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "CUSTOM_RELAY_API_KEY", "BARK_DEVICE_KEY"] as const) {
-        const v = credBroker.getManagedSecret(name);
-        if (v) vals.push(v);
-      }
-      if (env.ASSISTANT_API_TOKEN?.trim()) vals.push(env.ASSISTANT_API_TOKEN.trim());
-      return vals;
-    },
+    getDynamicSecrets,
     fingerprintProvider: () => {
       const migrations = db.getAppliedMigrations().map((m) => String(m.version)).join(",") || "0";
       const slots: Record<string, { provider: string; model: string; scope: string; reasoningEffort?: string; inherited?: boolean }> = {};
@@ -501,8 +505,9 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   let acpCapabilityStoreRef: AcpCapabilityStore | null = null;
   let dreamingServiceRef: DreamingService | null = null;
   const acpRosterContributor = createAcpRosterContextContributor(() => acpCapabilityStoreRef?.renderRosterForPrompt() ?? "");
-  const dreamNoticeContributor = createDreamNoticeContextContributor((sessionId) =>
-    dreamingServiceRef?.consumePendingTailNotices(sessionId) ?? [],
+  const dreamNoticeContributor = createDreamNoticeContextContributor(
+    (sessionId) => dreamingServiceRef?.consumePendingTailNotices(sessionId) ?? [],
+    { db },
   );
   const runtime = new AssistantRuntime({
     db, gateway, workspaceDir: workspace.workspaceDir, identityStore: identity, toolGateway, traceStore,
@@ -609,6 +614,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     },
     verifyCommandRunner: overrides.selfEvolutionVerifyRunner,
     postMergeHealthCheck: overrides.selfEvolutionPostMergeHealthCheck,
+    getDynamicSecrets,
   });
   toolGateway.registerTool(createWorkDistillationTool(workDistillation));
   toolGateway.registerTool(createSelfEvolutionTool(selfEvolution));
@@ -727,6 +733,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
 
   const DAILY_MAINTENANCE_INTERVAL_MS = 24 * 60 * 60 * 1000;
   let activeDreamPromise: Promise<void> | null = null;
+  let autoDreamInFlight = false;
   const runMaintenanceTick = (options: { now?: Date; force?: boolean } = {}): MaintenanceTickReport => {
     const nowDate = options.now ?? new Date();
     const nowMs = nowDate.getTime();
@@ -738,6 +745,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       traceGcDeletedRuns: 0,
       traceGcDeletedBlobs: 0,
       traceGcDeletedRunFiles: 0,
+      dreamTriggered: false,
       dreamRan: false,
     };
     if (shuttingDown) {
@@ -779,26 +787,66 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
 
     const lastDreamAt = db.getState("last_auto_dream_at");
     const lastDreamMs = lastDreamAt ? Date.parse(lastDreamAt) : NaN;
-    if (options.force || !Number.isFinite(lastDreamMs) || nowMs - lastDreamMs >= DAILY_MAINTENANCE_INTERVAL_MS) {
+    const dreamDue = options.force === true || !Number.isFinite(lastDreamMs) || nowMs - lastDreamMs >= DAILY_MAINTENANCE_INTERVAL_MS;
+    if (dreamDue && !autoDreamInFlight) {
+      autoDreamInFlight = true;
+      report.dreamTriggered = true;
+      let dreamTask: Promise<DreamRunResult>;
       try {
-        const dreamTask = dreamingService.runDream({ force: options.force === true, now: nowDate });
-        let tracked: Promise<void> | null = null;
-        tracked = dreamTask
-          .then(
-            () => undefined,
-            () => {
-              if (!shuttingDown) console.error("[personal-agent] Daily automatic dreaming failed.");
-            },
-          )
-          .finally(() => {
-            if (activeDreamPromise === tracked) activeDreamPromise = null;
-          });
-        activeDreamPromise = tracked;
-        report.dreamRan = true;
-        db.setState("last_auto_dream_at", nowIsoStr);
-      } catch {
-        if (!shuttingDown) console.error("[personal-agent] Daily automatic dreaming failed.");
+        dreamTask = dreamingService.runDream({ force: options.force === true, now: nowDate });
+      } catch (err) {
+        autoDreamInFlight = false;
+        report.dreamTriggered = false;
+        const message = redactSecretString(err instanceof Error ? err.message : String(err)).value.slice(0, 500);
+        if (!shuttingDown) {
+          try {
+            db.setState("last_auto_dream_error", JSON.stringify({ at: nowIsoStr, error: message }));
+          } catch {
+            // Ignore state write error if database is closing.
+          }
+          console.error("[personal-agent] Daily automatic dreaming failed.");
+        }
+        return report;
       }
+
+      const settledDream = dreamTask
+        .then((res) => {
+          if (shuttingDown) return res;
+          if (res.ran) {
+            report.dreamRan = true;
+            try {
+              db.setState("last_auto_dream_at", nowIsoStr);
+              db.deleteState("last_auto_dream_error");
+            } catch {
+              // Ignore state write error if database closed during shutdown.
+            }
+          }
+          return res;
+        })
+        .catch((err) => {
+          if (!shuttingDown) {
+            const message = redactSecretString(err instanceof Error ? err.message : String(err)).value.slice(0, 500);
+            try {
+              db.setState("last_auto_dream_error", JSON.stringify({ at: nowIsoStr, error: message }));
+            } catch {
+              // Ignore state write error if database closed during shutdown.
+            }
+            console.error("[personal-agent] Daily automatic dreaming failed.");
+          }
+          return null;
+        })
+        .finally(() => {
+          autoDreamInFlight = false;
+        });
+
+      let tracked: Promise<void> | null = null;
+      tracked = settledDream
+        .then(() => undefined)
+        .finally(() => {
+          if (activeDreamPromise === tracked) activeDreamPromise = null;
+        });
+      activeDreamPromise = tracked;
+      report.dreamTask = settledDream;
     }
 
     return report;

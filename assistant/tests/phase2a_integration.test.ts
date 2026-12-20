@@ -105,6 +105,7 @@ function createBootstrappedApp(opts: {
   repoRoot?: string;
   withHttpServer?: boolean;
   verifyOk?: boolean;
+  verifyOutput?: string;
 } = {}): BootstrappedAssistant<any> {
   const dataDir = makeTempDir("pa-p2a-app-");
   const config = {
@@ -121,7 +122,7 @@ function createBootstrappedApp(opts: {
     selfEvolutionVerifyRunner: async () => ({
       ok: opts.verifyOk !== false,
       exitCode: opts.verifyOk !== false ? 0 : 1,
-      output: opts.verifyOk !== false ? "ALL VERIFY GATES PASSED" : "verify failed",
+      output: opts.verifyOutput ?? (opts.verifyOk !== false ? "ALL VERIFY GATES PASSED" : "verify failed"),
       durationMs: 12,
     }),
   };
@@ -165,14 +166,20 @@ describe("Phase 2A — Context Builder Dynamic Tail Dream Notices", () => {
     );
   });
 
-  test("collectDynamicTurnContext injects dream notices only for bot sessions outside public_only without consuming on blocked turns", () => {
+  test("collectDynamicTurnContext injects dream notices ONLY for primary non-side-chat bot sessions outside public_only without consuming on blocked turns", () => {
     const dataDir = makeTempDir("pa-p2a-ctx-");
     const db = new KernelDatabase({ dataDir, migrationsDir: MIGRATIONS_DIR });
     cleanups.push(() => db.close());
 
     const botSession = db.getOrCreatePrimaryBotSession();
+    const sideChatSession = db.createSession({ kind: "bot", channel: "web_sidechat", title: "Private Side Chat" });
+    const secondaryBotSession = db.createSession({ kind: "bot", channel: "native", title: "Secondary Bot Chat" });
+    const restrictedBotSession = db.createSession({ kind: "bot", channel: "native", title: "Restricted Bot", dataClass: "restricted" });
     const workSession = db.createSession({ kind: "work", title: "Background work" });
     const botMsg = db.insertMessage({ sessionId: botSession.id, role: "user", content: "早安", dataClass: "personal" });
+    const sideMsg = db.insertMessage({ sessionId: sideChatSession.id, role: "user", content: "私密提问", dataClass: "personal" });
+    const secMsg = db.insertMessage({ sessionId: secondaryBotSession.id, role: "user", content: "次级提问", dataClass: "personal" });
+    const resMsg = db.insertMessage({ sessionId: restrictedBotSession.id, role: "user", content: "受限提问", dataClass: "restricted" });
     const workMsg = db.insertMessage({ sessionId: workSession.id, role: "user", content: "执行任务", dataClass: "personal" });
 
     let consumeCalls = 0;
@@ -203,6 +210,40 @@ describe("Phase 2A — Context Builder Dynamic Tail Dream Notices", () => {
     expect(consumeCalls).toBe(0);
     expect(workRes.blocks).toEqual([]);
 
+    // P1-3: A06 private side chats, secondary non-primary bot sessions, and restricted sessions MUST NOT receive or consume global dream notices.
+    const sideRes = collectDynamicTurnContext({
+      db,
+      session: sideChatSession,
+      userMessage: sideMsg,
+      scope: "full_trust",
+      consumeDreamNotices: consume,
+      contextContributors: [],
+    });
+    expect(consumeCalls).toBe(0);
+    expect(sideRes.blocks.join("\n")).not.toContain("[BACKGROUND MEMORY & DREAM UPDATES]");
+
+    const secRes = collectDynamicTurnContext({
+      db,
+      session: secondaryBotSession,
+      userMessage: secMsg,
+      scope: "full_trust",
+      consumeDreamNotices: consume,
+      contextContributors: [],
+    });
+    expect(consumeCalls).toBe(0);
+    expect(secRes.blocks).toEqual([]);
+
+    const restrictedRes = collectDynamicTurnContext({
+      db,
+      session: restrictedBotSession,
+      userMessage: resMsg,
+      scope: "full_trust",
+      consumeDreamNotices: consume,
+      contextContributors: [],
+    });
+    expect(consumeCalls).toBe(0);
+    expect(restrictedRes.blocks).toEqual([]);
+
     const botRes = collectDynamicTurnContext({
       db,
       session: botSession,
@@ -219,7 +260,7 @@ describe("Phase 2A — Context Builder Dynamic Tail Dream Notices", () => {
     expect(botRes.dynamicBlocks.some((b) => b.name === "dream_notices" && b.included)).toBe(true);
   });
 
-  test("createDreamNoticeContextContributor preserves static System Prompt prefix hash and consumes once per session", async () => {
+  test("createDreamNoticeContextContributor preserves static System Prompt prefix hash, consumes once on primary bot, and blocks A06 web_sidechat & non-primary bots", async () => {
     const dataDir = makeTempDir("pa-p2a-cache-");
     const db = new KernelDatabase({ dataDir, migrationsDir: MIGRATIONS_DIR });
     cleanups.push(() => db.close());
@@ -233,8 +274,10 @@ describe("Phase 2A — Context Builder Dynamic Tail Dream Notices", () => {
     const identity = new IdentityStore(db, sideEffects);
 
     const consumedBySession = new Set<string>();
+    const consumeCalledFor: string[] = [];
     const fakeDreamingSource = {
       consumePendingTailNotices(sessionId: string): string[] {
+        consumeCalledFor.push(sessionId);
         if (consumedBySession.has(sessionId)) return [];
         consumedBySession.add(sessionId);
         return ["Dreaming run drm_01 consolidated 2 preference candidates"];
@@ -246,10 +289,11 @@ describe("Phase 2A — Context Builder Dynamic Tail Dream Notices", () => {
       gateway,
       identityStore: identity,
       toolGateway,
-      contextContributors: [createDreamNoticeContextContributor(fakeDreamingSource)],
+      contextContributors: [createDreamNoticeContextContributor(fakeDreamingSource, { db })],
     });
-    const sessionA = db.getOrCreatePrimaryBotSession();
-    const sessionB = db.createSession({ kind: "bot", title: "Second Bot Chat" });
+    const primarySession = db.getOrCreatePrimaryBotSession();
+    const sideChatSession = db.createSession({ kind: "bot", channel: "web_sidechat", title: "A06 Private Side Chat" });
+    const secondaryBot = db.createSession({ kind: "bot", title: "Second Bot Chat" });
 
     const baselineInstructions = buildStaticInstructions({
       identityStore: identity,
@@ -259,25 +303,33 @@ describe("Phase 2A — Context Builder Dynamic Tail Dream Notices", () => {
     }).instructions;
     const baselineHash = sha256(baselineInstructions);
 
-    await runtime.sendMessage({ sessionId: sessionA.id, content: "你好", userAuthored: true }).completion;
-    await runtime.sendMessage({ sessionId: sessionA.id, content: "继续", userAuthored: true }).completion;
-    await runtime.sendMessage({ sessionId: sessionB.id, content: "另一会话", userAuthored: true }).completion;
+    // Send a turn in A06 private side chat FIRST: must NOT see or consume global notices!
+    await runtime.sendMessage({ sessionId: sideChatSession.id, content: "私密旁聊问题", userAuthored: true }).completion;
+    // Send a turn in non-primary secondary bot chat: must NOT see or consume global notices!
+    await runtime.sendMessage({ sessionId: secondaryBot.id, content: "另一会话", userAuthored: true }).completion;
+    // Send two turns in primary bot session: turn 1 receives notice, turn 2 does not!
+    await runtime.sendMessage({ sessionId: primarySession.id, content: "你好", userAuthored: true }).completion;
+    await runtime.sendMessage({ sessionId: primarySession.id, content: "继续", userAuthored: true }).completion;
 
-    expect(requests).toHaveLength(3);
-    expect(sha256(requests[0]!.instructions)).toBe(baselineHash);
-    expect(sha256(requests[1]!.instructions)).toBe(baselineHash);
-    expect(sha256(requests[2]!.instructions)).toBe(baselineHash);
-    expect(requests[0]!.instructions).not.toContain("[BACKGROUND MEMORY & DREAM UPDATES]");
+    expect(requests).toHaveLength(4);
+    for (const req of requests) {
+      expect(sha256(req.instructions)).toBe(baselineHash);
+      expect(req.instructions).not.toContain("[BACKGROUND MEMORY & DREAM UPDATES]");
+    }
 
-    const turn1UserMsg = requests[0]!.messages.at(-1)!.content;
+    // Side chat and secondary bot NEVER received global dream notices AND never invoked consumePendingTailNotices.
+    expect(requests[0]!.messages.at(-1)!.content).not.toContain("[BACKGROUND MEMORY & DREAM UPDATES]");
+    expect(requests[1]!.messages.at(-1)!.content).not.toContain("[BACKGROUND MEMORY & DREAM UPDATES]");
+    expect(consumeCalledFor).not.toContain(sideChatSession.id);
+    expect(consumeCalledFor).not.toContain(secondaryBot.id);
+
+    // Primary bot receives notice once on turn 1, omitted on turn 2.
+    const turn1UserMsg = requests[2]!.messages.at(-1)!.content;
     expect(turn1UserMsg).toContain("[TURN CONTEXT");
     expect(turn1UserMsg).toContain(
       "[BACKGROUND MEMORY & DREAM UPDATES]\n- Dreaming run drm_01 consolidated 2 preference candidates\n[/BACKGROUND MEMORY & DREAM UPDATES]",
     );
-    expect(requests[1]!.messages.at(-1)!.content).not.toContain("[BACKGROUND MEMORY & DREAM UPDATES]");
-    expect(requests[2]!.messages.at(-1)!.content).toContain(
-      "[BACKGROUND MEMORY & DREAM UPDATES]\n- Dreaming run drm_01 consolidated 2 preference candidates\n[/BACKGROUND MEMORY & DREAM UPDATES]",
-    );
+    expect(requests[3]!.messages.at(-1)!.content).not.toContain("[BACKGROUND MEMORY & DREAM UPDATES]");
   });
 
   test("tool gating isolates work_distill and self_evolution_manage from public_only and keeps self_evolution_manage companion-only", () => {
@@ -348,15 +400,29 @@ describe("Phase 2A — End-to-End REST Control Plane, Tool Wiring & Daily Mainte
     expect(skipRes.data.ran).toBe(false);
     expect(skipRes.data.skippedReason).toBe("cooldown");
 
-    // Verify wired Companion runtime consumes the dreaming notice ONCE without changing static instructions hash
+    // P1-3: A newly created A06 private web_sidechat MUST NEVER receive global Dreaming/Evolution tail notices!
     const main = app.db.getOrCreatePrimaryBotSession();
+    app.dreamingService.enqueueTailNotice({
+      id: "evo_side_isolation_canary",
+      source: "evolution",
+      text: "EVO_TAIL_CANARY_NEVER_IN_SIDECHAT",
+    });
+    const sideChat = app.sideChats.createSideChat({ parentSessionId: main.id, topic: "私密旁聊隔离验证" });
+    await app.runtime.sendMessage({ sessionId: sideChat.sessionId, content: "旁聊首条消息", userAuthored: true }).completion;
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.messages.at(-1)!.content).not.toContain("[BACKGROUND MEMORY & DREAM UPDATES]");
+    expect(requests[0]!.messages.at(-1)!.content).not.toContain(runRes.data.report.oneLineNotice as string);
+    expect(requests[0]!.messages.at(-1)!.content).not.toContain("EVO_TAIL_CANARY_NEVER_IN_SIDECHAT");
+
+    // Verify wired Companion primary session STILL consumes the dreaming + evolution notices ONCE without changing static instructions hash
     await app.runtime.sendMessage({ sessionId: main.id, content: "今天有什么更新？", userAuthored: true }).completion;
     await app.runtime.sendMessage({ sessionId: main.id, content: "还有吗？", userAuthored: true }).completion;
-    expect(requests).toHaveLength(2);
-    expect(sha256(requests[0]!.instructions)).toBe(sha256(requests[1]!.instructions));
-    expect(requests[0]!.instructions).not.toContain("[BACKGROUND MEMORY & DREAM UPDATES]");
-    expect(requests[0]!.messages.at(-1)!.content).toContain("[BACKGROUND MEMORY & DREAM UPDATES]");
-    expect(requests[1]!.messages.at(-1)!.content).not.toContain("[BACKGROUND MEMORY & DREAM UPDATES]");
+    expect(requests).toHaveLength(3);
+    expect(sha256(requests[1]!.instructions)).toBe(sha256(requests[2]!.instructions));
+    expect(requests[1]!.instructions).not.toContain("[BACKGROUND MEMORY & DREAM UPDATES]");
+    expect(requests[1]!.messages.at(-1)!.content).toContain("[BACKGROUND MEMORY & DREAM UPDATES]");
+    expect(requests[1]!.messages.at(-1)!.content).toContain("EVO_TAIL_CANARY_NEVER_IN_SIDECHAT");
+    expect(requests[2]!.messages.at(-1)!.content).not.toContain("[BACKGROUND MEMORY & DREAM UPDATES]");
   });
 
   test("POST /api/work/distill enforces A06/V05 guards & redacts secrets, and work_distill tool is auto-allowed read-only", async () => {
@@ -486,6 +552,7 @@ describe("Phase 2A — End-to-End REST Control Plane, Tool Wiring & Daily Mainte
       provider: makeCaptureProvider(requests, "已收到演进通知"),
       repoRoot,
       withHttpServer: true,
+      verifyOutput: "ALL VERIFY GATES PASSED\nLEAKED_KEY=sk-proj-restverifycanary12345678",
     });
     const baseUrl = app.server.url;
     const main = app.db.getOrCreatePrimaryBotSession();
@@ -549,6 +616,9 @@ describe("Phase 2A — End-to-End REST Control Plane, Tool Wiring & Daily Mainte
     expect(verified.status).toBe(200);
     expect(verified.data.proposal.status).toBe("reviewing");
     expect(verified.data.proposal.verifyPassed).toBe(true);
+    // P1-1: Verify output returned over REST API is redacted!
+    expect(verified.data.proposal.verifySummary.outputPreview).not.toContain("sk-proj-restverifycanary12345678");
+    expect(verified.data.proposal.verifySummary.outputPreview).toContain("[REDACTED:API_KEY]");
 
     // Same-agent self-review blocked
     const selfRev = await apiJson<any>(baseUrl, "POST", `/api/evolution/proposals/${encodeURIComponent(propId)}/review`, {
@@ -557,6 +627,38 @@ describe("Phase 2A — End-to-End REST Control Plane, Tool Wiring & Daily Mainte
       summary: "LGTM self",
     });
     expect(selfRev.status).toBe(400);
+
+    // P1-2: Passing allowSameAgentFallback on REST review endpoint is strictly rejected with 400!
+    const fallbackRev = await apiJson<any>(baseUrl, "POST", `/api/evolution/proposals/${encodeURIComponent(propId)}/review`, {
+      reviewerAgentId: "claude_code",
+      verdict: "approved",
+      summary: "Attempt self-review via REST fallback",
+      allowSameAgentFallback: true,
+    });
+    expect(fallbackRev.status).toBe(400);
+    expect(JSON.stringify(fallbackRev.data)).toMatch(/allowSameAgentFallback/i);
+
+    // P1-2: Creating a proposal without implementerAgentId via REST cannot verify or advance to review/approval!
+    const noImplCreated = await apiJson<any>(baseUrl, "POST", "/api/evolution/proposals", {
+      title: "Omitted implementer REST test",
+      summary: "Missing implementerAgentId",
+      rationale: "Ensure REST cannot bypass cross-review",
+      evidenceRefs: ["trace:p1_2_rest"],
+      sessionId: main.id,
+    });
+    expect(noImplCreated.status).toBe(201);
+    const noImplId = noImplCreated.data.proposal.id as string;
+    const noImplPrep = await apiJson<any>(baseUrl, "POST", `/api/evolution/proposals/${encodeURIComponent(noImplId)}/prepare-worktree`);
+    const noImplWt = noImplPrep.data.proposal.worktreePath as string;
+    fs.writeFileSync(path.join(noImplWt, "assistant", "src", "agent", "no_impl_rest.ts"), "export const Z = 1;\n", "utf8");
+    runGit(noImplWt, ["add", "assistant/src/agent/no_impl_rest.ts"]);
+    runGit(noImplWt, ["commit", "-m", "commit without implementer"]);
+    const noImplVer = await apiJson<any>(baseUrl, "POST", `/api/evolution/proposals/${encodeURIComponent(noImplId)}/verify`);
+    expect(noImplVer.status).toBe(200);
+    expect(noImplVer.data.proposal.status).toBe("failed");
+    expect(noImplVer.data.proposal.verifyPassed).toBe(false);
+    expect(noImplVer.data.proposal.failureReason).toMatch(/implementerAgentId/i);
+    await apiJson(baseUrl, "POST", `/api/evolution/proposals/${encodeURIComponent(noImplId)}/reject`, { reason: "cleanup" });
 
     // Independent cross-review approved
     const crossRev = await apiJson<any>(baseUrl, "POST", `/api/evolution/proposals/${encodeURIComponent(propId)}/review`, {
@@ -682,7 +784,7 @@ describe("Phase 2A — End-to-End REST Control Plane, Tool Wiring & Daily Mainte
     expect(listTool.outputText).toContain(propId);
   });
 
-  test("runMaintenanceTick schedules daily auto-dreaming synchronously, respects pause switches and 24h interval", () => {
+  test("P2-2: runMaintenanceTick persists last_auto_dream_at ONLY after runDream succeeds with ran=true, guards in-flight ticks, and allows retry on failure", async () => {
     const app = createBootstrappedApp({ withHttpServer: false });
 
     // Pause guard skips backup, trace GC, and dreaming
@@ -691,30 +793,83 @@ describe("Phase 2A — End-to-End REST Control Plane, Tool Wiring & Daily Mainte
     expect(paused.skippedReason).toBe("background_paused");
     expect(paused.backupCreated).toBe(false);
     expect(paused.traceGcRan).toBe(false);
+    expect(paused.dreamTriggered).toBe(false);
     expect(paused.dreamRan).toBe(false);
 
-    // Unpause -> first tick runs backup + trace GC + daily dreaming
+    // Unpause -> first tick triggers async dreaming without prematurely persisting last_auto_dream_at
     app.db.setState("pause_all_background", "false");
     const t0 = new Date("2026-12-20T09:00:00.000Z");
     const r1 = app.runMaintenanceTick({ now: t0 });
     expect(r1.skippedReason).toBeUndefined();
     expect(r1.backupCreated).toBe(true);
     expect(r1.traceGcRan).toBe(true);
+    expect(r1.dreamTriggered).toBe(true);
+    expect(r1.dreamRan).toBe(false);
+    expect(app.db.getState("last_auto_dream_at")).toBeNull();
+
+    // Concurrent tick while dream is still in-flight MUST NOT double-launch!
+    const rConcurrent = app.runMaintenanceTick({ now: new Date(t0.getTime() + 1000) });
+    expect(rConcurrent.dreamTriggered).toBe(false);
+    expect(rConcurrent.dreamTask).toBeUndefined();
+
+    // Once async runDream resolves with ran === true, last_auto_dream_at is persisted
+    const res1 = await r1.dreamTask;
+    expect(res1?.ran).toBe(true);
     expect(r1.dreamRan).toBe(true);
     expect(app.db.getState("last_auto_dream_at")).toBe(t0.toISOString());
+    expect(app.db.getState("last_auto_dream_error")).toBeNull();
 
     // 2 hours later -> all three no-op
     const r2 = app.runMaintenanceTick({ now: new Date("2026-12-20T11:00:00.000Z") });
     expect(r2.backupCreated).toBe(false);
     expect(r2.traceGcRan).toBe(false);
+    expect(r2.dreamTriggered).toBe(false);
     expect(r2.dreamRan).toBe(false);
 
-    // 25 hours later -> runs again
+    // 25 hours later with NO new changes -> runDream skips (unchanged_fingerprint, ran: false), so last_auto_dream_at MUST NOT advance!
     const tNext = new Date(t0.getTime() + 25 * 60 * 60 * 1000);
     const r3 = app.runMaintenanceTick({ now: tNext });
     expect(r3.backupCreated).toBe(true);
     expect(r3.traceGcRan).toBe(true);
-    expect(r3.dreamRan).toBe(true);
-    expect(app.db.getState("last_auto_dream_at")).toBe(tNext.toISOString());
+    expect(r3.dreamTriggered).toBe(true);
+    const res3 = await r3.dreamTask;
+    expect(res3?.ran).toBe(false);
+    expect(res3?.skippedReason).toBe("unchanged_fingerprint");
+    expect(r3.dreamRan).toBe(false);
+    expect(app.db.getState("last_auto_dream_at")).toBe(t0.toISOString());
+
+    // Failure case: rejecting runDream does NOT update last_auto_dream_at, records redacted last_auto_dream_error, and remains retryable!
+    const origRunDream = app.dreamingService.runDream.bind(app.dreamingService);
+    app.dreamingService.runDream = async () => {
+      throw new Error("Simulated dream crash with secret sk-proj-dreamfailcanary123456");
+    };
+    const rFail = app.runMaintenanceTick({ now: new Date(tNext.getTime() + 60_000) });
+    expect(rFail.dreamTriggered).toBe(true);
+    const resFail = await rFail.dreamTask;
+    expect(resFail).toBeNull();
+    expect(rFail.dreamRan).toBe(false);
+    expect(app.db.getState("last_auto_dream_at")).toBe(t0.toISOString());
+    const storedErr = app.db.getState("last_auto_dream_error");
+    expect(storedErr).toBeTruthy();
+    expect(storedErr!).toContain("Simulated dream crash");
+    expect(storedErr!).not.toContain("sk-proj-dreamfailcanary123456");
+
+    // Restore runDream and add new evidence -> retry immediately succeeds, updates last_auto_dream_at, and clears last_auto_dream_error!
+    app.dreamingService.runDream = origRunDream;
+    app.cognitiveIndex.upsertCandidateAndSync({
+      scope: { domain: "coding" },
+      visibility: { kind: "global" },
+      title: "P2-2 重试新候选",
+      body: "验证失败后重试可成功落盘 last_auto_dream_at。",
+      evidence: { sourceRef: "message:p22_retry_1", occurredAt: tNext.toISOString(), origin: "user", role: "support" },
+    });
+    const tRetry = new Date(tNext.getTime() + 120_000);
+    const rRetry = app.runMaintenanceTick({ now: tRetry });
+    expect(rRetry.dreamTriggered).toBe(true);
+    const resRetry = await rRetry.dreamTask;
+    expect(resRetry?.ran).toBe(true);
+    expect(rRetry.dreamRan).toBe(true);
+    expect(app.db.getState("last_auto_dream_at")).toBe(tRetry.toISOString());
+    expect(app.db.getState("last_auto_dream_error")).toBeNull();
   });
 });

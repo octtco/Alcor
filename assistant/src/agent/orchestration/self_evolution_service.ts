@@ -5,6 +5,7 @@ import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import type { SideEffectLedger, ToolHandler } from "../../kernel/tool_gateway.ts";
 import type { ApprovalRequestRecord, StoredDataClass } from "../../types.ts";
+import { redactSecretString } from "../observability/redaction.ts";
 
 export const SELF_EVOLUTION_STATE_KEY = "self_evolution_proposals_v1";
 export const SELF_EVOLUTION_APPROVAL_KIND = "self_evolution_merge";
@@ -18,6 +19,7 @@ export const SELF_EVOLUTION_STATUSES = [
   "merging",
   "applied",
   "rolled_back",
+  "rollback_failed",
   "rejected",
   "failed",
 ] as const;
@@ -128,6 +130,8 @@ export interface SelfEvolutionProposal {
   preMergeHeadSha: string | null;
   mergedCommitSha: string | null;
   rollbackReason: string | null;
+  rollbackBlockedReason: string | null;
+  requiresManualIntervention: boolean;
   rejectionReason: string | null;
   failureReason: string | null;
   createdAt: string;
@@ -164,6 +168,7 @@ export interface SelfEvolutionDeps {
   onProposalApplied?: (proposal: SelfEvolutionProposal) => void;
   verifyCommandRunner?: (worktreePath: string) => Promise<SelfEvolutionVerifyResult>;
   postMergeHealthCheck?: (proposal: SelfEvolutionProposal) => Promise<SelfEvolutionHealthCheckResult>;
+  getDynamicSecrets?: () => readonly string[];
   now?: () => Date;
 }
 
@@ -648,6 +653,42 @@ function computePatchSha256(gitDir: string, baseSha: string, headSha: string): s
   return crypto.createHash("sha256").update(diff.stdout).digest("hex");
 }
 
+const VERIFY_ENV_ALLOWLIST = [
+  "PATH",
+  "HOME",
+  "USER",
+  "SHELL",
+  "TMPDIR",
+  "LANG",
+  "LC_ALL",
+  "TERM",
+  "BUN_INSTALL",
+] as const;
+
+const VERIFY_ENV_SECRET_KEY_RE = /(?:KEY|TOKEN|SECRET|PASS|AUTH|CRED|COOKIE|PRIVATE)/i;
+
+/**
+ * Builds a minimal, secret-stripped environment for isolated `verifyWorktree` subprocesses.
+ * Host API keys, tokens, cookies, proxy credentials, and unknown env vars are never inherited.
+ */
+export function buildSanitizedVerifyEnv(
+  sourceEnv: Record<string, string | undefined> = process.env,
+): Record<string, string> {
+  const sanitized: Record<string, string> = {};
+  for (const key of VERIFY_ENV_ALLOWLIST) {
+    if (VERIFY_ENV_SECRET_KEY_RE.test(key)) continue;
+    const value = sourceEnv[key];
+    if (typeof value === "string" && value.length > 0) {
+      sanitized[key] = value;
+    }
+  }
+  sanitized.ASSISTANT_DISABLE_KEYCHAIN = "1";
+  sanitized.NODE_ENV = "test";
+  sanitized.NO_PROXY = "127.0.0.1,localhost,::1";
+  sanitized.no_proxy = "127.0.0.1,localhost,::1";
+  return sanitized;
+}
+
 function runDefaultVerifyCommand(worktreePath: string, timeoutMs = DEFAULT_VERIFY_TIMEOUT_MS): Promise<SelfEvolutionVerifyResult> {
   const started = performance.now();
   const assistantDir = path.join(worktreePath, "assistant");
@@ -683,12 +724,7 @@ function runDefaultVerifyCommand(worktreePath: string, timeoutMs = DEFAULT_VERIF
 
     const child = spawn("bun", ["run", "verify"], {
       cwd: assistantDir,
-      env: {
-        ...process.env,
-        ASSISTANT_DISABLE_KEYCHAIN: "1",
-        NO_PROXY: "127.0.0.1,localhost,::1",
-        no_proxy: "127.0.0.1,localhost,::1",
-      },
+      env: buildSanitizedVerifyEnv(process.env),
       stdio: ["ignore", "pipe", "pipe"],
     });
 
@@ -749,6 +785,7 @@ export class SelfEvolutionService {
   private readonly onProposalApplied?: (proposal: SelfEvolutionProposal) => void;
   private readonly verifyCommandRunner: (worktreePath: string) => Promise<SelfEvolutionVerifyResult>;
   private readonly postMergeHealthCheck?: (proposal: SelfEvolutionProposal) => Promise<SelfEvolutionHealthCheckResult>;
+  private readonly getDynamicSecrets?: () => readonly string[];
   private readonly now: () => Date;
   private readonly proposals = new Map<string, SelfEvolutionProposal>();
   private readonly activeVerifyIds = new Set<string>();
@@ -765,8 +802,20 @@ export class SelfEvolutionService {
     this.onProposalApplied = deps.onProposalApplied;
     this.verifyCommandRunner = deps.verifyCommandRunner ?? ((wt) => runDefaultVerifyCommand(wt));
     this.postMergeHealthCheck = deps.postMergeHealthCheck;
+    this.getDynamicSecrets = deps.getDynamicSecrets;
     this.now = deps.now ?? (() => new Date());
     this.loadProposals();
+  }
+
+  private readDynamicSecrets(): readonly string[] {
+    if (!this.getDynamicSecrets) return [];
+    try {
+      const raw = this.getDynamicSecrets();
+      return Array.isArray(raw) ? raw.filter((s): s is string => typeof s === "string" && s.trim().length > 0) : [];
+    } catch {
+      // Fail-open on dynamic secret lookup; pattern redaction still runs.
+      return [];
+    }
   }
 
   private nowIso(): string {
@@ -783,7 +832,13 @@ export class SelfEvolutionService {
         if (!item || typeof item !== "object" || typeof item.id !== "string" || !PROPOSAL_ID_RE.test(item.id)) {
           continue;
         }
-        this.proposals.set(item.id, cloneProposal(item));
+        const cloned = cloneProposal(item);
+        cloned.rollbackBlockedReason = typeof cloned.rollbackBlockedReason === "string" ? cloned.rollbackBlockedReason : null;
+        cloned.requiresManualIntervention = cloned.requiresManualIntervention === true;
+        if (cloned.verifySummary?.outputPreview) {
+          cloned.verifySummary.outputPreview = redactSecretString(cloned.verifySummary.outputPreview, this.readDynamicSecrets()).value;
+        }
+        this.proposals.set(item.id, cloned);
       }
     } catch {
       // Corrupt state entry is ignored rather than crashing assistant boot.
@@ -969,6 +1024,8 @@ export class SelfEvolutionService {
       preMergeHeadSha: null,
       mergedCommitSha: null,
       rollbackReason: null,
+      rollbackBlockedReason: null,
+      requiresManualIntervention: false,
       rejectionReason: null,
       failureReason: null,
       createdAt: now,
@@ -1204,6 +1261,13 @@ export class SelfEvolutionService {
         );
       }
 
+      if (!proposal.implementerAgentId || !proposal.implementerAgentId.trim()) {
+        return failVerify(
+          "Self-evolution proposal requires a non-empty 'implementerAgentId' before verification and independent cross-review.",
+          { pathFencePassed: true, changedFiles: committedFiles },
+        );
+      }
+
       const patchSha256 = computePatchSha256(worktreePath, baseCommitSha, headSha);
 
       let verifyResult: SelfEvolutionVerifyResult;
@@ -1220,6 +1284,8 @@ export class SelfEvolutionService {
       }
 
       const ranAt = this.nowIso();
+      const rawVerifyOutput = typeof verifyResult.output === "string" ? verifyResult.output : "";
+      const redactedVerifyOutput = redactSecretString(rawVerifyOutput, this.readDynamicSecrets()).value;
       const verifyArtifactPath = path.join(this.evolutionDir, proposal.id, "verify.json");
       atomicWriteJson(verifyArtifactPath, {
         proposalId: proposal.id,
@@ -1231,7 +1297,7 @@ export class SelfEvolutionService {
         ok: verifyResult.ok,
         exitCode: verifyResult.exitCode,
         durationMs: verifyResult.durationMs,
-        output: truncateBoundedOutput(verifyResult.output ?? "", MAX_VERIFY_OUTPUT_BYTES),
+        output: truncateBoundedOutput(redactedVerifyOutput, MAX_VERIFY_OUTPUT_BYTES),
         ranAt,
       });
 
@@ -1239,7 +1305,7 @@ export class SelfEvolutionService {
         ok: verifyResult.ok,
         exitCode: verifyResult.exitCode,
         durationMs: verifyResult.durationMs,
-        outputPreview: truncateBoundedOutput(verifyResult.output ?? "", MAX_VERIFY_PREVIEW_CHARS),
+        outputPreview: truncateBoundedOutput(redactedVerifyOutput, MAX_VERIFY_PREVIEW_CHARS),
         artifactPath: verifyArtifactPath,
         ranAt,
       };
@@ -1301,16 +1367,26 @@ export class SelfEvolutionService {
       throw new Error("Cross-review requires a non-empty 'summary'.");
     }
 
-    const allowSameAgentFallback = review.allowSameAgentFallback === true;
-    if (
-      !allowSameAgentFallback
-      && proposal.implementerAgentId
-      && reviewerAgentId.toLowerCase() === proposal.implementerAgentId.toLowerCase()
-    ) {
+    const implementerAgentId = proposal.implementerAgentId?.trim() ?? "";
+    if (!implementerAgentId) {
       throw new Error(
-        `Self-review rejected: reviewerAgentId ('${reviewerAgentId}') matches implementerAgentId ('${proposal.implementerAgentId}'). Use an independent reviewer or explicitly set allowSameAgentFallback.`,
+        `Cannot record cross-review for proposal '${proposalId}': missing non-empty 'implementerAgentId' required to verify independent cross-model review.`,
       );
     }
+
+    if (review.allowSameAgentFallback === true) {
+      throw new Error(
+        "Self-review fallback ('allowSameAgentFallback') is forbidden; an independent reviewerAgentId distinct from implementerAgentId is required.",
+      );
+    }
+
+    if (reviewerAgentId.toLowerCase() === implementerAgentId.toLowerCase()) {
+      throw new Error(
+        `Self-review rejected: reviewerAgentId ('${reviewerAgentId}') matches implementerAgentId ('${implementerAgentId}'). An independent reviewer is required.`,
+      );
+    }
+
+    const allowSameAgentFallback = false;
 
     const findings = Array.isArray(review.findings)
       ? review.findings.filter((f): f is string => typeof f === "string").map((f) => f.trim()).filter((f) => f.length > 0)
@@ -1359,6 +1435,20 @@ export class SelfEvolutionService {
     }
     if (proposal.crossReview?.verdict !== "approved") {
       throw new Error(`Proposal '${proposalId}' cannot request approval without an approved cross-review.`);
+    }
+    const implementerAgentId = proposal.implementerAgentId?.trim() ?? "";
+    if (!implementerAgentId) {
+      throw new Error(`Proposal '${proposalId}' cannot request approval: missing non-empty 'implementerAgentId'.`);
+    }
+    const reviewerAgentId = proposal.crossReview.reviewerAgentId?.trim() ?? "";
+    if (
+      !reviewerAgentId
+      || reviewerAgentId.toLowerCase() === implementerAgentId.toLowerCase()
+      || proposal.crossReview.allowSameAgentFallback
+    ) {
+      throw new Error(
+        `Proposal '${proposalId}' cannot request approval: independent cross-model review requires reviewerAgentId ('${reviewerAgentId}') distinct from implementerAgentId ('${implementerAgentId}').`,
+      );
     }
     if (!proposal.baseCommitSha || !proposal.headSha || !proposal.patchSha256 || !proposal.branchName) {
       throw new Error(`Proposal '${proposalId}' is missing verified commit/patch metadata.`);
@@ -1468,6 +1558,18 @@ export class SelfEvolutionService {
     }
     if (!proposal.verifyPassed || !proposal.pathFencePassed || proposal.crossReview?.verdict !== "approved") {
       throw new Error(`Proposal '${proposalId}' has not completed verification, path fence, and cross-review gates.`);
+    }
+    const implementerAgentId = proposal.implementerAgentId?.trim() ?? "";
+    const reviewerAgentId = proposal.crossReview.reviewerAgentId?.trim() ?? "";
+    if (
+      !implementerAgentId
+      || !reviewerAgentId
+      || implementerAgentId.toLowerCase() === reviewerAgentId.toLowerCase()
+      || proposal.crossReview.allowSameAgentFallback
+    ) {
+      throw new Error(
+        `Proposal '${proposalId}' failed independent cross-model review verification before apply (implementer='${implementerAgentId}', reviewer='${reviewerAgentId}').`,
+      );
     }
     if (!proposal.baseCommitSha || !proposal.headSha || !proposal.patchSha256 || !proposal.branchName) {
       throw new Error(`Proposal '${proposalId}' is missing required commit or patch hash metadata.`);
@@ -1632,49 +1734,148 @@ export class SelfEvolutionService {
         throw new Error(`Git merge failed for proposal '${proposal.id}': ${mergeErr}`);
       }
 
-      const mergedHeadRes = runGitText(this.repoRoot, ["rev-parse", "--verify", "HEAD"]);
-      if (!mergedHeadRes.ok || !GIT_SHA_RE.test(mergedHeadRes.stdout.trim())) {
-        runGitText(this.repoRoot, ["reset", "--hard", preMergeHeadSha]);
-        proposal.status = "rolled_back";
-        proposal.rollbackReason = "Failed to verify merged HEAD SHA after merge.";
+      const persistRollbackFailed = (params: {
+        rollbackReason: string;
+        failureReason: string;
+        mergedSha: string | null;
+        blockedReason?: string | null;
+        eventType: "evolution.rollback_blocked" | "evolution.rollback_failed";
+        extraAudit?: Record<string, unknown>;
+      }): SelfEvolutionProposal => {
+        proposal.status = "rollback_failed";
+        proposal.mergedCommitSha = params.mergedSha;
+        proposal.rollbackReason = params.rollbackReason;
+        proposal.rollbackBlockedReason = params.blockedReason ?? null;
+        proposal.requiresManualIntervention = true;
+        proposal.failureReason = params.failureReason;
         proposal.updatedAt = this.nowIso();
         this.saveProposals();
-        this.emitAudit("evolution.rolled_back", {
+        this.emitAudit(params.eventType, {
           proposalId: proposal.id,
+          approvalId: effectiveApprovalId,
           preMergeHeadSha,
-          reason: proposal.rollbackReason,
+          failedMergedCommitSha: params.mergedSha,
+          rollbackReason: params.rollbackReason,
+          failureReason: params.failureReason,
+          requiresManualIntervention: true,
+          ...(params.extraAudit ?? {}),
         }, proposal.sessionId, "system");
         return cloneProposal(proposal);
-      }
-      const mergedCommitSha = mergedHeadRes.stdout.trim();
+      };
 
-      // Defense-in-depth: verify the actual merged commit diff on main also obeys the red-line fence.
-      const postMergeFilesRes = runGitText(this.repoRoot, ["diff", "-z", "--name-only", "--no-renames", `${preMergeHeadSha}..${mergedCommitSha}`]);
-      const postMergeFiles = postMergeFilesRes.ok ? parseNulSeparatedPaths(postMergeFilesRes.stdout) : [];
-      const postMergeFence = validateEvolutionPatchPaths(postMergeFiles);
-      const postMergeModeViolations = inspectGitDiffModeViolations(this.repoRoot, [`${preMergeHeadSha}..${mergedCommitSha}`]);
-      if (!postMergeFilesRes.ok || !postMergeFence.allowed || postMergeModeViolations.length > 0) {
-        runGitText(this.repoRoot, ["reset", "--hard", preMergeHeadSha]);
-        const rollbackReason = "Post-merge red-line path fence verification failed; rolled back automatically.";
+      const executeSafeRollback = (params: {
+        rollbackReason: string;
+        expectedPostMergeHeadSha: string | null;
+        requireCleanTreeMatch: boolean;
+      }): SelfEvolutionProposal => {
+        if (params.requireCleanTreeMatch && params.expectedPostMergeHeadSha) {
+          const liveHeadRes = runGitText(this.repoRoot, ["rev-parse", "--verify", "HEAD"]);
+          const liveHeadSha = liveHeadRes.ok ? liveHeadRes.stdout.trim() : null;
+          if (!liveHeadRes.ok || liveHeadSha !== params.expectedPostMergeHeadSha) {
+            const blockedReason = `Automatic rollback blocked to preserve concurrent repository changes: HEAD moved from ${params.expectedPostMergeHeadSha} to ${liveHeadSha ?? "unknown"} during post-merge health check. Manual intervention required.`;
+            return persistRollbackFailed({
+              rollbackReason: params.rollbackReason,
+              failureReason: blockedReason,
+              mergedSha: liveHeadSha ?? params.expectedPostMergeHeadSha,
+              blockedReason,
+              eventType: "evolution.rollback_blocked",
+              extraAudit: {
+                expectedPostMergeHeadSha: params.expectedPostMergeHeadSha,
+                liveHeadSha,
+                blockCause: "head_moved",
+              },
+            });
+          }
+
+          const liveStatusRes = runGitText(this.repoRoot, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"]);
+          const liveMergeHead = runGitText(this.repoRoot, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]);
+          const hasDirtyTrackedFiles = !liveStatusRes.ok || liveStatusRes.stdout.trim().length > 0 || liveMergeHead.ok;
+          if (hasDirtyTrackedFiles) {
+            const blockedReason = "Automatic rollback blocked to preserve concurrent user edits in tracked files during post-merge health check. Manual intervention required.";
+            return persistRollbackFailed({
+              rollbackReason: params.rollbackReason,
+              failureReason: blockedReason,
+              mergedSha: params.expectedPostMergeHeadSha,
+              blockedReason,
+              eventType: "evolution.rollback_blocked",
+              extraAudit: {
+                expectedPostMergeHeadSha: params.expectedPostMergeHeadSha,
+                liveHeadSha,
+                hasDirtyTrackedFiles: true,
+                blockCause: liveMergeHead.ok ? "concurrent_merge" : "dirty_tracked_files",
+              },
+            });
+          }
+        }
+
+        const resetRes = runGitText(this.repoRoot, ["reset", "--hard", preMergeHeadSha]);
+        if (!resetRes.ok) {
+          const resetErr = resetRes.stderr.trim() || resetRes.stdout.trim() || `git reset --hard ${preMergeHeadSha} exited with status ${resetRes.status}`;
+          return persistRollbackFailed({
+            rollbackReason: params.rollbackReason,
+            failureReason: `Automatic git reset --hard ${preMergeHeadSha} failed: ${resetErr}`,
+            mergedSha: params.expectedPostMergeHeadSha,
+            blockedReason: null,
+            eventType: "evolution.rollback_failed",
+            extraAudit: {
+              resetExitCode: resetRes.status,
+              resetError: resetErr,
+            },
+          });
+        }
+
         proposal.status = "rolled_back";
         proposal.mergedCommitSha = null;
-        proposal.rollbackReason = rollbackReason;
+        proposal.rollbackReason = params.rollbackReason;
+        proposal.rollbackBlockedReason = null;
+        proposal.requiresManualIntervention = false;
+        proposal.failureReason = null;
         proposal.updatedAt = this.nowIso();
         this.saveProposals();
+
+        // P2-1: Clean up isolated worktree and evo/* branch after successful rollback so stale refs never leak on disk.
+        this.cleanupWorktreeAndBranch(proposal, { forceDeleteBranch: true });
+
         this.emitAudit("evolution.rolled_back", {
           proposalId: proposal.id,
           approvalId: effectiveApprovalId,
           preMergeHeadSha,
-          failedMergedCommitSha: mergedCommitSha,
-          rollbackReason,
+          failedMergedCommitSha: params.expectedPostMergeHeadSha,
+          rollbackReason: params.rollbackReason,
         }, proposal.sessionId, "system");
         return cloneProposal(proposal);
+      };
+
+      const mergedHeadRes = runGitText(this.repoRoot, ["rev-parse", "--verify", "HEAD"]);
+      if (!mergedHeadRes.ok || !GIT_SHA_RE.test(mergedHeadRes.stdout.trim())) {
+        return executeSafeRollback({
+          rollbackReason: "Failed to verify merged HEAD SHA after merge.",
+          expectedPostMergeHeadSha: null,
+          requireCleanTreeMatch: false,
+        });
+      }
+      const postMergeHeadSha = mergedHeadRes.stdout.trim();
+
+      // Defense-in-depth: verify the actual merged commit diff on main also obeys the red-line fence.
+      const postMergeFilesRes = runGitText(this.repoRoot, ["diff", "-z", "--name-only", "--no-renames", `${preMergeHeadSha}..${postMergeHeadSha}`]);
+      const postMergeFiles = postMergeFilesRes.ok ? parseNulSeparatedPaths(postMergeFilesRes.stdout) : [];
+      const postMergeFence = validateEvolutionPatchPaths(postMergeFiles);
+      const postMergeModeViolations = inspectGitDiffModeViolations(this.repoRoot, [`${preMergeHeadSha}..${postMergeHeadSha}`]);
+      if (!postMergeFilesRes.ok || !postMergeFence.allowed || postMergeModeViolations.length > 0) {
+        return executeSafeRollback({
+          rollbackReason: "Post-merge red-line path fence verification failed; rolled back automatically.",
+          expectedPostMergeHeadSha: postMergeHeadSha,
+          requireCleanTreeMatch: false,
+        });
       }
 
       if (this.postMergeHealthCheck) {
+        // Snapshot post-merge clean tree state BEFORE awaiting async health check so we never clobber concurrent user edits.
+        const preHealthStatusRes = runGitText(this.repoRoot, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"]);
+        const preHealthTreeClean = preHealthStatusRes.ok && preHealthStatusRes.stdout.trim().length === 0;
         const candidate: SelfEvolutionProposal = {
           ...cloneProposal(proposal),
-          mergedCommitSha,
+          mergedCommitSha: postMergeHeadSha,
           preMergeHeadSha,
         };
         let health: SelfEvolutionHealthCheckResult;
@@ -1684,30 +1885,31 @@ export class SelfEvolutionService {
           health = { ok: false, detail: err instanceof Error ? err.message : String(err) };
         }
         if (!health.ok) {
-          const resetRes = runGitText(this.repoRoot, ["reset", "--hard", preMergeHeadSha]);
-          if (!resetRes.ok) {
-            throw new Error(`Post-merge health check failed AND automatic git reset --hard ${preMergeHeadSha} failed: ${resetRes.stderr.trim()}`);
-          }
           const rollbackReason = health.detail?.trim() || "Post-merge health check failed.";
-          proposal.status = "rolled_back";
-          proposal.mergedCommitSha = null;
-          proposal.rollbackReason = rollbackReason;
-          proposal.updatedAt = this.nowIso();
-          this.saveProposals();
-          this.emitAudit("evolution.rolled_back", {
-            proposalId: proposal.id,
-            approvalId: effectiveApprovalId,
-            preMergeHeadSha,
-            failedMergedCommitSha: mergedCommitSha,
+          if (!preHealthTreeClean) {
+            const blockedReason = "Automatic rollback blocked: main working tree was not clean immediately after merge. Manual intervention required.";
+            return persistRollbackFailed({
+              rollbackReason,
+              failureReason: blockedReason,
+              mergedSha: postMergeHeadSha,
+              blockedReason,
+              eventType: "evolution.rollback_blocked",
+              extraAudit: { blockCause: "pre_health_dirty_tree" },
+            });
+          }
+          return executeSafeRollback({
             rollbackReason,
-          }, proposal.sessionId, "system");
-          return cloneProposal(proposal);
+            expectedPostMergeHeadSha: postMergeHeadSha,
+            requireCleanTreeMatch: true,
+          });
         }
       }
 
       proposal.status = "applied";
-      proposal.mergedCommitSha = mergedCommitSha;
+      proposal.mergedCommitSha = postMergeHeadSha;
       proposal.rollbackReason = null;
+      proposal.rollbackBlockedReason = null;
+      proposal.requiresManualIntervention = false;
       proposal.failureReason = null;
       proposal.updatedAt = this.nowIso();
       this.saveProposals();
@@ -1720,7 +1922,7 @@ export class SelfEvolutionService {
         baseCommitSha: proposal.baseCommitSha,
         headSha: proposal.headSha,
         preMergeHeadSha,
-        mergedCommitSha,
+        mergedCommitSha: postMergeHeadSha,
         patchSha256: proposal.patchSha256,
         changedFiles: proposal.changedFiles,
       }, proposal.sessionId, "user");
@@ -1854,7 +2056,7 @@ export function createSelfEvolutionTool(service: SelfEvolutionService): ToolHand
             type: "string",
             minLength: 1,
             maxLength: 80,
-            description: "实现者代理 ID（与评审者必须不同）。",
+            description: "实现者代理 ID（进入校验与跨模型评审前必填，与评审者必须不同）。",
           },
           reviewerAgentId: {
             type: "string",
@@ -1947,6 +2149,9 @@ export function createSelfEvolutionTool(service: SelfEvolutionService): ToolHand
       }
 
       if (action === "record_review") {
+        if ((args as Record<string, unknown>).allowSameAgentFallback !== undefined) {
+          throw new Error("'allowSameAgentFallback' is forbidden in self_evolution_manage; an independent reviewer is required.");
+        }
         const proposalId = typeof args.proposalId === "string" ? args.proposalId.trim() : "";
         if (!proposalId) throw new Error("Missing required parameter 'proposalId'.");
         const verdict = args.verdict === "approved" || args.verdict === "changes_requested" ? args.verdict : null;
@@ -1958,7 +2163,6 @@ export function createSelfEvolutionTool(service: SelfEvolutionService): ToolHand
           summary: typeof args.summary === "string" ? args.summary : "",
           findings: Array.isArray(args.findings) ? args.findings.map(String) : undefined,
           workSessionId: typeof args.workSessionId === "string" ? args.workSessionId : undefined,
-          allowSameAgentFallback: false,
         });
         return { output: { proposal }, dataClass: "personal" };
       }

@@ -189,11 +189,13 @@ export interface DreamRunResult {
 }
 
 export type DreamTailNoticeSource = "dreaming" | "memory" | "evolution";
+export type DreamTailNoticeVisibility = "primary_bot";
 
 export interface DreamTailNoticeInput {
   id?: string;
   source: DreamTailNoticeSource;
   text: string;
+  visibility?: DreamTailNoticeVisibility;
   createdAt?: string;
 }
 
@@ -202,6 +204,7 @@ export interface DreamTailNoticeRecord {
   seq: number;
   source: DreamTailNoticeSource;
   text: string;
+  visibility: DreamTailNoticeVisibility;
   createdAt: string;
 }
 
@@ -602,6 +605,7 @@ export class DreamingService {
             seq,
             source,
             text,
+            visibility: "primary_bot",
             createdAt: typeof item.createdAt === "string" && item.createdAt.trim()
               ? item.createdAt.trim()
               : new Date(0).toISOString(),
@@ -749,7 +753,8 @@ export class DreamingService {
     const seq = state.nextNoticeSeq;
     state.nextNoticeSeq = seq + 1;
     const id = explicitId || `dnotice_${seq}_${crypto.randomUUID().slice(0, 6)}`;
-    state.tailNotices.push({ id, seq, source, text, createdAt: nowIso });
+    const visibility: DreamTailNoticeVisibility = notice.visibility ?? "primary_bot";
+    state.tailNotices.push({ id, seq, source, text, visibility, createdAt: nowIso });
     if (state.tailNotices.length > MAX_TAIL_NOTICES) {
       state.tailNotices = state.tailNotices.slice(-MAX_TAIL_NOTICES);
     }
@@ -761,22 +766,53 @@ export class DreamingService {
     return record.text.startsWith(prefix) ? record.text : `${prefix} ${record.text}`;
   }
 
+  /**
+   * A06 + V05 visibility boundary for global Dreaming/Evolution tail notices:
+   * - Known DB sessions MUST be primary non-side-chat, non-restricted bot sessions (`kind === "bot"`, `isPrimary === true`).
+   * - Private `web_sidechat` sessions (and any row in `side_chats`), work sessions, restricted sessions, and non-primary bot sessions
+   *   NEVER see or consume global tail notices.
+   */
+  private isSessionEligibleForGlobalTailNotices(sessionId: string): boolean {
+    const clean = sessionId.trim();
+    if (!clean) return false;
+    const session = this.db.getSession(clean);
+    if (!session) {
+      try {
+        const side = this.db.raw
+          .query<{ session_id: string }, [string]>("SELECT session_id FROM side_chats WHERE session_id = ?")
+          .get(clean);
+        if (side) return false;
+      } catch {
+        // Fallback when side_chats lookup is unavailable.
+      }
+      return true;
+    }
+    if (session.kind !== "bot") return false;
+    if (!session.isPrimary) return false;
+    if (session.dataClass === "restricted") return false;
+    if (this.isSideChatSession(session)) return false;
+    return true;
+  }
+
   private filterPendingRecords(state: PersistedDreamingState, sessionId: string): DreamTailNoticeRecord[] {
     const cleanSessionId = sessionId.trim();
     if (!cleanSessionId || state.tailNotices.length === 0) return [];
+    if (!this.isSessionEligibleForGlobalTailNotices(cleanSessionId)) return [];
     const cursorSeq = state.sessionNoticeCursors[cleanSessionId] ?? 0;
     const lastId = state.sessionLastNoticeIds[cleanSessionId] ?? null;
     return state.tailNotices.filter((n) => n.seq > cursorSeq && n.id !== lastId);
   }
 
   public peekPendingTailNotices(sessionId: string): string[] {
+    const cleanSessionId = sessionId.trim();
+    if (!this.isSessionEligibleForGlobalTailNotices(cleanSessionId)) return [];
     const state = this.loadState();
-    return this.filterPendingRecords(state, sessionId).map((n) => this.formatNoticeLine(n));
+    return this.filterPendingRecords(state, cleanSessionId).map((n) => this.formatNoticeLine(n));
   }
 
   public consumePendingTailNotices(sessionId: string): string[] {
     const cleanSessionId = sessionId.trim();
-    if (!cleanSessionId) return [];
+    if (!this.isSessionEligibleForGlobalTailNotices(cleanSessionId)) return [];
     const state = this.loadState();
     const pending = this.filterPendingRecords(state, cleanSessionId);
     if (pending.length === 0) return [];
@@ -1747,6 +1783,7 @@ export class DreamingService {
           seq,
           source: "dreaming",
           text: oneLineNotice,
+          visibility: "primary_bot",
           createdAt: nowIso,
         });
       }
