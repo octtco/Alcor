@@ -1,6 +1,6 @@
 import type { ToolHandler } from "../../kernel/tool_gateway.ts";
 import type {
-  BudgetCapMode, ChannelDataScope, CognitiveVisibility, DevicePlatform, ExecutorCapabilities, MessageRecord, SessionRecord,
+  BudgetCapMode, ChannelDataScope, CognitiveVisibility, ContextContributionDiagnostics, DevicePlatform, ExecutorCapabilities, MessageRecord, NodeExecutionPolicy, SessionRecord,
   StoredDataClass, SyncCursor, SyncDeltaBundle, SyncMergeReport, ToolExecutionRecord,
 } from "../../types.ts";
 
@@ -23,7 +23,7 @@ export interface MemoryAddInput {
   visibility?: CognitiveVisibility; sourceRefs?: string[];
 }
 export interface MemoryAddResult { memory: MemoryRecord | null; blockedReason?: string; }
-export interface MemoryRecallResult { text: string; recalledMemoryIds: string[]; dataClass: StoredDataClass; }
+export interface MemoryRecallResult { text: string; recalledMemoryIds: string[]; dataClass: StoredDataClass; diagnostics?: ContextContributionDiagnostics; }
 
 export interface MemoryModule {
   readonly name: string;
@@ -40,7 +40,7 @@ export interface MemoryModule {
 
 // 2. ContextContributor — dynamic context appended after static system prefix
 export interface ContextContributionInput { session: SessionRecord; userQuery: string; scope: ChannelDataScope; allowRestricted?: boolean; }
-export interface ContextContribution { text: string; dataClass: StoredDataClass; recalledMemoryIds?: string[]; }
+export interface ContextContribution { text: string; dataClass: StoredDataClass; recalledMemoryIds?: string[]; diagnostics?: ContextContributionDiagnostics; }
 export interface ContextContributor {
   readonly name: string;
   contribute(input: ContextContributionInput): ContextContribution | null;
@@ -60,6 +60,9 @@ export interface TaskExecutionRequest {
   workSession: SessionRecord; prompt: string; dataClass: StoredDataClass; allowRestrictedModelEgress?: boolean;
   /** Reserved multi-device execution routing target (omit for local execution). */
   targetDeviceId?: string;
+  /** Optional Phase 3 explicit node ID & multi-device routing policy. */
+  nodeId?: string;
+  nodePolicy?: NodeExecutionPolicy;
   /** Optional working directory, resume ID, attempt ID, agent override & hard-cap flag for external coding agents (Phase 2). */
   cwd?: string;
   agentId?: string;
@@ -87,15 +90,37 @@ export interface TaskExecutionResult {
   changedFiles?: string[];
   diffSummary?: string;
   externalUsage?: ExternalExecutorUsage;
+  deviceOffline?: boolean;
+  waitingForNodeId?: string;
+  nodeId?: string | null;
 }
 export interface TaskExecutor {
   readonly name: string;
   readonly budgetCapMode?: BudgetCapMode;
   readonly capabilities?: ExecutorCapabilities;
-  resolveExecutionTarget?(params: { profile?: "general" | "coding"; explicitExecutor?: string }): {
+  resolveExecutionTarget?(params: {
+    profile?: "general" | "coding";
+    explicitExecutor?: string;
+    acpAgentId?: string;
+    allowDisabled?: boolean;
+    nodeId?: string;
+    nodePolicy?: NodeExecutionPolicy;
+  }): {
     executorName: string;
     budgetCapMode: BudgetCapMode;
     isExternal: boolean;
+  };
+  resolveNodeRoute?(params: {
+    profile?: "general" | "coding";
+    explicitExecutor?: string;
+    acpAgentId?: string;
+    nodeId?: string;
+    nodePolicy?: NodeExecutionPolicy;
+  }): {
+    status: "ready" | "offline" | "unavailable";
+    targetNodeId: string;
+    isLocal: boolean;
+    reason?: string;
   };
   execute(request: TaskExecutionRequest): Promise<TaskExecutionResult>;
   steer?(sessionId: string, note: string): Promise<boolean | { accepted: boolean; truncated?: boolean; stopReason?: string }>;

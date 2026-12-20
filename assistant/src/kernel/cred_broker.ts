@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 export type ProviderSecretName = "OPENAI_API_KEY" | "GEMINI_API_KEY" | "ANTHROPIC_API_KEY" | "CUSTOM_RELAY_API_KEY";
@@ -102,8 +103,17 @@ export class CredentialBroker {
     private readonly env: Record<string, string | undefined> = process.env,
     options: { store?: SecretStoreBackend; dataDir?: string } = {}
   ) {
+    const disableKeychain = env.ASSISTANT_DISABLE_KEYCHAIN === "1"
+      || process.env.ASSISTANT_DISABLE_KEYCHAIN === "1"
+      || env.NODE_ENV === "test"
+      || process.env.NODE_ENV === "test"
+      || /\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(process.argv[1] ?? "");
+    const fallbackDir = options.dataDir
+      ?? (disableKeychain ? path.join(os.tmpdir(), `personal-agent-test-secrets-${process.pid}`) : process.cwd());
     this.store = options.store
-      ?? (process.platform === "darwin" ? new MacKeychainSecretStore() : new LocalFileSecretStore(options.dataDir ?? process.cwd()));
+      ?? (process.platform === "darwin" && !disableKeychain
+        ? new MacKeychainSecretStore()
+        : new LocalFileSecretStore(fallbackDir));
   }
 
   public getStoreKind(): "keychain" | "local_file" { return this.store.kind; }

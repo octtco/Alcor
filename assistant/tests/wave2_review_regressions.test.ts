@@ -65,6 +65,8 @@ describe("Wave 2 ChatGPT Review Regressions (P0 / P1 / P2)", () => {
     expect(customExecCount).toBe(1);
 
     // P0-01b: resolveUnknownManually rejects normal tool_approval, accepts unknown_side_effect
+    const calDesc = app.toolGateway.getDescriptor("calendar_create_event")!;
+    app.toolGateway.policy.setRule(calDesc, { mode: "single_approval", enabled: true });
     const cal = await app.toolGateway.invoke(
       "calendar_create_event",
       { calendarName: "Work", title: "Review", startIso: "2026-12-10T10:00:00Z", endIso: "2026-12-10T11:00:00Z" },
@@ -75,7 +77,6 @@ describe("Wave 2 ChatGPT Review Regressions (P0 / P1 / P2)", () => {
     expect(resolved.execution?.status).toBe("completed");
 
     // P0-02a: Disabling tool after approval creation blocks approveAndExecute
-    const calDesc = app.toolGateway.getDescriptor("calendar_create_event")!;
     app.toolGateway.policy.setRule(calDesc, { mode: "deny", enabled: false });
     await expect(app.toolGateway.approveAndExecute(cal.approval!.id)).rejects.toThrow(/disabled or denied/i);
     app.toolGateway.policy.setRule(calDesc, { mode: "single_approval", enabled: true });
@@ -387,6 +388,7 @@ describe("Wave 2 ChatGPT Review Regressions (P0 / P1 / P2)", () => {
     const primary = app.db.getOrCreatePrimaryBotSession();
 
     // 1. Cancelling a work session automatically expires its pending tool_approval (and marks linked execution rejected)
+    app.toolGateway.policy.setRule(app.toolGateway.getDescriptor("calendar_create_event")!, { mode: "single_approval", enabled: true });
     const work = app.db.createSession({ kind: "work", title: "Cancel expire test", channel: "work" });
     const pendingCal = await app.toolGateway.invoke(
       "calendar_create_event",
@@ -438,6 +440,7 @@ describe("Wave 2 ChatGPT Review Regressions (P0 / P1 / P2)", () => {
     expect(app.db.getSession(waitW.id)?.status).toBe("paused");
 
     // P1-2: Worker finishing pass while a tool_approval is pending must remain 'paused' (not 'completed')
+    app.toolGateway.policy.setRule(app.toolGateway.getDescriptor("calendar_create_event")!, { mode: "single_approval", enabled: true });
     app.workSessions.setTaskExecutor({
       name: "approval_wait_exec",
       async execute(req) {

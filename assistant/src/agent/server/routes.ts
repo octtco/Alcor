@@ -5,32 +5,56 @@ import type { CredentialBroker, ProviderSecretName } from "../../kernel/cred_bro
 import type { BackupService, KernelDatabase } from "../../kernel/db.ts";
 import type { KernelGateway } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity, type KernelToolGateway } from "../../kernel/tool_gateway.ts";
-import type { MessageImageAttachment, PermissionMode, RecoveryReport, SessionKind, SessionRecord, StoredDataClass } from "../../types.ts";
+import type { ApprovalRequestRecord, MessageImageAttachment, PermissionMode, RecoveryReport, SessionKind, SessionRecord, StoredDataClass } from "../../types.ts";
 import { readWorkspaceImage, saveUploadedImage } from "../core/context_builder.ts";
+import { resolveContextWindow } from "../core/rolling_context.ts";
+import {
+  SegmentedContextError,
+  type ContextCompressionRangeInput,
+  type ContextWorkingStatePatch,
+  type SegmentedContextStore,
+} from "../core/segmented_context.ts";
 import type { AssistantRuntime, SendMessageInput } from "../core/turn_loop.ts";
 import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
 import { resolveConstraints } from "../cognition/constraint_resolver.ts";
 import type { FeedbackLedger } from "../cognition/feedback_ledger.ts";
 import type {
   CognitiveAudience, CognitiveIndexRecord, CognitiveScope, CognitiveVisibility, ConnectedDeviceSnapshot,
-  DeviceContext, DevicePlatform, RegisteredObjectKind, SyncDeltaBundle,
+  DeviceContext, DevicePlatform, NodeExecutionPolicy, RegisteredObjectKind, SyncDeltaBundle,
 } from "../../types.ts";
 import { SYNC_DOMAIN_POLICY } from "../../types.ts";
+import type { AcpCapabilityStore } from "../orchestration/acp_capability_store.ts";
 import type { CompanionOrchestrator } from "../orchestration/companion_orchestrator.ts";
-import { VALID_ACP_AGENT_IDS, type AcpAgentPresetId } from "../orchestration/executors/acp_registry.ts";
+import type { DeviceNodeHub } from "../orchestration/device_node_hub.ts";
+import { validateRemoteNodeId, type DeviceNodeCapabilities } from "../orchestration/device_node_protocol.ts";
+import type { DreamingService } from "../orchestration/dreaming_service.ts";
+import { VALID_ACP_AGENT_IDS, type AcpAgentPresetId, type AcpAgentProfile } from "../orchestration/executors/acp_registry.ts";
 import type { WorkExecutorRouter } from "../orchestration/executors/executor_router.ts";
 import type { ForgetAndBackupService } from "../orchestration/forget_and_backup.ts";
 import type { LearningWorker } from "../orchestration/learning_worker.ts";
 import type { MultiDeviceSyncService } from "../orchestration/multi_device_sync.ts";
 import type { ObjectRegistryService } from "../orchestration/object_registry.ts";
 import type { RecoveryWatchdog } from "../orchestration/recovery_watchdog.ts";
+import {
+  isSelfEvolutionCategory,
+  isSelfEvolutionStatus,
+  SELF_EVOLUTION_APPROVAL_KIND,
+  type SelfEvolutionService,
+} from "../orchestration/self_evolution_service.ts";
+import { WorkDistillationAccessError, type WorkDistillationService } from "../orchestration/work_distillation.ts";
 import type { NotificationManager } from "../execution/notifications.ts";
 import type { RoutineManager } from "../execution/routines.ts";
 import type { SideChatManager } from "../execution/side_chats.ts";
-import type { WorkSessionManager } from "../execution/work_sessions.ts";
+import {
+  VALID_EXECUTOR_CHOICES, VALID_NODE_POLICIES, type WorkExecutorChoice, type WorkSessionManager,
+} from "../execution/work_sessions.ts";
 import type { BrowserAdapter, MemoryKind, MemoryModule } from "../extensions/types.ts";
 import type { DocKey, IdentityStore } from "../identity/identity_store.ts";
 import type { ModelSettings, ModelSettingsManager } from "../providers/model_settings.ts";
+import { redactSecretString } from "../observability/redaction.ts";
+import { isValidTraceId, newSpanId, newTraceId, parseTraceCarrier, runWithTraceContext } from "../observability/trace_context.ts";
+import type { TraceQueryService } from "../observability/trace_queries.ts";
+import type { TraceStore } from "../observability/trace_store.ts";
 import type { ReversibleWorkspace } from "../tools/workspace.ts";
 
 const MAX_UPLOAD_TEXT_BYTES = 1_048_576;
@@ -51,6 +75,14 @@ export interface ApiRouterDeps {
   learningWorker?: LearningWorker; recoveryWatchdog?: RecoveryWatchdog; forgetAndBackup?: ForgetAndBackupService;
   multiDeviceSync?: MultiDeviceSyncService; objectRegistry?: ObjectRegistryService;
   executorRouter?: WorkExecutorRouter;
+  acpCapabilityStore?: AcpCapabilityStore;
+  deviceNodeHub?: DeviceNodeHub;
+  dreamingService?: DreamingService;
+  workDistillation?: WorkDistillationService;
+  selfEvolution?: SelfEvolutionService;
+  segmentedContext?: SegmentedContextStore;
+  traceStore?: TraceStore;
+  traceQueries?: TraceQueryService;
   getConnectedDevices?: () => ConnectedDeviceSnapshot[];
   workspace?: ReversibleWorkspace; browserAdapter?: BrowserAdapter;
   notifications?: NotificationManager; routines?: RoutineManager;
@@ -76,6 +108,23 @@ function parseIfMatch(req: Request, bodyExpectedHash?: unknown): string | undefi
 
 const VALID_PLATFORMS = new Set<DevicePlatform>(["macos", "ios", "ipados", "watchos", "linux", "web", "cli", "unknown"]);
 
+function extractClientRequestId(req: Request): string | undefined {
+  const raw = (
+    req.headers.get("X-Client-Request-Id")
+    ?? req.headers.get("X-Mori-Client-Request-Id")
+    ?? req.headers.get("Idempotency-Key")
+    ?? ""
+  ).trim().slice(0, 120);
+  return raw || undefined;
+}
+
+function withTraceHeaders(res: Response, traceId: string): Response {
+  const headers = new Headers(res.headers);
+  if (!headers.has("X-Trace-Id")) headers.set("X-Trace-Id", traceId);
+  if (!headers.has("X-Mori-Trace-Id")) headers.set("X-Mori-Trace-Id", headers.get("X-Trace-Id") ?? traceId);
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+}
+
 /** Parses optional multi-device identity headers (`X-Mori-*`) or WebSocket query params without breaking legacy clients. */
 export function extractDeviceContext(req: Request, url: URL): DeviceContext | undefined {
   const deviceId = (req.headers.get("X-Mori-Device-Id") ?? url.searchParams.get("deviceId") ?? "").trim().slice(0, 80);
@@ -95,6 +144,192 @@ export function extractDeviceContext(req: Request, url: URL): DeviceContext | un
 async function readJson<T>(req: Request): Promise<T> {
   try { return (await req.json()) as T; }
   catch { throw new Error("Invalid JSON request body."); }
+}
+
+async function readJsonObject(req: Request): Promise<Record<string, unknown>> {
+  const parsed = await readJson<unknown>(req);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Request body must be a JSON object.");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+async function readOptionalJsonObject(req: Request): Promise<Record<string, unknown>> {
+  const raw = await req.text();
+  if (!raw.trim()) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("Invalid JSON request body.");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Request body must be a JSON object.");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function rejectIfSecretText(texts: ReadonlyArray<string | null | undefined>, fieldLabel: string): Response | null {
+  const joined = texts.filter((t): t is string => typeof t === "string" && t.length > 0).join("\n");
+  if (!joined) return null;
+  const scan = classifyLocalSensitivity(joined);
+  if (scan.level === "secret") {
+    return err(`${fieldLabel} contains sensitive secret patterns and was rejected.`, 400);
+  }
+  return null;
+}
+
+const VALID_WORKING_TODO_STATUSES = new Set(["pending", "in_progress", "done", "blocked"]);
+
+function segmentedContextErrorResponse(error: unknown): Response | null {
+  if (!(error instanceof SegmentedContextError)) return null;
+  const status =
+    error.code === "SESSION_NOT_FOUND" || error.code === "REF_NOT_FOUND"
+      ? 404
+      : error.code === "RESTRICTED_DENIED"
+        ? 403
+        : 400;
+  return json(
+    {
+      error: redactSecretString(error.message).value,
+      code: error.code,
+      ...(error.suggestedStartRef ? { suggestedStartRef: error.suggestedStartRef } : {}),
+      ...(error.suggestedEndRef ? { suggestedEndRef: error.suggestedEndRef } : {}),
+    },
+    status,
+  );
+}
+
+function parseAllowRestrictedFlag(
+  raw: unknown,
+  deps: ApiRouterDeps,
+  fromQuery: boolean,
+): { ok: true; allowRestricted: boolean } | { ok: false; response: Response } {
+  let allowRestricted = false;
+  if (fromQuery) {
+    if (raw !== null && raw !== undefined && raw !== "") {
+      if (raw !== "true" && raw !== "false") {
+        return { ok: false, response: err("`allowRestricted` must be 'true' or 'false'.", 400) };
+      }
+      allowRestricted = raw === "true";
+    }
+  } else if (raw !== undefined) {
+    if (typeof raw !== "boolean") {
+      return { ok: false, response: err("`allowRestricted` must be a boolean.", 400) };
+    }
+    allowRestricted = raw;
+  }
+  if (allowRestricted && deps.gateway.getChannelDataScope("companion") === "public_only") {
+    return {
+      ok: false,
+      response: json({ error: "Restricted context access is denied under public_only scope.", code: "RESTRICTED_DENIED" }, 403),
+    };
+  }
+  return { ok: true, allowRestricted };
+}
+
+function collectMessageIdsFromRefs(
+  db: KernelDatabase,
+  refs: ReadonlyArray<string | null | undefined>,
+  options: { expandSessionRefs?: boolean } = {},
+): string[] {
+  const ids = new Set<string>();
+  const expandSessionRefs = options.expandSessionRefs === true;
+  for (const raw of refs) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith("source:message:")) {
+      const id = trimmed.slice("source:message:".length).trim();
+      if (id) ids.add(id);
+    } else if (trimmed.startsWith("message:")) {
+      const id = trimmed.slice("message:".length).trim();
+      if (id) ids.add(id);
+    } else if (trimmed.startsWith("msg_")) {
+      ids.add(trimmed);
+    } else if (expandSessionRefs && (trimmed.startsWith("source:session:") || trimmed.startsWith("session:"))) {
+      const sid = trimmed.replace(/^source:/, "").slice("session:".length).trim();
+      if (sid) {
+        for (const msg of db.listMessages(sid)) ids.add(msg.id);
+      }
+    }
+  }
+  return Array.from(ids);
+}
+
+function collectSessionIdsFromRefs(refs: ReadonlyArray<string | null | undefined>): string[] {
+  const sessionIds = new Set<string>();
+  for (const raw of refs) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith("source:session:")) {
+      const sid = trimmed.slice("source:session:".length).trim();
+      if (sid) sessionIds.add(sid);
+    } else if (trimmed.startsWith("session:")) {
+      const sid = trimmed.slice("session:".length).trim();
+      if (sid) sessionIds.add(sid);
+    }
+  }
+  return Array.from(sessionIds);
+}
+
+function invalidateSegmentedContextForRefs(
+  deps: ApiRouterDeps,
+  refs: ReadonlyArray<string | null | undefined>,
+  reason: string,
+  options: { sessionId?: string | null; expandSessionRefs?: boolean } = {},
+): number {
+  if (!deps.segmentedContext) return 0;
+  let total = 0;
+  if (options.expandSessionRefs === true) {
+    for (const sid of collectSessionIdsFromRefs(refs)) {
+      const cleared = deps.segmentedContext.clearSessionState(sid, reason);
+      total += cleared.removedBlocks + (cleared.clearedWorkingState ? 1 : 0);
+    }
+  }
+  const messageIds = collectMessageIdsFromRefs(deps.db, refs, { expandSessionRefs: options.expandSessionRefs });
+  if (messageIds.length > 0) {
+    total += deps.segmentedContext.invalidateBlocksForMessages(options.sessionId ?? null, messageIds, reason);
+    total += deps.segmentedContext.invalidateWorkingStateForMessages(options.sessionId ?? null, messageIds, reason);
+  }
+  return total;
+}
+
+function scrubWorkingStateForMatchTokens(
+  deps: ApiRouterDeps,
+  rawTokens: ReadonlyArray<string | null | undefined>,
+  reason: string,
+): number {
+  if (!deps.segmentedContext) return 0;
+  const tokens: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of rawTokens) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (trimmed.length < 3) continue;
+    if (trimmed.startsWith("session:") || trimmed.startsWith("source:session:")) continue;
+    if (seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    tokens.push(trimmed);
+  }
+  if (tokens.length === 0) return 0;
+  return deps.segmentedContext.scrubWorkingStateByMatchText(null, tokens, reason);
+}
+
+function resolveSelfEvolutionProposalId(
+  pending: ApprovalRequestRecord,
+  selfEvolution?: SelfEvolutionService,
+): string | null {
+  const isEvoKind = (pending.kind as string) === SELF_EVOLUTION_APPROVAL_KIND
+    || pending.details?.approvalKind === SELF_EVOLUTION_APPROVAL_KIND
+    || pending.details?.kind === SELF_EVOLUTION_APPROVAL_KIND
+    || pending.details?.selfEvolutionMerge === true;
+  if (isEvoKind && typeof pending.details?.proposalId === "string" && pending.details.proposalId.trim()) {
+    return pending.details.proposalId.trim();
+  }
+  const linked = selfEvolution?.findProposalByApprovalId(pending.id);
+  return linked ? linked.id : null;
 }
 
 function importWorkspaceUpload(workspace: ReversibleWorkspace, filename: string, content: string) {
@@ -203,6 +438,107 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
   const distill = /^\/api\/side-chats\/([^/]+)\/distill$/.exec(p);
   if (distill && m === "POST") return json({ sideChat: await deps.sideChats.distillSideChatAuto(distill[1]!, await readJson(req)) });
   if (p === "/api/traces" && m === "GET") return json({ turnTraces: deps.db.listTurnTraces(Number(url.searchParams.get("limit") ?? "50")), budget: deps.gateway.getBudgetSummary() });
+  if (deps.traceStore && p === "/api/traces/settings") {
+    if (m === "GET") {
+      return json({
+        debugWireCapture: deps.traceStore.getDebugWireCaptureMode(),
+        debugWireCaptureExpiresAt: deps.traceStore.getDebugWireCaptureExpiresAt(),
+        health: deps.traceStore.getHealth(),
+      });
+    }
+    if (m === "PUT") {
+      const b = await readJson<{ debugWireCapture?: unknown }>(req);
+      if (b?.debugWireCapture !== "off" && b?.debugWireCapture !== "errors_only" && b?.debugWireCapture !== "24h") {
+        return err("`debugWireCapture` must be 'off' | 'errors_only' | '24h'.");
+      }
+      deps.traceStore.setDebugWireCaptureMode(b.debugWireCapture);
+      return json({
+        debugWireCapture: deps.traceStore.getDebugWireCaptureMode(),
+        debugWireCaptureExpiresAt: deps.traceStore.getDebugWireCaptureExpiresAt(),
+        health: deps.traceStore.getHealth(),
+      });
+    }
+  }
+  if (deps.traceStore && p === "/api/traces/gc" && m === "POST") {
+    const b = req.headers.get("content-length") === "0"
+      ? {}
+      : await readJson<{ dryRun?: boolean; traceRetentionDays?: number }>(req).catch(() => ({} as { dryRun?: boolean; traceRetentionDays?: number }));
+    const report = deps.traceStore.runGc({
+      dryRun: b?.dryRun === true,
+      traceRetentionDays: typeof b?.traceRetentionDays === "number" ? b.traceRetentionDays : undefined,
+    });
+    return json({ report });
+  }
+  if (deps.traceQueries) {
+    if (p === "/api/traces/errors" && m === "GET") {
+      return json({
+        errors: deps.traceQueries.listRecentErrors({
+          code: url.searchParams.get("code") ?? undefined,
+          since: url.searchParams.get("since") ?? undefined,
+          limit: Number(url.searchParams.get("limit") ?? "30"),
+        }),
+      });
+    }
+    if (p === "/api/traces/fingerprints" && m === "GET") {
+      return json({ fingerprints: deps.traceQueries.listFingerprints(Number(url.searchParams.get("limit") ?? "20")) });
+    }
+    if (p === "/api/traces/compare" && m === "GET") {
+      const from = url.searchParams.get("from")?.trim() ?? "";
+      const to = url.searchParams.get("to")?.trim() ?? "";
+      if (!from || !to) return err("`from` and `to` fingerprint selectors are required.");
+      const report = deps.traceQueries.compareFingerprints(from, to);
+      return report ? json({ report }) : err("One or both fingerprints were not found.", 404);
+    }
+    const byMsg = /^\/api\/traces\/by-message\/([^/]+)$/.exec(p);
+    if (byMsg && m === "GET") {
+      const messageId = decodeURIComponent(byMsg[1]!);
+      return json({ messageId, traces: deps.traceQueries.findTraces({ messageId, limit: Number(url.searchParams.get("limit") ?? "20") }) });
+    }
+    const byTask = /^\/api\/traces\/by-task\/([^/]+)$/.exec(p);
+    if (byTask && m === "GET") {
+      const taskId = decodeURIComponent(byTask[1]!);
+      return json({ taskId, traces: deps.traceQueries.findTraces({ taskId, limit: Number(url.searchParams.get("limit") ?? "20") }) });
+    }
+    const byApproval = /^\/api\/traces\/by-approval\/([^/]+)$/.exec(p);
+    if (byApproval && m === "GET") {
+      const approvalId = decodeURIComponent(byApproval[1]!);
+      return json({ approvalId, traces: deps.traceQueries.findTraces({ approvalId, limit: Number(url.searchParams.get("limit") ?? "20") }) });
+    }
+    const timeline = /^\/api\/traces\/([^/]+)\/timeline$/.exec(p);
+    if (timeline && m === "GET") {
+      const traceId = decodeURIComponent(timeline[1]!);
+      const result = deps.traceQueries.getTimeline(traceId, {
+        depth: Number(url.searchParams.get("depth") ?? "1"),
+        maxSpans: Number(url.searchParams.get("maxSpans") ?? "200"),
+        includePayloads: url.searchParams.get("includePayloads") === "true",
+      });
+      return result ? json(result) : err("Trace not found.", 404);
+    }
+  }
+  if (p === "/api/client-diagnostics" && m === "POST") {
+    if (!deps.traceStore) return err("Trace store unavailable.", 503);
+    const b = await readJson<{
+      clientRequestId?: unknown; traceId?: unknown; clientVersion?: unknown;
+      errorKind?: unknown; websocketState?: unknown; networkState?: unknown; decodeTarget?: unknown; summary?: unknown;
+    }>(req);
+    if (!b || typeof b.errorKind !== "string" || typeof b.summary !== "string") {
+      return err("`errorKind` and `summary` strings are required.");
+    }
+    const device = extractDeviceContext(req, url);
+    const recorded = deps.traceStore.recordClientDiagnostic({
+      clientRequestId: typeof b.clientRequestId === "string" ? b.clientRequestId : extractClientRequestId(req) ?? null,
+      traceId: typeof b.traceId === "string" && isValidTraceId(b.traceId) ? b.traceId : null,
+      device,
+      clientVersion: typeof b.clientVersion === "string" ? b.clientVersion : device?.clientVersion ?? null,
+      errorKind: b.errorKind,
+      websocketState: typeof b.websocketState === "string" ? b.websocketState : null,
+      networkState: typeof b.networkState === "string" ? b.networkState : null,
+      decodeTarget: typeof b.decodeTarget === "string" ? b.decodeTarget : null,
+      summary: b.summary,
+    });
+    if (!recorded.ok) return err(recorded.error, recorded.status);
+    return json({ ok: true, traceId: recorded.traceId }, 202, { "X-Trace-Id": recorded.traceId, "X-Mori-Trace-Id": recorded.traceId });
+  }
   return null;
 }
 
@@ -234,8 +570,9 @@ function expireSupersededApprovals(deps: ApiRouterDeps, sessionId: string, messa
   }
 }
 
-async function reviseMessage(req: Request, url: URL, deps: ApiRouterDeps, sessionId: string, messageId: string): Promise<Response> {
+async function reviseMessage(req: Request, url: URL, deps: ApiRouterDeps, sessionId: string, messageId: string, requestTraceId: string): Promise<Response> {
   const b = await readJson<(EgressOptions & { action?: string; content?: unknown }) | null>(req);
+  const clientRequestId = extractClientRequestId(req);
   const { db, runtime } = deps;
   const session = db.getSession(sessionId);
   if (!session) return err("Session not found", 404);
@@ -271,25 +608,42 @@ async function reviseMessage(req: Request, url: URL, deps: ApiRouterDeps, sessio
   if (!edit) chatOptions(messages[trigger]!.metadata.chat, session, deps.gateway);
   const start = edit ? target : messages[trigger + 1];
   const supersededIds = start ? db.supersedeMessagesFrom(sessionId, start.id, b.action) : [];
-  if (supersededIds.length) expireSupersededApprovals(deps, sessionId, supersededIds);
+  if (supersededIds.length) {
+    expireSupersededApprovals(deps, sessionId, supersededIds);
+  }
+  // A09: On retry/regenerate, `messages[trigger]` becomes the latest user turn again and must not remain folded inside a compression block.
+  const invalidationIds = edit
+    ? supersededIds
+    : Array.from(new Set([...supersededIds, messages[trigger]!.id]));
+  if (invalidationIds.length) {
+    const invalidationReason = edit ? "messages_superseded" : "message_retried_latest_turn";
+    deps.segmentedContext?.invalidateBlocksForMessages(sessionId, invalidationIds, invalidationReason);
+    deps.segmentedContext?.invalidateWorkingStateForMessages(sessionId, invalidationIds, invalidationReason);
+  }
   runtime.emit({ type: "messages.superseded", sessionId, messageIds: supersededIds });
-  const handle = edit ? runtime.sendMessage(edit) : runtime.retryUserMessage({ sessionId, userMessageId: messages[trigger]!.id, allowRestrictedModelEgress });
-  const response = { accepted: true, supersededIds, session: handle.session, userMessage: handle.userMessage };
+  const prevTraceId = typeof messages[trigger]?.metadata?.traceId === "string" ? messages[trigger]!.metadata.traceId : undefined;
+  const linkFrom = prevTraceId && isValidTraceId(prevTraceId) ? { traceId: prevTraceId, relation: "retry_of" as const } : undefined;
+  const handle = edit
+    ? runtime.sendMessage({ ...edit, traceId: requestTraceId, clientRequestId, linkFrom })
+    : runtime.retryUserMessage({ sessionId, userMessageId: messages[trigger]!.id, allowRestrictedModelEgress, traceId: requestTraceId, clientRequestId, linkFrom });
+  const response = { accepted: true, traceId: handle.traceId, supersededIds, session: handle.session, userMessage: handle.userMessage };
   if (url.searchParams.get("sync") === "true") {
     const { assistantMessage, factCard, usage, aborted, error } = await handle.completion;
-    return json({ ...response, assistantMessage, factCard, usage, aborted, error });
+    return json({ ...response, assistantMessage, factCard, usage, aborted, error }, 200, { "X-Trace-Id": handle.traceId });
   }
   handle.completion.catch(() => undefined);
-  return json(response, 202);
+  return json(response, 202, { "X-Trace-Id": handle.traceId });
 }
 
-async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRouterDeps): Promise<Response | null> {
+async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRouterDeps, requestTraceId: string): Promise<Response | null> {
   const p = url.pathname, m = req.method.toUpperCase();
   const requestDevice = extractDeviceContext(req, url);
+  const clientRequestId = extractClientRequestId(req);
 
   // --- Status, Settings & System ---
   if (m === "GET" && p === "/api/status") {
     const cred = deps.credBroker.getOpenAIStatus();
+    const traceHealth = deps.traceStore?.getHealth();
     return json({
       online: true, chatControls: true, slice: "core", startedAt: deps.startedAt, provider: deps.gateway.getProviderInfo(),
       credentialSource: cred.source, credentialPresent: cred.present, budget: deps.gateway.getBudgetSummary(),
@@ -301,6 +655,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       device: deps.db.getLocalDeviceIdentity(),
       latestEventSeq: deps.runtime.getLatestEventSeq(),
       connectedDevices: deps.getConnectedDevices?.() ?? [],
+      ...(traceHealth ? { traceDegraded: traceHealth.degraded, traceHealth } : {}),
     });
   }
   if (deps.notifications) {
@@ -466,7 +821,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   }
 
   const revise = /^\/api\/sessions\/([^/]+)\/messages\/([^/]+)\/revise$/.exec(p);
-  if (m === "POST" && revise) return reviseMessage(req, url, deps, decodeURIComponent(revise[1]!), decodeURIComponent(revise[2]!));
+  if (m === "POST" && revise) return reviseMessage(req, url, deps, decodeURIComponent(revise[1]!), decodeURIComponent(revise[2]!), requestTraceId);
 
   const search = /^\/api\/sessions\/([^/]+)\/messages\/search$/.exec(p);
   if (m === "GET" && search) {
@@ -570,27 +925,254 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
         sessionId, content, images, chat: chatOptions(b.chat, session, deps.gateway),
         userAuthored: true,
         dataClass: parseClass(b.dataClass), allowRestrictedModelEgress: b.allowRestrictedModelEgress === true,
+        traceId: requestTraceId,
+        ...(clientRequestId ? { clientRequestId } : {}),
         ...(requestDevice ? { originDevice: requestDevice } : {}),
         ...(clientMutationId ? { clientMutationId } : {}),
       };
       if (isSteer || (b.steerIfActive === true && deps.runtime.isSessionActive(sessionId))) {
-        const { mode, session: steeredSession, userMessage, completion } = deps.runtime.steerSession(input);
+        const { mode, session: steeredSession, userMessage, traceId, completion } = deps.runtime.steerSession(input);
         completion?.catch(() => undefined);
-        return json({ mode, session: steeredSession, userMessage, accepted: true }, 202);
+        return json({ mode, session: steeredSession, userMessage, traceId, accepted: true }, 202, { "X-Trace-Id": traceId });
       }
       const handle = deps.runtime.sendMessage(input);
       if (url.searchParams.get("sync") === "true") {
         const result = await handle.completion;
-        return json({ session: deps.db.getSession(sessionId), userMessage: handle.userMessage, assistantMessage: result.assistantMessage, factCard: result.factCard, usage: result.usage, aborted: result.aborted, error: result.error });
+        return json({ session: deps.db.getSession(sessionId), userMessage: handle.userMessage, assistantMessage: result.assistantMessage, factCard: result.factCard, usage: result.usage, aborted: result.aborted, error: result.error, traceId: handle.traceId }, 200, { "X-Trace-Id": handle.traceId });
       }
       handle.completion.catch(() => undefined);
-      return json({ session: handle.session, userMessage: handle.userMessage, accepted: true }, 202);
+      return json({ session: handle.session, userMessage: handle.userMessage, traceId: handle.traceId, accepted: true }, 202, { "X-Trace-Id": handle.traceId });
     }
   }
   const abortM = /^\/api\/sessions\/([^/]+)\/abort$/.exec(p);
   if (m === "POST" && abortM) {
     const id = decodeURIComponent(abortM[1]!);
     return deps.db.getSession(id) ? json({ sessionId: id, aborted: deps.runtime.abortSession(id) }) : err("Session not found", 404);
+  }
+
+  // --- Phase 2B: Session-Scoped Segmented Context Compression & Working State ---
+  const ctxRouteM = /^\/api\/sessions\/([^/]+)\/context\/(outline|working-state|compress|read)$/.exec(p);
+  if (ctxRouteM) {
+    if (!deps.segmentedContext) return err("Segmented context store unavailable.", 503);
+    const sessionId = decodeURIComponent(ctxRouteM[1]!);
+    const subRoute = ctxRouteM[2]!;
+    const session = deps.db.getSession(sessionId);
+    if (!session) return err("Session not found", 404);
+    if (session.kind !== "bot") return err("Segmented context is only available for conversation sessions.", 400);
+
+    try {
+      if (subRoute === "outline" && m === "GET") {
+        let limit: number | undefined;
+        if (url.searchParams.has("limit")) {
+          const rawLimit = url.searchParams.get("limit")?.trim() ?? "";
+          const parsedLimit = Number(rawLimit);
+          if (!rawLimit || !Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 200) {
+            return err("`limit` must be an integer between 1 and 200.", 400);
+          }
+          limit = parsedLimit;
+        }
+        const allowCheck = parseAllowRestrictedFlag(url.searchParams.get("allowRestricted"), deps, true);
+        if (!allowCheck.ok) return allowCheck.response;
+        const contextWindowTokens = resolveContextWindow(deps.gateway.getSessionProviderInfo(session.id, "companion").model);
+        const outline = deps.segmentedContext.getOutline(sessionId, {
+          allowRestricted: allowCheck.allowRestricted,
+          limit,
+          contextWindowTokens,
+        });
+        return json(outline);
+      }
+
+      if (subRoute === "working-state" && m === "GET") {
+        const allowCheck = parseAllowRestrictedFlag(url.searchParams.get("allowRestricted"), deps, true);
+        if (!allowCheck.ok) return allowCheck.response;
+        const existing = deps.segmentedContext.getWorkingState(sessionId);
+        if ((session.dataClass === "restricted" || existing.dataClass === "restricted") && !allowCheck.allowRestricted) {
+          return json({ error: "Restricted working state requires explicit allowRestricted=true.", code: "RESTRICTED_DENIED" }, 403);
+        }
+        return json({ workingState: existing });
+      }
+
+      if (subRoute === "working-state" && m === "PUT") {
+        const b = await readJsonObject(req);
+        if (b.sessionId !== undefined && b.sessionId !== sessionId) {
+          return json({ error: "Cross-session working_state mutation is forbidden.", code: "A06_CROSS_SESSION_DENIED" }, 403);
+        }
+        const allowCheck = parseAllowRestrictedFlag(b.allowRestricted, deps, false);
+        if (!allowCheck.ok) return allowCheck.response;
+        const existing = deps.segmentedContext.getWorkingState(sessionId);
+        if ((session.dataClass === "restricted" || existing.dataClass === "restricted") && !allowCheck.allowRestricted) {
+          return json({ error: "Restricted working state requires explicit allowRestricted=true.", code: "RESTRICTED_DENIED" }, 403);
+        }
+        let requestedDataClass: StoredDataClass | undefined;
+        if (b.dataClass !== undefined) {
+          requestedDataClass = parseClass(b.dataClass);
+          if (!requestedDataClass) return err("`dataClass` must be 'public' | 'personal' | 'restricted'.", 400);
+          if (requestedDataClass === "restricted" && !allowCheck.allowRestricted) {
+            return json({ error: "Restricted working state requires explicit allowRestricted=true.", code: "RESTRICTED_DENIED" }, 403);
+          }
+        }
+        if (b.goal === undefined && b.notes === undefined && b.todos === undefined && b.clear === undefined) {
+          return err("At least one of `goal`, `notes`, `todos`, or `clear` must be provided.", 400);
+        }
+        if (b.clear !== undefined && typeof b.clear !== "boolean") return err("`clear` must be a boolean.", 400);
+        if (b.goal !== undefined && typeof b.goal !== "string") return err("`goal` must be a string.", 400);
+        if (b.notes !== undefined && (!Array.isArray(b.notes) || b.notes.some((n) => typeof n !== "string"))) {
+          return err("`notes` must be an array of strings.", 400);
+        }
+        const secretTexts: string[] = [];
+        if (typeof b.goal === "string") secretTexts.push(b.goal);
+        if (Array.isArray(b.notes)) secretTexts.push(...(b.notes as string[]));
+        let parsedTodos: ContextWorkingStatePatch["todos"];
+        if (b.todos !== undefined) {
+          if (!Array.isArray(b.todos)) return err("`todos` must be an array.", 400);
+          parsedTodos = [];
+          for (let i = 0; i < b.todos.length; i += 1) {
+            const entry = b.todos[i];
+            if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+              return err(`todos[${i}] must be an object.`, 400);
+            }
+            const rec = entry as Record<string, unknown>;
+            if (typeof rec.text !== "string") return err(`todos[${i}].text must be a string.`, 400);
+            if (rec.id !== undefined && typeof rec.id !== "string") return err(`todos[${i}].id must be a string.`, 400);
+            if (rec.status !== undefined && (typeof rec.status !== "string" || !VALID_WORKING_TODO_STATUSES.has(rec.status))) {
+              return err(`todos[${i}].status must be one of pending | in_progress | done | blocked.`, 400);
+            }
+            if (typeof rec.id === "string") secretTexts.push(rec.id);
+            secretTexts.push(rec.text);
+            parsedTodos.push({
+              ...(typeof rec.id === "string" ? { id: rec.id } : {}),
+              text: rec.text,
+              ...(typeof rec.status === "string" ? { status: rec.status as "pending" | "in_progress" | "done" | "blocked" } : {}),
+            });
+          }
+        }
+        const secretBlock = rejectIfSecretText(secretTexts, "Working state payload");
+        if (secretBlock) return secretBlock;
+        const patch: ContextWorkingStatePatch = {};
+        if (typeof b.clear === "boolean") patch.clear = b.clear;
+        if (typeof b.goal === "string") patch.goal = b.goal;
+        if (Array.isArray(b.notes)) patch.notes = b.notes as string[];
+        if (parsedTodos !== undefined) patch.todos = parsedTodos;
+        const activeTurn = deps.runtime.getActiveTurnSnapshot(sessionId);
+        const latestUserId = activeTurn?.messageId ? deps.segmentedContext.getLatestUserMessageId(sessionId) : null;
+        const workingState = deps.segmentedContext.updateWorkingState(sessionId, patch, {
+          allowRestricted: allowCheck.allowRestricted,
+          dataClass: session.dataClass === "restricted" ? "restricted" : requestedDataClass,
+          ...(activeTurn?.messageId
+            ? { sourceMessageIds: [...(latestUserId ? [latestUserId] : []), activeTurn.messageId] }
+            : {}),
+        });
+        return json({ workingState });
+      }
+
+      if (subRoute === "compress" && m === "POST") {
+        const b = await readJsonObject(req);
+        if (b.sessionId !== undefined && b.sessionId !== sessionId) {
+          return json({ error: "Cross-session context compression is forbidden.", code: "A06_CROSS_SESSION_DENIED" }, 403);
+        }
+        const allowCheck = parseAllowRestrictedFlag(b.allowRestricted, deps, false);
+        if (!allowCheck.ok) return allowCheck.response;
+        if (!Array.isArray(b.ranges) || b.ranges.length === 0 || b.ranges.length > 8) {
+          return err("`ranges` must be a non-empty array of 1 to 8 range objects.", 400);
+        }
+        const ranges: ContextCompressionRangeInput[] = [];
+        const secretTexts: string[] = [];
+        const checkStringList = (val: unknown, label: string): string[] | Response => {
+          if (!Array.isArray(val) || val.some((item) => typeof item !== "string")) {
+            return err(`${label} must be an array of strings.`, 400);
+          }
+          secretTexts.push(...(val as string[]));
+          return val as string[];
+        };
+        for (let i = 0; i < b.ranges.length; i += 1) {
+          const entry = b.ranges[i];
+          if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+            return err(`ranges[${i}] must be an object.`, 400);
+          }
+          const rec = entry as Record<string, unknown>;
+          if (typeof rec.startRef !== "string" || !rec.startRef.trim()) return err(`ranges[${i}].startRef must be a non-empty string.`, 400);
+          if (typeof rec.endRef !== "string" || !rec.endRef.trim()) return err(`ranges[${i}].endRef must be a non-empty string.`, 400);
+          if (typeof rec.topic !== "string" || !rec.topic.trim()) return err(`ranges[${i}].topic must be a non-empty string.`, 400);
+          secretTexts.push(rec.topic);
+          const state = checkStringList(rec.state, `ranges[${i}].state`);
+          if (state instanceof Response) return state;
+          const decisions = rec.decisions !== undefined ? checkStringList(rec.decisions, `ranges[${i}].decisions`) : undefined;
+          if (decisions instanceof Response) return decisions;
+          const constraints = rec.constraints !== undefined ? checkStringList(rec.constraints, `ranges[${i}].constraints`) : undefined;
+          if (constraints instanceof Response) return constraints;
+          const refs = rec.refs !== undefined ? checkStringList(rec.refs, `ranges[${i}].refs`) : undefined;
+          if (refs instanceof Response) return refs;
+          ranges.push({
+            startRef: rec.startRef,
+            endRef: rec.endRef,
+            topic: rec.topic,
+            state,
+            ...(decisions !== undefined ? { decisions } : {}),
+            ...(constraints !== undefined ? { constraints } : {}),
+            ...(refs !== undefined ? { refs } : {}),
+          });
+        }
+        const secretBlock = rejectIfSecretText(secretTexts, "Compression range payload");
+        if (secretBlock) return secretBlock;
+        const activeTurn = deps.runtime.getActiveTurnSnapshot(sessionId);
+        const protectedTailMessageIds = activeTurn?.messageId ? [activeTurn.messageId] : undefined;
+        const result = deps.segmentedContext.compressRanges(sessionId, ranges, {
+          allowRestricted: allowCheck.allowRestricted,
+          protectedTailMessageIds,
+        });
+        return json(result);
+      }
+
+      if (subRoute === "read" && m === "POST") {
+        const b = await readJsonObject(req);
+        if (b.sessionId !== undefined && b.sessionId !== sessionId) {
+          return json({ error: "Cross-session context read is forbidden.", code: "A06_CROSS_SESSION_DENIED" }, 403);
+        }
+        const allowCheck = parseAllowRestrictedFlag(b.allowRestricted, deps, false);
+        if (!allowCheck.ok) return allowCheck.response;
+        if (b.blockId !== undefined && (typeof b.blockId !== "string" || !b.blockId.trim())) {
+          return err("`blockId` must be a non-empty string.", 400);
+        }
+        if (b.startRef !== undefined && (typeof b.startRef !== "string" || !b.startRef.trim())) {
+          return err("`startRef` must be a non-empty string.", 400);
+        }
+        if (b.endRef !== undefined && (typeof b.endRef !== "string" || !b.endRef.trim())) {
+          return err("`endRef` must be a non-empty string.", 400);
+        }
+        if (
+          b.maxChars !== undefined
+          && (typeof b.maxChars !== "number" || !Number.isInteger(b.maxChars) || b.maxChars < 1 || b.maxChars > 12_000)
+        ) {
+          return err("`maxChars` must be an integer between 1 and 12000.", 400);
+        }
+        const hasBlockId = typeof b.blockId === "string" && b.blockId.trim().length > 0;
+        const hasStartRef = typeof b.startRef === "string" && b.startRef.trim().length > 0;
+        const hasEndRef = typeof b.endRef === "string" && b.endRef.trim().length > 0;
+        if (!hasBlockId && !hasStartRef) {
+          return err("Either `blockId` or `startRef` is required.", 400);
+        }
+        if (hasBlockId && (hasStartRef || hasEndRef)) {
+          return err("Specify either `blockId` OR `startRef`/`endRef`, not both.", 400);
+        }
+        const secretBlock = rejectIfSecretText(
+          [b.blockId as string | undefined, b.startRef as string | undefined, b.endRef as string | undefined],
+          "Context read payload",
+        );
+        if (secretBlock) return secretBlock;
+        const result = deps.segmentedContext.readRange(sessionId, {
+          blockId: hasBlockId ? (b.blockId as string).trim() : undefined,
+          startRef: hasStartRef ? (b.startRef as string).trim() : undefined,
+          endRef: hasEndRef ? (b.endRef as string).trim() : undefined,
+          maxChars: typeof b.maxChars === "number" ? b.maxChars : undefined,
+          allowRestricted: allowCheck.allowRestricted,
+        });
+        return json(result);
+      }
+    } catch (e) {
+      const mapped = segmentedContextErrorResponse(e);
+      if (mapped) return mapped;
+      throw e;
+    }
   }
 
   // --- Budget, Backups & Audit ---
@@ -614,11 +1196,13 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       // R02: Enforce T5 revocations, rebuild derived cognitive_index, and reload in-memory caches after SQLite restore!
       const reconciled = deps.forgetAndBackup
         ? deps.forgetAndBackup.reconcileAfterSqliteRestore()
-        : (deps.cognitiveIndex ? (() => {
-            const s = deps.cognitiveIndex!.vault.enforceRevocationsOnDisk();
-            const r = deps.cognitiveIndex!.rebuildFromScratch();
+        : (() => {
+            deps.segmentedContext?.clearAllStateForSqliteOnlyRestore("sqlite_only_restore_reset");
+            if (!deps.cognitiveIndex) return null;
+            const s = deps.cognitiveIndex.vault.enforceRevocationsOnDisk();
+            const r = deps.cognitiveIndex.rebuildFromScratch();
             return { scrubbedFiles: s.scrubbedFiles, scrubbedSnapshots: s.scrubbedSnapshots, rebuiltIndexCount: r.synced };
-          })() : null);
+          })();
       deps.runtime.emit({ type: "system.status", status: { restorePaused: true, restoredFrom: b.filename } });
       return json({ result, reconciled, backups: deps.backupService.listBackups() });
     } finally { deps.runtime.resumeAccepting(); }
@@ -659,10 +1243,79 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     finally { deps.runtime.emit({ type: "inbox.updated", approvalId: approval.id }); }
   }
   const apprM = /^\/api\/inbox\/([^/]+)\/(approve|reject|resolve-unknown)$/.exec(p);
-  if (m === "POST" && apprM) {
-    const id = decodeURIComponent(apprM[1]!), action = apprM[2]!;
+  const apprResolveM = /^\/api\/approvals\/([^/]+)\/resolve$/.exec(p);
+  if (m === "POST" && (apprM || apprResolveM)) {
+    const id = decodeURIComponent((apprM ? apprM[1] : apprResolveM![1])!);
+    let action: "approve" | "reject" | "resolve-unknown";
+    let preParsedBody: Record<string, unknown> | null = null;
+    if (apprResolveM) {
+      const resolveBody = await readJsonObject(req);
+      if (resolveBody.action !== "approve" && resolveBody.action !== "reject") {
+        return err("`action` must be 'approve' or 'reject'.", 400);
+      }
+      if (resolveBody.note !== undefined && typeof resolveBody.note !== "string") {
+        return err("`note` must be a string.", 400);
+      }
+      if (resolveBody.applyNow !== undefined && typeof resolveBody.applyNow !== "boolean") {
+        return err("`applyNow` must be a boolean.", 400);
+      }
+      action = resolveBody.action;
+      preParsedBody = resolveBody;
+    } else {
+      action = apprM![2] as "approve" | "reject" | "resolve-unknown";
+    }
     const pending = deps.toolGateway.ledger.getApproval(id);
-    if (!pending) throw new Error("Approval not found.");
+    if (!pending) return err("Approval not found.", 404);
+    const apprSpanId = newSpanId();
+    if (deps.traceStore) {
+      deps.traceStore.startRun({
+        traceId: requestTraceId,
+        rootKind: "approval_resolution",
+        clientRequestId: clientRequestId ?? null,
+        sessionId: pending.sessionId,
+        taskId: pending.taskId ?? null,
+        taskRevision: pending.taskRevision ?? null,
+      });
+      deps.traceStore.startSpan({
+        spanId: apprSpanId,
+        traceId: requestTraceId,
+        kind: "approval",
+        name: `approval.${action}`,
+        status: "running",
+        sessionId: pending.sessionId,
+        taskId: pending.taskId ?? null,
+        taskRevision: pending.taskRevision ?? null,
+        attemptId: pending.attemptId ?? null,
+        approvalId: id,
+        summary: { action, kind: pending.kind, acpPermission: Boolean(pending.details?.acpPermission) },
+      });
+      const carrier = parseTraceCarrier(pending.details);
+      if (carrier.valid && carrier.carrier) {
+        deps.traceStore.addLink({
+          fromTraceId: carrier.carrier.traceId,
+          toTraceId: requestTraceId,
+          fromSpanId: carrier.carrier.originSpanId,
+          toSpanId: apprSpanId,
+          relation: "approval_resolution",
+          metadata: { approvalId: id, action },
+        });
+      }
+    }
+    const pendingCreatedMs = Date.parse(pending.createdAt);
+    const approvalWaitMs = Number.isFinite(pendingCreatedMs) ? Math.max(0, Date.now() - pendingCreatedMs) : null;
+    const bridgeStartedMs = Date.now();
+    const finalizeApprovalTrace = (status: "ok" | "error", patch?: Record<string, unknown>) => {
+      const bridgeDispatchMs = Math.max(0, Date.now() - bridgeStartedMs);
+      deps.traceStore?.finishSpan({
+        spanId: apprSpanId,
+        traceId: requestTraceId,
+        status,
+        summaryPatch: { approvalWaitMs, bridgeDispatchMs, ...patch },
+      });
+      deps.traceStore?.finishRun(requestTraceId, status);
+      deps.traceStore?.flush();
+    };
+    return runWithTraceContext({ traceId: requestTraceId, spanId: apprSpanId, rootKind: "approval_resolution", clientRequestId }, async () => {
     if (requestDevice) {
       deps.toolGateway.ledger.updateApprovalDetails(id, { ...pending.details, resolvedByDevice: requestDevice });
       deps.db.appendAuditEvent({
@@ -670,32 +1323,64 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
         payload: { approvalId: id, action, device: requestDevice },
       });
     }
+    const evoProposalId = resolveSelfEvolutionProposalId(pending, deps.selfEvolution);
     if (action === "reject") {
-      const b = await readJson<{ note?: string }>(req).catch(() => ({ note: undefined }));
+      const b = preParsedBody
+        ? { note: typeof preParsedBody.note === "string" ? preParsedBody.note : undefined }
+        : await readJson<{ note?: string }>(req).catch(() => ({ note: undefined }));
       const approval = deps.toolGateway.rejectApproval(id, b.note);
       if (pending.details?.acpPermission) {
         deps.executorRouter?.acpExecutor.resolvePermission(id, "rejected");
       }
+      let rejectedProposal = null;
+      if (evoProposalId && deps.selfEvolution) {
+        try {
+          rejectedProposal = deps.selfEvolution.rejectProposal(
+            evoProposalId,
+            typeof b.note === "string" && b.note.trim() ? b.note.trim() : "Rejected via Inbox approval",
+          );
+        } catch {
+          /* Proposal may already be in terminal state; keep approval rejection committed. */
+        }
+      }
       deps.runtime.emit({ type: "inbox.updated", approvalId: id });
-      return json({ approval });
+      finalizeApprovalTrace("ok", { resolvedStatus: approval.status, ...(evoProposalId ? { evolutionProposalId: evoProposalId } : {}) });
+      return json(rejectedProposal ? { approval, proposal: rejectedProposal } : { approval });
     }
     if (action === "resolve-unknown") {
       const b = await readJson<{ outcome?: "completed" | "failed"; note?: string }>(req);
-      if (b.outcome !== "completed" && b.outcome !== "failed") return err("`outcome` must be 'completed' or 'failed'.");
+      if (b.outcome !== "completed" && b.outcome !== "failed") { finalizeApprovalTrace("error", { reason: "invalid_outcome" }); return err("`outcome` must be 'completed' or 'failed'."); }
       const res = deps.toolGateway.resolveUnknownManually(id, b.outcome, b.note);
       deps.runtime.emit({ type: "inbox.updated", approvalId: id });
+      finalizeApprovalTrace("ok", { outcome: b.outcome });
       return json(res);
     }
-    const b = await readJson<{ note?: string; continueInChat?: boolean; dueIso?: string; optionId?: string; allowSimilar?: boolean } | null>(req) ?? {};
+    const b = (preParsedBody
+      ? preParsedBody
+      : (await readOptionalJsonObject(req))) as {
+      note?: string; continueInChat?: boolean; dueIso?: string; optionId?: string; allowSimilar?: boolean; applyNow?: boolean;
+    };
+    if (b.applyNow !== undefined && typeof b.applyNow !== "boolean") {
+      finalizeApprovalTrace("error", { reason: "invalid_apply_now" });
+      return err("`applyNow` must be a boolean.", 400);
+    }
     if (pending.details.reminderDraft) {
       const session = deps.db.getSession(pending.sessionId);
-      if (!session || pending.status !== "pending") return err("提醒已处理或失效。", 409);
-      try { return json(await confirmReminder(deps.toolGateway, session, pending, b.dueIso)); }
-      finally { deps.runtime.emit({ type: "inbox.updated", approvalId: id }); }
+      if (!session || pending.status !== "pending") { finalizeApprovalTrace("error", { reason: "reminder_invalid" }); return err("提醒已处理或失效。", 409); }
+      try {
+        const res = await confirmReminder(deps.toolGateway, session, pending, b.dueIso);
+        finalizeApprovalTrace("ok", { reminderConfirmed: true });
+        return json(res);
+      } finally { deps.runtime.emit({ type: "inbox.updated", approvalId: id }); }
     }
-    if (pending.details?.docKey) return err("Identity proposals must be approved via /api/identity/proposals/:id/approve");
-    if (pending.kind === "confirmation" && !pending.toolExecutionId) {
-      if (pending.status !== "pending") return err(`审批卡状态为 ${pending.status}，无法重复批准。`, 409);
+    if (pending.details?.docKey) { finalizeApprovalTrace("error", { reason: "identity_proposal_route" }); return err("Identity proposals must be approved via /api/identity/proposals/:id/approve"); }
+    const isSelfEvoApproval = Boolean(evoProposalId)
+      || (pending.kind as string) === SELF_EVOLUTION_APPROVAL_KIND
+      || pending.details?.approvalKind === SELF_EVOLUTION_APPROVAL_KIND
+      || pending.details?.kind === SELF_EVOLUTION_APPROVAL_KIND
+      || pending.details?.selfEvolutionMerge === true;
+    if ((pending.kind === "confirmation" || isSelfEvoApproval) && !pending.toolExecutionId) {
+      if (pending.status !== "pending") { finalizeApprovalTrace("error", { reason: `status_${pending.status}` }); return err(`审批卡状态为 ${pending.status}，无法重复批准。`, 409); }
       const sess = deps.db.getSession(pending.sessionId);
       let staleReason: string | null = null;
       if (pending.expiresAt && Number.isFinite(Date.parse(pending.expiresAt)) && Date.now() > Date.parse(pending.expiresAt)) {
@@ -717,6 +1402,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
           payload: { approvalId: id, reason: staleReason },
         });
         deps.runtime.emit({ type: "inbox.updated", approvalId: id });
+        finalizeApprovalTrace("error", { reason: "stale_expired", staleReason });
         return err(staleReason, 409);
       }
       const allowSimilar = b.allowSimilar === true;
@@ -730,10 +1416,45 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
         });
       }
       const approval = deps.toolGateway.ledger.resolveApproval(id, "approved", b.note);
+      if (evoProposalId) {
+        if (b.applyNow === true) {
+          if (!deps.selfEvolution) {
+            deps.runtime.emit({ type: "inbox.updated", approvalId: id });
+            finalizeApprovalTrace("error", { reason: "self_evolution_unavailable" });
+            return err("Self-evolution service unavailable.", 503);
+          }
+          try {
+            const appliedProposal = await deps.selfEvolution.applyApprovedProposal(evoProposalId, id);
+            const didApply = appliedProposal.status === "applied";
+            deps.runtime.emit({ type: "inbox.updated", approvalId: id });
+            finalizeApprovalTrace(didApply ? "ok" : "error", {
+              resolvedStatus: approval.status,
+              evolutionProposalId: evoProposalId,
+              applied: didApply,
+              proposalStatus: appliedProposal.status,
+            });
+            return json({ approval, proposal: appliedProposal, applied: didApply });
+          } catch (applyErr) {
+            const safeMsg = redactSecretString(applyErr instanceof Error ? applyErr.message : String(applyErr)).value;
+            deps.runtime.emit({ type: "inbox.updated", approvalId: id });
+            finalizeApprovalTrace("error", { resolvedStatus: approval.status, evolutionProposalId: evoProposalId, applyError: safeMsg });
+            return json({ error: safeMsg, approval, evolutionProposalId: evoProposalId, applied: false }, 400);
+          }
+        }
+        deps.runtime.emit({ type: "inbox.updated", approvalId: id });
+        finalizeApprovalTrace("ok", { resolvedStatus: approval.status, evolutionProposalId: evoProposalId, applied: false });
+        return json({
+          approval,
+          evolutionProposalId: evoProposalId,
+          applied: false,
+          applyPath: `/api/evolution/proposals/${encodeURIComponent(evoProposalId)}/apply`,
+        });
+      }
       const acpDelivered = pending.details?.acpPermission
         ? (deps.executorRouter?.acpExecutor.resolvePermission(id, "approved", optionId, { allowSimilar }) ?? false)
         : undefined;
       deps.runtime.emit({ type: "inbox.updated", approvalId: id });
+      finalizeApprovalTrace("ok", { resolvedStatus: approval.status, acpDelivered: acpDelivered ?? null });
       return json(acpDelivered === undefined ? { approval } : { approval, acpDelivered });
     }
     const outcome = await deps.toolGateway.approveAndExecute(id, b.note);
@@ -751,18 +1472,24 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
           const h = deps.runtime.sendMessage({
             sessionId: target.id, dataClass, untrustedToolResult: outcome.untrustedOutput, systemContinuation: true, allowRestrictedModelEgress: deps.gateway.getChannelDataScope("companion") === "full_trust",
             content: `[系统通知：用户已批准并尝试执行 ${toolName}（状态：${status}）]\n${bodyText.slice(0, 24_000)}\n\n${tail}`,
+            linkFrom: { traceId: requestTraceId, spanId: apprSpanId, relation: "approval_resolution" },
           });
           void h.completion.catch(() => undefined);
+          finalizeApprovalTrace("ok", { executionStatus: status, continuedMessageId: h.userMessage.id });
           return json({ outcome, continuedSessionId: target.id, continuedMessageId: h.userMessage.id });
-        } catch (error) { return json({ outcome, continuationError: error instanceof Error ? error.message : String(error) }); }
+        } catch (error) { finalizeApprovalTrace("error", { continuationError: error instanceof Error ? error.message : String(error) }); return json({ outcome, continuationError: error instanceof Error ? error.message : String(error) }); }
       }
       if (target?.kind === "work") {
         try {
-          return json({ outcome, continuedSessionId: target.id, resumedWork: deps.workSessions.deliverApprovedToolOutput(target.id, toolName, `${bodyText}\n\n请基于该结果调整计划或如实汇报。`, dataClass).resumed });
-        } catch (error) { return json({ outcome, continuedSessionId: target.id, resumedWork: false, continuationError: error instanceof Error ? error.message : String(error) }); }
+          const resumed = deps.workSessions.deliverApprovedToolOutput(target.id, toolName, `${bodyText}\n\n请基于该结果调整计划或如实汇报。`, dataClass).resumed;
+          finalizeApprovalTrace("ok", { executionStatus: status, resumedWork: resumed });
+          return json({ outcome, continuedSessionId: target.id, resumedWork: resumed });
+        } catch (error) { finalizeApprovalTrace("error", { continuationError: error instanceof Error ? error.message : String(error) }); return json({ outcome, continuedSessionId: target.id, resumedWork: false, continuationError: error instanceof Error ? error.message : String(error) }); }
       }
     }
+    finalizeApprovalTrace("ok", { executionStatus: outcome.execution.status });
     return json({ outcome });
+    });
   }
 
   if (deps.routines) {
@@ -784,31 +1511,159 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       parentSessionId?: string; title?: string; goal?: string; dataClass?: string;
       profile?: string; executor?: string; acpAgentId?: string; cwd?: string; hardBudget?: boolean;
       projectId?: string; taskKind?: string;
+      handoffFromWorkSessionId?: string; nodeId?: string; nodePolicy?: string;
+      allowRestrictedModelEgress?: boolean;
     }>(req);
     if (!b.title?.trim() || !b.goal?.trim()) return err("`title` and `goal` are required.");
-    const validExec = b.executor === "internal" || b.executor === "acp" || b.executor === "agy_cli"
-      || (typeof b.executor === "string" && VALID_ACP_AGENT_IDS.has(b.executor as AcpAgentPresetId));
+    if (b.nodePolicy !== undefined && (typeof b.nodePolicy !== "string" || !VALID_NODE_POLICIES.has(b.nodePolicy as NodeExecutionPolicy))) {
+      return err("`nodePolicy` must be one of 'local' | 'any_online' | 'pinned_node'.");
+    }
+    const validExec = typeof b.executor === "string" && VALID_EXECUTOR_CHOICES.has(b.executor);
+    const validAgentId = typeof b.acpAgentId === "string"
+      && (VALID_ACP_AGENT_IDS.has(b.acpAgentId as AcpAgentPresetId) || b.acpAgentId === "pi");
+    const parentSessionId = typeof b.parentSessionId === "string" && b.parentSessionId.trim()
+      ? b.parentSessionId.trim()
+      : null;
+    const handoffFromWorkSessionId = typeof b.handoffFromWorkSessionId === "string" && b.handoffFromWorkSessionId.trim()
+      ? b.handoffFromWorkSessionId.trim()
+      : undefined;
+    if (handoffFromWorkSessionId && !parentSessionId) {
+      return err("parentSessionId is required when handoffFromWorkSessionId is specified.", 400);
+    }
     const { workSession, completion } = deps.workSessions.spawnWorkSession({
-      parentSessionId: b.parentSessionId ?? null, title: b.title, goal: b.goal, dataClass: parseClass(b.dataClass) ?? "personal",
+      parentSessionId, title: b.title, goal: b.goal, dataClass: parseClass(b.dataClass) ?? "personal",
       profile: b.profile === "coding" ? "coding" : "general",
-      executor: validExec ? (b.executor as "internal" | "acp" | "agy_cli" | AcpAgentPresetId) : undefined,
-      acpAgentId: typeof b.acpAgentId === "string" && VALID_ACP_AGENT_IDS.has(b.acpAgentId as AcpAgentPresetId) ? b.acpAgentId : undefined,
+      executor: validExec ? (b.executor as WorkExecutorChoice) : undefined,
+      acpAgentId: validAgentId ? b.acpAgentId : undefined,
       cwd: typeof b.cwd === "string" ? b.cwd : undefined,
       hardBudget: b.hardBudget === true,
       projectId: typeof b.projectId === "string" ? b.projectId : undefined,
       taskKind: typeof b.taskKind === "string" ? b.taskKind : undefined,
+      handoffFromWorkSessionId,
+      nodeId: typeof b.nodeId === "string" ? b.nodeId : undefined,
+      nodePolicy: typeof b.nodePolicy === "string" ? (b.nodePolicy as NodeExecutionPolicy) : undefined,
+      callerScope: deps.gateway.getChannelDataScope("companion"),
+      allowRestrictedModelEgress: b.allowRestrictedModelEgress === true,
     });
     if (url.searchParams.get("sync") === "true") { await completion; return json({ detail: deps.workSessions.getWorkSessionDetail(workSession.id) }, 201); }
     completion.catch(() => undefined);
     return json({ workSession }, 202);
+  }
+  if (m === "POST" && p === "/api/work/distill") {
+    if (!deps.workDistillation) return err("Work distillation service unavailable.", 503);
+    const b = await readOptionalJsonObject(req);
+    if (b.workSessionId !== undefined && (typeof b.workSessionId !== "string" || !b.workSessionId.trim())) {
+      return err("`workSessionId` must be a non-empty string.", 400);
+    }
+    if (b.traceId !== undefined && (typeof b.traceId !== "string" || !b.traceId.trim())) {
+      return err("`traceId` must be a non-empty string.", 400);
+    }
+    if (
+      b.sinceHours !== undefined
+      && (typeof b.sinceHours !== "number" || !Number.isFinite(b.sinceHours) || b.sinceHours < 1 || b.sinceHours > 168)
+    ) {
+      return err("`sinceHours` must be a finite number between 1 and 168.", 400);
+    }
+    if (b.focusQuestion !== undefined && (typeof b.focusQuestion !== "string" || b.focusQuestion.length > 500)) {
+      return err("`focusQuestion` must be a string up to 500 characters.", 400);
+    }
+    if (b.callerSessionId !== undefined && (typeof b.callerSessionId !== "string" || !b.callerSessionId.trim())) {
+      return err("`callerSessionId` must be a non-empty string.", 400);
+    }
+    if (b.allowRestricted !== undefined && typeof b.allowRestricted !== "boolean") {
+      return err("`allowRestricted` must be a boolean.", 400);
+    }
+    const secretBlock = rejectIfSecretText([b.focusQuestion as string | undefined], "focusQuestion");
+    if (secretBlock) return secretBlock;
+    try {
+      const result = await deps.workDistillation.distill({
+        workSessionId: typeof b.workSessionId === "string" ? b.workSessionId.trim() : undefined,
+        traceId: typeof b.traceId === "string" ? b.traceId.trim() : undefined,
+        sinceHours: typeof b.sinceHours === "number" ? b.sinceHours : undefined,
+        focusQuestion: typeof b.focusQuestion === "string" ? b.focusQuestion.trim() || undefined : undefined,
+        callerSessionId: typeof b.callerSessionId === "string" ? b.callerSessionId.trim() : undefined,
+        callerScope: deps.gateway.getChannelDataScope("companion"),
+        allowRestricted: b.allowRestricted === true,
+      });
+      return json(result);
+    } catch (e) {
+      if (e instanceof WorkDistillationAccessError) {
+        return json({ error: redactSecretString(e.message).value, code: e.code }, e.httpStatus);
+      }
+      throw e;
+    }
   }
   const workCtrl = /^\/api\/work\/([^/]+)\/control$/.exec(p);
   if (m === "POST" && workCtrl) {
     const id = decodeURIComponent(workCtrl[1]!);
     const b = await readJson<{ action?: string; note?: string }>(req);
     if (b.action !== "update" && b.action !== "pause" && b.action !== "cancel" && b.action !== "resume") return err("`action` must be update | pause | cancel | resume.");
-    if (deps.db.getSession(id)?.kind !== "work") throw new Error("Work session not found.");
-    return json({ result: deps.workSessions.controlWorkSession(id, b.action, b.note) });
+    const workSession = deps.db.getSession(id);
+    if (workSession?.kind !== "work") throw new Error("Work session not found.");
+    const ctrlSpanId = newSpanId();
+    if (deps.traceStore && (b.action === "update" || b.action === "resume" || b.action === "pause" || b.action === "cancel")) {
+      deps.traceStore.startRun({
+        traceId: requestTraceId,
+        rootKind: "task_followup",
+        clientRequestId: clientRequestId ?? null,
+        sessionId: id,
+        taskId: id,
+        taskRevision: workSession.taskRevision ?? 1,
+      });
+      deps.traceStore.startSpan({
+        spanId: ctrlSpanId,
+        traceId: requestTraceId,
+        kind: "work_control",
+        name: `work.control.${b.action}`,
+        status: "running",
+        sessionId: id,
+        taskId: id,
+        taskRevision: workSession.taskRevision ?? 1,
+        summary: { action: b.action, hasNote: Boolean(b.note?.trim()) },
+      });
+      const latestAttempt = deps.db.listWorkAttempts(id, 1)[0] ?? null;
+      if (latestAttempt?.briefJson) {
+        try {
+          const parsed = parseTraceCarrier(JSON.parse(latestAttempt.briefJson));
+          if (parsed.valid && parsed.carrier) {
+            deps.traceStore.addLink({
+              fromTraceId: parsed.carrier.traceId,
+              toTraceId: requestTraceId,
+              fromSpanId: parsed.carrier.originSpanId,
+              toSpanId: ctrlSpanId,
+              relation: "task_followup",
+              metadata: { workSessionId: id, action: b.action },
+            });
+          }
+        } catch { /* ignore malformed brief */ }
+      }
+    }
+    return runWithTraceContext({ traceId: requestTraceId, spanId: ctrlSpanId, rootKind: "task_followup", clientRequestId }, () => {
+      try {
+        const result = deps.workSessions.controlWorkSession(id, b.action as "update" | "pause" | "cancel" | "resume", b.note);
+        deps.traceStore?.finishSpan({
+          spanId: ctrlSpanId,
+          traceId: requestTraceId,
+          status: "ok",
+          summaryPatch: { nextStatus: result.session.status, taskRevision: result.session.taskRevision ?? 1 },
+        });
+        deps.traceStore?.finishRun(requestTraceId, "ok");
+        deps.traceStore?.flush();
+        return json({ result });
+      } catch (e) {
+        deps.traceStore?.finishSpan({
+          spanId: ctrlSpanId,
+          traceId: requestTraceId,
+          status: "error",
+          errorCode: "work_control_failed",
+          errorClass: e instanceof Error ? e.name : "Error",
+          summaryPatch: { error: (e instanceof Error ? e.message : String(e)).slice(0, 300) },
+        });
+        deps.traceStore?.finishRun(requestTraceId, "error");
+        deps.traceStore?.flush();
+        throw e;
+      }
+    });
   }
   const workDet = /^\/api\/work\/([^/]+)$/.exec(p);
   if (m === "GET" && workDet) {
@@ -869,9 +1724,13 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       if (!nextBody) {
         if (deps.forgetAndBackup) {
           const report = deps.forgetAndBackup.forget({ itemId: id, reason: "user_ui_removed" });
+          invalidateSegmentedContextForRefs(deps, [...rule.sourceRefs, id], "user_ui_removed");
+          scrubWorkingStateForMatchTokens(deps, [id, rule.title, rule.body], "user_ui_removed");
           return json({ corrected: { id, status: "retired" }, replacement: null, revoked: report.deletedCognitiveIds.includes(id), report });
         }
         const res = deps.cognitiveIndex.revokeAndForget(id, "user_ui_removed");
+        invalidateSegmentedContextForRefs(deps, [...rule.sourceRefs, id], "user_ui_removed");
+        scrubWorkingStateForMatchTokens(deps, [id, rule.title, rule.body], "user_ui_removed");
         return json({ corrected: { id, status: "retired" }, replacement: null, revoked: res.revoked });
       }
       const updated = deps.cognitiveIndex.upsertRuleAndSync({
@@ -890,6 +1749,8 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     const res = deps.memoryStore.correct(id, { correctedTruth: b.correctedTruth });
     if (!b.correctedTruth?.trim() && deps.forgetAndBackup && rule) {
       deps.forgetAndBackup.forget({ itemId: id, extraMatchTokens: rule.sourceRefs, reason: "memory_corrected" });
+      invalidateSegmentedContextForRefs(deps, [...rule.sourceRefs, id], "memory_corrected");
+      scrubWorkingStateForMatchTokens(deps, [id, rule.title, rule.body], "memory_corrected");
     }
     return json(res);
   }
@@ -897,13 +1758,21 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   if (m === "DELETE" && memPurge) {
     const id = decodeURIComponent(memPurge[1]!);
     const cogItem = deps.cognitiveIndex?.getItem(id);
+    const vaultDoc = deps.cognitiveIndex?.vault.readDocumentById(id) ?? null;
+    const vaultDocRefs = vaultDoc?.sourceRefs ?? [];
+    const purgeRefs = [...(cogItem?.sourceRefs ?? []), ...vaultDocRefs, id];
+    const purgeMatchTokens = [id, cogItem?.title, cogItem?.body, vaultDoc?.title, vaultDoc?.body];
     const isVaultMemoryNote = cogItem?.kind === "note" && Boolean(cogItem.scope.domain?.startsWith("memory:"));
     if (cogItem && !isVaultMemoryNote && deps.cognitiveIndex) {
       if (deps.forgetAndBackup) {
         const report = deps.forgetAndBackup.forget({ itemId: id, reason: "user_privacy_purge" });
+        invalidateSegmentedContextForRefs(deps, purgeRefs, "user_privacy_purge");
+        scrubWorkingStateForMatchTokens(deps, purgeMatchTokens, "user_privacy_purge");
         return json({ purged: report.deletedCognitiveIds.includes(id), report });
       }
       const res = deps.cognitiveIndex.revokeAndForget(id, "user_privacy_purge");
+      invalidateSegmentedContextForRefs(deps, purgeRefs, "user_privacy_purge");
+      scrubWorkingStateForMatchTokens(deps, purgeMatchTokens, "user_privacy_purge");
       return json({ purged: res.revoked });
     }
     const vaultRes = deps.memoryStore.purge(id);
@@ -914,7 +1783,13 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
         extraMatchTokens: cogItem?.sourceRefs,
         reason: "user_privacy_purge",
       });
+      invalidateSegmentedContextForRefs(deps, purgeRefs, "user_privacy_purge");
+      scrubWorkingStateForMatchTokens(deps, purgeMatchTokens, "user_privacy_purge");
       return json({ purged: vaultRes.purged || report.deletedCognitiveIds.includes(id), report });
+    }
+    if (vaultRes.purged) {
+      invalidateSegmentedContextForRefs(deps, purgeRefs, "user_privacy_purge");
+      scrubWorkingStateForMatchTokens(deps, purgeMatchTokens, "user_privacy_purge");
     }
     return json(vaultRes);
   }
@@ -950,12 +1825,25 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   const ruleDel = /^\/api\/rules\/([^/]+)$/.exec(p);
   if (deps.cognitiveIndex && m === "DELETE" && ruleDel) {
     const itemId = decodeURIComponent(ruleDel[1]!);
+    const existingRule = deps.cognitiveIndex.getItem(itemId);
+    const existingDoc = deps.cognitiveIndex.vault.readDocumentById(itemId);
+    const ruleRefs = [
+      ...(existingRule?.sourceRefs ?? []),
+      ...(existingDoc?.sourceRefs ?? []),
+      itemId,
+    ];
+    const ruleMatchTokens = [itemId, existingRule?.title, existingRule?.body, existingDoc?.title, existingDoc?.body];
     if (deps.forgetAndBackup) {
       // R12: Delegate rule deletion to full T5 forget pipeline (scrubs compaction_json, work_attempts briefs, outbox & spills).
       const report = deps.forgetAndBackup.forget({ itemId, reason: "user_api_revoke" });
+      invalidateSegmentedContextForRefs(deps, ruleRefs, "user_api_revoke");
+      scrubWorkingStateForMatchTokens(deps, ruleMatchTokens, "user_api_revoke");
       return json({ revoked: report.deletedCognitiveIds.includes(itemId), report });
     }
-    return json(deps.cognitiveIndex.revokeAndForget(itemId, "user_api_revoke"));
+    const res = deps.cognitiveIndex.revokeAndForget(itemId, "user_api_revoke");
+    invalidateSegmentedContextForRefs(deps, ruleRefs, "user_api_revoke");
+    scrubWorkingStateForMatchTokens(deps, ruleMatchTokens, "user_api_revoke");
+    return json(res);
   }
   if (deps.feedbackLedger && m === "POST" && p === "/api/feedback/artifacts") {
     const b = await readJson<{
@@ -980,8 +1868,33 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   }
   if (deps.forgetAndBackup && p === "/api/forget" && m === "POST") {
     const b = await readJson<{ itemId?: string; sourceRef?: string; matchText?: string; reason?: string }>(req);
-    if (!b.itemId && !b.sourceRef) return err("`itemId` or `sourceRef` is required.");
-    return json({ report: deps.forgetAndBackup.forget(b) });
+    if (!b.itemId && !b.sourceRef && !b.matchText?.trim()) {
+      return err("`itemId`, `sourceRef`, or `matchText` is required.");
+    }
+    const existingItem = b.itemId ? deps.cognitiveIndex?.getItem(b.itemId) : null;
+    const existingDoc = b.itemId ? deps.cognitiveIndex?.vault.readDocumentById(b.itemId) : null;
+    const itemRefs = [
+      b.itemId,
+      ...(existingItem?.sourceRefs ?? []),
+      ...(existingDoc?.sourceRefs ?? []),
+    ];
+    const matchTokens = [
+      b.matchText,
+      b.itemId,
+      existingItem?.title,
+      existingItem?.body,
+      existingDoc?.title,
+      existingDoc?.body,
+    ];
+    const report = deps.forgetAndBackup.forget(b);
+    const reason = b.reason ?? "user_forgotten";
+    // Only expand `session:<sid>` on an explicit source-level `b.sourceRef`, NEVER from item-level `sourceRefs`.
+    if (b.sourceRef) {
+      invalidateSegmentedContextForRefs(deps, [b.sourceRef], reason, { expandSessionRefs: true });
+    }
+    invalidateSegmentedContextForRefs(deps, itemRefs, reason, { expandSessionRefs: false });
+    scrubWorkingStateForMatchTokens(deps, matchTokens, reason);
+    return json({ report });
   }
   if (deps.forgetAndBackup && p === "/api/backups/manifest" && m === "GET") {
     return json({ snapshots: deps.forgetAndBackup.listManifestBackups() });
@@ -1091,7 +2004,22 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     }
     if (p === "/api/settings/executors" && m === "PUT") {
       const patch = await readJson<Record<string, unknown>>(req);
+      if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+        return err("Executor settings payload must be a JSON object.", 400);
+      }
       return json(deps.executorRouter.updateSettings(patch));
+    }
+    const profileM = /^\/api\/settings\/executors\/profiles\/([^/]+)$/.exec(p);
+    if (profileM && m === "PUT") {
+      const agentId = decodeURIComponent(profileM[1]!);
+      if (!VALID_ACP_AGENT_IDS.has(agentId as AcpAgentPresetId)) {
+        return err(`Unsupported acpAgentId: ${agentId}`, 400);
+      }
+      const patch = await readJson<Partial<AcpAgentProfile>>(req);
+      if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+        return err("Profile update payload must be a JSON object.", 400);
+      }
+      return json(deps.executorRouter.updateProfile(agentId as AcpAgentPresetId, patch));
     }
     if ((p === "/api/settings/executors/acp/probe" || p === "/api/settings/executors/agy/probe") && m === "POST") {
       const body = await readJson<{ agentId?: string }>(req).catch(() => ({ agentId: undefined }));
@@ -1101,6 +2029,302 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       const acpStatus = deps.executorRouter.probeStatus(agentId);
       return json({ acpStatus });
     }
+  }
+  if (p === "/api/executors/roster" && m === "GET") {
+    if (!deps.acpCapabilityStore) return err("ACP capability store unavailable.", 503);
+    return json(deps.acpCapabilityStore.getRosterSnapshot());
+  }
+  if (p === "/api/executors/capabilities/refresh" && m === "POST") {
+    if (!deps.acpCapabilityStore) return err("ACP capability store unavailable.", 503);
+    const body = req.headers.get("content-length") === "0"
+      ? {}
+      : await readJson<{ writeWiki?: boolean }>(req).catch(() => ({ writeWiki: false }));
+    return json(deps.acpCapabilityStore.refreshStatuses({ writeWiki: body?.writeWiki === true }));
+  }
+
+  // --- Phase 2A: Offline Dreaming & Self-Evolution Control Plane ---
+  if (p === "/api/dreaming/status" && m === "GET") {
+    if (!deps.dreamingService) return err("Dreaming service unavailable.", 503);
+    return json(deps.dreamingService.getStatus());
+  }
+  if (p === "/api/dreaming/reports" && m === "GET") {
+    if (!deps.dreamingService) return err("Dreaming service unavailable.", 503);
+    let limit = 20;
+    if (url.searchParams.has("limit")) {
+      const rawLimit = url.searchParams.get("limit")?.trim() ?? "";
+      const parsedLimit = Number(rawLimit);
+      if (!rawLimit || !Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 200) {
+        return err("`limit` must be an integer between 1 and 200.", 400);
+      }
+      limit = parsedLimit;
+    }
+    return json({ reports: deps.dreamingService.listReports(limit) });
+  }
+  const dreamReportM = /^\/api\/dreaming\/reports\/([^/]+)$/.exec(p);
+  if (dreamReportM && m === "GET") {
+    if (!deps.dreamingService) return err("Dreaming service unavailable.", 503);
+    const runId = decodeURIComponent(dreamReportM[1]!);
+    const report = deps.dreamingService.getReport(runId);
+    return report ? json({ report }) : err("Dreaming report not found.", 404);
+  }
+  if (p === "/api/dreaming/run" && m === "POST") {
+    if (!deps.dreamingService) return err("Dreaming service unavailable.", 503);
+    const b = await readOptionalJsonObject(req);
+    if (b.force !== undefined && typeof b.force !== "boolean") {
+      return err("`force` must be a boolean.", 400);
+    }
+    if (
+      b.windowHours !== undefined
+      && (typeof b.windowHours !== "number" || !Number.isFinite(b.windowHours) || b.windowHours < 1 || b.windowHours > 168)
+    ) {
+      return err("`windowHours` must be a finite number between 1 and 168.", 400);
+    }
+    const result = await deps.dreamingService.runDream({
+      force: typeof b.force === "boolean" ? b.force : undefined,
+      windowHours: typeof b.windowHours === "number" ? b.windowHours : undefined,
+    });
+    return json(result);
+  }
+
+  if (p === "/api/evolution/proposals" && m === "GET") {
+    if (!deps.selfEvolution) return err("Self-evolution service unavailable.", 503);
+    const rawStatus = url.searchParams.get("status")?.trim();
+    if (rawStatus !== undefined && rawStatus !== "" && !isSelfEvolutionStatus(rawStatus)) {
+      return err(`Invalid evolution proposal status filter: '${rawStatus}'.`, 400);
+    }
+    return json({
+      proposals: deps.selfEvolution.listProposals(rawStatus ? { status: rawStatus } : undefined),
+    });
+  }
+  if (p === "/api/evolution/proposals" && m === "POST") {
+    if (!deps.selfEvolution) return err("Self-evolution service unavailable.", 503);
+    const b = await readJsonObject(req);
+    if (typeof b.title !== "string" || !b.title.trim()) return err("`title` must be a non-empty string.", 400);
+    if (typeof b.summary !== "string" || !b.summary.trim()) return err("`summary` must be a non-empty string.", 400);
+    if (typeof b.rationale !== "string" || !b.rationale.trim()) return err("`rationale` must be a non-empty string.", 400);
+    if (b.category !== undefined && !isSelfEvolutionCategory(b.category)) {
+      return err("`category` must be one of 'agent_code_fix' | 'acp_routing' | 'memory_or_prompt'.", 400);
+    }
+    if (
+      !Array.isArray(b.evidenceRefs)
+      || b.evidenceRefs.length === 0
+      || b.evidenceRefs.some((item) => typeof item !== "string" || !item.trim())
+    ) {
+      return err("`evidenceRefs` must be a non-empty array of non-empty strings.", 400);
+    }
+    if (b.implementerAgentId !== undefined && typeof b.implementerAgentId !== "string") {
+      return err("`implementerAgentId` must be a string.", 400);
+    }
+    if (b.reviewerAgentId !== undefined && typeof b.reviewerAgentId !== "string") {
+      return err("`reviewerAgentId` must be a string.", 400);
+    }
+    if (b.targetFiles !== undefined && (!Array.isArray(b.targetFiles) || b.targetFiles.some((f) => typeof f !== "string"))) {
+      return err("`targetFiles` must be an array of strings.", 400);
+    }
+    if (b.sessionId !== undefined && (typeof b.sessionId !== "string" || !b.sessionId.trim())) {
+      return err("`sessionId` must be a non-empty string.", 400);
+    }
+    const secretBlock = rejectIfSecretText(
+      [b.title, b.summary, b.rationale, ...(b.evidenceRefs as string[])],
+      "Evolution proposal payload",
+    );
+    if (secretBlock) return secretBlock;
+    const proposal = deps.selfEvolution.createProposal({
+      title: b.title,
+      summary: b.summary,
+      rationale: b.rationale,
+      category: b.category as Parameters<SelfEvolutionService["createProposal"]>[0]["category"],
+      evidenceRefs: b.evidenceRefs as string[],
+      implementerAgentId: b.implementerAgentId,
+      reviewerAgentId: b.reviewerAgentId,
+      targetFiles: b.targetFiles as string[] | undefined,
+      sessionId: typeof b.sessionId === "string" ? b.sessionId.trim() : undefined,
+    });
+    return json({ proposal }, 201);
+  }
+  const evoActionM = /^\/api\/evolution\/proposals\/([^/]+)\/(prepare-worktree|verify|review|request-approval|apply|reject)$/.exec(p);
+  if (evoActionM && m === "POST") {
+    if (!deps.selfEvolution) return err("Self-evolution service unavailable.", 503);
+    const id = decodeURIComponent(evoActionM[1]!);
+    const action = evoActionM[2]!;
+    if (!deps.selfEvolution.getProposal(id)) return err("Self-evolution proposal not found.", 404);
+    if (action === "prepare-worktree") {
+      return json({ proposal: deps.selfEvolution.prepareWorktree(id) });
+    }
+    if (action === "verify") {
+      return json({ proposal: await deps.selfEvolution.verifyWorktree(id) });
+    }
+    if (action === "review") {
+      const b = await readJsonObject(req);
+      if (typeof b.reviewerAgentId !== "string" || !b.reviewerAgentId.trim()) {
+        return err("`reviewerAgentId` must be a non-empty string.", 400);
+      }
+      if (b.verdict !== "approved" && b.verdict !== "changes_requested") {
+        return err("`verdict` must be 'approved' or 'changes_requested'.", 400);
+      }
+      if (typeof b.summary !== "string" || !b.summary.trim()) {
+        return err("`summary` must be a non-empty string.", 400);
+      }
+      if (b.findings !== undefined && (!Array.isArray(b.findings) || b.findings.some((f) => typeof f !== "string"))) {
+        return err("`findings` must be an array of strings.", 400);
+      }
+      if (b.workSessionId !== undefined && typeof b.workSessionId !== "string") {
+        return err("`workSessionId` must be a string.", 400);
+      }
+      if (b.allowSameAgentFallback !== undefined) {
+        return err("`allowSameAgentFallback` is not permitted on the REST review endpoint; an independent reviewerAgentId is required.", 400);
+      }
+      const secretBlock = rejectIfSecretText(
+        [b.summary, ...(Array.isArray(b.findings) ? (b.findings as string[]) : [])],
+        "Review payload",
+      );
+      if (secretBlock) return secretBlock;
+      const proposal = deps.selfEvolution.recordCrossReview(id, {
+        reviewerAgentId: b.reviewerAgentId,
+        verdict: b.verdict,
+        summary: b.summary,
+        findings: b.findings as string[] | undefined,
+        workSessionId: b.workSessionId,
+      });
+      return json({ proposal });
+    }
+    if (action === "request-approval") {
+      const b = await readOptionalJsonObject(req);
+      if (b.sessionId !== undefined && (typeof b.sessionId !== "string" || !b.sessionId.trim())) {
+        return err("`sessionId` must be a non-empty string.", 400);
+      }
+      const res = deps.selfEvolution.requestMergeApproval(
+        id,
+        typeof b.sessionId === "string" ? b.sessionId.trim() : undefined,
+      );
+      return json(res, 201);
+    }
+    if (action === "apply") {
+      const b = await readOptionalJsonObject(req);
+      if (b.approvalId !== undefined && (typeof b.approvalId !== "string" || !b.approvalId.trim())) {
+        return err("`approvalId` must be a non-empty string.", 400);
+      }
+      const proposal = await deps.selfEvolution.applyApprovedProposal(
+        id,
+        typeof b.approvalId === "string" ? b.approvalId.trim() : undefined,
+      );
+      return json({ proposal });
+    }
+    const b = await readOptionalJsonObject(req);
+    if (b.reason !== undefined && typeof b.reason !== "string") {
+      return err("`reason` must be a string.", 400);
+    }
+    const secretBlock = rejectIfSecretText([b.reason as string | undefined], "Rejection reason");
+    if (secretBlock) return secretBlock;
+    return json({ proposal: deps.selfEvolution.rejectProposal(id, typeof b.reason === "string" ? b.reason : undefined) });
+  }
+  const evoGetM = /^\/api\/evolution\/proposals\/([^/]+)$/.exec(p);
+  if (evoGetM && m === "GET") {
+    if (!deps.selfEvolution) return err("Self-evolution service unavailable.", 503);
+    const id = decodeURIComponent(evoGetM[1]!);
+    const proposal = deps.selfEvolution.getProposal(id);
+    return proposal ? json({ proposal }) : err("Self-evolution proposal not found.", 404);
+  }
+
+  // --- Phase 3: Outbound Device Nodes Control Plane ---
+  if (p === "/api/nodes" && m === "GET") {
+    if (!deps.deviceNodeHub) return err("Device node hub unavailable.", 503);
+    const parsedRestricted = parseAllowRestrictedFlag(url.searchParams.get("allowRestricted"), deps, true);
+    if (!parsedRestricted.ok) return parsedRestricted.response;
+    const sessionId = url.searchParams.get("sessionId")?.trim() || null;
+    const localDevice = deps.db.getLocalDeviceIdentity();
+    let localCapabilities: DeviceNodeCapabilities | undefined;
+    if (deps.acpCapabilityStore) {
+      const roster = deps.acpCapabilityStore.getRosterSnapshot();
+      localCapabilities = {
+        acpAgents: roster.entries
+          .filter((e) => e.nodeId === "local")
+          .map((e) => ({
+            agentId: e.agentId,
+            available: e.available,
+            authenticated: e.authenticated,
+            version: e.version,
+            binaryPath: e.binaryPath,
+            detail: e.detail,
+          })),
+        pim: process.platform === "darwin",
+        worktree: true,
+        workspaceRoot: deps.workspace?.workspaceDir ?? null,
+      };
+    }
+    return json({
+      hub: {
+        deviceId: localDevice.deviceId,
+        label: localDevice.label,
+        platform: localDevice.platform,
+        mode: process.platform === "darwin" ? "macos_hub" : "linux_hub",
+      },
+      nodes: deps.deviceNodeHub.listNodes({ localCapabilities }),
+      waitingWorkSessions: deps.workSessions.listWaitingForDeviceWorkSessions({
+        parentSessionId: sessionId,
+        allowRestricted: parsedRestricted.allowRestricted,
+      }),
+    });
+  }
+  if (p === "/api/nodes/pair" && m === "POST") {
+    if (!deps.deviceNodeHub) return err("Device node hub unavailable.", 503);
+    const b = await readJsonObject(req);
+    const idCheck = validateRemoteNodeId(b.nodeId);
+    if (!idCheck.ok) return err(idCheck.error, 400);
+    if (b.label !== undefined && typeof b.label !== "string") {
+      return err("`label` must be a string.", 400);
+    }
+    const secretBlock = rejectIfSecretText([b.label as string | undefined], "label");
+    if (secretBlock) return secretBlock;
+    const issued = deps.deviceNodeHub.issueNodeToken({
+      nodeId: idCheck.nodeId,
+      label: typeof b.label === "string" ? b.label : undefined,
+    });
+    const hubOrigin = `${url.protocol}//${url.host}`;
+    return json(
+      {
+        nodeId: issued.nodeId,
+        label: issued.label,
+        token: issued.token,
+        tokenMasked: issued.tokenMasked,
+        issuedAt: issued.issuedAt,
+        connectHint: `bun run node --hub ${hubOrigin} --node-id ${issued.nodeId} --token <NODE_TOKEN>`,
+      },
+      201,
+    );
+  }
+  const nodeRevokeM = /^\/api\/nodes\/([^/]+)\/revoke$/.exec(p);
+  if (nodeRevokeM && m === "POST") {
+    if (!deps.deviceNodeHub) return err("Device node hub unavailable.", 503);
+    const rawId = decodeURIComponent(nodeRevokeM[1]!);
+    const idCheck = validateRemoteNodeId(rawId);
+    if (!idCheck.ok) return err(idCheck.error, 400);
+    const b = await readOptionalJsonObject(req);
+    if (b.reason !== undefined && typeof b.reason !== "string") {
+      return err("`reason` must be a string.", 400);
+    }
+    const secretBlock = rejectIfSecretText([b.reason as string | undefined], "reason");
+    if (secretBlock) return secretBlock;
+    const res = deps.deviceNodeHub.revokeNode(idCheck.nodeId, typeof b.reason === "string" ? b.reason : undefined);
+    return json({ ok: true, nodeId: idCheck.nodeId, revoked: res.revoked, disconnected: res.disconnected });
+  }
+  const nodeDrainM = /^\/api\/nodes\/([^/]+)\/drain$/.exec(p);
+  if (nodeDrainM && m === "POST") {
+    if (!deps.deviceNodeHub) return err("Device node hub unavailable.", 503);
+    const rawId = decodeURIComponent(nodeDrainM[1]!);
+    const idCheck = validateRemoteNodeId(rawId);
+    if (!idCheck.ok) return err(idCheck.error, 400);
+    const resumedWorkSessionIds = deps.workSessions.drainWaitingForDevice(idCheck.nodeId);
+    return json({ nodeId: idCheck.nodeId, resumedWorkSessionIds });
+  }
+  const nodeDeleteM = /^\/api\/nodes\/([^/]+)$/.exec(p);
+  if (nodeDeleteM && m === "DELETE") {
+    if (!deps.deviceNodeHub) return err("Device node hub unavailable.", 503);
+    const rawId = decodeURIComponent(nodeDeleteM[1]!);
+    const idCheck = validateRemoteNodeId(rawId);
+    if (!idCheck.ok) return err(idCheck.error, 400);
+    const res = deps.deviceNodeHub.revokeNode(idCheck.nodeId, "Deleted via API");
+    return json({ ok: true, nodeId: idCheck.nodeId, revoked: res.revoked, disconnected: res.disconnected });
   }
 
   // --- Reserved Multi-Device Offline-First & Bidirectional Sync Endpoints ---
@@ -1135,9 +2359,19 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
 }
 
 export async function handleApiRequest(req: Request, url: URL, deps: ApiRouterDeps): Promise<Response> {
-  try {
-    return (await handleCoreAndCapabilityRoutes(req, url, deps)) ?? (await handleMuseRoutes(req, url, deps)) ?? err(`Unknown API route: ${req.method} ${url.pathname}`, 404);
-  } catch (error) {
-    return err(error instanceof Error ? error.message : String(error), 400);
-  }
+  // Always generate server-side traceId; never trust client-supplied X-Trace-Id as primary key.
+  const requestTraceId = newTraceId();
+  const requestSpanId = newSpanId();
+  const clientRequestId = extractClientRequestId(req);
+  return runWithTraceContext({ traceId: requestTraceId, spanId: requestSpanId, rootKind: "http_request", clientRequestId }, async () => {
+    try {
+      const res = (await handleCoreAndCapabilityRoutes(req, url, deps, requestTraceId))
+        ?? (await handleMuseRoutes(req, url, deps))
+        ?? err(`Unknown API route: ${req.method} ${url.pathname}`, 404);
+      return withTraceHeaders(res, requestTraceId);
+    } catch (error) {
+      const rawMessage = error instanceof Error ? error.message : String(error);
+      return withTraceHeaders(err(redactSecretString(rawMessage).value, 400), requestTraceId);
+    }
+  });
 }

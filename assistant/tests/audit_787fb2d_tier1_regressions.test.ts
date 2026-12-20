@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { compactConversation } from "../src/agent/core/rolling_context.ts";
 import { handleApiRequest } from "../src/agent/server/routes.ts";
+import { LocalFileSecretStore } from "../src/kernel/cred_broker.ts";
 import { bootstrapAssistant, loadConfig, type BootstrappedAssistant } from "../src/main.ts";
 import type { ModelConversationItem, ModelProvider, ModelStreamChunk, ModelStreamRequest } from "../src/types.ts";
 
@@ -278,6 +279,7 @@ describe("Audit 787fb2d Tier-1 regressions (S01 / S04 / S05 / S06 / S07 / S08)",
     const pushes: Array<Record<string, unknown>> = [];
 
     const app = bootstrapAssistant(makeConfig(dir), {
+      secretStore: new LocalFileSecretStore(dir),
       disableHttpServer: true,
       disableBackgroundTimers: true,
       fetchImpl: (async (_url: unknown, init?: RequestInit) => {
@@ -306,7 +308,7 @@ describe("Audit 787fb2d Tier-1 regressions (S01 / S04 / S05 / S06 / S07 / S08)",
       await Bun.sleep(150);
 
       expect(pushes.length).toBe(1);
-      expect(pushes[0]!.title).toBe("Mori · 待你确认");
+      expect(pushes[0]!.title).toBe("Alcor · 待你确认");
       expect(pushes[0]!.url).toBe("personalagent://inbox");
       expect(JSON.stringify(pushes[0])).not.toContain("敏感命令执行");
 

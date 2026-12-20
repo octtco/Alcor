@@ -33,6 +33,20 @@ export interface SuppressedRuleEntry {
   byRuleId?: string;
 }
 
+export interface ExcludedRuleEntry {
+  rule: CognitiveIndexRecord;
+  reason:
+    | "revoked"
+    | "visibility_side_chat"
+    | "visibility_project"
+    | "scope_project_mismatch"
+    | "scope_domain_mismatch"
+    | "scope_domain_missing"
+    | "scope_audience_mismatch"
+    | "scope_task_kind_mismatch"
+    | "scope_task_kind_missing";
+}
+
 export interface ConstraintConflict {
   ruleKey: string;
   competingRules: CognitiveIndexRecord[];
@@ -44,6 +58,7 @@ export interface ConstraintResolution {
   applied: CognitiveIndexRecord[];
   candidates: CognitiveIndexRecord[];
   suppressed: SuppressedRuleEntry[];
+  excluded: ExcludedRuleEntry[];
   conflicts: ConstraintConflict[];
   activeOverrides: TemporaryConstraintOverride[];
   excludedCount: number;
@@ -97,13 +112,16 @@ export function resolveConstraints(
   const sharedRuleIds = new Set(snapshot.sharedSideChatRuleIds ?? []);
   const taskRevision = snapshot.taskRevision ?? 1;
 
-  const activeRules = index.listItems({ kind: "rule", state: "active" }).filter((r) => {
+  const excluded: ExcludedRuleEntry[] = [];
+  const activeRules: CognitiveIndexRecord[] = [];
+  for (const r of index.listItems({ kind: "rule", state: "active" })) {
     // Double-check against revocations tombstone registry (A10 / T5)
     if (index.vault.isRevoked({ itemId: r.itemId, sourceRefs: r.sourceRefs, contentHash: r.contentHash })) {
-      return false;
+      excluded.push({ rule: r, reason: "revoked" });
+      continue;
     }
-    return true;
-  });
+    activeRules.push(r);
+  }
 
   const matched: CognitiveIndexRecord[] = [];
   const candidates: CognitiveIndexRecord[] = [];
@@ -116,11 +134,13 @@ export function resolveConstraints(
       const explicitlyShared = sharedRuleIds.has(rule.itemId);
       if (!inSameSideChat && !explicitlyShared) {
         excludedCount += 1;
+        excluded.push({ rule, reason: "visibility_side_chat" });
         continue;
       }
     } else if (rule.visibility.kind === "project") {
       if (!projectId || normVal(rule.visibility.id) !== projectId) {
         excludedCount += 1;
+        excluded.push({ rule, reason: "visibility_project" });
         continue;
       }
     }
@@ -133,18 +153,22 @@ export function resolveConstraints(
 
     if (ruleProject && ruleProject !== projectId) {
       excludedCount += 1;
+      excluded.push({ rule, reason: "scope_project_mismatch" });
       continue;
     }
     if (ruleDomain && domain && ruleDomain !== domain) {
       excludedCount += 1;
+      excluded.push({ rule, reason: "scope_domain_mismatch" });
       continue;
     }
     if (ruleDomain && !domain) {
       excludedCount += 1;
+      excluded.push({ rule, reason: "scope_domain_missing" });
       continue;
     }
     if (ruleAudience && ruleAudience !== audience) {
       excludedCount += 1;
+      excluded.push({ rule, reason: "scope_audience_mismatch" });
       continue;
     }
 
@@ -152,6 +176,7 @@ export function resolveConstraints(
       if (taskKind) {
         if (ruleTaskKind !== taskKind) {
           excludedCount += 1;
+          excluded.push({ rule, reason: "scope_task_kind_mismatch" });
           continue;
         }
       } else if (audience === "companion" && projectId && ruleProject === projectId) {
@@ -160,6 +185,7 @@ export function resolveConstraints(
         continue;
       } else {
         excludedCount += 1;
+        excluded.push({ rule, reason: "scope_task_kind_missing" });
         continue;
       }
     }
@@ -246,7 +272,7 @@ export function resolveConstraints(
   applied.sort((a, b) => (a.ruleKey ?? a.itemId).localeCompare(b.ruleKey ?? b.itemId) || a.itemId.localeCompare(b.itemId));
   candidates.sort((a, b) => (a.ruleKey ?? a.itemId).localeCompare(b.ruleKey ?? b.itemId) || a.itemId.localeCompare(b.itemId));
 
-  return { audience, applied, candidates, suppressed, conflicts, activeOverrides, excludedCount };
+  return { audience, applied, candidates, suppressed, excluded, conflicts, activeOverrides, excludedCount };
 }
 
 /**

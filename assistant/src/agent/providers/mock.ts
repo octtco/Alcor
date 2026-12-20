@@ -14,7 +14,7 @@ function parseExplicitTool(lastUser: string, tools?: ToolDescriptor[]): ModelToo
 }
 
 function defaultMockReply(instructions: string, messages: Array<{ role: "user" | "assistant"; content: string }>, lastToolOutput?: string): string {
-  const persona = /Name:\s*(.+)/i.exec(instructions)?.[1]?.trim() || "汐";
+  const persona = /Name:\s*(.+)/i.exec(instructions)?.[1]?.trim() || "Alcor";
   if (lastToolOutput) return `[${persona} · Mock 模式] 已完成本步工具执行，真实结构化状态已展示在上方卡片中。需要继续处理什么可以随时说。`;
   const lastUser = stripTurnContext(messages.findLast((m) => m.role === "user")?.content ?? "").trim();
   if (!lastUser) return `[Mock 模式 · ${persona}] 我已就绪。当前未配置真实 OpenAI API Key，因此以本地 Mock 适配器响应。`;

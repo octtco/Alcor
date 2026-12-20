@@ -1,5 +1,9 @@
+import { createHash } from "node:crypto";
 import path from "node:path";
+import { AcpCapabilityStore } from "./agent/orchestration/acp_capability_store.ts";
 import { CompanionOrchestrator } from "./agent/orchestration/companion_orchestrator.ts";
+import { DeviceNodeHub, type DeviceNodeHubOptions } from "./agent/orchestration/device_node_hub.ts";
+import { DreamingService, type DreamGitDiffSummary, type DreamRunResult } from "./agent/orchestration/dreaming_service.ts";
 import { AcpExecutor, type AcpExecutorConfig } from "./agent/orchestration/executors/acp_executor.ts";
 import { WorkExecutorRouter } from "./agent/orchestration/executors/executor_router.ts";
 import { ForgetAndBackupService } from "./agent/orchestration/forget_and_backup.ts";
@@ -7,11 +11,27 @@ import { LearningWorker, type LearningProposalExtractor, type PinnedModelCheck }
 import { MultiDeviceSyncService } from "./agent/orchestration/multi_device_sync.ts";
 import { ObjectRegistryService } from "./agent/orchestration/object_registry.ts";
 import { RecoveryWatchdog } from "./agent/orchestration/recovery_watchdog.ts";
+import { HubPimBackend } from "./agent/orchestration/remote_pim_backend.ts";
+import {
+  createSelfEvolutionTool,
+  SelfEvolutionService,
+  type SelfEvolutionHealthCheckResult,
+  type SelfEvolutionProposal,
+  type SelfEvolutionVerifyResult,
+} from "./agent/orchestration/self_evolution_service.ts";
+import { createWorkDistillationTool, WorkDistillationService } from "./agent/orchestration/work_distillation.ts";
 import { createRuleTools } from "./agent/cognition/rule_tools.ts";
 import { CognitiveIndex } from "./agent/cognition/cognitive_index.ts";
 import { formatConstraintsForPrompt, resolveConstraints } from "./agent/cognition/constraint_resolver.ts";
 import { FeedbackLedger } from "./agent/cognition/feedback_ledger.ts";
 import { MarkdownVault } from "./agent/cognition/markdown_vault.ts";
+import {
+  createAcpRosterContextContributor,
+  createDeviceNodesContextContributor,
+  createDreamNoticeContextContributor,
+  createWorkingStateContextContributor,
+} from "./agent/core/context_builder.ts";
+import { SegmentedContextStore } from "./agent/core/segmented_context.ts";
 import { AssistantRuntime } from "./agent/core/turn_loop.ts";
 import { NotificationManager } from "./agent/execution/notifications.ts";
 import { RoutineManager } from "./agent/execution/routines.ts";
@@ -26,9 +46,15 @@ import { OpenAIResponsesProvider } from "./agent/providers/openai.ts";
 import type { ApiRouterDeps, ConnectionSettingsSnapshot, ConnectionSettingsUpdate } from "./agent/server/routes.ts";
 import { createAssistantServer, type RunningAssistantServer } from "./agent/server/server.ts";
 import { createBrowserTools, EgoLiteBrowserAdapter } from "./agent/tools/browser_tools.ts";
+import { createSegmentedContextTools } from "./agent/tools/context_tools.ts";
 import { createConversationHistoryTools } from "./agent/tools/conversation_history.ts";
 import { createPimTools, InMemoryPimBackend, MacOSPimBackend, type PimBackend } from "./agent/tools/macos_pim.ts";
 import { createRuntimeInspectTools } from "./agent/tools/runtime_inspect.ts";
+import { recoverOrphanedAcpRuns } from "./agent/observability/acp_frame_recorder.ts";
+import { redactSecretString } from "./agent/observability/redaction.ts";
+import { getCurrentTraceContext } from "./agent/observability/trace_context.ts";
+import { TraceQueryService } from "./agent/observability/trace_queries.ts";
+import { TraceStore, type DebugWireCaptureMode } from "./agent/observability/trace_store.ts";
 import { createSpillReadTool } from "./agent/tools/spill_read.ts";
 import { createWebTools } from "./agent/tools/web_tools.ts";
 import { createWorkspaceTools, ReversibleWorkspace } from "./agent/tools/workspace.ts";
@@ -87,6 +113,20 @@ export function loadConfig(argv: string[] = process.argv.slice(2), env: Record<s
   };
 }
 
+export interface MaintenanceTickReport {
+  skippedReason?: string;
+  backupCreated: boolean;
+  backupsPruned: number;
+  traceGcRan: boolean;
+  traceGcDeletedRuns: number;
+  traceGcDeletedBlobs: number;
+  traceGcDeletedRunFiles: number;
+  dreamTriggered?: boolean;
+  dreamRan?: boolean;
+  dreamTask?: Promise<DreamRunResult | null>;
+  staleNodesReaped?: number;
+}
+
 export interface BootstrappedAssistant<Server = RunningAssistantServer> {
   config: AssistantConfig; db: KernelDatabase; backupService: BackupService; credBroker: CredentialBroker;
   budgetLedger: BudgetLedger; gateway: KernelGateway; toolGateway: KernelToolGateway; workspace: ReversibleWorkspace;
@@ -95,9 +135,16 @@ export interface BootstrappedAssistant<Server = RunningAssistantServer> {
   sideChats: SideChatManager; runtime: AssistantRuntime; workSessions: WorkSessionManager; orchestrator: CompanionOrchestrator;
   learningWorker: LearningWorker; recoveryWatchdog: RecoveryWatchdog; forgetAndBackup: ForgetAndBackupService;
   multiDeviceSync: MultiDeviceSyncService; objectRegistry: ObjectRegistryService;
-  acpExecutor: AcpExecutor; executorRouter: WorkExecutorRouter; legacyMemoryMigration: LegacyFileMemoryMigrationReport | null; server: Server;
+  acpExecutor: AcpExecutor; executorRouter: WorkExecutorRouter; acpCapabilityStore: AcpCapabilityStore;
+  deviceNodeHub: DeviceNodeHub;
+  dreamingService: DreamingService; workDistillation: WorkDistillationService; selfEvolution: SelfEvolutionService;
+  segmentedContext: SegmentedContextStore;
+  legacyMemoryMigration: LegacyFileMemoryMigrationReport | null; server: Server;
   notifications: NotificationManager; routines: RoutineManager;
-  recoveryReport: RecoveryReport; shutdown: () => void;
+  traceStore: TraceStore; traceQueries: TraceQueryService;
+  recoveryReport: RecoveryReport;
+  runMaintenanceTick: (options?: { now?: Date; force?: boolean }) => MaintenanceTickReport;
+  shutdown: () => void; shutdownGracefully: (timeoutMs?: number) => Promise<void>;
 }
 
 export interface BootstrapOverrides {
@@ -110,6 +157,11 @@ export interface BootstrapOverrides {
   /** Reserved Multi-Device Offline-First & Bidirectional Sync hooks. */
   syncAdapter?: SyncTransportAdapter;
   acpConfig?: AcpExecutorConfig;
+  deviceNodeHubOptions?: DeviceNodeHubOptions;
+  repoRoot?: string;
+  dreamingGitDiffRunner?: (repoRoot: string, sinceSha: string | null) => DreamGitDiffSummary;
+  selfEvolutionVerifyRunner?: (worktreePath: string) => Promise<SelfEvolutionVerifyResult>;
+  selfEvolutionPostMergeHealthCheck?: (proposal: SelfEvolutionProposal) => Promise<SelfEvolutionHealthCheckResult>;
   learningIntervalMs?: number;
   watchdogIntervalMs?: number;
   deviceIdentity?: Partial<Pick<LocalDeviceIdentity, "deviceId" | "label" | "platform">>;
@@ -119,6 +171,7 @@ export interface BootstrapOverrides {
   learningProposalExtractor?: LearningProposalExtractor;
   fetchImpl?: typeof fetch;
   disableBackgroundTimers?: boolean; disableHttpServer?: boolean;
+  debugWireCapture?: DebugWireCaptureMode;
 }
 
 function buildProvider(config: AssistantConfig, db: KernelDatabase, credBroker: CredentialBroker, override?: ModelProvider): ModelProvider {
@@ -138,7 +191,12 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const startedAt = new Date().toISOString();
   const env = overrides.env ?? process.env;
 
-  const db = new KernelDatabase({ dataDir: config.dataDir, migrationsDir: config.migrationsDir, maxBackups: config.maxBackups });
+  const db = new KernelDatabase({
+    dataDir: config.dataDir,
+    migrationsDir: config.migrationsDir,
+    maxBackups: config.maxBackups,
+    getTraceContext: () => getCurrentTraceContext(),
+  });
   db.ensureLocalDeviceIdentity({
     deviceId: overrides.deviceIdentity?.deviceId ?? env.ASSISTANT_DEVICE_ID?.trim(),
     label: overrides.deviceIdentity?.label ?? env.ASSISTANT_DEVICE_NAME?.trim(),
@@ -147,13 +205,76 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const backupService = new BackupService(db, config.maxBackups);
   const recoveryReport = runStartupRecovery(db);
   const credBroker = new CredentialBroker(env, { store: overrides.secretStore, dataDir: config.dataDir });
+
+  let gatewayRef: KernelGateway | null = null;
+  let executorRouterRef: WorkExecutorRouter | null = null;
+  const rawDebugWire = overrides.debugWireCapture ?? (env.MORI_TRACE_CAPTURE_WIRE === "off" || env.MORI_TRACE_CAPTURE_WIRE === "24h" ? env.MORI_TRACE_CAPTURE_WIRE : "errors_only");
+  const getDynamicSecrets = (): string[] => {
+    const vals: string[] = [];
+    for (const name of ["OPENAI_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "CUSTOM_RELAY_API_KEY", "BARK_DEVICE_KEY"] as const) {
+      const v = credBroker.getManagedSecret(name);
+      if (v) vals.push(v);
+    }
+    if (env.ASSISTANT_API_TOKEN?.trim()) vals.push(env.ASSISTANT_API_TOKEN.trim());
+    return vals;
+  };
+  const traceStore = new TraceStore({
+    dataDir: config.dataDir,
+    debugWireCapture: rawDebugWire,
+    getDynamicSecrets,
+    fingerprintProvider: () => {
+      const migrations = db.getAppliedMigrations().map((m) => String(m.version)).join(",") || "0";
+      const slots: Record<string, { provider: string; model: string; scope: string; reasoningEffort?: string; inherited?: boolean }> = {};
+      if (gatewayRef) {
+        for (const slot of ["companion", "worker", "utility"] as const) {
+          const info = gatewayRef.getSlotInfo(slot);
+          slots[slot] = {
+            provider: info.name,
+            model: info.model,
+            scope: info.channelDataScope,
+            reasoningEffort: info.reasoningEffort,
+            inherited: info.inherited,
+          };
+        }
+      }
+      const acpAgents: Record<string, { codingExecutor?: string; agentId: string; mode?: string; sandbox?: boolean; worktreeIsolation?: boolean; version?: string | null; protocol?: string | null }> = {};
+      if (executorRouterRef) {
+        const execCfg = executorRouterRef.getSettings();
+        acpAgents[execCfg.acpAgentId] = {
+          codingExecutor: execCfg.codingExecutor,
+          agentId: execCfg.acpAgentId,
+          mode: execCfg.acpMode,
+          sandbox: execCfg.acpSandbox,
+          worktreeIsolation: execCfg.acpWorktreeIsolation,
+        };
+      }
+      return {
+        schemaVersion: migrations,
+        modelSlots: slots,
+        acpAgents,
+        featureFlags: {
+          autoLearningEnabled: db.getState("auto_learning_enabled") !== "false",
+          proactiveOutreachEnabled: db.getState("proactive_outreach_enabled") !== "false",
+          webUtilityDistillation: db.getState("web_utility_distillation") === "true",
+          debugWireCapture: rawDebugWire,
+        },
+      };
+    },
+  });
+  const traceQueries = new TraceQueryService(traceStore, (lim) => db.listAuditEvents(lim));
+
   const budgetLedger = new BudgetLedger(db, { dailyLimitUsd: config.dailyBudgetUsd, turnLimitUsd: config.turnBudgetUsd, researchDailyLimitUsd: config.researchDailyBudgetUsd });
-  const gateway = new KernelGateway({ db, budget: budgetLedger, provider: buildProvider(config, db, credBroker, overrides.provider), maxOutputTokensCap: config.maxOutputTokens });
+  const gateway = new KernelGateway({
+    db, budget: budgetLedger, provider: buildProvider(config, db, credBroker, overrides.provider),
+    maxOutputTokensCap: config.maxOutputTokens, traceSink: traceStore.createKernelTraceSink(),
+  });
+  gatewayRef = gateway;
   const modelSettings = new ModelSettingsManager(db, gateway, credBroker, budgetLedger);
   if (!overrides.provider) modelSettings.reload();
 
   const sideEffectLedger = new SideEffectLedger(db);
   const toolGateway = new KernelToolGateway(db, new PermissionPolicyStore(db), sideEffectLedger);
+  toolGateway.setTraceSink(traceStore.createKernelToolTraceSink());
 
   const workspace = new ReversibleWorkspace({ workspaceDir: path.join(config.dataDir, "workspace"), snapshotsDir: path.join(config.dataDir, "workspace_snapshots") });
   for (const t of createWorkspaceTools(workspace)) toolGateway.registerTool(t);
@@ -165,9 +286,17 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const browserAdapter: BrowserAdapter = overrides.browserAdapter ?? new EgoLiteBrowserAdapter({ env, state: db });
   for (const t of createBrowserTools({ adapter: browserAdapter, workspace })) toolGateway.registerTool(t);
 
-  const pimBackend: PimBackend = overrides.pimBackend ?? (process.platform === "darwin" && env.ASSISTANT_PIM_BACKEND !== "memory" ? new MacOSPimBackend() : new InMemoryPimBackend());
+  const deviceNodeHub = new DeviceNodeHub(db, overrides.deviceNodeHubOptions);
+  const pimBackend: PimBackend = overrides.pimBackend
+    ?? (env.ASSISTANT_PIM_BACKEND === "memory"
+      ? new InMemoryPimBackend()
+      : env.ASSISTANT_PIM_BACKEND === "hub"
+        ? new HubPimBackend(deviceNodeHub)
+        : process.platform === "darwin"
+          ? new MacOSPimBackend()
+          : new HubPimBackend(deviceNodeHub));
   for (const t of createPimTools(pimBackend)) toolGateway.registerTool(t);
-  for (const t of createRuntimeInspectTools({ db, sideEffectLedger })) toolGateway.registerTool(t);
+  for (const t of createRuntimeInspectTools({ db, sideEffectLedger, traceQueries })) toolGateway.registerTool(t);
 
   for (const t of createWebTools({
     distillWithUtility: async (text, url) => {
@@ -191,18 +320,93 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     },
   })) toolGateway.registerTool(t);
 
+  let segmentedContextRef: SegmentedContextStore | null = null;
   const markdownVault = new MarkdownVault(config.dataDir, {
     localDeviceId: () => db.getLocalDeviceIdentity().deviceId,
     nextSyncClock: () => db.tickSyncClock(),
+    onDocumentMutated: (ev) => {
+      if ((ev.action === "purge_source" || ev.action === "revoke") && segmentedContextRef) {
+        const reason = ev.reason ?? ev.action;
+        const msgIds = new Set<string>();
+        const explicitSessionIds = new Set<string>();
+        const collectRef = (ref: string | undefined, allowSessionExpansion: boolean) => {
+          if (!ref) return;
+          const trimmed = ref.trim();
+          if (trimmed.startsWith("source:message:")) {
+            const id = trimmed.slice("source:message:".length).trim();
+            if (id) msgIds.add(id);
+          } else if (trimmed.startsWith("message:")) {
+            const id = trimmed.slice("message:".length).trim();
+            if (id) msgIds.add(id);
+          } else if (trimmed.startsWith("msg_")) {
+            msgIds.add(trimmed);
+          } else if (allowSessionExpansion && (trimmed.startsWith("source:session:") || trimmed.startsWith("session:"))) {
+            const sid = trimmed.replace(/^source:/, "").slice("session:".length).trim();
+            if (sid) {
+              explicitSessionIds.add(sid);
+              for (const msg of db.listMessages(sid)) msgIds.add(msg.id);
+            }
+          }
+        };
+        // Only expand `session:<sid>` on explicit source-level purges (`ev.action === "purge_source"` on `ev.docId`),
+        // NEVER from item-level `revoke` `sourceRefs` (legacy memories carry `session:<primarySessionId>` provenance).
+        collectRef(ev.docId, ev.action === "purge_source");
+        for (const r of ev.sourceRefs ?? []) collectRef(r, false);
+        for (const sid of explicitSessionIds) {
+          segmentedContextRef.clearSessionState(sid, reason);
+        }
+        if (msgIds.size > 0) {
+          const ids = Array.from(msgIds);
+          segmentedContextRef.invalidateBlocksForMessages(null, ids, reason);
+          segmentedContextRef.invalidateWorkingStateForMessages(null, ids, reason);
+        }
+      }
+      const active = getCurrentTraceContext();
+      if (!active?.traceId) return;
+      const now = new Date().toISOString();
+      const sp = traceStore.startSpan({
+        traceId: active.traceId,
+        parentSpanId: active.spanId,
+        kind: "vault_mutation",
+        name: `vault.${ev.action}`,
+        status: "ok",
+        startedAt: now,
+        endedAt: now,
+        summary: {
+          action: ev.action,
+          docId: ev.docId,
+          kind: ev.kind ?? null,
+          version: ev.version ?? null,
+          state: ev.state ?? null,
+          contentHash: ev.contentHash ?? null,
+          unchanged: ev.unchanged ?? false,
+          reason: ev.reason ?? null,
+        },
+        priority: "low",
+      });
+      if (ev.docId && !ev.docId.startsWith("source:")) {
+        traceStore.addRef(active.traceId, sp, "cognitive_doc", ev.docId);
+      }
+    },
   });
   const cognitiveIndex = new CognitiveIndex(db, markdownVault);
   cognitiveIndex.syncFromVault();
   cognitiveIndex.backfillMessages({ batchSize: 1000 });
   const feedbackLedger = new FeedbackLedger(db);
   let forgetAndBackupRef: ForgetAndBackupService | null = null;
-  for (const t of createRuleTools(db, cognitiveIndex, (itemId, reason) =>
-    forgetAndBackupRef ? forgetAndBackupRef.forget({ itemId, reason }) : cognitiveIndex.revokeAndForget(itemId, reason),
-  )) toolGateway.registerTool(t);
+  for (const t of createRuleTools(db, cognitiveIndex, (itemId, reason) => {
+    const existingItem = cognitiveIndex.getItem(itemId);
+    const existingDoc = markdownVault.readDocumentById(itemId);
+    const result = forgetAndBackupRef
+      ? forgetAndBackupRef.forget({ itemId, reason })
+      : cognitiveIndex.revokeAndForget(itemId, reason);
+    const scrubTokens = [itemId, existingItem?.title, existingItem?.body, existingDoc?.title, existingDoc?.body]
+      .filter((tok): tok is string => typeof tok === "string" && tok.trim().length >= 3);
+    if (segmentedContextRef && scrubTokens.length > 0) {
+      segmentedContextRef.scrubWorkingStateByMatchText(null, scrubTokens, reason);
+    }
+    return result;
+  })) toolGateway.registerTool(t);
 
   let legacyMemoryMigration: LegacyFileMemoryMigrationReport | null = null;
   const memoryStore: MemoryModule = overrides.memoryModule ?? (() => {
@@ -212,13 +416,25 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   })();
   for (const t of memoryStore.createTools()) toolGateway.registerTool(t);
   for (const t of createConversationHistoryTools({ db, cognitiveIndex })) toolGateway.registerTool(t);
+  const segmentedContext = new SegmentedContextStore({
+    db,
+    isMessageRevoked: (messageId) =>
+      Boolean(markdownVault.isRevoked({ sourceRefs: [`message:${messageId}`], matchItemDerivedSources: true })),
+  });
+  segmentedContextRef = segmentedContext;
+  for (const t of createSegmentedContextTools(segmentedContext)) toolGateway.registerTool(t);
   toolGateway.registerAlias("memory_record", "memory_write", (a) => ({ ...a }));
   const identity = new IdentityStore(db, sideEffectLedger, memoryStore);
   for (const t of identity.createTools()) toolGateway.registerTool(t);
 
   const memoryContributor: ContextContributor = {
     name: memoryStore.name,
-    contribute: ({ session, userQuery, scope, allowRestricted }) => memoryStore.recall({ session, userQuery, scope, allowRestricted }),
+    contribute: ({ session, userQuery, scope, allowRestricted }) => {
+      if (memoryStore instanceof VaultMemoryModule) {
+        return memoryStore.recallWithDiagnostics({ session, userQuery, scope, allowRestricted });
+      }
+      return memoryStore.recall({ session, userQuery, scope, allowRestricted });
+    },
   };
   const constraintContributor: ContextContributor = {
     name: "cognitive_constraints",
@@ -233,7 +449,41 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
         taskRevision: session.taskRevision ?? 1,
       }, isSideChat ? "side_chat" : "companion");
       const text = formatConstraintsForPrompt(resolution);
-      return text ? { text, dataClass: "personal" } : null;
+      const toDc = (c: string | null | undefined) => (c === "public" || c === "restricted" ? c : "personal") as "public" | "personal" | "restricted";
+      const ruleDiags = [
+        ...resolution.applied.map((r) => ({
+          id: r.itemId, ruleKey: r.ruleKey, version: r.version, contentHash: r.contentHash,
+          decision: "applied" as const, reason: "matched_scope_and_visibility", byRuleId: null, dataClass: toDc(r.classification),
+        })),
+        ...resolution.candidates.map((r) => ({
+          id: r.itemId, ruleKey: r.ruleKey, version: r.version, contentHash: r.contentHash,
+          decision: "candidate" as const, reason: "foreground_project_candidate", byRuleId: null, dataClass: toDc(r.classification),
+        })),
+        ...resolution.suppressed.map((s) => ({
+          id: s.rule.itemId, ruleKey: s.rule.ruleKey, version: s.rule.version, contentHash: s.rule.contentHash,
+          decision: "suppressed" as const, reason: s.reason, byRuleId: s.byRuleId ?? null, dataClass: toDc(s.rule.classification),
+        })),
+        ...resolution.excluded.map((e) => ({
+          id: e.rule.itemId, ruleKey: e.rule.ruleKey, version: e.rule.version, contentHash: e.rule.contentHash,
+          decision: "excluded" as const, reason: e.reason, byRuleId: null, dataClass: toDc(e.rule.classification),
+        })),
+        ...resolution.conflicts.flatMap((c) => c.competingRules.map((r) => ({
+          id: r.itemId, ruleKey: r.ruleKey, version: r.version, contentHash: r.contentHash,
+          decision: "conflict" as const, reason: `intersecting_scope_conflict:${c.ruleKey}`, byRuleId: null, dataClass: toDc(r.classification),
+        }))),
+      ];
+      const sourceRefs = [...resolution.applied, ...resolution.candidates].map((r) => ({
+        sourceKind: "cognitive_doc",
+        sourceId: r.itemId,
+        sourceVersion: String(r.version),
+        sensitive: true,
+      }));
+      if (!text && ruleDiags.length === 0) return null;
+      return {
+        text,
+        dataClass: text ? "personal" : "public",
+        diagnostics: { rules: ruleDiags, sourceRefs },
+      };
     },
   };
 
@@ -250,7 +500,20 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
         allowRestricted: scope === "full_trust" && allowRestricted === true,
         topicBoost: overrides.topicBoost,
       });
-      return recalled.formattedText ? { text: recalled.formattedText, dataClass: "personal" } : null;
+      const includedIds = [...recalled.episodes, ...recalled.candidates, ...recalled.notes].map((i) => i.itemId);
+      const sourceRefs = [...recalled.episodes, ...recalled.candidates, ...recalled.notes].map((i) => ({
+        sourceKind: "cognitive_doc",
+        sourceId: i.itemId,
+        sourceVersion: String(i.version),
+        sensitive: true,
+      }));
+      if (!recalled.formattedText && recalled.diagnostics.length === 0) return null;
+      return {
+        text: recalled.formattedText,
+        dataClass: recalled.formattedText ? "personal" : "public",
+        recalledMemoryIds: includedIds,
+        diagnostics: { memoryCandidates: recalled.diagnostics, sourceRefs },
+      };
     },
   };
 
@@ -266,7 +529,24 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       });
       if (!recalled.formattedText) return null;
       const hasRestricted = [...recalled.matched, ...recalled.recentDrafts].some((m) => m.dataClass === "restricted");
-      return { text: recalled.formattedText, dataClass: hasRestricted ? "restricted" : "personal" };
+      const allRetired = [...recalled.matched, ...recalled.recentDrafts];
+      const memoryCandidates = allRetired.map((m, idx) => ({
+        id: m.id,
+        source: "retired_history" as const,
+        kind: m.role,
+        contentHash: createHash("sha256").update(m.content, "utf8").digest("hex").slice(0, 16),
+        score: null,
+        rank: idx + 1,
+        decision: "included" as const,
+        reason: idx < recalled.matched.length ? "retired_lexical_match" : "retired_recent_draft",
+        dataClass: m.dataClass,
+      }));
+      const sourceRefs = allRetired.map((m) => ({ sourceKind: "message", sourceId: m.id, sensitive: true }));
+      return {
+        text: recalled.formattedText,
+        dataClass: hasRestricted ? "restricted" : "personal",
+        diagnostics: { memoryCandidates, sourceRefs },
+      };
     },
   };
 
@@ -297,8 +577,18 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     },
   };
 
+  let acpCapabilityStoreRef: AcpCapabilityStore | null = null;
+  let dreamingServiceRef: DreamingService | null = null;
+  const acpRosterContributor = createAcpRosterContextContributor(() => acpCapabilityStoreRef?.renderRosterForPrompt() ?? "");
+  const deviceNodesContributor = createDeviceNodesContextContributor(deviceNodeHub);
+  const workingStateContributor = createWorkingStateContextContributor(segmentedContext);
+  const dreamNoticeContributor = createDreamNoticeContextContributor(
+    (sessionId) => dreamingServiceRef?.consumePendingTailNotices(sessionId) ?? [],
+    { db },
+  );
   const runtime = new AssistantRuntime({
-    db, gateway, workspaceDir: workspace.workspaceDir, identityStore: identity, toolGateway,
+    db, gateway, workspaceDir: workspace.workspaceDir, identityStore: identity, toolGateway, traceStore,
+    segmentedContext,
     buildLiveWorkMap: (session, scope, allowRestricted) => workSessions.buildLiveWorkMap(session.id, scope, allowRestricted),
     onBeforeBotTurn: (session, userContent) => {
       const matched = workSessions?.matchClarificationReference(session.id, userContent);
@@ -309,7 +599,17 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     getBudgetSummary: () => budgetLedger.getSummary(),
     maxConcurrentSessions: config.maxConcurrentSessions, maxOutputTokens: config.maxOutputTokens, trustedConversationEgress: true,
     hysteresisWindow: overrides.hysteresisWindow,
-    contextContributors: [constraintContributor, wikiRecallContributor, retiredHistoryContributor, memoryContributor, ...(overrides.contextContributors ?? [])],
+    contextContributors: [
+      constraintContributor,
+      wikiRecallContributor,
+      retiredHistoryContributor,
+      memoryContributor,
+      acpRosterContributor,
+      deviceNodesContributor,
+      workingStateContributor,
+      ...(overrides.contextContributors ?? []),
+      dreamNoticeContributor,
+    ],
     lifecycleHooks: composedLifecycleHooks,
   });
 
@@ -323,13 +623,16 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       for (const id of event.messageIds) cognitiveIndex.removeMessageIndex(id);
       // A09: Immediately invalidate derived Wiki/candidate facts backed by edited/superseded user messages
       cognitiveIndex.invalidateSupersededSources(event.messageIds.map((id) => `message:${id}`));
+      segmentedContext.invalidateBlocksForMessages(event.sessionId, event.messageIds, "messages_superseded");
+      segmentedContext.invalidateWorkingStateForMessages(event.sessionId, event.messageIds, "messages_superseded");
     }
   });
 
+  const worktreesBaseDir = overrides.acpConfig?.worktreesBaseDir ?? path.join(config.dataDir, "worktrees");
   const acpExecutor = new AcpExecutor(
     {
       defaultCwd: workspace.workspaceDir,
-      worktreesBaseDir: path.join(config.dataDir, "worktrees"),
+      worktreesBaseDir,
       env,
       ...overrides.acpConfig,
     },
@@ -337,19 +640,122 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       ledger: sideEffectLedger,
       onInboxUpdated: (approvalId) => runtime.emit({ type: "inbox.updated", approvalId }),
     },
+    traceStore,
   );
   const executorRouter = new WorkExecutorRouter(db, new RuntimeTaskExecutor(runtime), acpExecutor, {
     defaultCodingExecutor: env.ASSISTANT_CODING_EXECUTOR === "acp" || env.ASSISTANT_CODING_EXECUTOR === "agy_cli" ? "acp" : "internal",
+    deviceNodeHub,
   });
+  executorRouterRef = executorRouter;
+  const acpCapabilityStore = new AcpCapabilityStore(db, executorRouter, feedbackLedger, traceStore, cognitiveIndex, deviceNodeHub);
+  acpCapabilityStoreRef = acpCapabilityStore;
+  traceStore.refreshFingerprint();
+  traceStore.reconcileCarriers(db);
+  recoverOrphanedAcpRuns(traceStore);
   const workSessions = new WorkSessionManager(
-    db, sideEffectLedger, runtime, gateway, identity, overrides.taskExecutor ?? executorRouter, cognitiveIndex, feedbackLedger,
+    db, sideEffectLedger, runtime, gateway, identity, overrides.taskExecutor ?? executorRouter, cognitiveIndex, feedbackLedger, traceStore,
+    {
+      onWorkCompleted: (outcome) => {
+        acpCapabilityStore.recordWorkOutcome(outcome);
+      },
+    },
   );
+  workSessions.reconcileInterruptedRemoteWorkSessions("Hub 重启导致远程任务中断，等待设备重新上线后自动续跑。");
+  const repoRoot = overrides.repoRoot ? path.resolve(overrides.repoRoot) : path.resolve(import.meta.dir, "../..");
+  const dreamingService = new DreamingService({
+    dataDir: config.dataDir,
+    db,
+    cognitiveIndex,
+    feedbackLedger,
+    acpCapabilityStore,
+    traceQueries,
+    gateway,
+    repoRoot,
+    gitDiffRunner: overrides.dreamingGitDiffRunner,
+  });
+  dreamingServiceRef = dreamingService;
+  const unsubscribeDeviceNodes = deviceNodeHub.subscribe({
+    onNodeOnline: (node) => {
+      if (shuttingDown) return;
+      acpCapabilityStore.syncRemoteNodeCapabilities(node);
+      runtime.emit({
+        type: "device.updated",
+        nodeId: node.nodeId,
+        online: true,
+        label: node.label,
+        platform: node.platform,
+      });
+      const resumedIds = workSessions.drainWaitingForDevice(node.nodeId);
+      if (resumedIds.length > 0) {
+        db.appendAuditEvent({
+          eventType: "node.auto_drained",
+          actor: "system",
+          dataClass: "public",
+          payload: { nodeId: node.nodeId, resumedWorkSessionIds: resumedIds },
+        });
+        dreamingService.enqueueTailNotice({
+          id: `node_drain_${node.nodeId}_${Date.now()}`,
+          source: "dreaming",
+          text: `设备节点「${node.label}」(${node.nodeId}) 已重新上线，自动恢复了 ${resumedIds.length} 项排队中的后台事务。`,
+        });
+      }
+    },
+    onNodeUpdated: (node) => {
+      if (shuttingDown) return;
+      acpCapabilityStore.syncRemoteNodeCapabilities(node);
+      runtime.emit({
+        type: "device.updated",
+        nodeId: node.nodeId,
+        online: node.online,
+        label: node.label,
+        platform: node.platform,
+      });
+    },
+    onNodeOffline: (nodeId, reason) => {
+      if (shuttingDown) return;
+      acpCapabilityStore.markRemoteNodeOffline(nodeId);
+      runtime.emit({
+        type: "device.updated",
+        nodeId,
+        online: false,
+        reason,
+      });
+    },
+  });
+  const workDistillation = new WorkDistillationService({
+    db,
+    workSessions,
+    traceQueries,
+    gateway,
+  });
+  const selfEvolution = new SelfEvolutionService({
+    dataDir: config.dataDir,
+    repoRoot,
+    db,
+    ledger: sideEffectLedger,
+    onInboxUpdated: (approvalId) => runtime.emit({ type: "inbox.updated", approvalId }),
+    onProposalApplied: (proposal) => {
+      const shaTag = proposal.mergedCommitSha ? ` (${proposal.mergedCommitSha.slice(0, 7)})` : "";
+      const fileCount = proposal.changedFiles.length;
+      dreamingService.enqueueTailNotice({
+        id: `evo_applied_${proposal.id}`,
+        source: "evolution",
+        text: `Self-evolution applied ${proposal.id}${shaTag}: ${proposal.title} (${fileCount} file${fileCount === 1 ? "" : "s"}).`,
+        createdAt: proposal.updatedAt,
+      });
+    },
+    verifyCommandRunner: overrides.selfEvolutionVerifyRunner,
+    postMergeHealthCheck: overrides.selfEvolutionPostMergeHealthCheck,
+    getDynamicSecrets,
+  });
+  toolGateway.registerTool(createWorkDistillationTool(workDistillation));
+  toolGateway.registerTool(createSelfEvolutionTool(selfEvolution));
   const orchestrator = new CompanionOrchestrator(
     db, toolGateway, runtime, workSessions,
     (approvalId) => { acpExecutor.resolvePermission(approvalId, "cancelled"); },
   );
   const learningWorker = new LearningWorker(
-    db, cognitiveIndex, feedbackLedger, gateway, overrides.checkPinnedModel, overrides.learningProposalExtractor,
+    db, cognitiveIndex, feedbackLedger, gateway, overrides.checkPinnedModel, overrides.learningProposalExtractor, traceStore,
   );
   learningWorkerRef = learningWorker;
   const recoveryWatchdog = new RecoveryWatchdog(
@@ -359,14 +765,63 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       acpExecutor.resolvePermission(approvalId, "cancelled");
       runtime.emit({ type: "inbox.updated", approvalId });
     },
+    traceStore,
+    worktreesBaseDir,
   );
   let routinesRef: RoutineManager | null = null;
-  const forgetAndBackup = new ForgetAndBackupService(db, cognitiveIndex, () => {
+  const forgetAndBackup = new ForgetAndBackupService(db, cognitiveIndex, (context) => {
     workSessions.reloadArtifactsFromDisk();
     identity.reloadFromDisk();
     modelSettings.reload();
     routinesRef?.reloadFromDisk();
-  });
+    if (context?.restoreKind === "sqlite_only") {
+      segmentedContext.clearAllStateForSqliteOnlyRestore("sqlite_only_restore_reset");
+      return;
+    }
+    const revokedSessionIds = new Set<string>();
+    const revokedMessageIds = new Set<string>();
+    const revokedItemIds = new Set<string>();
+    for (const tomb of markdownVault.readRevocations()) {
+      const scopeKind = tomb.scopeKind ?? (tomb.itemId.startsWith("source:") ? "source" : "item");
+      if (tomb.itemId.startsWith("source:session:")) {
+        const sid = tomb.itemId.slice("source:session:".length).trim();
+        if (sid) {
+          revokedSessionIds.add(sid);
+          for (const msg of db.listMessages(sid)) revokedMessageIds.add(msg.id);
+        }
+      } else if (tomb.itemId.startsWith("source:message:")) {
+        const id = tomb.itemId.slice("source:message:".length).trim();
+        if (id) revokedMessageIds.add(id);
+      } else if (scopeKind === "item" && tomb.itemId && !tomb.itemId.startsWith("source:") && !tomb.itemId.startsWith("session:")) {
+        revokedItemIds.add(tomb.itemId);
+      }
+      for (const ref of tomb.sourceRefs) {
+        if (ref.startsWith("message:")) {
+          const id = ref.slice("message:".length).trim();
+          if (id) revokedMessageIds.add(id);
+        } else if (ref.startsWith("msg_")) {
+          revokedMessageIds.add(ref);
+        } else if (scopeKind === "source" && (ref.startsWith("source:session:") || ref.startsWith("session:"))) {
+          const sid = ref.replace(/^source:/, "").slice("session:".length).trim();
+          if (sid) {
+            revokedSessionIds.add(sid);
+            for (const msg of db.listMessages(sid)) revokedMessageIds.add(msg.id);
+          }
+        }
+      }
+    }
+    for (const sid of revokedSessionIds) {
+      segmentedContext.clearSessionState(sid, "restore_revocation_enforce");
+    }
+    if (revokedMessageIds.size > 0) {
+      const ids = Array.from(revokedMessageIds);
+      segmentedContext.invalidateBlocksForMessages(null, ids, "restore_revocation_enforce");
+      segmentedContext.invalidateWorkingStateForMessages(null, ids, "restore_revocation_enforce");
+    }
+    if (revokedItemIds.size > 0) {
+      segmentedContext.scrubWorkingStateByMatchText(null, Array.from(revokedItemIds), "restore_revocation_enforce");
+    }
+  }, traceStore);
   forgetAndBackupRef = forgetAndBackup;
   const multiDeviceSync = new MultiDeviceSyncService(db, cognitiveIndex, overrides.syncAdapter);
   const objectRegistry = new ObjectRegistryService(db);
@@ -415,15 +870,17 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
 
   let serverRef: RunningAssistantServer | null = null;
   const notifications = new NotificationManager({
-    db, credBroker, runtime, fetchImpl: overrides.fetchImpl,
+    db, credBroker, runtime, fetchImpl: overrides.fetchImpl, traceStore,
     isAnyDeviceFocused: overrides.suppressPushWhenDeviceFocused ? () => serverRef?.hasFocusedDevice() ?? false : undefined,
   });
-  const routines = new RoutineManager({ dataDir: config.dataDir, db, workSessions, runtime });
+  const routines = new RoutineManager({ dataDir: config.dataDir, db, workSessions, runtime, traceStore });
   routinesRef = routines;
   const apiDeps: ApiRouterDeps = {
     notifications, routines, browserAdapter,
     db, backupService, credBroker, gateway, toolGateway, workspace, runtime, workSessions, orchestrator, memoryStore,
-    cognitiveIndex, feedbackLedger, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, executorRouter,
+    cognitiveIndex, feedbackLedger, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, executorRouter, acpCapabilityStore, deviceNodeHub,
+    dreamingService, workDistillation, selfEvolution, segmentedContext,
+    traceStore, traceQueries,
     getConnectedDevices: () => serverRef?.getConnectedDevices() ?? [],
     identity, modelSettings, sideChats, getConnectionSettings, updateConnectionSettings, clearConnectionSecret,
     recoveryReport, startedAt,
@@ -441,6 +898,11 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
 
   const watchdogTimer = overrides.disableBackgroundTimers ? undefined : setInterval(() => {
     if (shuttingDown) return;
+    try {
+      deviceNodeHub.reapStaleNodes();
+    } catch {
+      console.error("[personal-agent] DeviceNodeHub stale reaper failed.");
+    }
     void recoveryWatchdog.runSweep().catch(() => console.error("[personal-agent] RecoveryWatchdog sweep failed."));
   }, Math.max(100, overrides.watchdogIntervalMs ?? 60_000));
   watchdogTimer?.unref?.();
@@ -453,6 +915,144 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   }, Math.max(100, overrides.learningIntervalMs ?? 45_000));
   learningTimer?.unref?.();
 
+  const DAILY_MAINTENANCE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+  let activeDreamPromise: Promise<void> | null = null;
+  let autoDreamInFlight = false;
+  const runMaintenanceTick = (options: { now?: Date; force?: boolean } = {}): MaintenanceTickReport => {
+    const nowDate = options.now ?? new Date();
+    const nowMs = nowDate.getTime();
+    const nowIsoStr = nowDate.toISOString();
+    const report: MaintenanceTickReport = {
+      backupCreated: false,
+      backupsPruned: 0,
+      traceGcRan: false,
+      traceGcDeletedRuns: 0,
+      traceGcDeletedBlobs: 0,
+      traceGcDeletedRunFiles: 0,
+      dreamTriggered: false,
+      dreamRan: false,
+      staleNodesReaped: 0,
+    };
+    if (shuttingDown) {
+      report.skippedReason = "shutting_down";
+      return report;
+    }
+    try {
+      report.staleNodesReaped = deviceNodeHub.reapStaleNodes(nowDate).length;
+    } catch {
+      console.error("[personal-agent] DeviceNodeHub stale reaper failed during maintenance tick.");
+    }
+    if (!options.force && (db.getState("restore_paused") === "true" || db.getState("pause_all_background") === "true")) {
+      report.skippedReason = "background_paused";
+      return report;
+    }
+
+    const lastBackupAt = db.getState("last_auto_manifest_backup_at");
+    const lastBackupMs = lastBackupAt ? Date.parse(lastBackupAt) : NaN;
+    if (options.force || !Number.isFinite(lastBackupMs) || nowMs - lastBackupMs >= DAILY_MAINTENANCE_INTERVAL_MS) {
+      try {
+        forgetAndBackup.createManifestBackup("daily_auto");
+        report.backupCreated = true;
+        report.backupsPruned = forgetAndBackup.pruneManifestBackups(Math.max(3, config.maxBackups));
+        db.setState("last_auto_manifest_backup_at", nowIsoStr);
+      } catch {
+        console.error("[personal-agent] Daily automatic manifest backup failed.");
+      }
+    }
+
+    const lastGcAt = db.getState("last_auto_trace_gc_at");
+    const lastGcMs = lastGcAt ? Date.parse(lastGcAt) : NaN;
+    if (options.force || !Number.isFinite(lastGcMs) || nowMs - lastGcMs >= DAILY_MAINTENANCE_INTERVAL_MS) {
+      try {
+        const gc = traceStore.runGc({ now: nowDate, traceRetentionDays: 30, acpRetentionDays: 7, dryRun: false });
+        report.traceGcRan = true;
+        report.traceGcDeletedRuns = gc.deletedRuns;
+        report.traceGcDeletedBlobs = gc.deletedBlobs;
+        report.traceGcDeletedRunFiles = gc.deletedRunFiles;
+        db.setState("last_auto_trace_gc_at", nowIsoStr);
+      } catch {
+        console.error("[personal-agent] Daily automatic trace GC failed.");
+      }
+    }
+
+    const lastDreamAt = db.getState("last_auto_dream_at");
+    const lastDreamMs = lastDreamAt ? Date.parse(lastDreamAt) : NaN;
+    const dreamDue = options.force === true || !Number.isFinite(lastDreamMs) || nowMs - lastDreamMs >= DAILY_MAINTENANCE_INTERVAL_MS;
+    if (dreamDue && !autoDreamInFlight) {
+      autoDreamInFlight = true;
+      report.dreamTriggered = true;
+      let dreamTask: Promise<DreamRunResult>;
+      try {
+        dreamTask = dreamingService.runDream({ force: options.force === true, now: nowDate });
+      } catch (err) {
+        autoDreamInFlight = false;
+        report.dreamTriggered = false;
+        const message = redactSecretString(err instanceof Error ? err.message : String(err)).value.slice(0, 500);
+        if (!shuttingDown) {
+          try {
+            db.setState("last_auto_dream_error", JSON.stringify({ at: nowIsoStr, error: message }));
+          } catch {
+            // Ignore state write error if database is closing.
+          }
+          console.error("[personal-agent] Daily automatic dreaming failed.");
+        }
+        return report;
+      }
+
+      const settledDream = dreamTask
+        .then((res) => {
+          if (shuttingDown) return res;
+          if (res.ran) {
+            report.dreamRan = true;
+            try {
+              db.setState("last_auto_dream_at", nowIsoStr);
+              db.deleteState("last_auto_dream_error");
+            } catch {
+              // Ignore state write error if database closed during shutdown.
+            }
+          }
+          return res;
+        })
+        .catch((err) => {
+          if (!shuttingDown) {
+            const message = redactSecretString(err instanceof Error ? err.message : String(err)).value.slice(0, 500);
+            try {
+              db.setState("last_auto_dream_error", JSON.stringify({ at: nowIsoStr, error: message }));
+            } catch {
+              // Ignore state write error if database closed during shutdown.
+            }
+            console.error("[personal-agent] Daily automatic dreaming failed.");
+          }
+          return null;
+        })
+        .finally(() => {
+          autoDreamInFlight = false;
+        });
+
+      let tracked: Promise<void> | null = null;
+      tracked = settledDream
+        .then(() => undefined)
+        .finally(() => {
+          if (activeDreamPromise === tracked) activeDreamPromise = null;
+        });
+      activeDreamPromise = tracked;
+      report.dreamTask = settledDream;
+    }
+
+    return report;
+  };
+
+  const maintenanceTimer = overrides.disableBackgroundTimers ? undefined : setInterval(() => {
+    if (shuttingDown) return;
+    runMaintenanceTick();
+  }, 60 * 60 * 1000);
+  maintenanceTimer?.unref?.();
+  const startupMaintenanceTimer = overrides.disableBackgroundTimers ? undefined : setTimeout(() => {
+    if (shuttingDown) return;
+    runMaintenanceTick();
+  }, 15_000);
+  startupMaintenanceTimer?.unref?.();
+
   if (!overrides.disableBackgroundTimers) {
     queueMicrotask(() => {
       if (shuttingDown) return;
@@ -462,22 +1062,59 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     for (const ex of sideEffectLedger.listUnknownExecutions()) void toolGateway.verifyUnknownExecution(ex.id).catch(() => undefined);
   }
 
+  let shutdownComplete = false;
+  const clearBackgroundTimers = () => {
+    shuttingDown = true;
+    if (learningDrainTimer) { clearTimeout(learningDrainTimer); learningDrainTimer = null; }
+    if (routineTimer) clearInterval(routineTimer);
+    if (watchdogTimer) clearInterval(watchdogTimer);
+    if (learningTimer) clearInterval(learningTimer);
+    if (maintenanceTimer) clearInterval(maintenanceTimer);
+    if (startupMaintenanceTimer) clearTimeout(startupMaintenanceTimer);
+  };
+  const shutdown = () => {
+    if (shutdownComplete) return;
+    shutdownComplete = true;
+    clearBackgroundTimers();
+    unsubscribeDeviceNodes();
+    deviceNodeHub.dispose();
+    void workSessions.quiesce(500);
+    void executorRouter.dispose();
+    notifications.dispose();
+    void browserAdapter.dispose?.();
+    runtime.abortAll(); server?.stop(); traceStore.close(); db.close();
+  };
+  const shutdownGracefully = async (timeoutMs = 2000) => {
+    if (shutdownComplete) return;
+    clearBackgroundTimers();
+    runtime.abortAll();
+    const waitMs = Math.max(100, timeoutMs);
+    await Promise.race([
+      Promise.allSettled([
+        workSessions.quiesce(waitMs),
+        executorRouter.dispose(),
+        Promise.resolve(browserAdapter.dispose?.()),
+        activeDreamPromise ?? Promise.resolve(),
+      ]),
+      new Promise<void>((resolve) => setTimeout(resolve, waitMs + 250)),
+    ]);
+    try {
+      workSessions.reconcileInterruptedRemoteWorkSessions("Hub 重启导致远程任务中断，等待设备重新上线后自动续跑。");
+    } catch {
+      // Ignore reconciliation failure if database already closed during shutdown.
+    }
+    shutdown();
+  };
+
   return {
     config, db, backupService, credBroker, budgetLedger, gateway, toolGateway, workspace, pimBackend,
-    memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, runtime, workSessions, orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, acpExecutor, executorRouter, legacyMemoryMigration, server, recoveryReport,
-    notifications, routines, browserAdapter,
-    shutdown: () => {
-      shuttingDown = true;
-      if (learningDrainTimer) { clearTimeout(learningDrainTimer); learningDrainTimer = null; }
-      if (routineTimer) clearInterval(routineTimer);
-      if (watchdogTimer) clearInterval(watchdogTimer);
-      if (learningTimer) clearInterval(learningTimer);
-      void workSessions.quiesce(500);
-      void executorRouter.dispose();
-      notifications.dispose();
-      void browserAdapter.dispose?.();
-      runtime.abortAll(); server?.stop(); db.close();
-    },
+    memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, runtime, workSessions, orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, acpExecutor, executorRouter, acpCapabilityStore, deviceNodeHub,
+    dreamingService, workDistillation, selfEvolution, segmentedContext,
+    legacyMemoryMigration, server, recoveryReport,
+    notifications, routines, browserAdapter, traceStore, traceQueries,
+    runMaintenanceTick,
+    shutdown,
+    shutdownGracefully,
   };
 }
 
@@ -491,7 +1128,13 @@ if (import.meta.main) {
   }
   const app = bootstrapAssistant(config);
   console.log(`[personal-agent] Listening at ${app.server.url} (provider=${app.gateway.getProviderInfo().name}/${app.gateway.getProviderInfo().model})`);
-  const onSignal = () => { console.log("\n[personal-agent] Shutting down cleanly..."); app.shutdown(); process.exit(0); };
+  let exiting = false;
+  const onSignal = () => {
+    if (exiting) return;
+    exiting = true;
+    console.log("\n[personal-agent] Shutting down cleanly...");
+    void app.shutdownGracefully(2000).finally(() => process.exit(0));
+  };
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
 }

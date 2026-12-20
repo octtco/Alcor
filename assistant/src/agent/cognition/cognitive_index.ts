@@ -1,12 +1,12 @@
 import type { KernelDatabase } from "../../kernel/db.ts";
 import type {
   CognitiveAuthority, CognitiveIndexRecord, CognitiveKind, CognitiveScope, CognitiveState, CognitiveVisibility,
-  MessageRecord, TopicBoostSlot,
+  ContextManifestMemoryCandidate, MessageRecord, StoredDataClass, TopicBoostSlot,
 } from "../../types.ts";
 import {
-  type MarkdownVault, type TransitionEntityStateInput, type UpsertCandidateInput, type UpsertNoteInput,
-  type UpsertRuleInput, type UpsertSkillInput, type UpsertWikiPageInput, type VaultDocument, type VaultWriteResult,
-  normalizeScope, normalizeVisibility,
+  type CandidatePromotionResult, type MarkdownVault, type TransitionEntityStateInput, type UpsertCandidateInput,
+  type UpsertNoteInput, type UpsertRuleInput, type UpsertSkillInput, type UpsertWikiPageInput, type VaultDocument,
+  type VaultWriteResult, normalizeScope, normalizeVisibility,
 } from "./markdown_vault.ts";
 
 export function extractLexicalTerms(text: string): string[] {
@@ -32,6 +32,44 @@ const opt = (v: unknown) => (v == null ? null : String(v));
 
 function visibilityRank(kind: CognitiveVisibility["kind"]): number {
   return kind === "global" ? 2 : kind === "project" ? 1 : 0;
+}
+
+function isDocumentUnchangedInIndex(
+  prev: CognitiveIndexRecord,
+  doc: VaultDocument,
+  effectiveState: CognitiveState,
+  diagnostic: string | null,
+  scope: CognitiveScope,
+  vis: CognitiveVisibility,
+): boolean {
+  // Malformed documents synthesize `createdAt`/`updatedAt` as `now` on every parse (`parseVaultMarkdown`),
+  // while `contentHash` already covers the exact raw bytes on disk.
+  const timestampsUnchanged = effectiveState === "malformed"
+    ? true
+    : prev.createdAt === doc.createdAt && prev.updatedAt === doc.updatedAt;
+  return prev.itemId === doc.id
+    && prev.contentHash === doc.contentHash
+    && prev.version === doc.version
+    && prev.kind === doc.kind
+    && prev.ruleKey === doc.key
+    && prev.entityKey === doc.entityKey
+    && prev.filePath === doc.filePath
+    && prev.authority === doc.authority
+    && prev.state === effectiveState
+    && prev.currentStatus === doc.currentStatus
+    && prev.classification === doc.classification
+    && prev.validFrom === doc.validFrom
+    && prev.validTo === doc.validTo
+    && prev.title === doc.title
+    && prev.body === doc.body
+    && prev.supersedes === doc.supersedes
+    && prev.promotedTo === doc.promotedTo
+    && prev.diagnostic === diagnostic
+    && timestampsUnchanged
+    && JSON.stringify(prev.scope) === JSON.stringify(scope)
+    && prev.visibility.kind === vis.kind
+    && (prev.visibility.id ?? "") === (vis.id ?? "")
+    && JSON.stringify(prev.sourceRefs) === JSON.stringify(doc.sourceRefs);
 }
 
 /**
@@ -88,6 +126,71 @@ export class CognitiveIndex {
     catch (err) { return { ...res, syncPending: true, syncError: err instanceof Error ? err.message : String(err) }; }
   }
 
+  /**
+   * Promotes an eligible repeatedly-observed user candidate to an active Preference Wiki page
+   * and synchronizes both the new Wiki page and the superseded candidate into the derived index.
+   */
+  public promoteCandidateAndSync(
+    candidateId: string,
+    options: { minSupport?: number; force?: boolean } = {},
+  ): CandidatePromotionResult & { syncPending?: boolean; syncError?: string } {
+    const res = this.vault.promoteCandidateToPreferenceWiki(candidateId, options);
+    if (!res.promoted) return res;
+    let syncError: string | undefined;
+    for (const doc of [res.wiki, res.candidate]) {
+      if (!doc) continue;
+      try {
+        this.upsertDocument(doc, { internalWrite: true });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        syncError = syncError ? `${syncError}; ${msg}` : msg;
+      }
+    }
+    return syncError ? { ...res, syncPending: true, syncError } : res;
+  }
+
+  /**
+   * Consolidates duplicate active candidates with matching `(visibility, scope, authority, normalizedTitle)`
+   * and promotes any eligible active candidates that have reached `minSupport` independent user observations.
+   */
+  public consolidateCandidatesAndPromote(options: { minSupport?: number } = {}): {
+    mergedGroups: number;
+    supersededIds: string[];
+    promoted: Array<{ candidateId: string; wikiId: string; title: string; supportCount: number }>;
+    syncPending?: boolean;
+  } {
+    const merged = this.vault.consolidateDuplicateCandidates();
+    let syncPending = false;
+    for (const id of [...merged.primaryIds, ...merged.supersededIds]) {
+      const fresh = this.vault.readDocumentById(id);
+      if (!fresh) continue;
+      try { this.upsertDocument(fresh, { internalWrite: true }); }
+      catch { syncPending = true; }
+    }
+    const promoted: Array<{ candidateId: string; wikiId: string; title: string; supportCount: number }> = [];
+    const activeCandidates = this.vault.scanAll().filter(
+      (d) => d.kind === "candidate" && d.state === "candidate" && !d.promotedTo,
+    );
+    for (const cand of activeCandidates) {
+      const promo = this.promoteCandidateAndSync(cand.id, options);
+      if (promo.syncPending) syncPending = true;
+      if (promo.promoted && promo.wiki) {
+        promoted.push({
+          candidateId: cand.id,
+          wikiId: promo.wiki.id,
+          title: promo.wiki.title,
+          supportCount: promo.supportCount,
+        });
+      }
+    }
+    return {
+      mergedGroups: merged.mergedGroups,
+      supersededIds: merged.supersededIds,
+      promoted,
+      ...(syncPending ? { syncPending: true } : {}),
+    };
+  }
+
   public upsertNoteAndSync(input: UpsertNoteInput): VaultWriteResult & { syncPending?: boolean; syncError?: string } {
     const res = this.vault.upsertNote(input);
     if (!res.ok) return res;
@@ -124,20 +227,24 @@ export class CognitiveIndex {
     return res;
   }
 
-  public upsertDocument(doc: VaultDocument, opts: { internalWrite?: boolean } = {}): CognitiveIndexRecord {
-    if (this.failNextUpsertError) {
-      const msg = this.failNextUpsertError;
-      this.failNextUpsertError = null;
-      throw new Error(msg);
-    }
-
-    const prev = this.getItem(doc.id);
+  private resolveIndexState(
+    doc: VaultDocument,
+    prev: CognitiveIndexRecord | null,
+    internalWrite: boolean,
+  ): { effectiveState: CognitiveState; diagnostic: string | null; scope: CognitiveScope; vis: CognitiveVisibility } {
     let effectiveState: CognitiveState = doc.state;
     let diagnostic = doc.diagnostic;
 
+    // Preserve `paused_external_edit` tamper lock across subsequent `syncFromVault()` scans while
+    // disk bytes remain unchanged (prevents silent unpausing AND guarantees 0 SQLite writes on idle sweeps).
+    if (!internalWrite && prev && prev.state === "paused_external_edit" && prev.contentHash === doc.contentHash && effectiveState !== "malformed") {
+      effectiveState = "paused_external_edit";
+      diagnostic = prev.diagnostic;
+    }
+
     // External tamper / privilege-escalation guard (§6.1): external edits cannot silently escalate
     // authority to user_explicit or broaden visibility (e.g. side_chat -> global/project).
-    if (!opts.internalWrite && prev && prev.contentHash !== doc.contentHash && effectiveState !== "malformed") {
+    if (!internalWrite && prev && prev.contentHash !== doc.contentHash && effectiveState !== "malformed") {
       const escalatedAuthority = prev.authority !== "user_explicit" && doc.authority === "user_explicit";
       const broadenedVisibility = visibilityRank(doc.visibility.kind) > visibilityRank(prev.visibility.kind)
         || (doc.visibility.kind === prev.visibility.kind && (doc.visibility.id ?? "") !== (prev.visibility.id ?? ""));
@@ -151,6 +258,26 @@ export class CognitiveIndex {
 
     const scope = normalizeScope(doc.scope);
     const vis = normalizeVisibility(doc.visibility);
+    return { effectiveState, diagnostic, scope, vis };
+  }
+
+  public upsertDocument(
+    doc: VaultDocument,
+    opts: { internalWrite?: boolean; force?: boolean; existingItem?: CognitiveIndexRecord | null; inTransaction?: boolean } = {},
+  ): CognitiveIndexRecord {
+    if (this.failNextUpsertError) {
+      const msg = this.failNextUpsertError;
+      this.failNextUpsertError = null;
+      throw new Error(msg);
+    }
+
+    const prev = opts.existingItem !== undefined ? opts.existingItem : this.getItem(doc.id);
+    const { effectiveState, diagnostic, scope, vis } = this.resolveIndexState(doc, prev, Boolean(opts.internalWrite));
+
+    if (!opts.force && prev && isDocumentUnchangedInIndex(prev, doc, effectiveState, diagnostic, scope, vis)) {
+      return prev;
+    }
+
     const scopeText = Object.entries(scope).map(([k, v]) => `${k}:${v}`).join(" ");
     // A10: Do NOT pollute candidate lexical_terms with internal English scope slugs (e.g. `domain:hardware/keyboard`)
     // so unrelated English technical queries ("keyboard event 监听函数") never falsely match Chinese preference candidates!
@@ -161,7 +288,7 @@ export class CognitiveIndex {
       ? extractLexicalTerms(lexicalSource)
       : [];
 
-    this.db.raw.transaction(() => {
+    const writeStatements = () => {
       this.db.raw.query(
         `INSERT INTO cognitive_index (
           item_id, version, kind, rule_key, entity_key, scope_json, visibility_kind, visibility_id,
@@ -175,7 +302,7 @@ export class CognitiveIndex {
           classification=excluded.classification, valid_from=excluded.valid_from, valid_to=excluded.valid_to,
           title=excluded.title, body=excluded.body, file_path=excluded.file_path, content_hash=excluded.content_hash,
           source_refs_json=excluded.source_refs_json, supersedes=excluded.supersedes, promoted_to=excluded.promoted_to,
-          diagnostic=excluded.diagnostic, updated_at=excluded.updated_at`
+          diagnostic=excluded.diagnostic, created_at=excluded.created_at, updated_at=excluded.updated_at`
       ).run(
         doc.id, doc.version, doc.kind, doc.key, doc.entityKey, JSON.stringify(scope), vis.kind, vis.id ?? "",
         doc.authority, effectiveState, doc.currentStatus, doc.classification, doc.validFrom, doc.validTo,
@@ -194,16 +321,26 @@ export class CognitiveIndex {
         this.db.raw.query("INSERT INTO cognitive_fts (item_id, title, body, scope_text) VALUES (?, ?, ?, ?)")
           .run(doc.id, doc.title || doc.key || "", doc.body, scopeText);
       }
-    })();
+    };
+
+    if (opts.inTransaction) {
+      writeStatements();
+    } else {
+      this.db.raw.transaction(writeStatements)();
+    }
 
     return this.getItem(doc.id)!;
   }
 
+  private deleteItemRows(itemId: string): void {
+    this.db.raw.query("DELETE FROM cognitive_index WHERE item_id = ?").run(itemId);
+    this.db.raw.query("DELETE FROM lexical_terms WHERE source_kind = 'cognitive' AND source_id = ?").run(itemId);
+    this.db.raw.query("DELETE FROM cognitive_fts WHERE item_id = ?").run(itemId);
+  }
+
   public removeItem(itemId: string): void {
     this.db.raw.transaction(() => {
-      this.db.raw.query("DELETE FROM cognitive_index WHERE item_id = ?").run(itemId);
-      this.db.raw.query("DELETE FROM lexical_terms WHERE source_kind = 'cognitive' AND source_id = ?").run(itemId);
-      this.db.raw.query("DELETE FROM cognitive_fts WHERE item_id = ?").run(itemId);
+      this.deleteItemRows(itemId);
     })();
   }
 
@@ -212,46 +349,78 @@ export class CognitiveIndex {
    * - Heals any prior index write failure on restart without creating duplicates (R08).
    * - Detects external file deletion and pauses delivery WITHOUT writing permanent revocations (§6.1).
    * - Detects malformed external edits and pauses delivery with diagnostics (R07).
+   * - Performs ZERO SQLite write transactions when all vault documents already match the derived index.
    */
-  public syncFromVault(): { synced: number; pausedDeleted: number; malformed: number } {
+  public syncFromVault(): { synced: number; pausedDeleted: number; malformed: number; written: number } {
     const docs = this.vault.scanAll();
+    const existingById = new Map(this.listItems().map((item) => [item.itemId, item]));
     const seenIds = new Set<string>();
-    let synced = 0, malformed = 0;
+    const toRemoveIds = new Set<string>();
+    const docsToWrite: Array<{ doc: VaultDocument; prev: CognitiveIndexRecord | null }> = [];
+    const toPauseDeletedIds: string[] = [];
+    let synced = 0;
+    let malformed = 0;
 
     for (const doc of docs) {
       // Never index an item whose id/source is explicitly revoked in revocations.jsonl.
       if (this.vault.isRevoked({ itemId: doc.id, sourceRefs: doc.sourceRefs, contentHash: doc.contentHash })) {
-        this.removeItem(doc.id);
+        if (existingById.has(doc.id) && !seenIds.has(doc.id)) {
+          toRemoveIds.add(doc.id);
+        }
         continue;
       }
       seenIds.add(doc.id);
-      const saved = this.upsertDocument(doc, { internalWrite: false });
+      toRemoveIds.delete(doc.id);
+      const prev = existingById.get(doc.id) ?? null;
+      const { effectiveState, diagnostic, scope, vis } = this.resolveIndexState(doc, prev, false);
       synced += 1;
-      if (saved.state === "malformed") malformed += 1;
+      if (effectiveState === "malformed") malformed += 1;
+      if (prev && isDocumentUnchangedInIndex(prev, doc, effectiveState, diagnostic, scope, vis)) {
+        continue;
+      }
+      docsToWrite.push({ doc, prev });
     }
 
     // External deletion != permanent forget (§6.1): pause delivery and clear search terms, NEVER write revocations.jsonl.
-    let pausedDeleted = 0;
-    const now = new Date().toISOString();
-    for (const existing of this.listItems()) {
+    for (const existing of existingById.values()) {
       if (seenIds.has(existing.itemId)) continue;
       if (this.vault.isRevoked({ itemId: existing.itemId })) {
-        this.removeItem(existing.itemId);
+        toRemoveIds.add(existing.itemId);
         continue;
       }
       if (existing.state !== "paused_external_delete") {
-        this.db.raw.transaction(() => {
-          this.db.raw.query(
-            "UPDATE cognitive_index SET state = 'paused_external_delete', diagnostic = 'Source Markdown file deleted externally; paused without permanent revocation.', updated_at = ? WHERE item_id = ?"
-          ).run(now, existing.itemId);
-          this.db.raw.query("DELETE FROM lexical_terms WHERE source_kind = 'cognitive' AND source_id = ?").run(existing.itemId);
-          this.db.raw.query("DELETE FROM cognitive_fts WHERE item_id = ?").run(existing.itemId);
-        })();
-        pausedDeleted += 1;
+        toPauseDeletedIds.push(existing.itemId);
       }
     }
 
-    return { synced, pausedDeleted, malformed };
+    const written = toRemoveIds.size + docsToWrite.length + toPauseDeletedIds.length;
+    if (written === 0) {
+      return { synced, pausedDeleted: 0, malformed, written: 0 };
+    }
+
+    const now = new Date().toISOString();
+    this.db.raw.transaction(() => {
+      for (const itemId of toRemoveIds) {
+        this.deleteItemRows(itemId);
+      }
+      for (const { doc, prev } of docsToWrite) {
+        this.upsertDocument(doc, { internalWrite: false, existingItem: prev, inTransaction: true });
+      }
+      if (toPauseDeletedIds.length > 0) {
+        const pauseStmt = this.db.raw.query(
+          "UPDATE cognitive_index SET state = 'paused_external_delete', diagnostic = 'Source Markdown file deleted externally; paused without permanent revocation.', updated_at = ? WHERE item_id = ?"
+        );
+        const delTermsStmt = this.db.raw.query("DELETE FROM lexical_terms WHERE source_kind = 'cognitive' AND source_id = ?");
+        const delFtsStmt = this.db.raw.query("DELETE FROM cognitive_fts WHERE item_id = ?");
+        for (const itemId of toPauseDeletedIds) {
+          pauseStmt.run(now, itemId);
+          delTermsStmt.run(itemId);
+          delFtsStmt.run(itemId);
+        }
+      }
+    })();
+
+    return { synced, pausedDeleted: toPauseDeletedIds.length, malformed, written };
   }
 
   /** Drops and rebuilds all derived cognitive index rows solely from disk Markdown files. */
@@ -356,7 +525,9 @@ export class CognitiveIndex {
     ).all(cursor, batchSize);
 
     if (rows.length === 0) {
-      this.db.setState("message_lexical_backfill_complete", "true");
+      if (this.db.getState("message_lexical_backfill_complete") !== "true") {
+        this.db.setState("message_lexical_backfill_complete", "true");
+      }
       return { indexed: 0, done: true, cursorRowId: cursor };
     }
 
@@ -498,6 +669,7 @@ export class CognitiveIndex {
     candidates: CognitiveIndexRecord[];
     notes: CognitiveIndexRecord[];
     formattedText: string;
+    diagnostics: ContextManifestMemoryCandidate[];
   } {
     const terms = extractLexicalTerms(params.query);
     const limit = Math.min(Math.max(1, params.limit ?? 6), 20);
@@ -505,6 +677,13 @@ export class CognitiveIndex {
     const domain = params.domain?.trim().toLowerCase() || null;
     const sideChatId = params.sideChatId?.trim() || null;
     const allowRestricted = params.allowRestricted === true;
+
+    const toSource = (kind: CognitiveKind): ContextManifestMemoryCandidate["source"] =>
+      kind === "episode" ? "cognitive_wiki" : kind === "candidate" ? "cognitive_candidate" : "cognitive_note";
+    const toDataClass = (c: string | null | undefined): StoredDataClass =>
+      c === "public" || c === "restricted" ? c : "personal";
+    const diagnostics: ContextManifestMemoryCandidate[] = [];
+    const seenDiagIds = new Set<string>();
 
     const scored: Array<{ item: CognitiveIndexRecord; score: number }> = [];
     if (terms.length > 0) {
@@ -532,14 +711,34 @@ export class CognitiveIndex {
 
       for (const r of rawRows) {
         const item = this.mapRow(r);
-        if (this.vault.isRevoked({ itemId: item.itemId, sourceRefs: item.sourceRefs, contentHash: item.contentHash })) continue;
+        const baseScore = Number(r.match_count ?? 1);
+        const pushSuppressed = (reason: string) => {
+          if (seenDiagIds.has(item.itemId)) return;
+          seenDiagIds.add(item.itemId);
+          diagnostics.push({
+            id: item.itemId,
+            source: toSource(item.kind),
+            kind: item.kind,
+            version: item.version,
+            contentHash: item.contentHash,
+            score: baseScore,
+            rank: null,
+            decision: "suppressed",
+            reason,
+            dataClass: toDataClass(item.classification),
+          });
+        };
+        if (this.vault.isRevoked({ itemId: item.itemId, sourceRefs: item.sourceRefs, contentHash: item.contentHash })) {
+          pushSuppressed("revoked");
+          continue;
+        }
 
         // Hard visibility & V05 restricted isolation (V02 / V05 / D02)
-        if (item.classification === "restricted" && !allowRestricted) continue;
+        if (item.classification === "restricted" && !allowRestricted) { pushSuppressed("restricted_isolated"); continue; }
         if (item.kind === "note" && item.scope.domain?.startsWith("memory:")) continue;
-        if (item.visibility.kind === "side_chat" && item.visibility.id !== sideChatId) continue;
-        if (item.visibility.kind === "project" && (!projectId || item.visibility.id?.toLowerCase() !== projectId)) continue;
-        if (item.scope.projectId && (!projectId || item.scope.projectId.toLowerCase() !== projectId)) continue;
+        if (item.visibility.kind === "side_chat" && item.visibility.id !== sideChatId) { pushSuppressed("visibility_side_chat"); continue; }
+        if (item.visibility.kind === "project" && (!projectId || item.visibility.id?.toLowerCase() !== projectId)) { pushSuppressed("visibility_project"); continue; }
+        if (item.scope.projectId && (!projectId || item.scope.projectId.toLowerCase() !== projectId)) { pushSuppressed("scope_project_mismatch"); continue; }
 
         // R02 + A10 anti-overgeneralization guard for single-observation candidates:
         // Match strictly on substantive natural-language overlap (never requiring an English domain slug,
@@ -549,19 +748,18 @@ export class CognitiveIndex {
           const explicitDomainMatch = Boolean(
             domain && candDomain && (domain === candDomain || candDomain.includes(domain) || domain.includes(candDomain)),
           );
-          if (domain && candDomain && !explicitDomainMatch) continue;
+          if (domain && candDomain && !explicitDomainMatch) { pushSuppressed("candidate_domain_mismatch"); continue; }
           const contentTerms = new Set(extractLexicalTerms(`${item.title} ${item.body}`));
           const substantiveMatches = terms.filter((t) => contentTerms.has(t) && !GENERIC_CANDIDATE_TERMS.has(t));
           const allowed = explicitDomainMatch
             ? substantiveMatches.length >= 1
             : substantiveMatches.length >= 2 || (substantiveMatches.length === 1 && terms.length <= 2);
-          if (!allowed) continue;
+          if (!allowed) { pushSuppressed("candidate_low_overlap"); continue; }
           // Skip candidates that have counterexamples on disk
           const fullDoc = this.vault.readDocumentById(item.itemId);
-          if (fullDoc?.evidence?.some((e) => e.role === "counterexample")) continue;
+          if (fullDoc?.evidence?.some((e) => e.role === "counterexample")) { pushSuppressed("candidate_has_counterexample"); continue; }
         }
 
-        const baseScore = Number(r.match_count ?? 1);
         // Reserved Phase 3 TopicBoostSlot (clamped strictly to betaMax <= 0.20 of base score).
         const rawBoost = params.topicBoost
           ? params.topicBoost.scoreBoost(item, { sessionId: params.sessionId, projectId, query: params.query })
@@ -570,10 +768,86 @@ export class CognitiveIndex {
         const boost = Math.max(0, Math.min(baseScore * clampedBeta, rawBoost));
         scored.push({ item, score: baseScore + boost });
       }
+
+      // Diagnostic-only metadata lookup for lexically matched items filtered at SQL visibility/restricted layer (never leaks body text).
+      const hiddenRows = this.db.raw.query<{
+        item_id: string; kind: string; version: number; content_hash: string;
+        visibility_kind: string; visibility_id: string; classification: string | null; scope_json: string; match_count: number;
+      }, (string | number)[]>(
+        `SELECT ci.item_id, ci.kind, ci.version, ci.content_hash, ci.visibility_kind, ci.visibility_id, ci.classification, ci.scope_json, COUNT(DISTINCT lt.term) AS match_count
+         FROM lexical_terms lt
+         JOIN cognitive_index ci ON ci.item_id = lt.source_id
+         WHERE lt.source_kind = 'cognitive'
+           AND lt.term IN (${placeholders})
+           AND ci.kind IN ('episode', 'note', 'candidate')
+           AND ci.state IN ('active', 'candidate')
+           AND NOT (
+             (
+               ci.visibility_kind = 'global'
+               OR (ci.visibility_kind = 'project' AND LOWER(COALESCE(ci.visibility_id, '')) = ?)
+               OR (ci.visibility_kind = 'side_chat' AND ci.visibility_id = ?)
+             )
+             AND (ci.classification IS NULL OR ci.classification != 'restricted' OR ? = 1)
+           )
+         GROUP BY ci.item_id
+         ORDER BY match_count DESC
+         LIMIT 20`,
+      ).all(...visSqlParams);
+
+      for (const hr of hiddenRows) {
+        if (seenDiagIds.has(hr.item_id)) continue;
+        let isVaultMemoryNote = false;
+        if (hr.kind === "note") {
+          try {
+            const sc = JSON.parse(hr.scope_json || "{}") as { domain?: string };
+            isVaultMemoryNote = Boolean(sc.domain?.startsWith("memory:"));
+          } catch { /* ignore */ }
+        }
+        if (isVaultMemoryNote) continue;
+        seenDiagIds.add(hr.item_id);
+        const reason = hr.classification === "restricted" && !allowRestricted
+          ? "restricted_isolated"
+          : hr.visibility_kind === "side_chat"
+            ? "visibility_side_chat"
+            : hr.visibility_kind === "project"
+              ? "visibility_project"
+              : "visibility_filtered";
+        diagnostics.push({
+          id: hr.item_id,
+          source: toSource(hr.kind as CognitiveKind),
+          kind: hr.kind,
+          version: Number(hr.version ?? 1),
+          contentHash: hr.content_hash,
+          score: Number(hr.match_count ?? 1),
+          rank: null,
+          decision: "suppressed",
+          reason,
+          dataClass: toDataClass(hr.classification),
+        });
+      }
     }
 
     // Reserve global diversity slots if TopicBoostSlot is active (Phase 3 §3.3 guardrail)
     scored.sort((a, b) => b.score - a.score || b.item.updatedAt.localeCompare(a.item.updatedAt));
+    for (let idx = 0; idx < scored.length; idx += 1) {
+      const entry = scored[idx]!;
+      const included = idx < limit;
+      if (!seenDiagIds.has(entry.item.itemId)) {
+        seenDiagIds.add(entry.item.itemId);
+        diagnostics.push({
+          id: entry.item.itemId,
+          source: toSource(entry.item.kind),
+          kind: entry.item.kind,
+          version: entry.item.version,
+          contentHash: entry.item.contentHash,
+          score: Number(entry.score.toFixed(4)),
+          rank: idx + 1,
+          decision: included ? "included" : "suppressed",
+          reason: included ? "lexical_match" : "rank_cutoff",
+          dataClass: toDataClass(entry.item.classification),
+        });
+      }
+    }
     const top = scored.slice(0, limit).map((s) => s.item);
 
     const episodes = top.filter((i) => i.kind === "episode");
@@ -587,6 +861,23 @@ export class CognitiveIndex {
     const directoryRows = this.listVisibleActiveEpisodes({
       projectId, sideChatId, allowRestricted, limit: 16,
     }).filter((e) => !matchedIds.has(e.itemId));
+
+    for (const dirItem of directoryRows) {
+      if (seenDiagIds.has(dirItem.itemId)) continue;
+      seenDiagIds.add(dirItem.itemId);
+      diagnostics.push({
+        id: dirItem.itemId,
+        source: "wiki_directory",
+        kind: dirItem.kind,
+        version: dirItem.version,
+        contentHash: dirItem.contentHash,
+        score: null,
+        rank: null,
+        decision: "included",
+        reason: "active_wiki_directory",
+        dataClass: toDataClass(dirItem.classification),
+      });
+    }
 
     const sections: string[] = [];
     if (episodes.length > 0) {
@@ -615,7 +906,7 @@ export class CognitiveIndex {
       );
     }
 
-    return { episodes, candidates, notes, formattedText: sections.join("\n\n") };
+    return { episodes, candidates, notes, formattedText: sections.join("\n\n"), diagnostics };
   }
 
   private extractCurrentSummaryLine(body: string): string {

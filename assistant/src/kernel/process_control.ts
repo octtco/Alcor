@@ -20,6 +20,8 @@ export interface WorktreeSummary {
   hasChanges: boolean;
   changedFiles: string[];
   diffStat: string;
+  baseCommit?: string | null;
+  headCommit?: string | null;
 }
 
 const ALLOWED_BASE_ENV_KEYS = new Set([
@@ -183,7 +185,7 @@ export function prepareWorktreeIsolation(params: {
 
 export function inspectWorktreeChanges(handle: WorktreeHandle): WorktreeSummary {
   if (!handle.isolated || !fs.existsSync(handle.worktreePath)) {
-    return { hasChanges: false, changedFiles: [], diffStat: "" };
+    return { hasChanges: false, changedFiles: [], diffStat: "", baseCommit: handle.baseCommit ?? null, headCommit: null };
   }
   const status = runGit(handle.worktreePath, ["status", "--short"]);
   const changedFiles = (status.stdout ?? "")
@@ -191,10 +193,14 @@ export function inspectWorktreeChanges(handle: WorktreeHandle): WorktreeSummary 
     .map((line) => line.trim())
     .filter(Boolean);
   const diff = runGit(handle.worktreePath, ["diff", "--stat"]);
+  const head = runGit(handle.worktreePath, ["rev-parse", "--verify", "HEAD"]);
+  const headCommit = head.status === 0 && head.stdout.trim() ? head.stdout.trim() : null;
   return {
     hasChanges: changedFiles.length > 0,
     changedFiles,
     diffStat: (diff.stdout ?? "").trim(),
+    baseCommit: handle.baseCommit ?? null,
+    headCommit,
   };
 }
 

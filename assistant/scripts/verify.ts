@@ -117,6 +117,7 @@ function runTests(): void {
     cwd: assistantDir,
     env: {
       ...process.env,
+      ASSISTANT_DISABLE_KEYCHAIN: "1",
       NO_PROXY: "127.0.0.1,localhost,::1",
       no_proxy: "127.0.0.1,localhost,::1",
     },

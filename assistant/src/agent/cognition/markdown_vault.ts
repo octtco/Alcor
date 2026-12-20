@@ -5,7 +5,7 @@ import { detectInlineSecretPattern } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity } from "../../kernel/tool_gateway.ts";
 import type {
   CognitiveAuthority, CognitiveEvidenceEntry, CognitiveKind, CognitiveScope, CognitiveState, CognitiveVisibility,
-  SensitivityClassificationReserved, SyncMarkdownDocumentPayload,
+  SensitivityClassificationReserved, SyncMarkdownDocumentPayload, VaultMutationEvent,
 } from "../../types.ts";
 
 const MAX_SNAPSHOTS_PER_ITEM = 5;
@@ -147,6 +147,7 @@ export interface RevocationTombstone {
 export interface MarkdownVaultSyncOptions {
   localDeviceId?: () => string;
   nextSyncClock?: () => string;
+  onDocumentMutated?: (event: VaultMutationEvent) => void;
 }
 
 export type RemoteMergeOutcome =
@@ -174,8 +175,53 @@ export type VaultWriteResult =
   | { ok: false; conflict: true; conflictPath: string; expectedHash: string; diskHash: string; externalDocument: VaultDocument | null; reason: string }
   | { ok: false; conflict?: false; reason: string };
 
+export interface CandidateSupportStats {
+  supportCount: number;
+  counterexampleCount: number;
+  independentSupportKeys: string[];
+}
+
+export interface CandidatePromotionResult {
+  promoted: boolean;
+  reason: string;
+  supportCount: number;
+  counterexampleCount: number;
+  wiki?: VaultDocument;
+  candidate?: VaultDocument;
+}
+
 export function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+export function normalizeCandidateTitle(title: string | null | undefined): string {
+  return (title ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s\p{P}\p{S}]+/gu, "");
+}
+
+/**
+ * Counts independent user support samples (D03) and counterexamples on a candidate document.
+ * - Repeated retries inside the same `taskId` collapse to ONE sample (`task:<taskId>`).
+ * - Tool/web/system observations NEVER count as user preference support (B02 / B05).
+ */
+export function countIndependentCandidateSupport(doc: Pick<VaultDocument, "evidence">): CandidateSupportStats {
+  const supportKeys = new Set<string>();
+  const counterKeys = new Set<string>();
+  for (const ev of doc.evidence ?? []) {
+    const key = ev.taskId ? `task:${ev.taskId}` : `ref:${ev.sourceRef}`;
+    if (ev.role === "counterexample") {
+      counterKeys.add(key);
+    } else if (ev.origin === "user") {
+      supportKeys.add(key);
+    }
+  }
+  return {
+    supportCount: supportKeys.size,
+    counterexampleCount: counterKeys.size,
+    independentSupportKeys: Array.from(supportKeys),
+  };
 }
 
 export function normalizeScope(scope: CognitiveScope | null | undefined): CognitiveScope {
@@ -418,6 +464,10 @@ export class MarkdownVault {
     this.ensureDirectories();
   }
 
+  private emitMutation(event: VaultMutationEvent): void {
+    try { this.syncOptions.onDocumentMutated?.(event); } catch { /* fail-open */ }
+  }
+
   private stampSyncMeta<T extends Omit<VaultDocument, "filePath" | "contentHash" | "diagnostic">>(
     doc: T,
     baseHash: string | null,
@@ -657,9 +707,11 @@ export class MarkdownVault {
       }, diskHash || existing.contentHash);
       const serialized = serializeVaultMarkdown(nextDoc);
       atomicWriteFile(existing.filePath, serialized);
+      const writtenDoc: VaultDocument = { ...nextDoc, filePath: existing.filePath, contentHash: sha256(serialized), diagnostic: null };
+      this.emitMutation({ action: "upsert", docId: writtenDoc.id, kind: writtenDoc.kind, version: writtenDoc.version, state: writtenDoc.state, contentHash: writtenDoc.contentHash, unchanged: false, sourceRefs: writtenDoc.sourceRefs });
       return {
         ok: true,
-        document: { ...nextDoc, filePath: existing.filePath, contentHash: sha256(serialized), diagnostic: null },
+        document: writtenDoc,
         created: false, unchanged: false, previousVersion: existing.version,
       };
     }
@@ -676,9 +728,11 @@ export class MarkdownVault {
     }, null);
     const serialized = serializeVaultMarkdown(createdDoc);
     atomicWriteFile(filePath, serialized);
+    const writtenCreated: VaultDocument = { ...createdDoc, filePath, contentHash: sha256(serialized), diagnostic: null };
+    this.emitMutation({ action: "upsert", docId: writtenCreated.id, kind: writtenCreated.kind, version: writtenCreated.version, state: writtenCreated.state, contentHash: writtenCreated.contentHash, unchanged: false, sourceRefs: writtenCreated.sourceRefs });
     return {
       ok: true,
-      document: { ...createdDoc, filePath, contentHash: sha256(serialized), diagnostic: null },
+      document: writtenCreated,
       created: true, unchanged: false, previousVersion: null,
     };
   }
@@ -777,9 +831,11 @@ export class MarkdownVault {
     const stamped = this.stampSyncMeta(doc, baseHash);
     const serialized = serializeVaultMarkdown(stamped);
     atomicWriteFile(filePath, serialized);
+    const written: VaultDocument = { ...stamped, filePath, contentHash: sha256(serialized), diagnostic: null };
+    this.emitMutation({ action: "upsert", docId: written.id, kind: written.kind, version: written.version, state: written.state, contentHash: written.contentHash, unchanged: false, sourceRefs: written.sourceRefs });
     return {
       ok: true,
-      document: { ...stamped, filePath, contentHash: sha256(serialized), diagnostic: null },
+      document: written,
       created: !existing,
       unchanged: false,
       previousVersion: existing ? existing.version : null,
@@ -960,19 +1016,28 @@ export class MarkdownVault {
     if (!body) return { ok: false, reason: "Candidate body cannot be empty." };
 
     const allDocs = this.scanAll();
+    const visSig = canonicalVisibilitySignature(visibility);
+    const scopeSig = canonicalScopeSignature(scope);
+    const normTitle = normalizeCandidateTitle(input.title);
     const existing = input.id
       ? allDocs.find((d) => d.id === input.id && d.kind === "candidate")
       : allDocs.find(
           (d) => d.kind === "candidate"
-            && canonicalVisibilitySignature(d.visibility) === canonicalVisibilitySignature(visibility)
-            && canonicalScopeSignature(d.scope) === canonicalScopeSignature(scope)
-            && d.body === body,
+            && d.state === "candidate"
+            && !d.promotedTo
+            && d.authority === authority
+            && canonicalVisibilitySignature(d.visibility) === visSig
+            && canonicalScopeSignature(d.scope) === scopeSig
+            && (
+              d.body === body
+              || (normTitle.length >= 2 && normalizeCandidateTitle(d.title) === normTitle)
+            ),
         );
     if (existing && input.idempotencyKey && existing.lastEventKey === input.idempotencyKey) {
       return { ok: true, document: existing, created: false, unchanged: true, previousVersion: null };
     }
     // F02: Cross-scope counterexample from a narrower scope (e.g. side_chat/project) MUST NOT mutate a broader (global) candidate!
-    if (existing && canonicalVisibilitySignature(existing.visibility) !== canonicalVisibilitySignature(visibility)) {
+    if (existing && canonicalVisibilitySignature(existing.visibility) !== visSig) {
       return { ok: false, reason: "Cannot mutate candidate across different visibility boundaries." };
     }
 
@@ -980,11 +1045,16 @@ export class MarkdownVault {
     const extraRefs = (input.additionalSourceRefs ?? [])
       .map((r) => r.trim())
       .filter((r) => Boolean(r) && r !== input.evidence.sourceRef);
+    const differingObservationNote = existing && input.evidence.role !== "counterexample" && body !== existing.body && !input.evidence.note
+      ? body.slice(0, 300)
+      : input.evidence.note;
     // R11: A single logical observation citing multiple messages in one burst MUST count as ONE evidence entry
     // (preserving all cited refs in `evidence.sourceRefs` + `doc.sourceRefs` without inflating D03 independent samples!).
-    const normalizedEntry: CognitiveEvidenceEntry = extraRefs.length > 0
-      ? { ...input.evidence, sourceRefs: Array.from(new Set([input.evidence.sourceRef, ...extraRefs])) }
-      : input.evidence;
+    const normalizedEntry: CognitiveEvidenceEntry = {
+      ...input.evidence,
+      ...(differingObservationNote ? { note: differingObservationNote } : {}),
+      ...(extraRefs.length > 0 ? { sourceRefs: Array.from(new Set([input.evidence.sourceRef, ...extraRefs])) } : {}),
+    };
     const nextEvidence = [...prevEvidence];
     // D03: deduplicate repeated retries within the same taskId (count 1 independent sample per taskId).
     const duplicate = normalizedEntry.taskId
@@ -994,8 +1064,11 @@ export class MarkdownVault {
 
     // F02: When attaching a counterexample to an existing candidate, preserve the original observation body
     // and record the correction reason inside evidence.note rather than overwriting the original claim!
-    const preservedBody = existing && input.evidence.role === "counterexample"
-      ? existing.body
+    // When reinforcing an existing candidate with a second phrasing, keep the richer body (shorter phrasing stays in evidence.note).
+    const preservedBody = existing
+      ? (input.evidence.role === "counterexample"
+          ? existing.body
+          : (body.length > existing.body.length ? body : existing.body))
       : body;
     const allSourceRefs = Array.from(new Set([
       ...(existing?.sourceRefs ?? []),
@@ -1031,6 +1104,273 @@ export class MarkdownVault {
       updatedAt: now,
     };
     return this.writeGenericDocument(filePath, existing, nextDoc);
+  }
+
+  /**
+   * Consolidates duplicate active candidates that share the same `(visibility, scope, authority, normalizedTitle)`.
+   * Preserves all unique evidence entries and sourceRefs on the earliest primary candidate and marks absorbed
+   * duplicates as `state: "superseded"` with `promotedTo: <primaryId>`.
+   */
+  public consolidateDuplicateCandidates(): {
+    mergedGroups: number;
+    primaryIds: string[];
+    supersededIds: string[];
+  } {
+    const activeCandidates = this.scanAll().filter(
+      (d) => d.kind === "candidate" && d.state === "candidate" && !d.promotedTo,
+    );
+    const groups = new Map<string, VaultDocument[]>();
+    for (const doc of activeCandidates) {
+      const normTitle = normalizeCandidateTitle(doc.title);
+      if (normTitle.length < 2) continue;
+      const key = `${canonicalVisibilitySignature(doc.visibility)}|${canonicalScopeSignature(doc.scope)}|${doc.authority}|${normTitle}`;
+      const list = groups.get(key) ?? [];
+      list.push(doc);
+      groups.set(key, list);
+    }
+
+    let mergedGroups = 0;
+    const primaryIds: string[] = [];
+    const supersededIds: string[] = [];
+    const now = new Date().toISOString();
+
+    for (const group of groups.values()) {
+      if (group.length < 2) continue;
+      group.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+      const primary = group[0]!;
+      const secondaries = group.slice(1);
+
+      const mergedEvidence: CognitiveEvidenceEntry[] = [...(primary.evidence ?? [])];
+      const mergedRefs = new Set<string>(primary.sourceRefs);
+      let mergedBody = primary.body;
+
+      for (const sec of secondaries) {
+        for (const ref of sec.sourceRefs) mergedRefs.add(ref);
+        const secEntries = sec.evidence && sec.evidence.length > 0
+          ? sec.evidence
+          : [{
+              sourceRef: sec.sourceRefs[0] ?? `candidate:${sec.id}`,
+              occurredAt: sec.createdAt,
+              origin: sec.authority === "external_untrusted" ? "web" as const : "user" as const,
+              role: "support" as const,
+            }];
+        let attachedBodyNote = false;
+        for (const rawEv of secEntries) {
+          const ev: CognitiveEvidenceEntry = !attachedBodyNote && rawEv.role !== "counterexample" && sec.body !== mergedBody && !rawEv.note
+            ? { ...rawEv, note: sec.body.slice(0, 300) }
+            : rawEv;
+          if (ev.note && sec.body !== mergedBody) attachedBodyNote = true;
+          const dup = ev.taskId
+            ? mergedEvidence.some((e) => e.taskId === ev.taskId && e.role === ev.role)
+            : mergedEvidence.some((e) => e.sourceRef === ev.sourceRef && e.role === ev.role);
+          if (!dup) mergedEvidence.push(ev);
+        }
+        if (sec.body.length > mergedBody.length) {
+          mergedBody = sec.body;
+        }
+      }
+
+      const nextPrimary: Omit<VaultDocument, "filePath" | "contentHash" | "diagnostic"> = {
+        id: primary.id,
+        version: primary.version + 1,
+        kind: "candidate",
+        key: null,
+        entityKey: null,
+        scope: primary.scope,
+        visibility: primary.visibility,
+        authority: primary.authority,
+        state: "candidate",
+        currentStatus: null,
+        classification: primary.classification,
+        validFrom: null,
+        validTo: null,
+        title: primary.title,
+        body: mergedBody,
+        sourceRefs: Array.from(mergedRefs),
+        evidence: mergedEvidence,
+        supersedes: `${primary.id}@${primary.version}`,
+        promotedTo: null,
+        lastEventKey: primary.lastEventKey,
+        createdAt: primary.createdAt,
+        updatedAt: now,
+      };
+      const primaryWrite = this.writeGenericDocument(primary.filePath, primary, nextPrimary);
+      if (!primaryWrite.ok) continue;
+
+      mergedGroups += 1;
+      primaryIds.push(primary.id);
+      for (const sec of secondaries) {
+        const nextSec: Omit<VaultDocument, "filePath" | "contentHash" | "diagnostic"> = {
+          id: sec.id,
+          version: sec.version + 1,
+          kind: "candidate",
+          key: null,
+          entityKey: null,
+          scope: sec.scope,
+          visibility: sec.visibility,
+          authority: sec.authority,
+          state: "superseded",
+          currentStatus: null,
+          classification: sec.classification,
+          validFrom: null,
+          validTo: null,
+          title: sec.title,
+          body: sec.body,
+          sourceRefs: sec.sourceRefs,
+          evidence: sec.evidence,
+          supersedes: `${sec.id}@${sec.version}`,
+          promotedTo: primary.id,
+          lastEventKey: sec.lastEventKey,
+          createdAt: sec.createdAt,
+          updatedAt: now,
+        };
+        const secWrite = this.writeGenericDocument(sec.filePath, sec, nextSec);
+        if (secWrite.ok) supersededIds.push(sec.id);
+      }
+    }
+
+    return { mergedGroups, primaryIds, supersededIds };
+  }
+
+  /**
+   * Promotes a repeatedly verified user candidate into an active Preference Wiki page (`category: "preferences"`).
+   * Enforces:
+   * - R02: Never promotes on a single observation (`minSupport >= 2` unless `force: true`).
+   * - D03: Support is counted by independent `(taskId || sourceRef)` samples.
+   * - B02 / B05: `external_untrusted` authority or tool/web-only evidence NEVER promotes.
+   * - Counterexamples block auto-promotion (`counterexampleCount === 0`).
+   * - A10: Revoked candidates or sources NEVER promote.
+   */
+  public promoteCandidateToPreferenceWiki(
+    candidateId: string,
+    options: { minSupport?: number; force?: boolean } = {},
+  ): CandidatePromotionResult {
+    const candidate = this.readDocumentById(candidateId);
+    if (!candidate || candidate.kind !== "candidate") {
+      return { promoted: false, reason: "not_candidate", supportCount: 0, counterexampleCount: 0 };
+    }
+    const stats = countIndependentCandidateSupport(candidate);
+    if (candidate.state !== "candidate" || candidate.promotedTo) {
+      return {
+        promoted: false,
+        reason: "already_promoted_or_inactive",
+        supportCount: stats.supportCount,
+        counterexampleCount: stats.counterexampleCount,
+      };
+    }
+    if (candidate.authority === "external_untrusted") {
+      return {
+        promoted: false,
+        reason: "untrusted_authority",
+        supportCount: stats.supportCount,
+        counterexampleCount: stats.counterexampleCount,
+      };
+    }
+    if (this.isRevoked({ itemId: candidate.id, sourceRefs: candidate.sourceRefs })) {
+      return {
+        promoted: false,
+        reason: "revoked",
+        supportCount: stats.supportCount,
+        counterexampleCount: stats.counterexampleCount,
+      };
+    }
+    if (stats.counterexampleCount > 0) {
+      return {
+        promoted: false,
+        reason: "has_counterexample",
+        supportCount: stats.supportCount,
+        counterexampleCount: stats.counterexampleCount,
+      };
+    }
+    const minSupport = Math.max(2, options.minSupport ?? 2);
+    if (!options.force && stats.supportCount < minSupport) {
+      return {
+        promoted: false,
+        reason: "insufficient_support",
+        supportCount: stats.supportCount,
+        counterexampleCount: stats.counterexampleCount,
+      };
+    }
+
+    const visSig = canonicalVisibilitySignature(candidate.visibility);
+    const scopeSig = canonicalScopeSignature(candidate.scope);
+    const title = (candidate.title || candidate.body.slice(0, 36)).trim();
+    const normTitle = normalizeCandidateTitle(title);
+    const digest = sha256(`${visSig}|${scopeSig}|${normTitle || candidate.id}`).slice(0, 12);
+    const entityKey = `pref:${digest}`;
+    const slug = `pref_${digest}`;
+
+    const supportEntries = (candidate.evidence ?? [])
+      .filter((e) => e.role !== "counterexample" && e.origin === "user")
+      .sort((a, b) => (b.occurredAt || "").localeCompare(a.occurredAt || ""));
+    const newestDate = (supportEntries[0]?.occurredAt || candidate.updatedAt || new Date().toISOString()).slice(0, 10);
+    const historyEntries = supportEntries.map((ev) => {
+      const dateStr = (ev.occurredAt || candidate.updatedAt).slice(0, 10);
+      const text = (ev.note?.trim() || candidate.body.trim()).slice(0, 300);
+      return `- ${dateStr}：${text}（来源 \`${ev.sourceRef}\`）`;
+    });
+    const refsTag = candidate.sourceRefs.map((r) => `\`${r}\``).join("、");
+    const currentSection = `- [status=confirmed_preference] ${candidate.body.trim()}（由 ${stats.supportCount} 次独立观察自动晋升${refsTag ? `；来源 ${refsTag}` : ""}）`;
+
+    const wikiRes = this.upsertWikiPage({
+      slug,
+      category: "preferences",
+      entityKey,
+      scope: candidate.scope,
+      visibility: candidate.visibility,
+      authority: "inferred",
+      currentStatus: "confirmed_preference",
+      validFrom: newestDate,
+      validTo: null,
+      title,
+      currentSection,
+      historyEntries,
+      sourceRefs: candidate.sourceRefs,
+      classification: candidate.classification,
+    });
+    if (!wikiRes.ok) {
+      return {
+        promoted: false,
+        reason: wikiRes.reason,
+        supportCount: stats.supportCount,
+        counterexampleCount: stats.counterexampleCount,
+      };
+    }
+
+    const now = new Date().toISOString();
+    const supersededCandidate: Omit<VaultDocument, "filePath" | "contentHash" | "diagnostic"> = {
+      id: candidate.id,
+      version: candidate.version + 1,
+      kind: "candidate",
+      key: null,
+      entityKey: null,
+      scope: candidate.scope,
+      visibility: candidate.visibility,
+      authority: candidate.authority,
+      state: "superseded",
+      currentStatus: null,
+      classification: candidate.classification,
+      validFrom: null,
+      validTo: null,
+      title: candidate.title,
+      body: candidate.body,
+      sourceRefs: candidate.sourceRefs,
+      evidence: candidate.evidence,
+      supersedes: `${candidate.id}@${candidate.version}`,
+      promotedTo: wikiRes.document.id,
+      lastEventKey: candidate.lastEventKey,
+      createdAt: candidate.createdAt,
+      updatedAt: now,
+    };
+    const candWrite = this.writeGenericDocument(candidate.filePath, candidate, supersededCandidate);
+    return {
+      promoted: true,
+      reason: "promoted",
+      supportCount: stats.supportCount,
+      counterexampleCount: stats.counterexampleCount,
+      wiki: wikiRes.document,
+      candidate: candWrite.ok ? candWrite.document : candidate,
+    };
   }
 
   /** User-authored freeform note (`memory/notes/` or `memory/side_chats/<id>/`). */
@@ -1115,6 +1455,7 @@ export class MarkdownVault {
     try { if (fs.existsSync(existing.filePath)) fs.unlinkSync(existing.filePath); } catch { /* already gone */ }
     const snapDir = path.join(this.historyDir, sanitizeSegment(existing.id));
     if (fs.existsSync(snapDir)) fs.rmSync(snapDir, { recursive: true, force: true });
+    this.emitMutation({ action: "revoke", docId: existing.id, kind: existing.kind, version: existing.version, contentHash: existing.contentHash, sourceRefs: existing.sourceRefs, reason });
     return { revoked: true, tombstone };
   }
 
@@ -1235,6 +1576,7 @@ export class MarkdownVault {
       else if (res.action === "rewritten") rewrittenIds.push(doc.id);
     }
 
+    this.emitMutation({ action: "purge_source", docId: `source:${ref}`, sourceRefs: [ref], reason });
     return { tombstone, deletedIds, rewrittenIds, purgedSnapshots };
   }
 

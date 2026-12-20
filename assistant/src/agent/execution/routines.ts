@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import type { AssistantRuntime } from "../core/turn_loop.ts";
+import { newSpanId, newTraceId, runWithTraceContext } from "../observability/trace_context.ts";
+import type { TraceStore } from "../observability/trace_store.ts";
 import type { WorkSessionManager } from "./work_sessions.ts";
 
 export type RoutineSchedule =
@@ -62,18 +64,27 @@ export class RoutineManager {
 
   constructor(private readonly deps: {
     dataDir: string; db: KernelDatabase; workSessions: Pick<WorkSessionManager, "spawnWorkSession">;
-    runtime: Pick<AssistantRuntime, "emit">; now?: () => Date;
+    runtime: Pick<AssistantRuntime, "emit">; traceStore?: TraceStore; now?: () => Date;
   }) {
     this.now = deps.now ?? (() => new Date());
     this.file = path.join(deps.dataDir, "routines.json");
     if (fs.existsSync(this.file)) {
       const records: RoutineRecord[] = JSON.parse(fs.readFileSync(this.file, "utf8"));
-      this.records = records.map((r) => ({ ...r, ...validate(r) }));
+      let migrated = false;
+      this.records = records.map((r) => {
+        if (r.id === "rtn_morning_brief" && typeof r.goal === "string" && r.goal.includes("reminders_list_agent_inbox()")) {
+          migrated = true;
+          const fixedGoal = r.goal.replaceAll("reminders_list_agent_inbox()", 'reminder_agent_inbox(action="list")');
+          return { ...r, ...validate({ ...r, goal: fixedGoal }) };
+        }
+        return { ...r, ...validate(r) };
+      });
+      if (migrated) this.save(this.records);
     } else {
       fs.mkdirSync(deps.dataDir, { recursive: true, mode: 0o700 });
       this.save([this.makeRecord("rtn_morning_brief", {
         title: "每日晨间简报", enabled: false, schedule: { kind: "daily", time: "08:30" }, dataClass: "personal",
-        goal: "先调用 calendar_list_events(daysAhead=2) 和 reminders_list_agent_inbox() 核实今日与明日的真实日程与待办，再基于工具返回的真实结果整理简洁的每日晨间简报。若工具调用失败或无权限，必须如实说明无法核实，严禁编造或声称 0 项。",
+        goal: "先调用 calendar_list_events(daysAhead=2) 和 reminder_agent_inbox(action=\"list\") 核实今日与明日的真实日程与待办，再基于工具返回的真实结果整理简洁的每日晨间简报。若工具调用失败或无权限，必须如实说明无法核实，严禁编造或声称 0 项。",
       })]);
     }
   }
@@ -178,28 +189,42 @@ export class RoutineManager {
   }
 
   private trigger(r: RoutineRecord, now: Date, runKey: string | null, trigger: "schedule" | "manual") {
-    const { db, workSessions, runtime } = this.deps;
+    const { db, workSessions, runtime, traceStore } = this.deps;
     const stamp = now.toISOString();
     const payload = { routineId: r.id, title: r.title, runKey, trigger };
-    // Claim the slot durably before spawning; never replay an uncertain launch after restart.
-    let claimed: RoutineRecord = { ...r, lastRunKey: runKey ?? r.lastRunKey, lastRunAt: stamp,
-      lastStatus: "triggered", lastError: null, updatedAt: stamp };
-    try {
-      this.replace(claimed);
-      const { workSession, completion } = workSessions.spawnWorkSession({
-        parentSessionId: db.getOrCreatePrimaryBotSession().id, title: r.title, goal: r.goal, dataClass: r.dataClass, fromCompanionTool: true,
-      });
-      void completion.catch(() => undefined);
-      claimed = { ...claimed, lastWorkSessionId: workSession.id };
-      const routine = this.replace(claimed);
-      db.appendAuditEvent({ eventType: "routine.triggered", actor: "system", dataClass: r.dataClass, payload: { ...payload, workSessionId: workSession.id } });
-      runtime.emit({ type: "system.status", status: { routineId: r.id, workSessionId: workSession.id } });
-      return { routine, workSession };
-    } catch (error) {
-      const lastError = error instanceof Error ? error.message : String(error);
-      db.appendAuditEvent({ eventType: "routine.failed", actor: "system", dataClass: r.dataClass, payload: { ...payload, error: lastError } });
-      this.replace({ ...claimed, lastStatus: "failed", lastError });
-      throw error;
-    }
+    const traceId = newTraceId();
+    const spanId = newSpanId();
+    traceStore?.startRun({ traceId, rootKind: "routine_run", startedAt: stamp });
+    traceStore?.startSpan({
+      spanId, traceId, kind: "routine", name: `routine.${trigger}`, status: "running", startedAt: stamp,
+      summary: { routineId: r.id, runKey, trigger },
+    });
+    return runWithTraceContext({ traceId, spanId, rootKind: "routine_run" }, () => {
+      // Claim the slot durably before spawning; never replay an uncertain launch after restart.
+      let claimed: RoutineRecord = { ...r, lastRunKey: runKey ?? r.lastRunKey, lastRunAt: stamp,
+        lastStatus: "triggered", lastError: null, updatedAt: stamp };
+      try {
+        this.replace(claimed);
+        const { workSession, completion } = workSessions.spawnWorkSession({
+          parentSessionId: db.getOrCreatePrimaryBotSession().id, title: r.title, goal: r.goal, dataClass: r.dataClass, fromCompanionTool: true,
+        });
+        void completion.catch(() => undefined);
+        claimed = { ...claimed, lastWorkSessionId: workSession.id };
+        const routine = this.replace(claimed);
+        db.appendAuditEvent({ eventType: "routine.triggered", actor: "system", dataClass: r.dataClass, payload: { ...payload, workSessionId: workSession.id } });
+        runtime.emit({ type: "system.status", status: { routineId: r.id, workSessionId: workSession.id } });
+        traceStore?.addRef(traceId, spanId, "task", workSession.id);
+        traceStore?.finishSpan({ spanId, traceId, status: "ok", summaryPatch: { workSessionId: workSession.id } });
+        traceStore?.finishRun(traceId, "ok");
+        return { routine, workSession };
+      } catch (error) {
+        const lastError = error instanceof Error ? error.message : String(error);
+        db.appendAuditEvent({ eventType: "routine.failed", actor: "system", dataClass: r.dataClass, payload: { ...payload, error: lastError } });
+        this.replace({ ...claimed, lastStatus: "failed", lastError });
+        traceStore?.finishSpan({ spanId, traceId, status: "error", errorCode: "routine_failed", errorClass: error instanceof Error ? error.name : "Error", summaryPatch: { error: lastError.slice(0, 300) } });
+        traceStore?.finishRun(traceId, "error");
+        throw error;
+      }
+    });
   }
 }

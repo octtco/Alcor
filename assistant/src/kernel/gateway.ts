@@ -1,8 +1,8 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type {
   BudgetLedgerRecord, BudgetPool, BudgetPoolSummary, BudgetSummary, ChannelDataScope, DataClass, EgressTarget,
-  ModelInputMessage, ModelProvider, ModelRoleSlot, ModelStreamChunk, ModelStreamRequest, ModelUsage,
-  ReasoningEffort, StoredDataClass, TurnOutcomeSignal,
+  KernelTraceSink, ModelInputMessage, ModelProvider, ModelRoleSlot, ModelStreamChunk, ModelStreamRequest, ModelUsage,
+  ProviderRetryDetail, ReasoningEffort, StoredDataClass, TurnOutcomeSignal,
 } from "../types.ts";
 import type { KernelDatabase } from "./db.ts";
 
@@ -183,7 +183,14 @@ export interface SlotConfig {
   provider: ModelProvider; allowCrossProviderRestricted?: boolean; channelDataScope?: ChannelDataScope;
   reasoningEffort?: ReasoningEffort; reasoningSummary?: boolean;
 }
-export interface KernelGatewayOptions { db: KernelDatabase; budget: BudgetLedger; provider: ModelProvider; maxOutputTokensCap: number; defaultReserveUsd?: number; }
+export interface KernelGatewayOptions {
+  db: KernelDatabase;
+  budget: BudgetLedger;
+  provider: ModelProvider;
+  maxOutputTokensCap: number;
+  defaultReserveUsd?: number;
+  traceSink?: KernelTraceSink;
+}
 
 // Estimate uncached input and the entire output allowance, not the previous step's usage.
 // Uses the upper-bound default provider pricing ($3/M input, $15/M output) so reservations stay
@@ -357,7 +364,49 @@ export class KernelGateway {
     const pool: BudgetPool = request.pool ?? "foreground";
 
     let reservationId: string | null = null, outcome: TurnOutcomeSignal = "normal", completed = false, partialChars = 0, ttftMs: number | null = null, responseId: string | undefined, cachePrefixDrift: CachePrefixDrift | null = null, retryCount = 0;
+    let finishReason: string | null = null, providerRequestId: string | null = null, responseHeaders: Record<string, string> = {};
     let usage: ModelUsage = { inputTokens: 0, cachedTokens: 0, outputTokens: 0, estimatedCostUsd: 0 };
+    const modelSpanId = `sp_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    const traceId = request.traceId ?? null;
+    const { lane: cacheLane, cacheKey } = this.resolveCacheKey(request);
+    const instructionsHash = hashPrefix(request.instructions);
+    const toolsHash = hashPrefix(JSON.stringify(request.tools?.map(({ name, description, parameters }) => ({ name, description, parameters })) ?? []));
+    const startedAtIso = new Date().toISOString();
+    let capturedMessages = scopedMessages;
+    let traceStarted = false;
+    const emitTraceStart = () => {
+      if (traceStarted || !this.options.traceSink?.onModelStart) return;
+      traceStarted = true;
+      try {
+        this.options.traceSink.onModelStart({
+          traceId,
+          parentSpanId: request.spanId ?? null,
+          modelSpanId,
+          sessionId: request.sessionId,
+          messageId: request.messageId ?? null,
+          reservationId,
+          roleSlot: slot,
+          taskKind,
+          stepIndex: request.stepIndex ?? null,
+          provider: provider.name,
+          model: provider.model,
+          isMock: provider.isMock,
+          scope,
+          pool,
+          dataClass: storedClass,
+          cacheLane,
+          instructionsHash,
+          toolsHash,
+          toolCount: request.tools?.length ?? 0,
+          messageCount: capturedMessages.length,
+          itemCount: scopedItems?.length ?? 0,
+          maxOutputTokens: Math.min(Math.max(16, request.maxOutputTokens), this.maxOutputTokensCap),
+          reasoningEffort,
+          cachePrefixDrift: cachePrefixDrift ? { reason: cachePrefixDrift } : null,
+          startedAt: startedAtIso,
+        });
+      } catch { /* Trace sink is strictly fail-open */ }
+    };
 
     try {
       if (lockedMismatch) throw new Error("Worker model snapshot locked but unavailable; refusing silent provider switch.");
@@ -366,7 +415,7 @@ export class KernelGateway {
       const crossBlocked = !evaluateCrossProviderEgress({ dataClass, slot, companionVendor: this.slots.get("companion")!.provider.name, targetVendor: provider.name, allowCrossProviderRestricted: selected.allowCrossProviderRestricted });
       if (!egress.allowed || crossBlocked) {
         const reason = crossBlocked ? `Restricted data cannot leave the companion provider for ${slot} without slot authorization.` : (egress.reason ?? "Model egress blocked by Kernel policy.");
-        this.options.db.appendAuditEvent({ eventType: "gateway.egress_blocked", sessionId: request.sessionId, actor: "kernel", dataClass: storedClass, payload: { target: egress.target, effectiveDataClass: dataClass, detectedInlineSecret: dataClass === "secret", reason } });
+        this.options.db.appendAuditEvent({ eventType: "gateway.egress_blocked", sessionId: request.sessionId, actor: "kernel", dataClass: storedClass, traceId, spanId: modelSpanId, payload: { target: egress.target, effectiveDataClass: dataClass, detectedInlineSecret: dataClass === "secret", reason } });
         throw new EgressBlockedError(reason, dataClass);
       }
 
@@ -376,6 +425,7 @@ export class KernelGateway {
 
       const maxOutputTokens = Math.min(Math.max(16, request.maxOutputTokens), this.maxOutputTokensCap);
       const messages = crossProvider && slot !== "companion" ? minimizeWorkerContext(scopedMessages) : scopedMessages;
+      capturedMessages = messages;
       const curIdx = turnStart && scopedItems ? scopedItems.indexOf(turnStart) : -1;
       const lastUser = curIdx >= 0 ? curIdx : scopedItems?.findLastIndex((i) => i.type === "message" && i.role === "user") ?? -1;
       const selectedItems = crossProvider && slot !== "companion" ? (lastUser >= 0 ? scopedItems?.slice(lastUser) : undefined) : scopedItems;
@@ -385,12 +435,13 @@ export class KernelGateway {
       try {
         reservationId = this.options.budget.reserve({ sessionId: request.sessionId, turnKey: request.messageId, provider: provider.name, model: provider.model, reserveUsd, pool, roleSlot: slot }).id;
       } catch (err) {
-        if (err instanceof BudgetExceededError) this.options.db.appendAuditEvent({ eventType: "gateway.budget_blocked", sessionId: request.sessionId, actor: "kernel", dataClass: "public", payload: { provider: provider.name, model: provider.model, reserveUsd, reason: err.message } });
+        if (err instanceof BudgetExceededError) this.options.db.appendAuditEvent({ eventType: "gateway.budget_blocked", sessionId: request.sessionId, actor: "kernel", dataClass: "public", traceId, spanId: modelSpanId, payload: { provider: provider.name, model: provider.model, reserveUsd, reason: err.message } });
         throw err;
       }
 
       cachePrefixDrift = this.recordPrefix(request, provider, reasoningEffort);
-      this.options.db.appendAuditEvent({ eventType: "gateway.model_started", sessionId: request.sessionId, actor: "kernel", dataClass: storedClass, payload: { reservationId, provider: provider.name, model: provider.model, isMock: provider.isMock, messageCount: scopedMessages.length, maxOutputTokens, reserveUsd, roleSlot: slot, pool, cachePrefixDrift, compaction: request.metadata?.compaction } });
+      emitTraceStart();
+      this.options.db.appendAuditEvent({ eventType: "gateway.model_started", sessionId: request.sessionId, actor: "kernel", dataClass: storedClass, traceId, spanId: modelSpanId, payload: { reservationId, provider: provider.name, model: provider.model, isMock: provider.isMock, messageCount: scopedMessages.length, maxOutputTokens, reserveUsd, roleSlot: slot, pool, cachePrefixDrift, compaction: request.metadata?.compaction } });
 
       const items = selectedItems?.map((i) => i.type === "message"
         ? { type: "message" as const, role: i.role, content: i.content, ...(i.images?.length ? { images: i.images } : {}) }
@@ -398,25 +449,156 @@ export class KernelGateway {
           ? { type: "function_call" as const, callId: i.callId, name: i.name, argumentsJson: i.argumentsJson, ...(i.vendorExtra ? { vendorExtra: i.vendorExtra } : {}), ...(i.providerContext ? { providerContext: i.providerContext } : {}) }
           : { type: "function_call_output" as const, callId: i.callId, output: i.output });
 
-      const { cacheKey } = this.resolveCacheKey(request);
       for await (const chunk of provider.stream({
         instructions: request.instructions, messages: messages.map(({ role, content, images }) => ({ role, content, ...(images?.length ? { images } : {}) })),
         items, tools: request.tools, maxOutputTokens, signal: request.signal, currentTurnItemStart: selectedTurnIdx >= 0 ? selectedTurnIdx : undefined,
         reasoningEffort, reasoningSummary, omitReasoningParameters: request.omitReasoningParameters,
-        sessionId: request.sessionId, promptCacheKey: cacheKey, parallelToolCalls: request.parallelToolCalls, onRetry: () => { retryCount += 1; },
+        sessionId: request.sessionId, promptCacheKey: cacheKey, parallelToolCalls: request.parallelToolCalls,
+        onRetry: (detail?: ProviderRetryDetail) => {
+          retryCount += 1;
+          try {
+            this.options.traceSink?.onProviderRetry?.({
+              traceId,
+              modelSpanId,
+              sessionId: request.sessionId,
+              messageId: request.messageId ?? null,
+              provider: provider.name,
+              model: provider.model,
+              detail: detail ?? { attempt: retryCount, delayMs: 0, errorName: "RetryableError" },
+              at: new Date().toISOString(),
+            });
+          } catch { /* fail-open */ }
+        },
       })) {
         if (chunk.type === "reasoning_delta" && !reasoningSummary) continue;
         if (chunk.type === "delta") { if (ttftMs === null && chunk.text.length > 0) ttftMs = Math.max(0, Math.round(performance.now() - startedAt)); partialChars += chunk.text.length; }
         if (chunk.type === "completed") {
           if (ttftMs === null) ttftMs = Math.max(0, Math.round(performance.now() - startedAt));
-          usage = chunk.usage; responseId = chunk.responseId; this.options.budget.settle(reservationId, usage); completed = true;
-          this.options.db.appendAuditEvent({ eventType: "gateway.model_completed", sessionId: request.sessionId, actor: "kernel", dataClass: storedClass, payload: { reservationId, provider: provider.name, model: provider.model, responseId: responseId ?? null, usage, retryCount, cachePrefixDrift } });
+          usage = chunk.usage; responseId = chunk.responseId;
+          finishReason = chunk.finishReason ?? null;
+          providerRequestId = chunk.providerRequestId ?? null;
+          responseHeaders = chunk.responseHeaders ?? {};
+          this.options.budget.settle(reservationId, usage); completed = true;
+          this.options.db.appendAuditEvent({ eventType: "gateway.model_completed", sessionId: request.sessionId, actor: "kernel", dataClass: storedClass, traceId, spanId: modelSpanId, payload: { reservationId, provider: provider.name, model: provider.model, responseId: responseId ?? null, providerRequestId, finishReason, usage, retryCount, cachePrefixDrift } });
+          try {
+            const normalizedFinish = (finishReason ?? "").toLowerCase();
+            const truncated = normalizedFinish === "length" || normalizedFinish === "max_tokens" || normalizedFinish === "max_output_tokens" || normalizedFinish === "model_context_window_exceeded" || normalizedFinish === "content_filter";
+            const captureWireOnSuccess = request.metadata?.captureWireOnSuccess === true;
+            const offset = Math.max(0, capturedMessages.length - 8);
+            const buildWireCapture = () => ({
+              instructionsHash,
+              instructionsPreview: request.instructions.slice(0, 1200),
+              toolsHash,
+              toolNames: (request.tools ?? []).map((t) => t.name),
+              messages: capturedMessages.slice(offset).map((m) => ({
+                messageId: m.messageId ?? null,
+                role: m.role,
+                content: m.content.slice(0, 1500),
+                dataClass: m.dataClass,
+              })),
+              recalledMemoryIds: request.recalledMemoryIds ?? [],
+              dataClass: storedClass,
+            });
+            this.options.traceSink?.onModelComplete?.({
+              traceId,
+              modelSpanId,
+              sessionId: request.sessionId,
+              messageId: request.messageId ?? null,
+              reservationId,
+              provider: provider.name,
+              model: provider.model,
+              roleSlot: slot,
+              taskKind,
+              responseId: responseId ?? null,
+              providerRequestId,
+              responseHeaders,
+              finishReason,
+              truncated,
+              ttftMs,
+              latencyMs: Math.max(0, Math.round(performance.now() - startedAt)),
+              retryCount,
+              usage,
+              cachePrefixDrift: cachePrefixDrift ? { reason: cachePrefixDrift } : null,
+              wireCapture: (truncated || captureWireOnSuccess) ? buildWireCapture() : undefined,
+              endedAt: new Date().toISOString(),
+            });
+          } catch { /* fail-open */ }
         }
         yield chunk;
       }
     } catch (err) {
       outcome = request.signal?.aborted || (err instanceof Error && err.name === "AbortError") ? "aborted" : "error";
-      this.options.db.appendAuditEvent({ eventType: outcome === "aborted" ? "gateway.model_aborted" : "gateway.model_error", sessionId: request.sessionId, actor: "kernel", dataClass: "public", payload: { reservationId, provider: provider.name, model: provider.model, partialChars, retryCount, cachePrefixDrift, error: err instanceof Error ? err.name : "UnknownError" } });
+      emitTraceStart();
+      const errObj = err && typeof err === "object" ? (err as Record<string, unknown>) : {};
+      const httpStatus = typeof errObj.status === "number" ? errObj.status : null;
+      const providerErrorCode = typeof errObj.code === "string" ? errObj.code : null;
+      const errProviderRequestId = typeof errObj.providerRequestId === "string" ? errObj.providerRequestId : null;
+      const retryAfterMs = typeof errObj.retryAfterMs === "number" ? errObj.retryAfterMs : null;
+      const errHeaders = errObj.responseHeaders && typeof errObj.responseHeaders === "object"
+        ? (errObj.responseHeaders as Record<string, string>)
+        : {};
+      const rawErrorBody = typeof errObj.body === "string" ? errObj.body.slice(0, 4096) : null;
+      const errorName = err instanceof Error ? err.name : "UnknownError";
+      const errorCode = err instanceof EgressBlockedError ? err.code
+        : err instanceof BudgetExceededError ? err.code
+          : outcome === "aborted" ? "gateway.model_aborted" : "gateway.model_error";
+
+      this.options.db.appendAuditEvent({
+        eventType: outcome === "aborted" ? "gateway.model_aborted" : "gateway.model_error",
+        sessionId: request.sessionId,
+        actor: "kernel",
+        dataClass: "public",
+        traceId,
+        spanId: modelSpanId,
+        payload: {
+          reservationId, provider: provider.name, model: provider.model, partialChars, retryCount, cachePrefixDrift,
+          error: errorName, httpStatus, providerErrorCode, providerRequestId: errProviderRequestId,
+        },
+      });
+      try {
+        const offset = Math.max(0, capturedMessages.length - 8);
+        this.options.traceSink?.onModelError?.({
+          traceId,
+          modelSpanId,
+          sessionId: request.sessionId,
+          messageId: request.messageId ?? null,
+          reservationId,
+          provider: provider.name,
+          model: provider.model,
+          roleSlot: slot,
+          taskKind,
+          outcome,
+          errorName,
+          errorCode,
+          errorMessage: err instanceof Error ? err.message : String(err),
+          httpStatus,
+          providerErrorCode,
+          providerRequestId: errProviderRequestId,
+          retryAfterMs,
+          responseHeaders: errHeaders,
+          rawErrorBody,
+          partialChars,
+          ttftMs,
+          latencyMs: Math.max(0, Math.round(performance.now() - startedAt)),
+          retryCount,
+          cachePrefixDrift: cachePrefixDrift ? { reason: cachePrefixDrift } : null,
+          wireCapture: outcome === "error" ? {
+            instructionsHash,
+            instructionsPreview: request.instructions.slice(0, 1200),
+            toolsHash,
+            toolNames: (request.tools ?? []).map((t) => t.name),
+            messages: capturedMessages.slice(offset).map((m) => ({
+              messageId: m.messageId ?? null,
+              role: m.role,
+              content: m.content.slice(0, 1500),
+              dataClass: m.dataClass,
+            })),
+            recalledMemoryIds: request.recalledMemoryIds ?? [],
+            dataClass: storedClass,
+          } : undefined,
+          endedAt: new Date().toISOString(),
+        });
+      } catch { /* fail-open */ }
       throw err;
     } finally {
       if (!completed && reservationId) {
@@ -434,7 +616,7 @@ export class KernelGateway {
         provider: provider.name, model: provider.model, identityHashes: request.identityHashes ?? {}, recalledMemoryIds: request.recalledMemoryIds ?? [],
         queryPreview: preview, dataClass: storedClass, inputTokens: usage.inputTokens, cachedTokens: usage.cachedTokens, outputTokens: usage.outputTokens,
         costUsd: usage.estimatedCostUsd, latencyMs: Math.max(0, Math.round(performance.now() - startedAt)), outcomeSignal: outcome,
-        metadata: { pool, crossProvider, reservationId, responseId: responseId ?? null, taskKind, traceId: request.traceId ?? null, stepIndex: request.stepIndex ?? null, ttftMs, cachePrefixDrift, retryCount, compaction: request.metadata?.compaction },
+        metadata: { pool, crossProvider, reservationId, responseId: responseId ?? null, providerRequestId, finishReason, taskKind, traceId, spanId: modelSpanId, stepIndex: request.stepIndex ?? null, ttftMs, cachePrefixDrift, retryCount, compaction: request.metadata?.compaction },
       });
     }
   }

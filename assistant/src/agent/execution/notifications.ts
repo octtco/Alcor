@@ -3,6 +3,8 @@ import type { CredentialBroker, CredentialLookupResult } from "../../kernel/cred
 import type { KernelDatabase } from "../../kernel/db.ts";
 import type { NotificationTarget, RuntimeEvent } from "../../types.ts";
 import type { AssistantRuntime } from "../core/turn_loop.ts";
+import { getCurrentTraceContext, isValidTraceId, newSpanId, newTraceId, parseTraceCarrier, runWithTraceContext } from "../observability/trace_context.ts";
+import type { TraceStore } from "../observability/trace_store.ts";
 
 export interface BarkNotificationSettings {
   enabled: boolean; serverUrl: string; group: string;
@@ -47,25 +49,25 @@ const APP_URL_SCHEME = "personalagent";
 /** V1.3 §1.3 / V04: automatic Bark pushes ALWAYS emit fixed, non-sensitive status copy + entry-only app deep link. */
 const FIXED_AUTOMATIC_PUSH: Record<Kind, { title: string; body: string; url: string; level: "active" | "timeSensitive" }> = {
   approval_required: {
-    title: "Mori · 待你确认",
+    title: "Alcor · 待你确认",
     body: "有一项受控操作等待你在 App 内确认。",
     url: `${APP_URL_SCHEME}://inbox`,
     level: "timeSensitive",
   },
   clarification: {
-    title: "Mori · 需要补充说明",
+    title: "Alcor · 需要补充说明",
     body: "有一项后台任务等待你在 App 内回复。",
     url: `${APP_URL_SCHEME}://chat`,
     level: "timeSensitive",
   },
   work_completed: {
-    title: "Mori · 任务已完成",
+    title: "Alcor · 任务已完成",
     body: "有一项后台任务已完成，请在 App 内查看结果。",
     url: `${APP_URL_SCHEME}://chat`,
     level: "active",
   },
   work_paused: {
-    title: "Mori · 任务已暂停",
+    title: "Alcor · 任务已暂停",
     body: "有一项后台任务暂停或需要核实，请在 App 内查看。",
     url: `${APP_URL_SCHEME}://inbox`,
     level: "timeSensitive",
@@ -73,7 +75,7 @@ const FIXED_AUTOMATIC_PUSH: Record<Kind, { title: string; body: string; url: str
 };
 
 const FIXED_TEST_PUSH = {
-  title: "Personal Agent · 测试推送",
+  title: "Alcor · 测试推送",
   body: "Bark 移动端推送通道已连通。",
   url: `${APP_URL_SCHEME}://settings`,
   level: "active" as const,
@@ -159,6 +161,7 @@ export class NotificationManager {
   constructor(private readonly deps: {
     db: KernelDatabase; credBroker: CredentialBroker; runtime: Pick<AssistantRuntime, "subscribe">;
     fetchImpl?: typeof fetch; now?: () => Date;
+    traceStore?: TraceStore;
     /** Reserved multi-device focus-aware push suppression hook (Phase 1.5 / multi-device presence). */
     isAnyDeviceFocused?: () => boolean;
     /** Reserved multi-device notification targets registry (Bark / APNs / desktop). */
@@ -203,30 +206,73 @@ export class NotificationManager {
     return start <= end ? time >= start && time < end : time >= start || time < end;
   }
 
+  private extractOriginFromContainer(container: unknown): { traceId: string; spanId: string | null } | null {
+    const parsed = parseTraceCarrier(container);
+    if (parsed.valid && parsed.carrier) return { traceId: parsed.carrier.traceId, spanId: parsed.carrier.originSpanId };
+    if (container && typeof container === "object") {
+      const tid = (container as Record<string, unknown>).traceId;
+      if (typeof tid === "string" && isValidTraceId(tid)) return { traceId: tid, spanId: null };
+    }
+    const active = getCurrentTraceContext();
+    return active?.traceId ? { traceId: active.traceId, spanId: active.spanId } : null;
+  }
+
   private async onEvent(event: RuntimeEvent) {
     if (event.type === "tool.completed" && event.approval?.status === "pending") {
-      return this.automatic("approval_required", `approval:${event.approval.id}`);
+      const origin = this.extractOriginFromContainer(event.approval.details);
+      return this.automatic("approval_required", `approval:${event.approval.id}`, {
+        origin,
+        sessionId: event.sessionId,
+        messageId: event.messageId,
+        approvalId: event.approval.id,
+      });
     }
     if (event.type === "inbox.updated") {
-      const row = this.deps.db.raw.query<{ id: string; kind: string; status: string; details_json: string }, [string]>(
-        "SELECT id, kind, status, details_json FROM approvals_executions WHERE id = ? AND record_kind = 'approval'",
+      const row = this.deps.db.raw.query<{ id: string; session_id: string; task_id: string | null; kind: string; status: string; details_json: string }, [string]>(
+        "SELECT id, session_id, task_id, kind, status, details_json FROM approvals_executions WHERE id = ? AND record_kind = 'approval'",
       ).get(event.approvalId);
       if (!row || row.status !== "pending") return;
       let details: Record<string, unknown> = {};
       try { details = JSON.parse(row.details_json || "{}") as Record<string, unknown>; } catch { /* ignore malformed details */ }
       if (details.acpPermission || row.kind === "unknown_side_effect" || details.docKey) {
-        return this.automatic("approval_required", `approval:${row.id}`);
+        return this.automatic("approval_required", `approval:${row.id}`, {
+          origin: this.extractOriginFromContainer(details),
+          sessionId: row.session_id,
+          taskId: row.task_id,
+          approvalId: row.id,
+        });
       }
       return;
     }
     if (event.type !== "message.created") return;
-    const { id, metadata } = event.message;
-    if (metadata.workClarification) return this.automatic("clarification", `clarification:${id}`);
+    const { id, sessionId, metadata } = event.message;
+    const msgOrigin = this.extractOriginFromContainer(metadata);
+    if (metadata.workClarification) {
+      const wc = metadata.workClarification as { workSessionId?: string };
+      return this.automatic("clarification", `clarification:${id}`, {
+        origin: msgOrigin,
+        sessionId,
+        messageId: id,
+        taskId: wc?.workSessionId ?? null,
+      });
+    }
     const digest = metadata.workerDigest as { workSessionId?: string; finalStatus?: string } | undefined;
     const status = digest?.finalStatus;
     if (!status || !["completed", "paused", "unknown", "failed"].includes(status)) return;
+    let origin = msgOrigin;
+    if (!origin && digest?.workSessionId) {
+      const latestAttempt = this.deps.db.listWorkAttempts(digest.workSessionId, 1)[0];
+      if (latestAttempt?.briefJson) {
+        try { origin = this.extractOriginFromContainer(JSON.parse(latestAttempt.briefJson)); } catch { /* ignore */ }
+      }
+    }
     const completed = status === "completed";
-    return this.automatic(completed ? "work_completed" : "work_paused", `work:${digest?.workSessionId ?? id}:${status}`);
+    return this.automatic(completed ? "work_completed" : "work_paused", `work:${digest?.workSessionId ?? id}:${status}`, {
+      origin,
+      sessionId,
+      messageId: id,
+      taskId: digest?.workSessionId ?? null,
+    });
   }
 
   private audit(outcome: "sent" | "failed" | "suppressed", kind: Kind | "test", reason?: string) {
@@ -237,26 +283,126 @@ export class NotificationManager {
     return [...(this.deps.targets ?? [])];
   }
 
-  private async automatic(kind: Kind, key: string) {
+  private async automatic(
+    kind: Kind,
+    key: string,
+    ctx: { origin?: { traceId: string; spanId: string | null } | null; sessionId?: string | null; messageId?: string | null; taskId?: string | null; approvalId?: string | null } = {},
+  ) {
     const settings = this.settings(), now = this.now(), time = now.getTime();
-    const suppress = (reason: string) => this.audit("suppressed", kind, reason);
-    if (!settings.enabled) return suppress("disabled");
-    if (!settings[TOGGLES[kind]]) return suppress("event_disabled");
-    if (this.deps.isAnyDeviceFocused?.()) return suppress("active_device_focused");
-    if (this.isInQuietHours(now, settings)) return suppress("quiet_hours");
-    if (!this.deps.credBroker.getSecretStatus("BARK_DEVICE_KEY").present) return suppress("missing_key");
-    for (const [id, at] of this.recent) if (time - at >= 60_000) this.recent.delete(id);
-    if (this.recent.has(key)) return suppress("dedupe");
-    this.attempts = this.attempts.filter((at) => time - at < 600_000);
-    if (this.attempts.length >= 10) return suppress("rate_limit");
-    // Reserve before awaiting fetch so bursts cannot bypass either limit.
-    this.recent.set(key, time);
-    this.attempts.push(time);
-    await this.deliver(settings, kind);
+    const traceStore = this.deps.traceStore;
+    const notifTraceId = traceStore ? newTraceId() : null;
+    const notifSpanId = traceStore ? newSpanId() : null;
+    if (traceStore && notifTraceId && notifSpanId) {
+      traceStore.startRun({
+        traceId: notifTraceId,
+        rootKind: "notification_delivery",
+        sessionId: ctx.sessionId ?? null,
+        messageId: ctx.messageId ?? null,
+        taskId: ctx.taskId ?? null,
+      });
+      traceStore.startSpan({
+        spanId: notifSpanId,
+        traceId: notifTraceId,
+        kind: "notification",
+        name: `notification.bark.${kind}`,
+        status: "running",
+        sessionId: ctx.sessionId ?? null,
+        messageId: ctx.messageId ?? null,
+        taskId: ctx.taskId ?? null,
+        approvalId: ctx.approvalId ?? null,
+        summary: { target: "bark", kind, dedupeKey: key },
+      });
+      if (ctx.origin?.traceId && isValidTraceId(ctx.origin.traceId)) {
+        traceStore.addLink({
+          fromTraceId: ctx.origin.traceId,
+          toTraceId: notifTraceId,
+          fromSpanId: ctx.origin.spanId,
+          toSpanId: notifSpanId,
+          relation: "notification_for",
+          metadata: { kind, dedupeKey: key },
+        });
+      }
+    }
+    const finishNotifTrace = (outcome: "sent" | "failed" | "suppressed", extra: Record<string, unknown> = {}) => {
+      if (!traceStore || !notifTraceId || !notifSpanId) return;
+      traceStore.finishSpan({
+        spanId: notifSpanId,
+        traceId: notifTraceId,
+        status: outcome === "failed" ? "error" : outcome === "suppressed" ? "skipped" : "ok",
+        errorCode: outcome === "failed" ? "notification.bark_failed" : null,
+        summaryPatch: { outcome, ...extra },
+      });
+      traceStore.finishRun(notifTraceId, outcome === "failed" ? "error" : "ok");
+    };
+    const run = async () => {
+      const suppress = (reason: string) => {
+        this.audit("suppressed", kind, reason);
+        finishNotifTrace("suppressed", { reason });
+      };
+      if (!settings.enabled) return suppress("disabled");
+      if (!settings[TOGGLES[kind]]) return suppress("event_disabled");
+      if (this.deps.isAnyDeviceFocused?.()) return suppress("active_device_focused");
+      if (this.isInQuietHours(now, settings)) return suppress("quiet_hours");
+      if (!this.deps.credBroker.getSecretStatus("BARK_DEVICE_KEY").present) return suppress("missing_key");
+      for (const [id, at] of this.recent) if (time - at >= 60_000) this.recent.delete(id);
+      if (this.recent.has(key)) return suppress("dedupe");
+      this.attempts = this.attempts.filter((at) => time - at < 600_000);
+      if (this.attempts.length >= 10) return suppress("rate_limit");
+      // Reserve before awaiting fetch so bursts cannot bypass either limit.
+      this.recent.set(key, time);
+      this.attempts.push(time);
+      try {
+        const res = await this.deliver(settings, kind);
+        finishNotifTrace("sent", { httpStatus: res.httpStatus ?? 200 });
+      } catch (err) {
+        finishNotifTrace("failed", { error: (err instanceof Error ? err.message : String(err)).slice(0, 240) });
+        throw err;
+      }
+    };
+    if (notifTraceId && notifSpanId) {
+      return runWithTraceContext({ traceId: notifTraceId, spanId: notifSpanId, rootKind: "notification_delivery" }, run);
+    }
+    return run();
   }
 
-  public sendTestPush() {
-    return this.deliver(this.settings(), "test");
+  public async sendTestPush() {
+    const traceStore = this.deps.traceStore;
+    const origin = getCurrentTraceContext();
+    const notifTraceId = traceStore ? newTraceId() : null;
+    const notifSpanId = traceStore ? newSpanId() : null;
+    if (traceStore && notifTraceId && notifSpanId) {
+      traceStore.startRun({ traceId: notifTraceId, rootKind: "notification_delivery" });
+      traceStore.startSpan({
+        spanId: notifSpanId,
+        traceId: notifTraceId,
+        kind: "notification",
+        name: "notification.bark.test",
+        status: "running",
+        summary: { target: "bark", kind: "test" },
+      });
+      if (origin?.traceId && isValidTraceId(origin.traceId)) {
+        traceStore.addLink({ fromTraceId: origin.traceId, toTraceId: notifTraceId, fromSpanId: origin.spanId, toSpanId: notifSpanId, relation: "notification_for", metadata: { kind: "test" } });
+      }
+    }
+    const exec = async () => {
+      try {
+        const res = await this.deliver(this.settings(), "test");
+        if (traceStore && notifTraceId && notifSpanId) {
+          traceStore.finishSpan({ spanId: notifSpanId, traceId: notifTraceId, status: "ok", summaryPatch: { outcome: "sent", httpStatus: res.httpStatus ?? 200 } });
+          traceStore.finishRun(notifTraceId, "ok");
+        }
+        return { sent: true };
+      } catch (err) {
+        if (traceStore && notifTraceId && notifSpanId) {
+          traceStore.finishSpan({ spanId: notifSpanId, traceId: notifTraceId, status: "error", errorCode: "notification.bark_failed", summaryPatch: { outcome: "failed", error: (err instanceof Error ? err.message : String(err)).slice(0, 240) } });
+          traceStore.finishRun(notifTraceId, "error");
+        }
+        throw err;
+      }
+    };
+    return notifTraceId && notifSpanId
+      ? runWithTraceContext({ traceId: notifTraceId, spanId: notifSpanId, rootKind: "notification_delivery" }, exec)
+      : exec();
   }
 
   private async deliver(settings: BarkNotificationSettings, kind: Kind | "test") {
@@ -289,6 +435,6 @@ export class NotificationManager {
       throw new Error(`Bark 推送失败 (HTTP ${response.status})。`);
     }
     this.audit("sent", kind);
-    return { sent: true };
+    return { sent: true, httpStatus: response.status };
   }
 }

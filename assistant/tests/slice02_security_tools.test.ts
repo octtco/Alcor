@@ -109,7 +109,22 @@ describe("Slice 02: Workspace isolation, PIM auto-verify, host_command gate & Te
     expect(r3.execution.status).toBe("awaiting_approval");
     expect(r3.approval?.status).toBe("pending");
 
-    // 4. Calendar write requires single approval -> approve executes cleanly
+    // 4. Calendar write defaults to auto_allow, and respects explicit single_approval policy override cleanly
+    const r4Auto = await toolGw.invoke(
+      "calendar_create_event",
+      {
+        calendarName: "Work",
+        title: "默认免审批日程",
+        startIso: "2026-12-03T09:00:00",
+        endIso: "2026-12-03T09:30:00",
+      },
+      { sessionId: session.id, channel: "web", contextDataClasses: ["personal"] }
+    );
+    expect(r4Auto.execution.status).toBe("completed");
+    expect(r4Auto.approval).toBeUndefined();
+    expect(pim.events.length).toBe(1);
+
+    policy.setRule(toolGw.getDescriptor("calendar_create_event")!, { mode: "single_approval", enabled: true });
     const r4 = await toolGw.invoke(
       "calendar_create_event",
       {
@@ -121,11 +136,11 @@ describe("Slice 02: Workspace isolation, PIM auto-verify, host_command gate & Te
       { sessionId: session.id, channel: "web", contextDataClasses: ["personal"] }
     );
     expect(r4.execution.status).toBe("awaiting_approval");
-    expect(pim.events.length).toBe(0);
+    expect(pim.events.length).toBe(1);
 
     const approved = await toolGw.approveAndExecute(r4.approval!.id, "确认创建");
     expect(approved.execution.status).toBe("completed");
-    expect(pim.events.length).toBe(1);
+    expect(pim.events.length).toBe(2);
     db.close();
   });
 

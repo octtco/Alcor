@@ -75,7 +75,15 @@ export function stripTurnContext(content: string): string {
 
 export function modelMessagesFromItems(items: readonly ModelConversationItem[]): ModelInputMessage[] {
   return items.flatMap((item) =>
-    item.type === "message" ? [{ role: item.role, content: item.content, dataClass: item.dataClass, ...(item.images?.length ? { images: item.images } : {}) }] : []
+    item.type === "message"
+      ? [{
+          role: item.role,
+          content: item.content,
+          dataClass: item.dataClass,
+          ...(item.images?.length ? { images: item.images } : {}),
+          ...(item.messageId ? { messageId: item.messageId } : {}),
+        }]
+      : []
   );
 }
 

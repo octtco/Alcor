@@ -96,15 +96,15 @@ describe("Phase 3 Bark", () => {
     }
     const bodies = await Promise.all(pushes.map((req) => req.json()));
     expect(bodies[0]).toEqual({
-      device_key: KEY, group: "Inbox", title: "Mori · 待你确认", body: "有一项受控操作等待你在 App 内确认。",
+      device_key: KEY, group: "Inbox", title: "Alcor · 待你确认", body: "有一项受控操作等待你在 App 内确认。",
       level: "timeSensitive", url: "personalagent://inbox",
     });
     expect(bodies.slice(1, 6).map((p) => [p.title, p.body, p.level, p.url])).toEqual([
-      ["Mori · 需要补充说明", "有一项后台任务等待你在 App 内回复。", "timeSensitive", "personalagent://chat"],
-      ["Mori · 任务已完成", "有一项后台任务已完成，请在 App 内查看结果。", "active", "personalagent://chat"],
-      ["Mori · 任务已暂停", "有一项后台任务暂停或需要核实，请在 App 内查看。", "timeSensitive", "personalagent://inbox"],
-      ["Mori · 任务已暂停", "有一项后台任务暂停或需要核实，请在 App 内查看。", "timeSensitive", "personalagent://inbox"],
-      ["Mori · 任务已暂停", "有一项后台任务暂停或需要核实，请在 App 内查看。", "timeSensitive", "personalagent://inbox"],
+      ["Alcor · 需要补充说明", "有一项后台任务等待你在 App 内回复。", "timeSensitive", "personalagent://chat"],
+      ["Alcor · 任务已完成", "有一项后台任务已完成，请在 App 内查看结果。", "active", "personalagent://chat"],
+      ["Alcor · 任务已暂停", "有一项后台任务暂停或需要核实，请在 App 内查看。", "timeSensitive", "personalagent://inbox"],
+      ["Alcor · 任务已暂停", "有一项后台任务暂停或需要核实，请在 App 内查看。", "timeSensitive", "personalagent://inbox"],
+      ["Alcor · 任务已暂停", "有一项后台任务暂停或需要核实，请在 App 内查看。", "timeSensitive", "personalagent://inbox"],
     ]);
     for (const item of bodies) {
       const payloadText = `${item.title} ${item.body} ${item.url}`;
@@ -129,7 +129,7 @@ describe("Phase 3 Bark", () => {
     expect(bodies).toHaveLength(2);
     for (const item of bodies) {
       expect(item).toMatchObject({
-        title: "Mori · 任务已完成",
+        title: "Alcor · 任务已完成",
         body: "有一项后台任务已完成，请在 App 内查看结果。",
         level: "active",
         url: "personalagent://chat",
@@ -202,7 +202,7 @@ describe("Phase 3 Bark", () => {
     expect((await (await api("GET", url)).json()).bark).toMatchObject({ deviceKeyMasked: "bark••••1234", deviceKeyPresent: true, enabled: false });
     expect(await (await api("POST", `${url}/test`)).json()).toMatchObject({ ok: true });
     expect(await pushes[0]!.json()).toEqual({
-      device_key: KEY, title: "Personal Agent · 测试推送", body: "Bark 移动端推送通道已连通。",
+      device_key: KEY, title: "Alcor · 测试推送", body: "Bark 移动端推送通道已连通。",
       group: "PersonalAgent", level: "active", url: "personalagent://settings",
     });
     for (const status of [403, 0]) {

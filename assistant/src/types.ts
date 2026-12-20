@@ -276,6 +276,143 @@ export interface SyncMergeReport {
   rebuiltIndexCount: number;
 }
 
+// --- Multi-ACP Orchestration, Cross-Worker Handoff & Multi-Device Execution Contracts ---
+
+export type NodeExecutionPolicy = "local" | "any_online" | "pinned_node";
+
+export interface DeviceNodeCapability {
+  nodeId: string;
+  label: string;
+  platform: DevicePlatform;
+  online: boolean;
+  isLocal: boolean;
+  lastSeenAt: string;
+  acpAgents: string[];
+  capabilities?: {
+    localFiles?: boolean;
+    localBrowser?: boolean;
+    applePim?: boolean;
+    localModels?: boolean;
+    worktreeIsolation?: boolean;
+  };
+}
+
+export interface WorkHandoffContext {
+  sourceWorkSessionId: string;
+  sourceTitle: string;
+  sourceExecutor: string | null;
+  sourceAgentId: string | null;
+  sourceStatus: SessionStatus;
+  worktreePath: string | null;
+  branch: string | null;
+  changedFiles: string[];
+  diffSummary?: string | null;
+  artifactSummary: string | null;
+  deliverySummary: string | null;
+}
+
+export interface WorkCompletionOutcome {
+  workSessionId: string;
+  status: string;
+  executor: string;
+  agentId?: string | null;
+  nodeId: string;
+  taskKind?: string | null;
+  durationMs: number;
+  errorText?: string | null;
+}
+
+export interface AcpTaskKindStats {
+  totalRuns: number;
+  completedRuns: number;
+  failedRuns: number;
+  pausedRuns: number;
+  reworkCount: number;
+  avgDurationMs: number;
+}
+
+export interface AcpEmpiricalStats {
+  totalRuns: number;
+  completedRuns: number;
+  failedRuns: number;
+  pausedRuns: number;
+  reworkCount: number;
+  avgDurationMs: number;
+  byTaskKind: Record<string, AcpTaskKindStats>;
+  lastRunAt: string | null;
+}
+
+export interface AcpRosterEntry {
+  nodeId: string;
+  agentId: string;
+  displayName: string;
+  enabled: boolean;
+  roleTag: string;
+  model: string;
+  mode: string;
+  effort: string;
+  sandbox: boolean;
+  worktreeIsolation: boolean;
+  available: boolean;
+  authenticated: boolean;
+  ready: boolean;
+  version: string | null;
+  previousVersion: string | null;
+  binaryPath: string | null;
+  commandPreview: string;
+  detail: string;
+  needsResearch: boolean;
+  versionChangedAt: string | null;
+  lastProbedAt: string | null;
+  stats: AcpEmpiricalStats;
+}
+
+export interface AcpCapabilityRosterSnapshot {
+  generatedAt: string;
+  defaultNodeId: string;
+  defaultAgentId: string;
+  codingExecutor: "internal" | "acp";
+  entries: AcpRosterEntry[];
+  readyCount: number;
+  needsResearchAgents: string[];
+  nodes?: DeviceNodeCapability[];
+}
+
+// --- Phase 2A: Offline Dreaming, Work Distillation & Self-Evolution Contracts ---
+
+export type DreamTailNoticeSource = "dreaming" | "memory" | "evolution";
+
+export interface DreamTailNoticeInput {
+  id?: string;
+  source: DreamTailNoticeSource;
+  text: string;
+  createdAt?: string;
+}
+
+export type DreamProposalCategory = "memory_or_prompt" | "agent_code_fix" | "acp_routing";
+
+export type WorkDistillationErrorCode =
+  | "INVALID_INPUT"
+  | "NOT_FOUND"
+  | "A06_VISIBILITY_DENIED"
+  | "V05_RESTRICTED_DENIED"
+  | "PUBLIC_ONLY_DENIED";
+
+export type SelfEvolutionStatus =
+  | "draft"
+  | "implementing"
+  | "verifying"
+  | "reviewing"
+  | "awaiting_approval"
+  | "merging"
+  | "applied"
+  | "rolled_back"
+  | "rollback_failed"
+  | "rejected"
+  | "failed";
+
+export type SelfEvolutionCategory = "agent_code_fix" | "acp_routing" | "memory_or_prompt";
+
 export interface CognitiveVisibility {
   kind: "global" | "project" | "side_chat";
   id?: string;
@@ -467,6 +604,9 @@ export interface MessageRecord {
     originDevice?: DeviceContext;
     syncClock?: string;
     clientMutationId?: string;
+    /** End-to-end observability correlation (P0). */
+    traceId?: string;
+    _trace?: TraceCarrier;
   };
   createdAt: string;
   updatedAt: string;
@@ -519,6 +659,300 @@ export interface PersistedToolTraceEntry {
 export interface AuditEventRecord {
   id: number; eventType: string; sessionId: string | null; actor: AuditActor;
   dataClass: StoredDataClass; payload: Record<string, unknown>; createdAt: string;
+  traceId?: string | null; spanId?: string | null;
+}
+
+export type TraceRootKind =
+  | "user_turn"
+  | "http_request"
+  | "ws_connect"
+  | "approval_resolution"
+  | "task_followup"
+  | "routine_run"
+  | "watchdog_recovery"
+  | "learning_event"
+  | "work_handoff"
+  | "notification_delivery"
+  | "client_diagnostic"
+  | "replay";
+
+export type TraceLinkRelation =
+  | "learning_derived_from"
+  | "approval_resolution"
+  | "task_followup"
+  | "handoff_from"
+  | "notification_for"
+  | "retry_of"
+  | "replay_of"
+  | "client_reported_for";
+
+export interface TraceCarrier {
+  schemaVersion: 1;
+  traceId: string;
+  originSpanId: string;
+  rootKind: TraceRootKind;
+  createdAt: string;
+}
+
+export interface ProviderRetryDetail {
+  attempt: number;
+  delayMs: number;
+  status?: number;
+  code?: string | null;
+  errorName: string;
+  providerRequestId?: string | null;
+  retryAfterMs?: number | null;
+}
+
+export interface KernelModelTraceStart {
+  traceId: string | null;
+  parentSpanId: string | null;
+  modelSpanId: string;
+  sessionId: string;
+  messageId: string | null;
+  reservationId: string | null;
+  roleSlot: ModelRoleSlot;
+  taskKind: TelemetryTaskKind;
+  stepIndex: number | null;
+  provider: string;
+  model: string;
+  isMock: boolean;
+  scope: ChannelDataScope;
+  pool: BudgetPool;
+  dataClass: StoredDataClass;
+  cacheLane: string;
+  instructionsHash: string;
+  toolsHash: string;
+  toolCount: number;
+  messageCount: number;
+  itemCount: number;
+  maxOutputTokens: number;
+  reasoningEffort?: ReasoningEffort;
+  cachePrefixDrift: Record<string, unknown> | null;
+  startedAt: string;
+}
+
+export interface KernelProviderRetryEvent {
+  traceId: string | null;
+  modelSpanId: string;
+  sessionId: string;
+  messageId: string | null;
+  provider: string;
+  model: string;
+  detail: ProviderRetryDetail;
+  at: string;
+}
+
+export interface KernelWireCaptureMessageComponent {
+  messageId?: string | null;
+  role: string;
+  content: string;
+  dataClass: string;
+}
+
+export interface KernelWireCaptureInput {
+  instructionsHash: string;
+  instructionsPreview: string;
+  toolsHash: string;
+  toolNames: string[];
+  messages: KernelWireCaptureMessageComponent[];
+  recalledMemoryIds: string[];
+  dataClass: StoredDataClass;
+}
+
+export interface ContextManifestMemoryCandidate {
+  id: string;
+  source: "vault_memory" | "cognitive_wiki" | "cognitive_candidate" | "cognitive_note" | "wiki_directory" | "retired_history";
+  kind: string;
+  version?: number | null;
+  contentHash: string;
+  score?: number | null;
+  rank?: number | null;
+  decision: "included" | "suppressed";
+  reason: string;
+  dataClass: StoredDataClass;
+}
+
+export interface ContextManifestRuleCandidate {
+  id: string;
+  ruleKey?: string | null;
+  version?: number | null;
+  contentHash: string;
+  decision: "applied" | "candidate" | "suppressed" | "excluded" | "conflict";
+  reason: string;
+  byRuleId?: string | null;
+  dataClass: StoredDataClass;
+}
+
+export interface ContextManifestDynamicBlock {
+  name: string;
+  contentHash: string;
+  tokenEstimate: number;
+  dataClass: StoredDataClass;
+  included: boolean;
+  reason?: string;
+}
+
+export interface TraceBlobSourceRef {
+  sourceKind: string;
+  sourceId: string;
+  sourceVersion?: string | null;
+  sensitive?: boolean;
+}
+
+export interface ContextContributionDiagnostics {
+  memoryCandidates?: ContextManifestMemoryCandidate[];
+  rules?: ContextManifestRuleCandidate[];
+  sourceRefs?: TraceBlobSourceRef[];
+}
+
+export interface ContextManifest {
+  schemaVersion: 1;
+  stepIndex: number;
+  instructions: {
+    contentHash: string;
+    protocolHash: string;
+    identityHashes: Record<string, string>;
+    tokenEstimate: number;
+  };
+  history: {
+    windowAnchorMessageId: string | null;
+    compactionCutoffMessageId: string | null;
+    messageIds: string[];
+    excludedMessageCount: number;
+    excludedReasons: Record<string, number>;
+    itemOrderHash: string;
+    currentTurnItemStart: number | null;
+  };
+  memoryCandidates: ContextManifestMemoryCandidate[];
+  rules: ContextManifestRuleCandidate[];
+  dynamicBlocks: ContextManifestDynamicBlock[];
+  tools: Array<{ name: string; schemaHash: string; effectiveMode: string }>;
+  tokenEstimate: {
+    instructions: number;
+    tools: number;
+    items: number;
+    total: number;
+  };
+  egress: {
+    scope: ChannelDataScope;
+    dataClass: StoredDataClass;
+    allowRestricted: boolean;
+    trustedConversation: boolean;
+  };
+  segmentedContext?: {
+    activeBlockCount: number;
+    hiddenMessageCount: number;
+    estimatedRawTokens: number;
+    estimatedProjectedTokens: number;
+  };
+  wireInputHash: string;
+}
+
+export interface KernelToolTraceSink {
+  onToolPermissionEvaluated?(event: {
+    sessionId: string;
+    messageId: string | null;
+    toolName: string;
+    argsHash: string;
+    effectiveMode: string;
+    ruleSource: "default" | "policy_rule" | "scope_escalated" | "scope_denied" | "disabled" | "egress_blocked" | "untrusted_blocked" | "schema_invalid" | "cancelled_session" | "deduplicated";
+    reason?: string | null;
+  }): void;
+  onApprovalCreated?(event: {
+    approvalId: string;
+    executionId: string | null;
+    sessionId: string;
+    kind: string;
+    bindingHash: string;
+    taskId: string | null;
+    taskRevision: number | null;
+    attemptId: string | null;
+    expiresAt: string | null;
+    createdAt: string;
+  }): void;
+  onApprovalResolved?(event: {
+    approvalId: string;
+    executionId: string | null;
+    sessionId: string;
+    status: string;
+    approvalState: string;
+    waitMs: number | null;
+    note?: string | null;
+    resolvedAt: string;
+  }): void;
+}
+
+export interface VaultMutationEvent {
+  action: "upsert" | "revoke" | "purge_source";
+  docId: string;
+  kind?: CognitiveKind;
+  version?: number;
+  state?: CognitiveState;
+  contentHash?: string;
+  unchanged?: boolean;
+  sourceRefs?: string[];
+  reason?: string;
+}
+
+export interface KernelModelTraceComplete {
+  traceId: string | null;
+  modelSpanId: string;
+  sessionId: string;
+  messageId: string | null;
+  reservationId: string | null;
+  provider: string;
+  model: string;
+  roleSlot: ModelRoleSlot;
+  taskKind: TelemetryTaskKind;
+  responseId: string | null;
+  providerRequestId: string | null;
+  responseHeaders: Record<string, string>;
+  finishReason: string | null;
+  truncated: boolean;
+  ttftMs: number | null;
+  latencyMs: number;
+  retryCount: number;
+  usage: ModelUsage;
+  cachePrefixDrift: Record<string, unknown> | null;
+  wireCapture?: KernelWireCaptureInput;
+  endedAt: string;
+}
+
+export interface KernelModelTraceError {
+  traceId: string | null;
+  modelSpanId: string;
+  sessionId: string;
+  messageId: string | null;
+  reservationId: string | null;
+  provider: string;
+  model: string;
+  roleSlot: ModelRoleSlot;
+  taskKind: TelemetryTaskKind;
+  outcome: "aborted" | "error";
+  errorName: string;
+  errorCode: string;
+  errorMessage: string;
+  httpStatus: number | null;
+  providerErrorCode: string | null;
+  providerRequestId: string | null;
+  retryAfterMs: number | null;
+  responseHeaders: Record<string, string>;
+  rawErrorBody: string | null;
+  partialChars: number;
+  ttftMs: number | null;
+  latencyMs: number;
+  retryCount: number;
+  cachePrefixDrift: Record<string, unknown> | null;
+  wireCapture?: KernelWireCaptureInput;
+  endedAt: string;
+}
+
+export interface KernelTraceSink {
+  onModelStart?(event: KernelModelTraceStart): void;
+  onProviderRetry?(event: KernelProviderRetryEvent): void;
+  onModelComplete?(event: KernelModelTraceComplete): void;
+  onModelError?(event: KernelModelTraceError): void;
 }
 
 export interface BudgetLedgerRecord {
@@ -555,7 +989,7 @@ export interface RecoveryReport {
 }
 
 export interface WireImagePart { mimeType: SupportedImageMime; dataBase64: string; basename?: string; }
-export interface ModelInputMessage { role: "user" | "assistant"; content: string; dataClass: DataClass; images?: WireImagePart[]; }
+export interface ModelInputMessage { role: "user" | "assistant"; content: string; dataClass: DataClass; images?: WireImagePart[]; messageId?: string; }
 
 export interface ToolSchemaProperty {
   type: "string" | "number" | "integer" | "boolean" | "array" | "object";
@@ -594,7 +1028,7 @@ export interface ModelUsage { inputTokens: number; cachedTokens: number; outputT
 export interface ModelStreamRequest {
   sessionId: string; parallelToolCalls?: boolean; reasoningEffort?: ReasoningEffort; reasoningSummary?: boolean;
   omitReasoningParameters?: boolean; messageId?: string; roleSlot?: ModelRoleSlot; pool?: BudgetPool;
-  taskKind?: TelemetryTaskKind; traceId?: string; stepIndex?: number; identityHashes?: Record<string, string>;
+  taskKind?: TelemetryTaskKind; traceId?: string; spanId?: string; stepIndex?: number; identityHashes?: Record<string, string>;
   recalledMemoryIds?: string[]; contextDataClasses?: DataClass[]; queryPreview?: string; instructions: string;
   messages: ModelInputMessage[]; items?: ModelConversationItem[]; currentTurnItemStart?: number;
   tools?: ToolDescriptor[]; maxOutputTokens: number; allowRestrictedModelEgress?: boolean;
@@ -605,13 +1039,13 @@ export type ModelStreamChunk =
   | { type: "delta"; text: string }
   | { type: "reasoning_delta"; text: string }
   | { type: "tool_call"; call: ModelToolCall }
-  | { type: "completed"; text: string; toolCalls?: ModelToolCall[]; usage: ModelUsage; responseId?: string; finishReason?: string };
+  | { type: "completed"; text: string; toolCalls?: ModelToolCall[]; usage: ModelUsage; responseId?: string; finishReason?: string; providerRequestId?: string; responseHeaders?: Record<string, string> };
 
 export interface ModelProviderRequest {
   sessionId?: string; promptCacheKey?: string; parallelToolCalls?: boolean; currentTurnItemStart?: number;
-  reasoningEffort?: ReasoningEffort; reasoningSummary?: boolean; omitReasoningParameters?: boolean; onRetry?: () => void;
-  instructions: string; messages: Array<Omit<ModelInputMessage, "dataClass">>;
-  items?: Array<({ type: "message" } & Omit<ModelInputMessage, "dataClass">) | ({ type: "function_call" } & ModelToolCall) | { type: "function_call_output"; callId: string; output: string }>;
+  reasoningEffort?: ReasoningEffort; reasoningSummary?: boolean; omitReasoningParameters?: boolean; onRetry?: (detail?: ProviderRetryDetail) => void;
+  instructions: string; messages: Array<Omit<ModelInputMessage, "dataClass" | "messageId">>;
+  items?: Array<({ type: "message" } & Omit<ModelInputMessage, "dataClass" | "messageId">) | ({ type: "function_call" } & ModelToolCall) | { type: "function_call_output"; callId: string; output: string }>;
   tools?: ToolDescriptor[]; maxOutputTokens: number; signal?: AbortSignal;
 }
 
@@ -660,6 +1094,7 @@ export type RuntimeEvent = (
   | { type: "side_chat.updated"; sideChat: SideChatRecord }
   | { type: "inbox.updated"; botId?: string; approvalId: string }
   | { type: "work.updated"; sessionId: string; status: SessionStatus; factCard?: StructuredFactCard }
+  | { type: "device.updated"; nodeId: string; online: boolean; label?: string; platform?: DevicePlatform; reason?: string }
   | { type: "sync.resync_required"; reason: string; oldestEventSeq: number; latestEventSeq: number }
   | { type: "system.status"; status: Record<string, unknown> }
 ) & RuntimeEventEnvelope;

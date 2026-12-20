@@ -1,4 +1,5 @@
 import { chatOptions, type ChatOptions } from "./chat_controls.ts";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import { BudgetExceededError, EgressBlockedError, resolveEffectiveDataClass, type KernelGateway } from "../../kernel/gateway.ts";
@@ -6,19 +7,26 @@ import { classifyLocalSensitivity, type KernelToolGateway } from "../../kernel/t
 import type {
   ActiveTurnSnapshot, ApprovalRequestRecord, BudgetSummary, ChannelDataScope, DeviceContext, MessageImageAttachment,
   MessageRecord, ModelConversationItem, ModelStreamRequest, ModelToolCall, ModelUsage, PersistedToolTraceEntry,
-  ReasoningEffort, RuntimeEvent, SessionRecord, StoredDataClass, StructuredFactCard, TelemetryTaskKind, ToolExecutionRecord,
+  ReasoningEffort, RuntimeEvent, SessionRecord, StoredDataClass, StructuredFactCard, TelemetryTaskKind,
+  ToolExecutionRecord, TraceLinkRelation,
 } from "../../types.ts";
+import {
+  buildTraceCarrier, getCurrentTraceContext, isValidTraceId, newSpanId, newTraceId, runWithTraceContext,
+} from "../observability/trace_context.ts";
+import type { TraceStore } from "../observability/trace_store.ts";
 import type { ContextContributor, LifecycleHooks } from "../extensions/types.ts";
 import { COMPANION_GROUNDING_PROTOCOL, type IdentityStore } from "../identity/identity_store.ts";
 import { stepDownReasoningEffort } from "../providers/reasoning_capability.ts";
 import {
-  buildConversationItems, buildStaticInstructions, collectDynamicTurnContext, deriveSafeTitle,
-  isImageInputRejectionError, prepareWireItems, PRIVATE_SCOPE_TOOLS, readWorkspaceImage, selectContextHistory, toolAllowedInSession,
+  buildContextManifest, buildConversationItems, buildStaticInstructions, collectDynamicTurnContext, deriveSafeTitle,
+  formatContextBudgetHint, isImageInputRejectionError, prepareWireItems, PRIVATE_SCOPE_TOOLS, readWorkspaceImage,
+  selectContextHistoryWithDiagnostics, toolAllowedInSession, type ContextMessage,
 } from "./context_builder.ts";
 import {
   checkpointItem, compactConversation, estimateTokens, isContextOverflowError, isTruncatedFinishReason, modelMessagesFromItems,
   repairConversationItemEdges, resolveContextWindow, withTurnContext, type CompactionEvent,
 } from "./rolling_context.ts";
+import type { SegmentedContextStore } from "./segmented_context.ts";
 import { buildToolFactCard, executeToolBatch, formatHonestError, ToolRwLock } from "./tool_executor.ts";
 
 export { buildToolFactCard } from "./tool_executor.ts";
@@ -107,6 +115,8 @@ export class SessionConcurrencyController {
 
 export interface RuntimeOptions {
   db: KernelDatabase; gateway: KernelGateway; identityStore?: IdentityStore; toolGateway?: KernelToolGateway;
+  traceStore?: TraceStore;
+  segmentedContext?: SegmentedContextStore;
   buildLiveWorkMap?: (session: SessionRecord, scope: ChannelDataScope, allowRestricted?: boolean) => string | { text: string; dataClass: StoredDataClass } | null;
   onBeforeBotTurn?: (session: SessionRecord, userContent: string) => string | null;
   workspaceDir?: string; getBudgetSummary?: () => BudgetSummary;
@@ -118,6 +128,7 @@ export interface RuntimeOptions {
   contextAugmenter?: (p: { session: SessionRecord; userQuery: string; scope: ChannelDataScope; allowRestricted?: boolean }) => { text: string; recalledMemoryIds: string[]; dataClass: StoredDataClass } | null;
   onTurnCompleted?: (p: { session: SessionRecord; userMessage: MessageRecord; assistantMessage: MessageRecord; toolExecutions: ToolExecutionRecord[] }) => void;
 }
+export type AssistantRuntimeOptions = RuntimeOptions;
 
 export interface SendMessageInput {
   chat?: ChatOptions;
@@ -125,13 +136,16 @@ export interface SendMessageInput {
   systemContinuation?: boolean; userAuthored?: boolean;
   dataClass?: StoredDataClass; allowRestrictedModelEgress?: boolean;
   originDevice?: DeviceContext; clientMutationId?: string;
+  traceId?: string; clientRequestId?: string;
+  linkFrom?: { traceId: string; spanId?: string | null; relation: TraceLinkRelation };
 }
-export interface TurnHandle { session: SessionRecord; userMessage: MessageRecord; completion: Promise<TurnResult>; }
+export interface TurnHandle { session: SessionRecord; userMessage: MessageRecord; traceId: string; completion: Promise<TurnResult>; }
 export interface TurnResult {
   assistantMessage: MessageRecord; toolExecutions: ToolExecutionRecord[]; factCard?: StructuredFactCard;
   usage?: ModelUsage; aborted: boolean; exhaustedSteps?: boolean; truncated?: boolean; finishReason?: string; error?: string;
+  traceId?: string;
 }
-type SteerHandle = ({ mode: "started" } & TurnHandle) | { mode: "steered"; session: SessionRecord; userMessage: MessageRecord; completion?: never };
+type SteerHandle = ({ mode: "started" } & TurnHandle) | { mode: "steered"; session: SessionRecord; userMessage: MessageRecord; traceId: string; completion?: never };
 interface PendingSteer { message: MessageRecord; images: MessageImageAttachment[]; allowRestrictedModelEgress?: boolean; }
 type EventListener = (event: RuntimeEvent) => void;
 
@@ -167,9 +181,11 @@ function isMessageStructurallyEligibleForLearning(msg: Pick<MessageRecord, "role
 export class AssistantRuntime {
   private readonly db: KernelDatabase;
   private readonly gateway: KernelGateway;
+  private readonly segmentedContext?: SegmentedContextStore;
   private readonly workspaceDir: string;
   private readonly concurrency: SessionConcurrencyController;
   private readonly activeControllers = new Map<string, AbortController>();
+  private readonly activeTraceIds = new Map<string, string>();
   private readonly pendingSteers = new Map<string, PendingSteer[]>();
   private readonly activeSnapshots = new Map<string, ActiveTurnSnapshot>();
   private readonly listeners = new Set<EventListener>();
@@ -181,6 +197,7 @@ export class AssistantRuntime {
   constructor(private readonly opts: RuntimeOptions) {
     this.db = opts.db;
     this.gateway = opts.gateway;
+    this.segmentedContext = opts.segmentedContext;
     this.workspaceDir = opts.workspaceDir ?? path.join(opts.db.dataDir, "workspace");
     this.concurrency = new SessionConcurrencyController(opts.maxConcurrentSessions ?? 3);
   }
@@ -298,10 +315,16 @@ export class AssistantRuntime {
     const { session, images, content, dataClass } = this.prepareMessage(input);
     const localNode = this.db.getLocalDeviceIdentity();
     const originDevice: DeviceContext = input.originDevice ?? { deviceId: localNode.deviceId, platform: localNode.platform, label: localNode.label };
+    const activeTraceId = this.activeTraceIds.get(session.id)
+      ?? (input.traceId && isValidTraceId(input.traceId) ? input.traceId : newTraceId());
+    const steerSpanId = newSpanId();
+    const steerCarrier = buildTraceCarrier({ traceId: activeTraceId, originSpanId: steerSpanId, rootKind: "user_turn" });
     const steerMeta: Record<string, unknown> = {
       steered: true,
       originDevice,
       syncClock: this.db.tickSyncClock(),
+      traceId: activeTraceId,
+      _trace: steerCarrier,
       ...(input.clientMutationId ? { clientMutationId: input.clientMutationId } : {}),
       ...(input.chat && { chat: input.chat }),
       ...(images.length ? { images } : {}),
@@ -318,6 +341,17 @@ export class AssistantRuntime {
       sessionId: session.id, role: "user", content, status: "committed", dataClass,
       metadata: steerMeta,
     });
+    this.opts.traceStore?.startSpan({
+      spanId: steerSpanId,
+      traceId: activeTraceId,
+      kind: "steer",
+      name: "turn.steer_enqueued",
+      status: "ok",
+      endedAt: new Date().toISOString(),
+      sessionId: session.id,
+      messageId: userMessage.id,
+      summary: { clientRequestId: input.clientRequestId ?? null, charCount: content.length },
+    });
     const queue = this.pendingSteers.get(session.id) ?? [];
     queue.push({ message: userMessage, images, allowRestrictedModelEgress: input.allowRestrictedModelEgress });
     this.pendingSteers.set(session.id, queue);
@@ -325,7 +359,7 @@ export class AssistantRuntime {
     if (snap) snap.pendingSteerCount = queue.length;
     this.emit({ type: "message.created", sessionId: session.id, message: userMessage, originDeviceId: originDevice.deviceId });
     this.emit({ type: "turn.steered", sessionId: session.id, message: userMessage, originDeviceId: originDevice.deviceId });
-    return { mode: "steered", session, userMessage };
+    return { mode: "steered", session, userMessage, traceId: activeTraceId };
   }
 
   public sendMessage(input: SendMessageInput): TurnHandle {
@@ -337,9 +371,17 @@ export class AssistantRuntime {
     }
     const localNode = this.db.getLocalDeviceIdentity();
     const originDevice: DeviceContext = input.originDevice ?? { deviceId: localNode.deviceId, platform: localNode.platform, label: localNode.label };
+    const inherited = getCurrentTraceContext();
+    const traceId = (input.traceId && isValidTraceId(input.traceId) ? input.traceId : undefined)
+      ?? (session.kind === "work" && inherited?.traceId ? inherited.traceId : undefined)
+      ?? newTraceId();
+    const turnSpanId = newSpanId();
+    const carrier = buildTraceCarrier({ traceId, originSpanId: turnSpanId, rootKind: "user_turn" });
     const precomputedMeta: Record<string, unknown> = {
       originDevice,
       syncClock: this.db.tickSyncClock(),
+      traceId,
+      _trace: carrier,
       ...(input.clientMutationId ? { clientMutationId: input.clientMutationId } : {}),
       ...(images.length ? { images } : {}),
       ...(input.chat && { chat: input.chat }),
@@ -356,11 +398,40 @@ export class AssistantRuntime {
       sessionId: session.id, role: "user", content, status: "committed", dataClass,
       metadata: precomputedMeta,
     });
+    if (this.opts.traceStore) {
+      this.opts.traceStore.startRun({
+        traceId,
+        rootKind: "user_turn",
+        clientRequestId: input.clientRequestId ?? input.clientMutationId ?? null,
+        sessionId: session.id,
+        messageId: userMessage.id,
+        taskId: session.kind === "work" ? session.id : null,
+        taskRevision: session.kind === "work" ? (session.taskRevision ?? 1) : null,
+      });
+      if (input.linkFrom && isValidTraceId(input.linkFrom.traceId)) {
+        this.opts.traceStore.addLink({
+          fromTraceId: input.linkFrom.traceId,
+          toTraceId: traceId,
+          fromSpanId: input.linkFrom.spanId ?? null,
+          toSpanId: turnSpanId,
+          relation: input.linkFrom.relation,
+        });
+      }
+    }
     this.emit({ type: "message.created", sessionId: session.id, message: userMessage, originDeviceId: originDevice.deviceId });
-    return { session, userMessage, completion: this.queueTurn(session, userMessage, input.allowRestrictedModelEgress) };
+    return {
+      session,
+      userMessage,
+      traceId,
+      completion: this.queueTurn(session, userMessage, input.allowRestrictedModelEgress, { traceId, turnSpanId, clientRequestId: input.clientRequestId }),
+    };
   }
 
-  public retryUserMessage(params: { sessionId: string; userMessageId: string; allowRestrictedModelEgress?: boolean }): TurnHandle {
+  public retryUserMessage(params: {
+    sessionId: string; userMessageId: string; allowRestrictedModelEgress?: boolean;
+    traceId?: string; clientRequestId?: string;
+    linkFrom?: { traceId: string; spanId?: string | null; relation: TraceLinkRelation };
+  }): TurnHandle {
     this.assertAcceptingTurns();
     const session = this.db.getSession(params.sessionId);
     const userMessage = this.db.getMessage(params.userMessageId);
@@ -368,23 +439,89 @@ export class AssistantRuntime {
     if (!userMessage || userMessage.sessionId !== session.id || userMessage.role !== "user" || userMessage.metadata.superseded) {
       throw new Error("User message not found.");
     }
-    return { session, userMessage, completion: this.queueTurn(session, userMessage, params.allowRestrictedModelEgress) };
+    this.segmentedContext?.invalidateBlocksForMessages(session.id, [userMessage.id], "message_retried_latest_turn");
+    this.segmentedContext?.invalidateWorkingStateForMessages(session.id, [userMessage.id], "message_retried_latest_turn");
+    const traceId = params.traceId && isValidTraceId(params.traceId) ? params.traceId : newTraceId();
+    const turnSpanId = newSpanId();
+    if (this.opts.traceStore) {
+      this.opts.traceStore.startRun({
+        traceId,
+        rootKind: "user_turn",
+        clientRequestId: params.clientRequestId ?? null,
+        sessionId: session.id,
+        messageId: userMessage.id,
+      });
+      const prevTraceId = params.linkFrom?.traceId ?? (typeof userMessage.metadata.traceId === "string" ? userMessage.metadata.traceId : undefined);
+      if (prevTraceId && isValidTraceId(prevTraceId) && prevTraceId !== traceId) {
+        this.opts.traceStore.addLink({
+          fromTraceId: prevTraceId,
+          toTraceId: traceId,
+          fromSpanId: params.linkFrom?.spanId ?? null,
+          toSpanId: turnSpanId,
+          relation: params.linkFrom?.relation ?? "retry_of",
+        });
+      }
+    }
+    return {
+      session,
+      userMessage,
+      traceId,
+      completion: this.queueTurn(session, userMessage, params.allowRestrictedModelEgress, { traceId, turnSpanId, clientRequestId: params.clientRequestId }),
+    };
   }
 
-  private queueTurn(session: SessionRecord, userMessage: MessageRecord, allowRestrictedModelEgress?: boolean): Promise<TurnResult> {
+  private queueTurn(
+    session: SessionRecord,
+    userMessage: MessageRecord,
+    allowRestrictedModelEgress?: boolean,
+    traceInit?: { traceId: string; turnSpanId: string; clientRequestId?: string },
+  ): Promise<TurnResult> {
     return this.concurrency
-      .runInSession(session.id, session.kind === "bot" ? "foreground" : "background", () => this.executeTurn(session, userMessage, allowRestrictedModelEgress))
+      .runInSession(session.id, session.kind === "bot" ? "foreground" : "background", () => this.executeTurn(session, userMessage, allowRestrictedModelEgress, traceInit))
       .catch((error) => { this.opts.toolGateway?.clearTurn(session.id); throw error; });
   }
 
-  private async executeTurn(session: SessionRecord, userMessage: MessageRecord, initialRestrictedOptIn?: boolean): Promise<TurnResult> {
+  private async executeTurn(
+    session: SessionRecord,
+    userMessage: MessageRecord,
+    initialRestrictedOptIn?: boolean,
+    traceInit?: { traceId: string; turnSpanId: string; clientRequestId?: string },
+  ): Promise<TurnResult> {
+    const traceId = traceInit?.traceId
+      ?? (typeof userMessage.metadata.traceId === "string" && isValidTraceId(userMessage.metadata.traceId) ? userMessage.metadata.traceId : newTraceId());
+    const turnSpanId = traceInit?.turnSpanId ?? newSpanId();
+    const ctx = { traceId, spanId: turnSpanId, rootKind: "user_turn" as const, clientRequestId: traceInit?.clientRequestId };
+    return runWithTraceContext(ctx, () => this.executeTurnWithTrace(session, userMessage, initialRestrictedOptIn, traceId, turnSpanId));
+  }
+
+  private async executeTurnWithTrace(
+    session: SessionRecord,
+    userMessage: MessageRecord,
+    initialRestrictedOptIn: boolean | undefined,
+    traceId: string,
+    turnSpanId: string,
+  ): Promise<TurnResult> {
     const fresh = this.db.getSession(session.id);
     if (!this.acceptingTurns || !fresh || (fresh.kind === "work" && (fresh.status !== "active" || this.db.getState("restore_paused") === "true" || this.db.getState("pause_all_background") === "true"))) {
-      return { assistantMessage: { ...userMessage, role: "assistant", content: "", status: "interrupted" }, toolExecutions: [], aborted: true };
+      this.opts.traceStore?.finishRun(traceId, "aborted");
+      return { assistantMessage: { ...userMessage, role: "assistant", content: "", status: "interrupted" }, toolExecutions: [], aborted: true, traceId };
     }
     session = fresh;
     const startedAt = Date.now(), { opts } = this;
     const taskKind: TelemetryTaskKind = session.kind === "work" ? "work_session" : session.channel === "web_sidechat" ? "side_chat" : "main_chat";
+    const turnCarrier = buildTraceCarrier({ traceId, originSpanId: turnSpanId, rootKind: "user_turn" });
+    opts.traceStore?.startSpan({
+      spanId: turnSpanId,
+      traceId,
+      kind: "turn",
+      name: `turn.${taskKind}`,
+      status: "running",
+      sessionId: session.id,
+      messageId: userMessage.id,
+      taskId: session.kind === "work" ? session.id : null,
+      taskRevision: session.kind === "work" ? (session.taskRevision ?? 1) : null,
+      summary: { taskKind, userMessageId: userMessage.id, channel: session.channel },
+    });
     const chat = chatOptions(userMessage.metadata.chat, session, this.gateway);
     const roleSlot = session.kind === "work" ? "worker" : chat?.slot ?? "companion";
     const scope = this.gateway.getChannelDataScope(roleSlot);
@@ -457,7 +594,7 @@ export class AssistantRuntime {
               ? { kind: "side_chat", id: session.id }
               : session.projectId ? { kind: "project", id: session.projectId } : { kind: "global" },
             sourceRefs: flushRefs,
-            payload: { compactedCount: retired.length, newAnchorMessageId: newAnchor.id, requiresModel: true },
+            payload: { compactedCount: retired.length, newAnchorMessageId: newAnchor.id, requiresModel: true, _trace: turnCarrier },
             pinnedProvider: providerInfo.name,
             pinnedModel: providerInfo.model,
             pinnedSlot: roleSlot,
@@ -476,12 +613,82 @@ export class AssistantRuntime {
     });
     const contextDataClasses = dynamic.dataClasses;
 
-    const history = selectContextHistory(allMessages, userMessage.id, scope, includedStart, maxContextMessages, initialRestrictedOptIn === true);
+    const { history, excludedMessageCount, excludedReasons } = selectContextHistoryWithDiagnostics(
+      allMessages, userMessage.id, scope, includedStart, maxContextMessages, initialRestrictedOptIn === true,
+    );
+    let effectiveHistory: ContextMessage[] = history;
+    let segmentedProjectionMeta: {
+      activeBlockCount: number;
+      hiddenMessageCount: number;
+      estimatedRawTokens: number;
+      estimatedProjectedTokens: number;
+    } | undefined;
+    const syntheticBlockEndIds = new Map<string, string>();
+    if (session.kind === "bot" && scope !== "public_only" && this.segmentedContext && this.segmentedContext.hasActiveBlocks(session.id)) {
+      const projection = this.segmentedContext.projectMessages(session.id, history, {
+        allowRestricted: initialRestrictedOptIn === true,
+        protectedMessageIds: [userMessage.id],
+      });
+      if (projection.activeBlocks.length > 0) {
+        effectiveHistory = projection.projectedMessages.filter(
+          (m): m is ContextMessage => m.role === "user" || m.role === "assistant",
+        );
+        for (const block of projection.activeBlocks) {
+          syntheticBlockEndIds.set(`seg_${block.blockId}`, block.endMessageId);
+        }
+        segmentedProjectionMeta = {
+          activeBlockCount: projection.activeBlocks.length,
+          hiddenMessageCount: projection.hiddenMessageIds.size,
+          estimatedRawTokens: projection.estimatedRawTokens,
+          estimatedProjectedTokens: projection.estimatedProjectedTokens,
+        };
+      }
+    }
     const itemMessageIds = new Map<ModelConversationItem, string>();
-    const rawItems = buildConversationItems({ db: this.db, toolGateway: opts.toolGateway, session, history, scope, availableTools: replayableTools, itemMessageIds });
+    const rawItems = buildConversationItems({ db: this.db, toolGateway: opts.toolGateway, session, history: effectiveHistory, scope, availableTools: replayableTools, itemMessageIds });
     const items = repairConversationItemEdges(rawItems);
-    const imageAttachments = new Map(history.filter((m) => m.role === "user" && m.metadata.images?.length).map((m) => [m.id, m.metadata.images!]));
+    if (syntheticBlockEndIds.size > 0) {
+      for (const [item, msgId] of itemMessageIds) {
+        const mappedEndId = syntheticBlockEndIds.get(msgId);
+        if (mappedEndId && mappedEndId !== userMessage.id) {
+          itemMessageIds.set(item, mappedEndId);
+        }
+      }
+    }
+    const imageAttachments = new Map(
+      effectiveHistory
+        .filter((m) => m.role === "user" && !m.metadata.compressedSegment && m.metadata.images?.length)
+        .map((m) => [m.id, m.metadata.images!]),
+    );
     const currentItem = items.find((i) => itemMessageIds.get(i) === userMessage.id);
+    const compressToolRegistered = Boolean(opts.toolGateway?.getDescriptor("compress_context"));
+    const compressToolEnabled = !compressToolRegistered || enabledTools.some((t) => t.name === "compress_context" && t.effectiveMode !== "deny");
+    if (
+      session.kind === "bot"
+      && scope !== "public_only"
+      && this.segmentedContext
+      && compressToolEnabled
+      && currentItem?.type === "message"
+    ) {
+      const dynamicTokens = dynamic.blocks.length ? estimateTokens(dynamic.blocks.join("\n\n")) : 0;
+      const checkpointTokens = checkpoint ? estimateTokens(checkpointItem(checkpoint.summaryText, checkpoint.dataClass)) : 0;
+      const projectedTotalTokens = estimateTokens(instructions) + estimateTokens(enabledTools) + estimateTokens(items) + dynamicTokens + checkpointTokens;
+      const occupancyRatio = contextWindow > 0 ? projectedTotalTokens / contextWindow : 0;
+      const uncompressedCount = effectiveHistory.filter(
+        (m) => m.id !== userMessage.id && !m.metadata.compressedSegment,
+      ).length;
+      const budgetHint = formatContextBudgetHint(occupancyRatio, uncompressedCount);
+      if (budgetHint) {
+        dynamic.blocks.push(budgetHint);
+        dynamic.dynamicBlocks.push({
+          name: "context_budget_hint",
+          contentHash: createHash("sha256").update(budgetHint, "utf8").digest("hex").slice(0, 16),
+          tokenEstimate: estimateTokens(budgetHint),
+          dataClass: "public",
+          included: true,
+        });
+      }
+    }
     if (currentItem?.type === "message") {
       currentItem.content = withTurnContext(currentItem.content, dynamic.blocks.join("\n\n"));
       currentItem.dataClass = resolveEffectiveDataClass([currentItem.dataClass, ...contextDataClasses]);
@@ -501,16 +708,19 @@ export class AssistantRuntime {
       sessionId: session.id, role: "assistant", content: "", status: "streaming", dataClass: responseDataClass,
       metadata: {
         provider: providerInfo.name, model: providerInfo.model, isMock: providerInfo.isMock, taskKind,
+        traceId, _trace: turnCarrier,
         originDevice: { deviceId: localNode.deviceId, platform: localNode.platform, label: localNode.label },
         syncClock: this.db.tickSyncClock(),
       },
     });
+    opts.traceStore?.addRef(traceId, turnSpanId, "message", assistantMessage.id);
     if (userMessage.metadata.untrustedToolResult || (session.kind === "work" && userMessage.content.includes('"_untrusted_data":true'))) {
       opts.toolGateway?.markUntrustedTurn(session.id, assistantMessage.id);
     }
     const controller = new AbortController();
     const snapshot: ActiveTurnSnapshot = { messageId: assistantMessage.id, tools: [], reasoningSummary: "", pendingSteerCount: 0 };
     this.activeControllers.set(session.id, controller);
+    this.activeTraceIds.set(session.id, traceId);
     this.activeSnapshots.set(session.id, snapshot);
     this.emit({ type: "message.created", sessionId: session.id, message: assistantMessage });
 
@@ -535,10 +745,10 @@ export class AssistantRuntime {
       if (!queue?.length) return false;
       this.pendingSteers.delete(session.id);
       snapshot.pendingSteerCount = 0;
-      if (stepText) items.push({ type: "message", role: "assistant", content: stepText, dataClass: responseDataClass });
+      if (stepText) items.push({ type: "message", role: "assistant", content: stepText, dataClass: responseDataClass, messageId: assistantMessage.id });
       const steerMessageIds = queue.map(({ message, images, allowRestrictedModelEgress: allowed }) => {
         drainedSteerMessages.push(message);
-        const item: ModelConversationItem = { type: "message", role: "user", content: message.content, dataClass: message.dataClass };
+        const item: ModelConversationItem = { type: "message", role: "user", content: message.content, dataClass: message.dataClass, messageId: message.id };
         items.push(item); itemMessageIds.set(item, message.id);
         if (images.length) imageAttachments.set(message.id, images);
         contextDataClasses.push(message.dataClass);
@@ -561,8 +771,9 @@ export class AssistantRuntime {
         db: this.db, gateway: this.gateway, items, itemMessageIds, currentUserId: userMessage.id, request, checkpoint, keepRecentTokens, trigger,
         canPersist: (cutoffId) => {
           if (storedCp && includedStart < 0) return false;
-          if (scope !== "public_only") return true;
           const cutoff = allMessages.findIndex(({ id }) => id === cutoffId);
+          if (cutoff < 0) return false;
+          if (scope !== "public_only") return true;
           return allMessages.slice(includedStart + 1, cutoff + 1).every((m) => m.dataClass === "public" && (m.metadata.toolTrace ?? []).every((e) => (e.dataClass ?? m.dataClass) === "public"));
         },
       });
@@ -583,7 +794,7 @@ export class AssistantRuntime {
         let stepText = "", pendingCalls: ModelToolCall[] = [];
         lastFinishReason = undefined;
         const request: ModelStreamRequest = {
-          sessionId: session.id, messageId: assistantMessage.id, identityHashes, roleSlot, taskKind, stepIndex: step + 1,
+          sessionId: session.id, messageId: assistantMessage.id, traceId, spanId: turnSpanId, identityHashes, roleSlot, taskKind, stepIndex: step + 1,
           recalledMemoryIds: dynamic.recalledMemoryIds, contextDataClasses, instructions, messages: [], queryPreview: userMessage.content,
           items, tools: enabledTools.length > 0 ? enabledTools : undefined, maxOutputTokens, allowRestrictedModelEgress,
           metadata: { trustedConversation: opts.trustedConversationEgress === true && scope === "full_trust" && session.kind === "bot" },
@@ -612,7 +823,41 @@ export class AssistantRuntime {
             request.reasoningSummary = false;
             request.omitReasoningParameters = true;
           }
-          request.metadata = { ...request.metadata, compaction };
+          const captureWireOnSuccess = opts.traceStore?.getDebugWireCaptureMode() === "24h";
+          request.metadata = {
+            ...request.metadata,
+            compaction,
+            ...(captureWireOnSuccess ? { captureWireOnSuccess: true } : {}),
+          };
+          if (opts.traceStore) {
+            const manifest = buildContextManifest({
+              stepIndex: step + 1,
+              session,
+              instructions,
+              identityHashes,
+              compactionCutoffMessageId: checkpoint?.cutoffMessageId ?? null,
+              history,
+              excludedMessageCount,
+              excludedReasons,
+              items: wireItems,
+              currentTurnItemStart: request.currentTurnItemStart ?? null,
+              dynamic,
+              tools: enabledTools,
+              scope,
+              dataClass: responseDataClass,
+              allowRestricted: allowRestrictedModelEgress === true,
+              trustedConversation: opts.trustedConversationEgress === true && scope === "full_trust" && session.kind === "bot",
+              segmentedContext: segmentedProjectionMeta,
+            });
+            opts.traceStore.recordContextManifest({
+              traceId,
+              parentSpanId: turnSpanId,
+              sessionId: session.id,
+              messageId: assistantMessage.id,
+              manifest,
+              extraSourceRefs: dynamic.sourceRefs,
+            });
+          }
           try {
             for await (const chunk of this.gateway.streamModel(request)) {
               emittedOutput ||= chunk.type === "tool_call" || chunk.type === "completed" || Boolean(chunk.text);
@@ -685,6 +930,7 @@ export class AssistantRuntime {
           userDataClass: userMessage.dataClass, contextDataClasses, responseDataClass, scope, pendingCalls, usedCallIds,
           stepIndex: step + 1, effectiveMaxSteps, startedAt, aggregateUsage, getBudgetSummary: opts.getBudgetSummary,
           interactive: !!chat, signal: controller.signal, emit: (e) => this.emit(e), items, executedTools, turnApprovals, turnToolTrace,
+          traceStore: opts.traceStore, traceId, parentSpanId: turnSpanId,
         });
         const nextDc = resolveEffectiveDataClass([responseDataClass, ...executedTools.slice(beforeTools).map((e) => e.dataClass)]) as StoredDataClass;
         if (nextDc !== responseDataClass) {
@@ -721,6 +967,7 @@ export class AssistantRuntime {
         content: accumulated || toolSummary,
         status: "committed",
         metadata: {
+          traceId, _trace: turnCarrier,
           ...(exhaustedSteps ? { stepLimitReached: true } : {}),
           ...(truncated ? { truncated: true, finishReason: lastFinishReason } : {}),
           ...(untrustedTurn ? { untrustedTurn: true } : {}),
@@ -764,6 +1011,7 @@ export class AssistantRuntime {
               taskKind: session.taskKind ?? null,
               origin: "user",
               requiresModel: true,
+              _trace: turnCarrier,
               ...(untrustedTurn ? { excludeUntrustedAssistantReply: true } : {}),
             },
             pinnedProvider: providerInfo.name,
@@ -782,30 +1030,67 @@ export class AssistantRuntime {
       if (!this.pendingSteers.get(session.id)?.length && opts.lifecycleHooks?.onIdle) {
         try { opts.lifecycleHooks.onIdle(session); } catch { /* Idle hook never fails committed turn. */ }
       }
-      return { assistantMessage, toolExecutions: executedTools, factCard, usage: aggregateUsage, aborted: false, exhaustedSteps, truncated, finishReason: lastFinishReason };
+      opts.traceStore?.finishSpan({
+        spanId: turnSpanId,
+        traceId,
+        status: "ok",
+        summaryPatch: {
+          assistantMessageId: assistantMessage.id,
+          toolCount: executedTools.length,
+          approvalCount: turnApprovals.length,
+          exhaustedSteps,
+          truncated,
+          finishReason: lastFinishReason ?? null,
+          usage: aggregateUsage,
+        },
+      });
+      for (const appr of turnApprovals) {
+        opts.traceStore?.addRef(traceId, turnSpanId, "approval", appr.id);
+        const latestAppr = opts.toolGateway?.ledger.getApproval(appr.id) ?? appr;
+        if (!latestAppr.details._trace) {
+          opts.toolGateway?.ledger.updateApprovalDetails(appr.id, { ...latestAppr.details, _trace: turnCarrier });
+        }
+      }
+      opts.traceStore?.finishRun(traceId, "ok");
+      opts.traceStore?.flush();
+      return { assistantMessage, toolExecutions: executedTools, factCard, usage: aggregateUsage, aborted: false, exhaustedSteps, truncated, finishReason: lastFinishReason, traceId };
     } catch (err) {
       const isAbort = controller.signal.aborted || (err instanceof Error && err.name === "AbortError");
       const factCard = buildToolFactCard(executedTools);
       if (isAbort) {
         assistantMessage = this.db.updateMessage(assistantMessage.id, {
           content: accumulated, status: "interrupted",
-          metadata: { interruptedReason: "user_aborted", partialChars: accumulated.length, inlineApprovals: turnApprovals, toolTrace: turnToolTrace.length ? turnToolTrace : undefined, reasoningSummary: reasoningSummary(), factCard: factCard ?? null, taskKind },
+          metadata: { traceId, _trace: turnCarrier, interruptedReason: "user_aborted", partialChars: accumulated.length, inlineApprovals: turnApprovals, toolTrace: turnToolTrace.length ? turnToolTrace : undefined, reasoningSummary: reasoningSummary(), factCard: factCard ?? null, taskKind },
         });
         this.emit({ type: "message.interrupted", sessionId: session.id, message: assistantMessage, reason: "user_aborted" });
-        return { assistantMessage, toolExecutions: executedTools, factCard, aborted: true };
+        opts.traceStore?.finishSpan({ spanId: turnSpanId, traceId, status: "aborted", errorCode: "user_aborted", summaryPatch: { assistantMessageId: assistantMessage.id, partialChars: accumulated.length } });
+        opts.traceStore?.finishRun(traceId, "aborted");
+        opts.traceStore?.flush();
+        return { assistantMessage, toolExecutions: executedTools, factCard, aborted: true, traceId };
       }
       const errorText = formatHonestError(err);
+      const errCode = err instanceof EgressBlockedError || err instanceof BudgetExceededError ? err.code : "MODEL_ERROR";
       assistantMessage = this.db.updateMessage(assistantMessage.id, {
         content: accumulated ? `${accumulated}\n\n[错误] ${errorText}` : `[错误] ${errorText}`, status: "error",
-        metadata: { systemError: true, partialContent: accumulated || null, errorCode: err instanceof EgressBlockedError || err instanceof BudgetExceededError ? err.code : "MODEL_ERROR", errorMessage: errorText, inlineApprovals: turnApprovals, toolTrace: turnToolTrace.length ? turnToolTrace : undefined, reasoningSummary: reasoningSummary(), factCard: factCard ?? null, taskKind },
+        metadata: { traceId, _trace: turnCarrier, systemError: true, partialContent: accumulated || null, errorCode: errCode, errorMessage: errorText, inlineApprovals: turnApprovals, toolTrace: turnToolTrace.length ? turnToolTrace : undefined, reasoningSummary: reasoningSummary(), factCard: factCard ?? null, taskKind },
       });
       this.emit({ type: "message.error", sessionId: session.id, message: assistantMessage, error: errorText });
-      return { assistantMessage, toolExecutions: executedTools, factCard, aborted: false, error: errorText };
+      opts.traceStore?.finishSpan({
+        spanId: turnSpanId,
+        traceId,
+        status: "error",
+        errorCode: errCode,
+        errorClass: err instanceof Error ? err.name : "UnknownError",
+        summaryPatch: { assistantMessageId: assistantMessage.id, errorMessage: errorText.slice(0, 400) },
+      });
+      opts.traceStore?.finishRun(traceId, "error");
+      opts.traceStore?.flush();
+      return { assistantMessage, toolExecutions: executedTools, factCard, aborted: false, error: errorText, traceId };
     } finally {
       opts.toolGateway?.clearTurn(session.id, assistantMessage.id);
       if (assistantMessage.status !== "committed") opts.toolGateway?.clearTurn(session.id);
       if (this.activeControllers.get(session.id) === controller) {
-        this.activeControllers.delete(session.id); this.activeSnapshots.delete(session.id);
+        this.activeControllers.delete(session.id); this.activeTraceIds.delete(session.id); this.activeSnapshots.delete(session.id);
         const lateSteers = this.pendingSteers.get(session.id);
         this.pendingSteers.delete(session.id);
         if (assistantMessage.status === "committed" && !controller.signal.aborted && lateSteers) {
