@@ -409,6 +409,23 @@ describe("Phase 1 — Cross-Worker Handoff, Node Routing & Dynamic ACP Roster", 
         callerScope: "public_only",
         executor: "internal",
       })).toThrow(/public_only/i);
+
+      // 8. P1-3: owned main-chat or side-chat worker can NEVER be detached via parentSessionId: null
+      expect(() => workSessions.spawnWorkSession({
+        parentSessionId: null,
+        title: "Orphan detach from main worker",
+        goal: "Bypass A06 via null parent",
+        handoffFromWorkSessionId: mainWorker.workSession.id,
+        executor: "internal",
+      })).toThrow(/cross-visibility/i);
+
+      expect(() => workSessions.spawnWorkSession({
+        parentSessionId: null,
+        title: "Orphan detach from side worker",
+        goal: "Bypass A06 via null parent",
+        handoffFromWorkSessionId: sideWorker.workSession.id,
+        executor: "internal",
+      })).toThrow(/cross-visibility/i);
     } finally {
       db.close();
       fs.rmSync(dataDir, { recursive: true, force: true });
@@ -678,6 +695,19 @@ describe("Phase 1 — Cross-Worker Handoff, Node Routing & Dynamic ACP Roster", 
       });
       expect(missingHandoffRes.status).toBe(400);
 
+      // P1-3: Reject REST handoff when parentSessionId is omitted or blank
+      const orphanHandoffRes = await fetch(`${base}/api/work/spawn`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: "Orphan Handoff",
+          goal: "Must require parentSessionId",
+          handoffFromWorkSessionId: "sess_any_source",
+        }),
+      });
+      expect(orphanHandoffRes.status).toBe(400);
+      expect(((await orphanHandoffRes.json()) as { error: string }).error).toContain("parentSessionId is required");
+
       // Spawn Worker A using "pi"
       const spawnA = await fetch(`${base}/api/work/spawn?sync=true`, {
         method: "POST",
@@ -881,10 +911,119 @@ describe("Phase 1 — Cross-Worker Handoff, Node Routing & Dynamic ACP Roster", 
       expect(turn2User).toContain("codex");
       expect(turn2User).toContain("pi");
       expect(turn2User).toContain("Which coding agents are ready?");
+
+      // 6. REST validation checks for P1-2 (customArgs secrets) and P2-2 (strict booleans)
+      const badBoolRes = await fetch(`${base}/api/settings/executors/profiles/codex`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: "false" }),
+      });
+      expect(badBoolRes.status).toBe(400);
+
+      const badSecretRes = await fetch(`${base}/api/settings/executors/profiles/codex`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ customArgs: "--api-key sk-proj-1234567890abcdef1234567890" }),
+      });
+      expect(badSecretRes.status).toBe(400);
+
+      // 7. REST P1-1 check: disabling codex via PUT /api/settings/executors/profiles/codex blocks POST /api/work/spawn with 400
+      app.workSessions.setTaskExecutor(app.executorRouter);
+      const disableCodexRes = await fetch(`${base}/api/settings/executors/profiles/codex`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: false }),
+      });
+      expect(disableCodexRes.status).toBe(200);
+
+      const spawnDisabledByExecutor = await fetch(`${base}/api/work/spawn`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          parentSessionId: primary.id,
+          title: "Disabled Codex Exec",
+          goal: "Should fail 400",
+          profile: "coding",
+          executor: "codex",
+        }),
+      });
+      expect(spawnDisabledByExecutor.status).toBe(400);
+      expect(((await spawnDisabledByExecutor.json()) as { error: string }).error).toContain("ACP agent 'codex' is disabled");
+
+      const spawnDisabledByAgentId = await fetch(`${base}/api/work/spawn`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          parentSessionId: primary.id,
+          title: "Disabled Codex AgentId",
+          goal: "Should fail 400",
+          profile: "coding",
+          acpAgentId: "codex",
+        }),
+      });
+      expect(spawnDisabledByAgentId.status).toBe(400);
+      expect(((await spawnDisabledByAgentId.json()) as { error: string }).error).toContain("ACP agent 'codex' is disabled");
     } finally {
       await app.shutdownGracefully(1000);
       fs.rmSync(dataDir, { recursive: true, force: true });
       fs.rmSync(mockBinDir, { recursive: true, force: true });
+    }
+  });
+
+  test("P2-3: keeps work_attempts, session status, pauseReason, and capability scoreboard consistent when executor.execute() throws", async () => {
+    const dataDir = makeTempDir("pa-phase1-throw-state-");
+    const secretStore = new LocalFileSecretStore(dataDir);
+    const config = loadConfig(["--data-dir", dataDir, "--port", "0", "--provider", "mock"], {});
+    const throwingExecutor = new RecordingTaskExecutor("acp_orchestrator", async () => {
+      throw new Error("adapter crashed before returning result");
+    });
+
+    const app = bootstrapAssistant(config, {
+      secretStore,
+      taskExecutor: throwingExecutor,
+      env: { PATH: "/usr/bin:/bin", ASSISTANT_DISABLE_KEYCHAIN: "1" },
+      disableBackgroundTimers: true,
+      disableHttpServer: true,
+    });
+
+    try {
+      const mainSession = app.db.getOrCreatePrimaryBotSession();
+      const { workSession, completion } = app.workSessions.spawnWorkSession({
+        parentSessionId: mainSession.id,
+        title: "Throwing ACP Job",
+        goal: "Verify atomic failure cleanup",
+        profile: "coding",
+        executor: "codex",
+        acpAgentId: "codex",
+        taskKind: "code_review",
+        fromCompanionTool: true,
+      });
+
+      await expect(completion).rejects.toThrow("adapter crashed before returning result");
+
+      // work_attempts must be cleanly closed (not left in 'running')
+      const attempts = app.db.listWorkAttempts(workSession.id);
+      expect(attempts).toHaveLength(1);
+      expect(attempts[0]!.status).toBe("paused");
+      expect(attempts[0]!.finishedAt).toBeTruthy();
+      expect(attempts[0]!.errorText).toContain("adapter crashed before returning result");
+
+      // session must transition out of 'active' to 'paused' with pauseReason recorded
+      const refreshedSession = app.db.getSession(workSession.id)!;
+      expect(refreshedSession.status).toBe("paused");
+      const detail = app.workSessions.getWorkSessionDetail(workSession.id);
+      expect(detail.spec.pauseReason).toContain("adapter crashed before returning result");
+
+      // Capability scoreboard records exactly 1 failed run (zero double-counting!)
+      const roster = app.acpCapabilityStore!.getRosterSnapshot();
+      const codexStats = roster.entries.find((e) => e.agentId === "codex")!.stats;
+      expect(codexStats.totalRuns).toBe(1);
+      expect(codexStats.failedRuns).toBe(1);
+      expect(codexStats.pausedRuns).toBe(0);
+      expect(codexStats.byTaskKind.code_review?.failedRuns).toBe(1);
+    } finally {
+      await app.shutdownGracefully(1000);
+      fs.rmSync(dataDir, { recursive: true, force: true });
     }
   });
 });

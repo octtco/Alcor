@@ -92,7 +92,7 @@ export interface TaskExecutor {
   readonly name: string;
   readonly budgetCapMode?: BudgetCapMode;
   readonly capabilities?: ExecutorCapabilities;
-  resolveExecutionTarget?(params: { profile?: "general" | "coding"; explicitExecutor?: string }): {
+  resolveExecutionTarget?(params: { profile?: "general" | "coding"; explicitExecutor?: string; acpAgentId?: string; allowDisabled?: boolean }): {
     executorName: string;
     budgetCapMode: BudgetCapMode;
     isExternal: boolean;

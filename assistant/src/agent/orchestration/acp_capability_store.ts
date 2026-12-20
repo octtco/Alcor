@@ -10,7 +10,7 @@ import { getCurrentTraceContext } from "../observability/trace_context.ts";
 import type { TraceStore } from "../observability/trace_store.ts";
 import type { AcpEffortLevel, AcpExecutionMode } from "./executors/acp_executor.ts";
 import {
-  ALL_ACP_AGENT_IDS, DEFAULT_ACP_NODE_ID, getAcpAgentPreset, VALID_ACP_AGENT_IDS,
+  ALL_ACP_AGENT_IDS, DEFAULT_ACP_NODE_ID, getAcpAgentPreset, redactAcpCommandPreview, VALID_ACP_AGENT_IDS,
   type AcpAgentPresetId, type AcpAgentStatus,
 } from "./executors/acp_registry.ts";
 import type { CodingExecutorId, WorkExecutorRouter } from "./executors/executor_router.ts";
@@ -310,12 +310,13 @@ export class AcpCapabilityStore {
       const parsed = JSON.parse(raw) as Partial<PersistedCapabilityState>;
       const cards: Record<string, PersistedCapabilityCard> = {};
       if (parsed.cards && typeof parsed.cards === "object" && !Array.isArray(parsed.cards)) {
-        for (const [k, v] of Object.entries(parsed.cards)) {
+        for (const [, v] of Object.entries(parsed.cards)) {
           if (!v || typeof v !== "object") continue;
           const agentId = v.agentId as AcpAgentPresetId;
           if (!VALID_ACP_AGENT_IDS.has(agentId)) continue;
           const nodeId = normalizeNodeId(v.nodeId);
-          cards[k] = {
+          const canonicalKey = makeCardKey(nodeId, agentId);
+          cards[canonicalKey] = {
             nodeId,
             agentId,
             available: Boolean(v.available),
@@ -326,7 +327,7 @@ export class AcpCapabilityStore {
               : (typeof v.version === "string" && v.version.trim() ? v.version.trim() : null),
             previousVersion: typeof v.previousVersion === "string" && v.previousVersion.trim() ? v.previousVersion.trim() : null,
             binaryPath: typeof v.binaryPath === "string" && v.binaryPath.trim() ? v.binaryPath.trim() : null,
-            commandPreview: typeof v.commandPreview === "string" ? v.commandPreview : "",
+            commandPreview: redactAcpCommandPreview(typeof v.commandPreview === "string" ? v.commandPreview : ""),
             detail: typeof v.detail === "string" ? v.detail : "",
             needsResearch: Boolean(v.needsResearch),
             versionChangedAt: typeof v.versionChangedAt === "string" && v.versionChangedAt.trim() ? v.versionChangedAt.trim() : null,
@@ -405,6 +406,15 @@ export class AcpCapabilityStore {
       const status = statuses[agentId];
       const nodeId = normalizeNodeId(profile?.nodeId);
       const key = makeCardKey(nodeId, agentId);
+
+      // Remove stale capability cards for this agent from previous nodeIds so migrated profiles
+      // never leave ghost ready entries on superseded nodes.
+      for (const [existingKey, existingCard] of Object.entries(state.cards)) {
+        if (existingCard.agentId === agentId && existingKey !== key) {
+          delete state.cards[existingKey];
+        }
+      }
+
       const prev = state.cards[key];
 
       const prevKnownVersion = prev?.lastKnownVersion ?? prev?.version ?? null;
@@ -420,7 +430,7 @@ export class AcpCapabilityStore {
         lastKnownVersion: nextVersion ?? prevKnownVersion,
         previousVersion: versionChanged ? prevKnownVersion : (prev?.previousVersion ?? null),
         binaryPath: status.binaryPath,
-        commandPreview: status.commandPreview,
+        commandPreview: redactAcpCommandPreview(status.commandPreview),
         detail: status.detail,
         needsResearch: versionChanged ? true : (prev?.needsResearch ?? false),
         versionChangedAt: versionChanged ? now : (prev?.versionChangedAt ?? null),
@@ -771,7 +781,7 @@ export class AcpCapabilityStore {
         version: persisted?.version ?? null,
         previousVersion: persisted?.previousVersion ?? null,
         binaryPath: persisted?.binaryPath ?? (profile.binaryPath || null),
-        commandPreview: persisted?.commandPreview ?? "",
+        commandPreview: redactAcpCommandPreview(persisted?.commandPreview ?? ""),
         detail: persisted?.detail ?? (persisted ? "" : "尚未探测该代理状态。"),
         needsResearch: persisted?.needsResearch ?? false,
         versionChangedAt: persisted?.versionChangedAt ?? null,
@@ -780,18 +790,18 @@ export class AcpCapabilityStore {
       });
     }
 
-    // Preserve additional non-local node cards (future multi-device hub-and-spoke nodes).
+    // Preserve additional non-local node cards (future multi-device hub-and-spoke nodes),
+    // but never reuse a migrated profile's enabled flag to mark stale/unconfigured nodes ready.
     for (const [key, persisted] of Object.entries(state.cards)) {
       if (seenKeys.has(key)) continue;
       seenKeys.add(key);
       const profile = settings.acpProfiles[persisted.agentId];
       const preset = getAcpAgentPreset(persisted.agentId);
-      const ready = Boolean(profile.enabled && persisted.available && persisted.authenticated);
       entries.push({
         nodeId: persisted.nodeId,
         agentId: persisted.agentId,
         displayName: preset.displayName,
-        enabled: profile.enabled,
+        enabled: false,
         roleTag: profile.roleTag,
         model: profile.model,
         mode: profile.mode,
@@ -800,13 +810,13 @@ export class AcpCapabilityStore {
         worktreeIsolation: profile.worktreeIsolation,
         available: persisted.available,
         authenticated: persisted.authenticated,
-        ready,
+        ready: false,
         version: persisted.version,
         previousVersion: persisted.previousVersion,
         binaryPath: persisted.binaryPath,
-        commandPreview: persisted.commandPreview,
+        commandPreview: redactAcpCommandPreview(persisted.commandPreview),
         detail: persisted.detail,
-        needsResearch: persisted.needsResearch,
+        needsResearch: false,
         versionChangedAt: persisted.versionChangedAt,
         lastProbedAt: persisted.lastProbedAt,
         stats: finalizeAccumulator(statsByKey.get(key)),

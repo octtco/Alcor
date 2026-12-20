@@ -2,6 +2,8 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { detectInlineSecretPattern } from "../../../kernel/gateway.ts";
+import { redactSecretString } from "../../observability/redaction.ts";
 
 export type AcpAgentPresetId = "agy" | "claude_code" | "codex" | "opencode" | "pi" | "custom";
 
@@ -207,8 +209,32 @@ export function listAcpAgentPresets(): AcpAgentPresetMeta[] {
   return ALL_ACP_AGENT_IDS.map((id) => PRESET_MAP[id]);
 }
 
-/** Parses simple whitespace-delimited CLI args safely (no shell eval, supports single/double quotes). */
-export function parseArgsString(raw: string | undefined): string[] {
+const SENSITIVE_HEADER_VALUE_RE = /^(?:authorization|proxy-authorization|x-api-key|api-key|x-auth-token|x-access-token|cookie|set-cookie)\s*:\s*\S+/i;
+
+function isSensitiveArgFlag(flag: string): boolean {
+  const normalized = flag.replace(/^-+/, "").toLowerCase();
+  if (!normalized || normalized.length < 4) return false;
+  if (/^(?:max|min|total|count|limit|context|output|input|prompt|budget)[-_]?tokens?$/.test(normalized)) {
+    return false;
+  }
+  return /(?:^|[-_])(?:api[-_]?key|apikey|access[-_]?key|secret[-_]?key|private[-_]?key|auth[-_]?key|signing[-_]?key|device[-_]?key|master[-_]?key|encryption[-_]?key|token|secret|password|passwd|passphrase|authorization|bearer|credentials?)$/.test(normalized);
+}
+
+function isSensitiveKeyValue(token: string): boolean {
+  const eq = token.indexOf("=");
+  if (eq <= 0 || eq === token.length - 1) return false;
+  const key = token.slice(0, eq).trim();
+  const val = token.slice(eq + 1).trim();
+  if (!val || !/^[A-Za-z_][A-Za-z0-9_.-]*$/.test(key)) return false;
+  const normalized = key.toLowerCase();
+  if (/^(?:max|min|total|count|limit|context|output|input|prompt|budget)[-_]?tokens?$/.test(normalized)) {
+    return false;
+  }
+  if (/^(?:[A-Z0-9_]*_)?KEY$/.test(key)) return true;
+  return /(?:^|[-_])(?:api[-_]?key|apikey|access[-_]?key|secret[-_]?key|private[-_]?key|auth[-_]?key|signing[-_]?key|device[-_]?key|master[-_]?key|encryption[-_]?key|token|secret|password|passwd|passphrase|authorization|bearer|credentials?)$/.test(normalized);
+}
+
+function tokenizeArgs(raw: string | undefined): string[] {
   if (!raw?.trim()) return [];
   const out: string[] = [];
   let cur = "";
@@ -229,7 +255,106 @@ export function parseArgsString(raw: string | undefined): string[] {
     }
   }
   if (cur) out.push(cur);
-  return out.slice(0, 32);
+  return out;
+}
+
+/** Parses simple whitespace-delimited CLI args safely (no shell eval, supports single/double quotes). */
+export function parseArgsString(raw: string | undefined): string[] {
+  return tokenizeArgs(raw).slice(0, 32);
+}
+
+/**
+ * Detects inline plaintext secrets, sensitive CLI flags with literal values (e.g. `--api-key <val>`,
+ * `--token=<val>`, `--secret <val>`, `--password <val>`), or env-style `KEY=secret` assignments inside `customArgs`.
+ * Returns a rejection reason string when found, or `null` when clean.
+ */
+export function detectSensitiveAcpArgs(raw: string | undefined): string | null {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed) return null;
+  if (detectInlineSecretPattern([trimmed]) || redactSecretString(trimmed).replacedCount > 0) {
+    return "Plaintext credentials or secret tokens are not allowed in customArgs; store credentials in the Secret Store instead.";
+  }
+  const tokens = tokenizeArgs(trimmed);
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (tok.startsWith("-")) {
+      const eq = tok.indexOf("=");
+      if (eq > 0) {
+        const flag = tok.slice(0, eq);
+        const val = tok.slice(eq + 1);
+        if (isSensitiveArgFlag(flag) && val.trim().length > 0) {
+          return `Plaintext credential value for '${flag}' is not allowed in customArgs; store credentials in the Secret Store instead.`;
+        }
+        if (isSensitiveKeyValue(val) || SENSITIVE_HEADER_VALUE_RE.test(val)) {
+          return "Plaintext credential assignment is not allowed in customArgs; store credentials in the Secret Store instead.";
+        }
+      } else if (isSensitiveArgFlag(tok)) {
+        const next = tokens[i + 1];
+        if (next !== undefined && next.trim().length > 0) {
+          return `Plaintext credential value for '${tok}' is not allowed in customArgs; store credentials in the Secret Store instead.`;
+        }
+      }
+      continue;
+    }
+    if (isSensitiveKeyValue(tok) || SENSITIVE_HEADER_VALUE_RE.test(tok)) {
+      return "Plaintext credential assignment is not allowed in customArgs; store credentials in the Secret Store instead.";
+    }
+  }
+  return null;
+}
+
+/** Defensively redacts sensitive CLI flag values, env assignments, and inline secret patterns for safe display/persistence. */
+export function redactAcpArgsForPreview(args: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const tok = args[i]!;
+    if (tok.startsWith("-")) {
+      const eq = tok.indexOf("=");
+      if (eq > 0) {
+        const flag = tok.slice(0, eq);
+        const val = tok.slice(eq + 1);
+        if (isSensitiveArgFlag(flag) && val.trim().length > 0) {
+          out.push(`${flag}=[REDACTED]`);
+        } else if (isSensitiveKeyValue(val)) {
+          const innerEq = val.indexOf("=");
+          out.push(`${flag}=${val.slice(0, innerEq)}=[REDACTED]`);
+        } else if (SENSITIVE_HEADER_VALUE_RE.test(val)) {
+          const colon = val.indexOf(":");
+          out.push(`${flag}=${val.slice(0, colon)}: [REDACTED]`);
+        } else {
+          out.push(redactSecretString(tok).value);
+        }
+      } else if (isSensitiveArgFlag(tok)) {
+        out.push(tok);
+        if (i + 1 < args.length) {
+          out.push("[REDACTED]");
+          i += 1;
+        }
+      } else {
+        out.push(redactSecretString(tok).value);
+      }
+      continue;
+    }
+    if (isSensitiveKeyValue(tok)) {
+      const eq = tok.indexOf("=");
+      out.push(`${tok.slice(0, eq)}=[REDACTED]`);
+    } else if (SENSITIVE_HEADER_VALUE_RE.test(tok)) {
+      const colon = tok.indexOf(":");
+      out.push(`${tok.slice(0, colon)}: [REDACTED]`);
+    } else {
+      out.push(redactSecretString(tok).value);
+    }
+  }
+  return out;
+}
+
+/** Defensively redacts sensitive tokens inside a raw `customArgs` or `commandPreview` string (preserves clean strings unchanged). */
+export function redactAcpCommandPreview(raw: string | undefined): string {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed) return "";
+  if (!detectSensitiveAcpArgs(trimmed)) return trimmed;
+  const redactedTokens = redactAcpArgsForPreview(tokenizeArgs(trimmed));
+  return redactSecretString(redactedTokens.join(" ")).value;
 }
 
 function resolveHomeDir(env: NodeJS.ProcessEnv): string {
@@ -361,7 +486,8 @@ export function buildAcpLaunchSpec(
   }
 
   const displayBin = binaryPath ?? (config.binaryPath?.trim() || preset.defaultCommand || "<未配置命令>");
-  const commandPreview = [displayBin, ...args].join(" ").trim();
+  const previewArgs = redactAcpArgsForPreview(args);
+  const commandPreview = redactSecretString([displayBin, ...previewArgs].join(" ").trim()).value;
   return { preset, binaryPath, args, commandPreview };
 }
 

@@ -462,23 +462,35 @@ export class WorkSessionManager {
     const sourceSpec = parseTaskSpec(sourceSession.taskSpecJson);
     const sourceOwnerId = sourceSession.parentSessionId ?? sourceSpec.parentSessionId ?? null;
     const sourceOwner = sourceOwnerId ? this.db.getSession(sourceOwnerId) : null;
-    const targetParent = params.targetParentSessionId ? this.db.getSession(params.targetParentSessionId) : null;
+    const targetParentId = params.targetParentSessionId?.trim() || null;
+    const targetParent = targetParentId ? this.db.getSession(targetParentId) : null;
+    const effectiveCallerScope = params.callerScope ?? this.gateway?.getChannelDataScope("companion");
 
-    if (params.callerScope === "public_only" && sourceSession.dataClass !== "public") {
+    if (effectiveCallerScope === "public_only" && sourceSession.dataClass !== "public") {
       throw new Error(`Cross-visibility handoff denied: public_only caller cannot hand off non-public work session "${sourceId}".`);
     }
 
-    // A06 cross-visibility guard: side chats and distinct parent sessions cannot read each other's work sessions.
+    if (targetParentId && !targetParent) {
+      throw new Error(`Cross-visibility handoff denied: target parent session "${targetParentId}" not found.`);
+    }
+
+    // A06 cross-visibility guard: side chats and distinct parent sessions cannot read each other's work sessions,
+    // and an owned work session can NEVER be detached into an orphan (`parentSessionId: null`) handoff worker.
     if (targetParent?.channel === "web_sidechat") {
-      if (sourceOwnerId !== params.targetParentSessionId) {
+      if (sourceOwnerId !== targetParentId) {
         throw new Error(`Cross-visibility handoff denied: side chat cannot hand off from work session "${sourceId}".`);
       }
     } else if (sourceOwner?.channel === "web_sidechat") {
-      if (params.targetParentSessionId !== sourceOwnerId) {
+      if (targetParentId !== sourceOwnerId) {
         throw new Error(`Cross-visibility handoff denied: private side-chat work session "${sourceId}" cannot be handed off outside its side chat.`);
       }
-    } else if (sourceOwnerId && params.targetParentSessionId && sourceOwnerId !== params.targetParentSessionId) {
-      throw new Error(`Cross-visibility handoff denied: work session "${sourceId}" belongs to a different parent session.`);
+    } else if (sourceOwnerId) {
+      if (!targetParentId) {
+        throw new Error(`Cross-visibility handoff denied: parentSessionId is required to hand off owned work session "${sourceId}".`);
+      }
+      if (sourceOwnerId !== targetParentId) {
+        throw new Error(`Cross-visibility handoff denied: work session "${sourceId}" belongs to a different parent session.`);
+      }
     }
 
     // V05 restricted data-class isolation guard.
@@ -592,7 +604,11 @@ export class WorkSessionManager {
       throw new Error(`Invalid nodePolicy: ${String(params.nodePolicy)}`);
     }
     const effectiveExplicitExecutor = resolveExplicitExecutorChoice(params.executor, params.acpAgentId);
-    const target = this.executor.resolveExecutionTarget?.({ profile: params.profile ?? "general", explicitExecutor: effectiveExplicitExecutor }) ?? {
+    const target = this.executor.resolveExecutionTarget?.({
+      profile: params.profile ?? "general",
+      explicitExecutor: effectiveExplicitExecutor,
+      acpAgentId: params.acpAgentId?.trim() || undefined,
+    }) ?? {
       executorName: this.executor.name,
       budgetCapMode: this.executor.budgetCapMode ?? "hard_cap",
       isExternal: this.executor.name !== "runtime_worker",
@@ -857,7 +873,12 @@ export class WorkSessionManager {
       spec.pendingRevision = nextTaskRevision;
     }
     const effectiveExplicitExecutor = resolveExplicitExecutorChoice(spec.executor, spec.acpAgentId);
-    const targetInfo = this.executor.resolveExecutionTarget?.({ profile: spec.profile ?? "general", explicitExecutor: effectiveExplicitExecutor });
+    const targetInfo = this.executor.resolveExecutionTarget?.({
+      profile: spec.profile ?? "general",
+      explicitExecutor: effectiveExplicitExecutor,
+      acpAgentId: spec.acpAgentId?.trim() || undefined,
+      allowDisabled: action !== "resume",
+    });
     const canLiveSteerExternal = action === "update" && session.status === "active" && Boolean(activeRun) && Boolean(note?.trim())
       && targetInfo?.isExternal === true && typeof this.executor.steer === "function" && !options?.temporaryOverride && !options?.bumpTaskRevision;
 
@@ -1070,7 +1091,12 @@ export class WorkSessionManager {
     if (hadPendingRevision) initSpec.pendingRevision = null;
     const prior = this.sideEffects.listExecutions(workSessionId, 12);
     const effectiveExplicitExecutor = resolveExplicitExecutorChoice(initSpec.executor, initSpec.acpAgentId);
-    const target = this.executor.resolveExecutionTarget?.({ profile: initSpec.profile ?? "general", explicitExecutor: effectiveExplicitExecutor }) ?? {
+    const target = this.executor.resolveExecutionTarget?.({
+      profile: initSpec.profile ?? "general",
+      explicitExecutor: effectiveExplicitExecutor,
+      acpAgentId: initSpec.acpAgentId?.trim() || undefined,
+      allowDisabled: true,
+    }) ?? {
       executorName: this.executor.name,
       budgetCapMode: this.executor.budgetCapMode ?? "hard_cap",
       isExternal: this.executor.name !== "runtime_worker",
@@ -1260,7 +1286,52 @@ export class WorkSessionManager {
         }),
       );
     } catch (err) {
-      const errorMessage = err instanceof Error ? err.message : String(err);
+      const errorMessage = (err instanceof Error ? err.message : String(err)).trim() || "Work executor threw an unknown error.";
+      const clippedError = errorMessage.slice(0, 500);
+      const finishedAt = new Date().toISOString();
+      let transitionedToPaused = false;
+      try {
+        this.db.raw.transaction(() => {
+          const cur = this.db.getSession(workSessionId);
+          const sameAttemptFence = Boolean(cur)
+            && this.runTokens.get(workSessionId) === token
+            && (cur!.taskRevision ?? 1) === taskRevision
+            && this.activeAttempts.get(workSessionId) === attempt.id
+            && this.ownerGeneration === ownerGeneration;
+          const nextAttemptStatus = !cur
+            ? "failed"
+            : cur.status === "cancelled"
+              ? "cancelled"
+              : sameAttemptFence
+                ? "paused"
+                : "superseded";
+          if (this.db.getWorkAttempt(attempt.id)) {
+            this.db.updateWorkAttempt(attempt.id, {
+              status: nextAttemptStatus,
+              errorText: clippedError,
+              finishedAt,
+            });
+          }
+          if (cur && cur.status === "active" && sameAttemptFence) {
+            const curSpec = parseTaskSpec(cur.taskSpecJson);
+            this.db.updateSessionTaskSpec(workSessionId, JSON.stringify({ ...curSpec, pauseReason: clippedError }));
+            this.db.updateSessionStatus(workSessionId, "paused");
+            transitionedToPaused = true;
+          }
+        }).immediate();
+      } catch {
+        // Ignore DB persistence failure if database closed during shutdown.
+      }
+      if (this.activeAttempts.get(workSessionId) === attempt.id) {
+        this.activeAttempts.delete(workSessionId);
+      }
+      if (transitionedToPaused) {
+        try {
+          this.runtime.emit({ type: "work.updated", sessionId: workSessionId, status: "paused" });
+        } catch {
+          // Ignore event emit failure during shutdown.
+        }
+      }
       this.notifyWorkCompleted({
         workSessionId,
         status: "failed",
@@ -1269,7 +1340,7 @@ export class WorkSessionManager {
         nodeId,
         taskKind: initSpec.taskKind ?? current.taskKind ?? null,
         durationMs: Math.max(0, Date.now() - attemptStartedAtMs),
-        errorText: errorMessage.slice(0, 500),
+        errorText: clippedError,
       });
       finishAttemptTrace("error", { error: errorMessage.slice(0, 300) }, "work_attempt_exception");
       throw err;

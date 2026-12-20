@@ -10,7 +10,7 @@ import type { TaskExecutionRequest, TaskExecutionResult, TaskExecutor } from "..
 import { AcpCapabilityStore } from "../src/agent/orchestration/acp_capability_store.ts";
 import { AcpExecutor, type AcpTaskExecutionResult } from "../src/agent/orchestration/executors/acp_executor.ts";
 import {
-  ALL_ACP_AGENT_IDS, listAcpAgentPresets, probeAcpAgentStatus, resolveAcpBinary,
+  ALL_ACP_AGENT_IDS, buildAcpLaunchSpec, listAcpAgentPresets, probeAcpAgentStatus, resolveAcpBinary,
 } from "../src/agent/orchestration/executors/acp_registry.ts";
 import { WorkExecutorRouter } from "../src/agent/orchestration/executors/executor_router.ts";
 import { LocalFileSecretStore } from "../src/kernel/cred_broker.ts";
@@ -884,6 +884,272 @@ describe("Phase 1 — Multi-ACP Orchestration Pool & Capability Registry", () =>
       expect(app.db.getTableNames()).toHaveLength(14);
     } finally {
       app.shutdown();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("P1-1: enforces profile.enabled on resolveExecutionTarget, router.execute, and direct AcpExecutor.execute without spawning disabled agents", async () => {
+    const root = makeTempDir("alcor-acp-disabled-");
+    const dataDir = path.join(root, "data");
+    const logFile = path.join(root, "disabled-acp.jsonl");
+    const verFile = path.join(root, "codex.ver");
+    fs.writeFileSync(verFile, "codex-acp 2.0.0\n");
+    const mockCodex = createConfigurableMockAcpBinary({
+      dir: path.join(root, "bins"),
+      filename: "mock-codex-acp",
+      agentLabel: "codex_worker",
+      versionFile: verFile,
+      logFile,
+    });
+    const fakeHome = path.join(root, "empty-home");
+    fs.mkdirSync(fakeHome, { recursive: true });
+    const isolatedEnv: NodeJS.ProcessEnv = { ...process.env, HOME: fakeHome };
+    const db = new KernelDatabase({ dataDir, migrationsDir });
+    const acpExecutor = new AcpExecutor({ defaultCwd: root, env: isolatedEnv });
+    const router = new WorkExecutorRouter(db, makeStubInternalExecutor(), acpExecutor);
+
+    try {
+      router.updateSettings({ codingExecutor: "acp", acpAgentId: "codex" });
+      router.updateProfile("codex", {
+        enabled: false,
+        binaryPath: mockCodex,
+        worktreeIsolation: false,
+      });
+
+      expect(() => router.resolveExecutionTarget({ profile: "coding", explicitExecutor: "codex" }))
+        .toThrow("ACP agent 'codex' is disabled in executor settings.");
+      expect(() => router.resolveExecutionTarget({ profile: "coding", acpAgentId: "codex" }))
+        .toThrow("ACP agent 'codex' is disabled in executor settings.");
+      expect(() => router.resolveExecutionTarget({ profile: "coding", explicitExecutor: "acp", acpAgentId: "codex" }))
+        .toThrow("ACP agent 'codex' is disabled in executor settings.");
+      expect(() => router.resolveExecutionTarget({ profile: "coding" }))
+        .toThrow("ACP agent 'codex' is disabled in executor settings.");
+      // Explicit internal executor remains usable even when active ACP agent is disabled.
+      expect(router.resolveExecutionTarget({ profile: "coding", explicitExecutor: "internal" }).isExternal).toBe(false);
+
+      const sess = db.createSession({
+        kind: "work",
+        title: "Disabled Codex Run",
+        channel: "work",
+        dataClass: "personal",
+        taskSpecJson: JSON.stringify({ profile: "coding", executor: "codex", acpAgentId: "codex", cwd: root }),
+      });
+
+      const routerRes = await router.execute({
+        workSession: sess,
+        prompt: "Do not spawn",
+        dataClass: "personal",
+        cwd: root,
+        agentId: "codex",
+      });
+      expect(routerRes.error).toBe("ACP agent 'codex' is disabled in executor settings.");
+      expect(readJsonl(logFile)).toEqual([]);
+
+      // Direct AcpExecutor.execute() also hard-rejects disabled profiles.
+      const directRes = await acpExecutor.execute({
+        workSession: sess,
+        prompt: "Do not spawn directly",
+        dataClass: "personal",
+        cwd: root,
+        agentId: "codex",
+      });
+      expect(directRes.error).toBe("ACP agent 'codex' is disabled in executor settings.");
+      expect(readJsonl(logFile)).toEqual([]);
+
+      // Re-enabling allows execution cleanly.
+      router.updateProfile("codex", { enabled: true });
+      const enabledRes = await router.execute({
+        workSession: sess,
+        prompt: "Now spawn cleanly",
+        dataClass: "personal",
+        cwd: root,
+        agentId: "codex",
+      });
+      expect(enabledRes.error).toBeUndefined();
+      expect(enabledRes.outputText).toContain("DONE:codex_worker");
+
+      // Legacy updateSettings configuring `custom` with binaryPath auto-enables `custom`.
+      router.updateSettings({
+        codingExecutor: "acp",
+        acpAgentId: "custom",
+        acpBinaryPath: mockCodex,
+        acpWorktreeIsolation: false,
+      });
+      expect(router.getProfile("custom").enabled).toBe(true);
+      expect(router.resolveExecutionTarget({ profile: "coding", explicitExecutor: "custom" }).isExternal).toBe(true);
+    } finally {
+      await router.dispose();
+      db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("P1-2 & P2-2: rejects inline secrets in customArgs, redacts commandPreview & legacy state, and enforces strict boolean types", () => {
+    const root = makeTempDir("alcor-acp-secrets-bools-");
+    const dataDir = path.join(root, "data");
+    const fakeHome = path.join(root, "empty-home");
+    fs.mkdirSync(fakeHome, { recursive: true });
+    const isolatedEnv: NodeJS.ProcessEnv = { HOME: fakeHome, PATH: "/usr/bin:/bin" };
+    const db = new KernelDatabase({ dataDir, migrationsDir });
+    const feedbackLedger = new FeedbackLedger(db);
+    const acpExecutor = new AcpExecutor({ env: isolatedEnv });
+    const router = new WorkExecutorRouter(db, makeStubInternalExecutor(), acpExecutor);
+    const capStore = new AcpCapabilityStore(db, router, feedbackLedger);
+
+    try {
+      // P1-2: Reject inline secrets and credential CLI flags/env patterns in customArgs.
+      const forbiddenCustomArgs = [
+        "--api-key sk-proj-1234567890abcdef1234567890abcdef",
+        "--api_key literal-key-value",
+        "--token my-secret-token",
+        "--access-token=tok_abc123",
+        "--secret supersecret",
+        "--password hunter2",
+        "OPENAI_API_KEY=literal-env-secret",
+        "KEY=secret",
+      ];
+      for (const badArgs of forbiddenCustomArgs) {
+        expect(() => router.updateProfile("codex", { customArgs: badArgs })).toThrow(/customArgs|credential|secret/i);
+        expect(() => router.updateSettings({ acpAgentId: "codex", acpCustomArgs: badArgs })).toThrow(/acpCustomArgs|credential|secret/i);
+      }
+
+      // Clean flags including --max-tokens remain allowed!
+      router.updateProfile("codex", { customArgs: "--verbose --max-tokens 4096 --profile review" });
+      expect(router.getProfile("codex").customArgs).toBe("--verbose --max-tokens 4096 --profile review");
+
+      // Defensive commandPreview redaction in buildAcpLaunchSpec.
+      const spec = buildAcpLaunchSpec(
+        {
+          agentId: "codex",
+          binaryPath: "/opt/bin/codex-acp",
+          customArgs: ["--api-key", "sk-proj-1234567890abcdef1234567890", "--token=literal_tok", "KEY=secret_val", "--verbose"],
+        },
+        isolatedEnv,
+      );
+      expect(spec.commandPreview).toContain("--api-key [REDACTED]");
+      expect(spec.commandPreview).toContain("--token=[REDACTED]");
+      expect(spec.commandPreview).toContain("KEY=[REDACTED]");
+      expect(spec.commandPreview).toContain("--verbose");
+      expect(spec.commandPreview).not.toContain("sk-proj-1234567890abcdef1234567890");
+      expect(spec.commandPreview).not.toContain("literal_tok");
+      expect(spec.commandPreview).not.toContain("secret_val");
+
+      // Legacy persisted state.json containing raw secrets must never leak via getSettings() or getRosterSnapshot().
+      const rawSettings = router.getSettings();
+      rawSettings.acpProfiles.codex.customArgs = "--api-key legacy-secret-999 --verbose";
+      rawSettings.acpCustomArgs = "--api-key legacy-secret-999 --verbose";
+      db.setState("external_executor_settings_v2", JSON.stringify(rawSettings));
+      db.setState("acp_capability_cards_v1", JSON.stringify({
+        schemaVersion: 1,
+        cards: {
+          "local::codex": {
+            nodeId: "local",
+            agentId: "codex",
+            available: true,
+            authenticated: true,
+            version: "1.0.0",
+            lastKnownVersion: "1.0.0",
+            previousVersion: null,
+            binaryPath: "/opt/bin/codex-acp",
+            commandPreview: "/opt/bin/codex-acp --api-key legacy-secret-999 --token=legacy-tok-888",
+            detail: "ok",
+            needsResearch: false,
+            versionChangedAt: null,
+            lastProbedAt: new Date().toISOString(),
+          },
+        },
+        outcomes: [],
+        updatedAt: new Date().toISOString(),
+      }));
+
+      const loadedSettings = router.getSettings();
+      expect(loadedSettings.acpProfiles.codex.customArgs).not.toContain("legacy-secret-999");
+      expect(loadedSettings.acpProfiles.codex.customArgs).toContain("[REDACTED]");
+
+      const roster = capStore.getRosterSnapshot();
+      const codexCard = roster.entries.find((e) => e.agentId === "codex")!;
+      expect(codexCard.commandPreview).not.toContain("legacy-secret-999");
+      expect(codexCard.commandPreview).not.toContain("legacy-tok-888");
+      expect(codexCard.commandPreview).toContain("[REDACTED]");
+
+      // P2-2: Strict boolean validation rejects "false", 1, null for all boolean profile/settings fields.
+      for (const badVal of ["false", "true", 1, 0, null] as unknown[]) {
+        expect(() => router.updateProfile("codex", { enabled: badVal as boolean })).toThrow(/boolean/i);
+        expect(() => router.updateProfile("codex", { sandbox: badVal as boolean })).toThrow(/boolean/i);
+        expect(() => router.updateProfile("codex", { worktreeIsolation: badVal as boolean })).toThrow(/boolean/i);
+        expect(() => router.updateSettings({ acpSandbox: badVal })).toThrow(/boolean/i);
+        expect(() => router.updateSettings({ acpWorktreeIsolation: badVal })).toThrow(/boolean/i);
+        expect(() => router.updateSettings({ acpProfiles: { codex: { enabled: badVal } } })).toThrow(/boolean/i);
+      }
+      // Valid booleans still succeed cleanly.
+      router.updateProfile("codex", { enabled: false, sandbox: false, worktreeIsolation: false });
+      expect(router.getProfile("codex")).toMatchObject({ enabled: false, sandbox: false, worktreeIsolation: false });
+    } finally {
+      db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("P2-1: cleans up and deactivates stale nodeId capability cards when a profile migrates to another node", () => {
+    const root = makeTempDir("alcor-acp-node-migrate-");
+    const dataDir = path.join(root, "data");
+    const fakeHome = path.join(root, "empty-home");
+    const logFile = path.join(root, "node-migrate.jsonl");
+    const verFile = path.join(root, "codex.ver");
+    fs.mkdirSync(fakeHome, { recursive: true });
+    fs.writeFileSync(verFile, "codex-acp 3.0.0\n");
+
+    const mockCodex = createConfigurableMockAcpBinary({
+      dir: path.join(root, "bins"),
+      filename: "codex-acp",
+      agentLabel: "codex",
+      versionFile: verFile,
+      logFile,
+    });
+    const isolatedEnv: NodeJS.ProcessEnv = { HOME: fakeHome, PATH: "/usr/bin:/bin" };
+    const db = new KernelDatabase({ dataDir, migrationsDir });
+    const feedbackLedger = new FeedbackLedger(db);
+    const acpExecutor = new AcpExecutor({ env: isolatedEnv });
+    const router = new WorkExecutorRouter(db, makeStubInternalExecutor(), acpExecutor);
+    const store = new AcpCapabilityStore(db, router, feedbackLedger);
+
+    try {
+      router.updateProfile("codex", {
+        enabled: true,
+        nodeId: "local",
+        binaryPath: mockCodex,
+        model: "gpt-5-codex",
+      });
+
+      const initialSnap = store.refreshStatuses();
+      expect(initialSnap.readyCount).toBe(1);
+      expect(initialSnap.entries.filter((e) => e.agentId === "codex")).toHaveLength(1);
+      expect(initialSnap.entries.find((e) => e.agentId === "codex" && e.nodeId === "local")?.ready).toBe(true);
+
+      // Migrate codex from "local" -> "mac-mini"
+      router.updateProfile("codex", { nodeId: "mac-mini" });
+
+      // Even BEFORE refreshStatuses(), stale local::codex MUST NOT be treated as ready/enabled!
+      const beforeRefresh = store.getRosterSnapshot();
+      const staleLocalBefore = beforeRefresh.entries.find((e) => e.agentId === "codex" && e.nodeId === "local");
+      expect(staleLocalBefore).toBeDefined();
+      expect(staleLocalBefore!.enabled).toBe(false);
+      expect(staleLocalBefore!.ready).toBe(false);
+      expect(beforeRefresh.readyCount).toBe(0);
+      expect(store.renderRosterForPrompt()).toBe("");
+
+      // After refreshStatuses(), stale local::codex card is removed completely and only mac-mini::codex remains.
+      const afterRefresh = store.refreshStatuses();
+      const codexEntries = afterRefresh.entries.filter((e) => e.agentId === "codex");
+      expect(codexEntries).toHaveLength(1);
+      expect(codexEntries[0]!.nodeId).toBe("mac-mini");
+      expect(codexEntries[0]!.ready).toBe(true);
+      expect(afterRefresh.readyCount).toBe(1);
+      const rosterPrompt = store.renderRosterForPrompt();
+      expect(rosterPrompt).toContain("node=mac-mini");
+      expect(rosterPrompt).not.toContain("node=local");
+    } finally {
+      db.close();
       fs.rmSync(root, { recursive: true, force: true });
     }
   });

@@ -994,8 +994,17 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     const validExec = typeof b.executor === "string" && VALID_EXECUTOR_CHOICES.has(b.executor);
     const validAgentId = typeof b.acpAgentId === "string"
       && (VALID_ACP_AGENT_IDS.has(b.acpAgentId as AcpAgentPresetId) || b.acpAgentId === "pi");
+    const parentSessionId = typeof b.parentSessionId === "string" && b.parentSessionId.trim()
+      ? b.parentSessionId.trim()
+      : null;
+    const handoffFromWorkSessionId = typeof b.handoffFromWorkSessionId === "string" && b.handoffFromWorkSessionId.trim()
+      ? b.handoffFromWorkSessionId.trim()
+      : undefined;
+    if (handoffFromWorkSessionId && !parentSessionId) {
+      return err("parentSessionId is required when handoffFromWorkSessionId is specified.", 400);
+    }
     const { workSession, completion } = deps.workSessions.spawnWorkSession({
-      parentSessionId: b.parentSessionId ?? null, title: b.title, goal: b.goal, dataClass: parseClass(b.dataClass) ?? "personal",
+      parentSessionId, title: b.title, goal: b.goal, dataClass: parseClass(b.dataClass) ?? "personal",
       profile: b.profile === "coding" ? "coding" : "general",
       executor: validExec ? (b.executor as WorkExecutorChoice) : undefined,
       acpAgentId: validAgentId ? b.acpAgentId : undefined,
@@ -1003,9 +1012,10 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       hardBudget: b.hardBudget === true,
       projectId: typeof b.projectId === "string" ? b.projectId : undefined,
       taskKind: typeof b.taskKind === "string" ? b.taskKind : undefined,
-      handoffFromWorkSessionId: typeof b.handoffFromWorkSessionId === "string" ? b.handoffFromWorkSessionId : undefined,
+      handoffFromWorkSessionId,
       nodeId: typeof b.nodeId === "string" ? b.nodeId : undefined,
       nodePolicy: typeof b.nodePolicy === "string" ? (b.nodePolicy as NodeExecutionPolicy) : undefined,
+      callerScope: deps.gateway.getChannelDataScope("companion"),
       allowRestrictedModelEgress: b.allowRestrictedModelEgress === true,
     });
     if (url.searchParams.get("sync") === "true") { await completion; return json({ detail: deps.workSessions.getWorkSessionDetail(workSession.id) }, 201); }
@@ -1365,6 +1375,9 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     }
     if (p === "/api/settings/executors" && m === "PUT") {
       const patch = await readJson<Record<string, unknown>>(req);
+      if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+        return err("Executor settings payload must be a JSON object.", 400);
+      }
       return json(deps.executorRouter.updateSettings(patch));
     }
     const profileM = /^\/api\/settings\/executors\/profiles\/([^/]+)$/.exec(p);

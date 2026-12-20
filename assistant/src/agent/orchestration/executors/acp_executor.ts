@@ -2351,6 +2351,16 @@ export class AcpExecutor implements TaskExecutor {
     const taskRevision = request.workSession.taskRevision ?? 1;
     const agentId = this.resolveAgentId(request.agentId);
     const agentConfig = this.resolveAgentRuntimeConfig(agentId);
+    if (!agentConfig.enabled) {
+      return {
+        outputText: "",
+        toolExecutions: [],
+        aborted: false,
+        agentId,
+        nodeId: agentConfig.nodeId,
+        error: `ACP agent '${agentId}' is disabled in executor settings.`,
+      };
+    }
     const attemptId = request.attemptId ?? crypto.randomUUID().slice(0, 10);
 
     const activeTrace = getCurrentTraceContext();

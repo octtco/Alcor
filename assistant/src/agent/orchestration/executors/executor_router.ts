@@ -4,7 +4,7 @@ import type { TaskExecutionRequest, TaskExecutionResult, TaskExecutor } from "..
 import { AcpExecutor, type AcpEffortLevel, type AcpExecutionMode } from "./acp_executor.ts";
 import {
   ALL_ACP_AGENT_IDS, createDefaultAcpAgentProfile, createDefaultAcpProfiles, DEFAULT_ACP_NODE_ID,
-  listAcpAgentPresets, parseArgsString, VALID_ACP_AGENT_IDS,
+  detectSensitiveAcpArgs, listAcpAgentPresets, parseArgsString, redactAcpCommandPreview, VALID_ACP_AGENT_IDS,
   type AcpAgentPresetId, type AcpAgentPresetMeta, type AcpAgentProfile, type AcpAgentStatus,
 } from "./acp_registry.ts";
 
@@ -75,13 +75,33 @@ function cloneProfiles(
   return defaults;
 }
 
+function parseBooleanField(fieldName: string, value: unknown, fallback: boolean, strict: boolean): boolean {
+  if (typeof value === "boolean") return value;
+  if (!strict) return fallback;
+  throw new Error(`${fieldName} must be a boolean.`);
+}
+
+function sanitizeCustomArgsField(fieldName: string, value: unknown, strict: boolean): string {
+  const raw = String(value).trim();
+  const clipped = raw.slice(0, 500);
+  const secretReason = detectSensitiveAcpArgs(raw) ?? detectSensitiveAcpArgs(clipped);
+  if (secretReason) {
+    if (strict) {
+      throw new Error(`${fieldName}: ${secretReason}`);
+    }
+    return redactAcpCommandPreview(clipped).slice(0, 500);
+  }
+  return clipped;
+}
+
 function sanitizeProfilePatch(
   agentId: AcpAgentPresetId,
   patch: Record<string, unknown>,
   base: AcpAgentProfile,
+  strict = true,
 ): AcpAgentProfile {
   const next: AcpAgentProfile = { ...base, agentId };
-  if (patch.enabled !== undefined) next.enabled = Boolean(patch.enabled);
+  if (patch.enabled !== undefined) next.enabled = parseBooleanField(`enabled for ${agentId}`, patch.enabled, base.enabled, strict);
   if (patch.nodeId !== undefined) {
     const cleaned = String(patch.nodeId).trim().slice(0, 80);
     next.nodeId = cleaned || DEFAULT_ACP_NODE_ID;
@@ -90,7 +110,7 @@ function sanitizeProfilePatch(
     next.roleTag = String(patch.roleTag).trim().slice(0, 80) || createDefaultAcpAgentProfile(agentId).roleTag;
   }
   if (patch.binaryPath !== undefined) next.binaryPath = String(patch.binaryPath).trim().slice(0, 300);
-  if (patch.customArgs !== undefined) next.customArgs = String(patch.customArgs).trim().slice(0, 500);
+  if (patch.customArgs !== undefined) next.customArgs = sanitizeCustomArgsField(`customArgs for ${agentId}`, patch.customArgs, strict);
   if (patch.mode !== undefined) {
     if (!VALID_MODES.has(patch.mode as AcpExecutionMode)) {
       throw new Error(`Invalid acpMode for ${agentId}: ${String(patch.mode)}`);
@@ -104,8 +124,10 @@ function sanitizeProfilePatch(
     }
     next.effort = patch.effort as AcpEffortLevel;
   }
-  if (patch.sandbox !== undefined) next.sandbox = Boolean(patch.sandbox);
-  if (patch.worktreeIsolation !== undefined) next.worktreeIsolation = Boolean(patch.worktreeIsolation);
+  if (patch.sandbox !== undefined) next.sandbox = parseBooleanField(`sandbox for ${agentId}`, patch.sandbox, base.sandbox, strict);
+  if (patch.worktreeIsolation !== undefined) {
+    next.worktreeIsolation = parseBooleanField(`worktreeIsolation for ${agentId}`, patch.worktreeIsolation, base.worktreeIsolation, strict);
+  }
   if (patch.timeoutSec !== undefined) {
     const n = Number(patch.timeoutSec);
     if (!Number.isFinite(n) || n < 30 || n > 3600) {
@@ -131,7 +153,7 @@ function mirrorActiveProfileToTopLevel(settings: ExternalExecutorSettings): Exte
   };
 }
 
-function sanitizeSettings(patch: Record<string, unknown>, base: ExternalExecutorSettings): ExternalExecutorSettings {
+function sanitizeSettings(patch: Record<string, unknown>, base: ExternalExecutorSettings, strict = true): ExternalExecutorSettings {
   const nextProfiles = cloneProfiles(base.acpProfiles);
   const next: ExternalExecutorSettings = {
     ...base,
@@ -152,7 +174,7 @@ function sanitizeSettings(patch: Record<string, unknown>, base: ExternalExecutor
       if (!VALID_ACP_AGENT_IDS.has(key as AcpAgentPresetId)) continue;
       if (!rawProfile || typeof rawProfile !== "object" || Array.isArray(rawProfile)) continue;
       const agentId = key as AcpAgentPresetId;
-      nextProfiles[agentId] = sanitizeProfilePatch(agentId, rawProfile as Record<string, unknown>, nextProfiles[agentId]);
+      nextProfiles[agentId] = sanitizeProfilePatch(agentId, rawProfile as Record<string, unknown>, nextProfiles[agentId], strict);
     }
   }
 
@@ -203,7 +225,7 @@ function sanitizeSettings(patch: Record<string, unknown>, base: ExternalExecutor
     }
   }
   if (patch.acpCustomArgs !== undefined) {
-    const parsed = String(patch.acpCustomArgs).trim().slice(0, 500);
+    const parsed = sanitizeCustomArgsField("acpCustomArgs", patch.acpCustomArgs, strict);
     if (shouldApplyLegacyField("customArgs", parsed, base.acpCustomArgs)) {
       activeProfile.customArgs = parsed;
       touchedActiveLegacyField = true;
@@ -235,17 +257,21 @@ function sanitizeSettings(patch: Record<string, unknown>, base: ExternalExecutor
       touchedActiveLegacyField = true;
     }
   }
-  const sandbox = patch.acpSandbox ?? patch.agySandbox;
-  if (sandbox !== undefined) {
-    const parsed = Boolean(sandbox);
+  const hasAcpSandbox = Object.prototype.hasOwnProperty.call(patch, "acpSandbox") && patch.acpSandbox !== undefined;
+  const hasAgySandbox = Object.prototype.hasOwnProperty.call(patch, "agySandbox") && patch.agySandbox !== undefined;
+  if (hasAcpSandbox || hasAgySandbox) {
+    const rawSandbox = hasAcpSandbox ? patch.acpSandbox : patch.agySandbox;
+    const parsed = parseBooleanField(hasAcpSandbox ? "acpSandbox" : "agySandbox", rawSandbox, base.acpSandbox, strict);
     if (shouldApplyLegacyField("sandbox", parsed, base.acpSandbox)) {
       activeProfile.sandbox = parsed;
       touchedActiveLegacyField = true;
     }
   }
-  const wt = patch.acpWorktreeIsolation ?? patch.agyWorktreeIsolation;
-  if (wt !== undefined) {
-    const parsed = Boolean(wt);
+  const hasAcpWt = Object.prototype.hasOwnProperty.call(patch, "acpWorktreeIsolation") && patch.acpWorktreeIsolation !== undefined;
+  const hasAgyWt = Object.prototype.hasOwnProperty.call(patch, "agyWorktreeIsolation") && patch.agyWorktreeIsolation !== undefined;
+  if (hasAcpWt || hasAgyWt) {
+    const rawWt = hasAcpWt ? patch.acpWorktreeIsolation : patch.agyWorktreeIsolation;
+    const parsed = parseBooleanField(hasAcpWt ? "acpWorktreeIsolation" : "agyWorktreeIsolation", rawWt, base.acpWorktreeIsolation, strict);
     if (shouldApplyLegacyField("worktreeIsolation", parsed, base.acpWorktreeIsolation)) {
       activeProfile.worktreeIsolation = parsed;
       touchedActiveLegacyField = true;
@@ -265,7 +291,7 @@ function sanitizeSettings(patch: Record<string, unknown>, base: ExternalExecutor
   if (touchedActiveLegacyField) {
     const activeExplicitlyDisabledInProfiles = activeProfilePatched
       && (rawActiveProfilePatch as { enabled?: unknown }).enabled === false;
-    if (activeId === "custom" && activeProfile.binaryPath && !activeExplicitlyDisabledInProfiles) {
+    if (activeId === "custom" && binPath !== undefined && activeProfile.binaryPath && !activeExplicitlyDisabledInProfiles) {
       activeProfile.enabled = true;
     }
     nextProfiles[activeId] = activeProfile;
@@ -314,7 +340,7 @@ export class WorkExecutorRouter implements TaskExecutor {
     const raw = this.db.getState(STATE_KEY) ?? this.db.getState(LEGACY_STATE_KEY);
     if (!raw) return fallback;
     try {
-      return sanitizeSettings(JSON.parse(raw) as Record<string, unknown>, fallback);
+      return sanitizeSettings(JSON.parse(raw) as Record<string, unknown>, fallback, false);
     } catch {
       // Corrupt or unparseable settings fall back cleanly to defaults
       return fallback;
@@ -478,13 +504,40 @@ export class WorkExecutorRouter implements TaskExecutor {
     };
   }
 
-  public resolveExecutionTarget(params: { profile?: "general" | "coding"; explicitExecutor?: string; acpAgentId?: string }): {
+  private resolveTargetAcpAgentId(
+    settings: ExternalExecutorSettings,
+    explicitExecutor?: string,
+    acpAgentId?: string,
+  ): AcpAgentPresetId {
+    const trimmedAgent = acpAgentId?.trim();
+    if (trimmedAgent && VALID_ACP_AGENT_IDS.has(trimmedAgent as AcpAgentPresetId)) {
+      return trimmedAgent as AcpAgentPresetId;
+    }
+    if (explicitExecutor && VALID_ACP_AGENT_IDS.has(explicitExecutor as AcpAgentPresetId)) {
+      return explicitExecutor as AcpAgentPresetId;
+    }
+    return settings.acpAgentId;
+  }
+
+  private assertAcpAgentEnabled(settings: ExternalExecutorSettings, agentId: AcpAgentPresetId): void {
+    const profile = settings.acpProfiles[agentId];
+    if (profile && profile.enabled === false) {
+      throw new Error(`ACP agent '${agentId}' is disabled in executor settings.`);
+    }
+  }
+
+  public resolveExecutionTarget(params: { profile?: "general" | "coding"; explicitExecutor?: string; acpAgentId?: string; allowDisabled?: boolean }): {
     executorName: string;
     budgetCapMode: BudgetCapMode;
     isExternal: boolean;
   } {
-    const selected = this.pickExecutor(params.profile, params.explicitExecutor, params.acpAgentId);
+    const settings = this.getSettings();
+    const selected = this.pickExecutor(params.profile, params.explicitExecutor, params.acpAgentId, settings);
     const isExternal = selected === this.acpExecutor;
+    if (isExternal && params.allowDisabled !== true) {
+      const targetAgentId = this.resolveTargetAcpAgentId(settings, params.explicitExecutor, params.acpAgentId);
+      this.assertAcpAgentEnabled(settings, targetAgentId);
+    }
     return {
       executorName: selected.name,
       budgetCapMode: selected.budgetCapMode ?? "hard_cap",
@@ -492,7 +545,12 @@ export class WorkExecutorRouter implements TaskExecutor {
     };
   }
 
-  private pickExecutor(profile?: "general" | "coding", explicitExecutor?: string, acpAgentId?: string): TaskExecutor {
+  private pickExecutor(
+    profile?: "general" | "coding",
+    explicitExecutor?: string,
+    acpAgentId?: string,
+    settings = this.getSettings(),
+  ): TaskExecutor {
     if (explicitExecutor === "internal") return this.internalExecutor;
     if (
       explicitExecutor === "acp"
@@ -504,7 +562,6 @@ export class WorkExecutorRouter implements TaskExecutor {
     if (!explicitExecutor && acpAgentId && VALID_ACP_AGENT_IDS.has(acpAgentId as AcpAgentPresetId)) {
       return this.acpExecutor;
     }
-    const settings = this.getSettings();
     if (profile === "coding" && settings.codingExecutor === "acp") return this.acpExecutor;
     return this.internalExecutor;
   }
@@ -523,8 +580,21 @@ export class WorkExecutorRouter implements TaskExecutor {
       // Malformed taskSpecJson falls back to general
     }
 
-    this.syncAcpConfig();
-    const chosen = this.pickExecutor(profile, explicitExecutor, explicitAgentId);
+    const settings = this.getSettings();
+    this.syncAcpConfig(settings);
+    const chosen = this.pickExecutor(profile, explicitExecutor, explicitAgentId, settings);
+    if (chosen === this.acpExecutor) {
+      const targetAgentId = this.resolveTargetAcpAgentId(settings, explicitExecutor, explicitAgentId);
+      const targetProfile = settings.acpProfiles[targetAgentId];
+      if (targetProfile && targetProfile.enabled === false) {
+        return {
+          outputText: "",
+          toolExecutions: [],
+          aborted: false,
+          error: `ACP agent '${targetAgentId}' is disabled in executor settings.`,
+        };
+      }
+    }
     this.activeBySession.set(request.workSession.id, chosen);
     try {
       return await chosen.execute({ ...request, agentId: explicitAgentId });
