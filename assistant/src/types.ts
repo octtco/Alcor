@@ -840,6 +840,12 @@ export interface ContextManifest {
     allowRestricted: boolean;
     trustedConversation: boolean;
   };
+  segmentedContext?: {
+    activeBlockCount: number;
+    hiddenMessageCount: number;
+    estimatedRawTokens: number;
+    estimatedProjectedTokens: number;
+  };
   wireInputHash: string;
 }
 

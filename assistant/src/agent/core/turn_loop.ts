@@ -1,4 +1,5 @@
 import { chatOptions, type ChatOptions } from "./chat_controls.ts";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import { BudgetExceededError, EgressBlockedError, resolveEffectiveDataClass, type KernelGateway } from "../../kernel/gateway.ts";
@@ -18,12 +19,14 @@ import { COMPANION_GROUNDING_PROTOCOL, type IdentityStore } from "../identity/id
 import { stepDownReasoningEffort } from "../providers/reasoning_capability.ts";
 import {
   buildContextManifest, buildConversationItems, buildStaticInstructions, collectDynamicTurnContext, deriveSafeTitle,
-  isImageInputRejectionError, prepareWireItems, PRIVATE_SCOPE_TOOLS, readWorkspaceImage, selectContextHistoryWithDiagnostics, toolAllowedInSession,
+  formatContextBudgetHint, isImageInputRejectionError, prepareWireItems, PRIVATE_SCOPE_TOOLS, readWorkspaceImage,
+  selectContextHistoryWithDiagnostics, toolAllowedInSession, type ContextMessage,
 } from "./context_builder.ts";
 import {
   checkpointItem, compactConversation, estimateTokens, isContextOverflowError, isTruncatedFinishReason, modelMessagesFromItems,
   repairConversationItemEdges, resolveContextWindow, withTurnContext, type CompactionEvent,
 } from "./rolling_context.ts";
+import type { SegmentedContextStore } from "./segmented_context.ts";
 import { buildToolFactCard, executeToolBatch, formatHonestError, ToolRwLock } from "./tool_executor.ts";
 
 export { buildToolFactCard } from "./tool_executor.ts";
@@ -113,6 +116,7 @@ export class SessionConcurrencyController {
 export interface RuntimeOptions {
   db: KernelDatabase; gateway: KernelGateway; identityStore?: IdentityStore; toolGateway?: KernelToolGateway;
   traceStore?: TraceStore;
+  segmentedContext?: SegmentedContextStore;
   buildLiveWorkMap?: (session: SessionRecord, scope: ChannelDataScope, allowRestricted?: boolean) => string | { text: string; dataClass: StoredDataClass } | null;
   onBeforeBotTurn?: (session: SessionRecord, userContent: string) => string | null;
   workspaceDir?: string; getBudgetSummary?: () => BudgetSummary;
@@ -124,6 +128,7 @@ export interface RuntimeOptions {
   contextAugmenter?: (p: { session: SessionRecord; userQuery: string; scope: ChannelDataScope; allowRestricted?: boolean }) => { text: string; recalledMemoryIds: string[]; dataClass: StoredDataClass } | null;
   onTurnCompleted?: (p: { session: SessionRecord; userMessage: MessageRecord; assistantMessage: MessageRecord; toolExecutions: ToolExecutionRecord[] }) => void;
 }
+export type AssistantRuntimeOptions = RuntimeOptions;
 
 export interface SendMessageInput {
   chat?: ChatOptions;
@@ -176,6 +181,7 @@ function isMessageStructurallyEligibleForLearning(msg: Pick<MessageRecord, "role
 export class AssistantRuntime {
   private readonly db: KernelDatabase;
   private readonly gateway: KernelGateway;
+  private readonly segmentedContext?: SegmentedContextStore;
   private readonly workspaceDir: string;
   private readonly concurrency: SessionConcurrencyController;
   private readonly activeControllers = new Map<string, AbortController>();
@@ -191,6 +197,7 @@ export class AssistantRuntime {
   constructor(private readonly opts: RuntimeOptions) {
     this.db = opts.db;
     this.gateway = opts.gateway;
+    this.segmentedContext = opts.segmentedContext;
     this.workspaceDir = opts.workspaceDir ?? path.join(opts.db.dataDir, "workspace");
     this.concurrency = new SessionConcurrencyController(opts.maxConcurrentSessions ?? 3);
   }
@@ -432,6 +439,7 @@ export class AssistantRuntime {
     if (!userMessage || userMessage.sessionId !== session.id || userMessage.role !== "user" || userMessage.metadata.superseded) {
       throw new Error("User message not found.");
     }
+    this.segmentedContext?.invalidateBlocksForMessages(session.id, [userMessage.id], "message_retried_latest_turn");
     const traceId = params.traceId && isValidTraceId(params.traceId) ? params.traceId : newTraceId();
     const turnSpanId = newSpanId();
     if (this.opts.traceStore) {
@@ -607,11 +615,79 @@ export class AssistantRuntime {
     const { history, excludedMessageCount, excludedReasons } = selectContextHistoryWithDiagnostics(
       allMessages, userMessage.id, scope, includedStart, maxContextMessages, initialRestrictedOptIn === true,
     );
+    let effectiveHistory: ContextMessage[] = history;
+    let segmentedProjectionMeta: {
+      activeBlockCount: number;
+      hiddenMessageCount: number;
+      estimatedRawTokens: number;
+      estimatedProjectedTokens: number;
+    } | undefined;
+    const syntheticBlockEndIds = new Map<string, string>();
+    if (session.kind === "bot" && scope !== "public_only" && this.segmentedContext && this.segmentedContext.hasActiveBlocks(session.id)) {
+      const projection = this.segmentedContext.projectMessages(session.id, history, {
+        allowRestricted: initialRestrictedOptIn === true,
+        protectedMessageIds: [userMessage.id],
+      });
+      if (projection.activeBlocks.length > 0) {
+        effectiveHistory = projection.projectedMessages.filter(
+          (m): m is ContextMessage => m.role === "user" || m.role === "assistant",
+        );
+        for (const block of projection.activeBlocks) {
+          syntheticBlockEndIds.set(`seg_${block.blockId}`, block.endMessageId);
+        }
+        segmentedProjectionMeta = {
+          activeBlockCount: projection.activeBlocks.length,
+          hiddenMessageCount: projection.hiddenMessageIds.size,
+          estimatedRawTokens: projection.estimatedRawTokens,
+          estimatedProjectedTokens: projection.estimatedProjectedTokens,
+        };
+      }
+    }
     const itemMessageIds = new Map<ModelConversationItem, string>();
-    const rawItems = buildConversationItems({ db: this.db, toolGateway: opts.toolGateway, session, history, scope, availableTools: replayableTools, itemMessageIds });
+    const rawItems = buildConversationItems({ db: this.db, toolGateway: opts.toolGateway, session, history: effectiveHistory, scope, availableTools: replayableTools, itemMessageIds });
     const items = repairConversationItemEdges(rawItems);
-    const imageAttachments = new Map(history.filter((m) => m.role === "user" && m.metadata.images?.length).map((m) => [m.id, m.metadata.images!]));
+    if (syntheticBlockEndIds.size > 0) {
+      for (const [item, msgId] of itemMessageIds) {
+        const mappedEndId = syntheticBlockEndIds.get(msgId);
+        if (mappedEndId && mappedEndId !== userMessage.id) {
+          itemMessageIds.set(item, mappedEndId);
+        }
+      }
+    }
+    const imageAttachments = new Map(
+      effectiveHistory
+        .filter((m) => m.role === "user" && !m.metadata.compressedSegment && m.metadata.images?.length)
+        .map((m) => [m.id, m.metadata.images!]),
+    );
     const currentItem = items.find((i) => itemMessageIds.get(i) === userMessage.id);
+    const compressToolRegistered = Boolean(opts.toolGateway?.getDescriptor("compress_context"));
+    const compressToolEnabled = !compressToolRegistered || enabledTools.some((t) => t.name === "compress_context" && t.effectiveMode !== "deny");
+    if (
+      session.kind === "bot"
+      && scope !== "public_only"
+      && this.segmentedContext
+      && compressToolEnabled
+      && currentItem?.type === "message"
+    ) {
+      const dynamicTokens = dynamic.blocks.length ? estimateTokens(dynamic.blocks.join("\n\n")) : 0;
+      const checkpointTokens = checkpoint ? estimateTokens(checkpointItem(checkpoint.summaryText, checkpoint.dataClass)) : 0;
+      const projectedTotalTokens = estimateTokens(instructions) + estimateTokens(enabledTools) + estimateTokens(items) + dynamicTokens + checkpointTokens;
+      const occupancyRatio = contextWindow > 0 ? projectedTotalTokens / contextWindow : 0;
+      const uncompressedCount = effectiveHistory.filter(
+        (m) => m.id !== userMessage.id && !m.metadata.compressedSegment,
+      ).length;
+      const budgetHint = formatContextBudgetHint(occupancyRatio, uncompressedCount);
+      if (budgetHint) {
+        dynamic.blocks.push(budgetHint);
+        dynamic.dynamicBlocks.push({
+          name: "context_budget_hint",
+          contentHash: createHash("sha256").update(budgetHint, "utf8").digest("hex").slice(0, 16),
+          tokenEstimate: estimateTokens(budgetHint),
+          dataClass: "public",
+          included: true,
+        });
+      }
+    }
     if (currentItem?.type === "message") {
       currentItem.content = withTurnContext(currentItem.content, dynamic.blocks.join("\n\n"));
       currentItem.dataClass = resolveEffectiveDataClass([currentItem.dataClass, ...contextDataClasses]);
@@ -694,8 +770,9 @@ export class AssistantRuntime {
         db: this.db, gateway: this.gateway, items, itemMessageIds, currentUserId: userMessage.id, request, checkpoint, keepRecentTokens, trigger,
         canPersist: (cutoffId) => {
           if (storedCp && includedStart < 0) return false;
-          if (scope !== "public_only") return true;
           const cutoff = allMessages.findIndex(({ id }) => id === cutoffId);
+          if (cutoff < 0) return false;
+          if (scope !== "public_only") return true;
           return allMessages.slice(includedStart + 1, cutoff + 1).every((m) => m.dataClass === "public" && (m.metadata.toolTrace ?? []).every((e) => (e.dataClass ?? m.dataClass) === "public"));
         },
       });
@@ -769,6 +846,7 @@ export class AssistantRuntime {
               dataClass: responseDataClass,
               allowRestricted: allowRestrictedModelEgress === true,
               trustedConversation: opts.trustedConversationEgress === true && scope === "full_trust" && session.kind === "bot",
+              segmentedContext: segmentedProjectionMeta,
             });
             opts.traceStore.recordContextManifest({
               traceId,

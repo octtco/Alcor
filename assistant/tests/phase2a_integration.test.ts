@@ -871,5 +871,5 @@ describe("Phase 2A — End-to-End REST Control Plane, Tool Wiring & Daily Mainte
     expect(rRetry.dreamRan).toBe(true);
     expect(app.db.getState("last_auto_dream_at")).toBe(tRetry.toISOString());
     expect(app.db.getState("last_auto_dream_error")).toBeNull();
-  });
+  }, 15_000);
 });

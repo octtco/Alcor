@@ -12,6 +12,7 @@ import type {
 import type { ContextContributor } from "../extensions/types.ts";
 import { COMPANION_GROUNDING_PROTOCOL, NEUTRAL_WORK_SESSION_INSTRUCTIONS, type IdentityStore } from "../identity/identity_store.ts";
 import { estimateTokens, parseToolArguments, reserveToolCallId } from "./rolling_context.ts";
+import type { ContextWorkingState } from "./segmented_context.ts";
 
 // --- Image Attachment Storage & Validation ---
 
@@ -119,9 +120,35 @@ export function isImageInputRejectionError(err: unknown): boolean {
 const RECENT_TOOL_TRACE_MESSAGES = 4;
 const PROMPT_CACHE_WARM_WINDOW_MS = 5 * 60_000;
 const TOOL_CLEAR_HOT_THRESHOLD_CHARS = 40_000;
-const EXCLUDE_CLEAR_TOOLS = new Set(["memory_search", "conversation_history"]);
-export const PRIVATE_SCOPE_TOOLS = new Set(["memory_search", "memory_write", "memory_save_raw", "conversation_history", "rule_write", "rule_revoke", "runtime_audit_inspect", "browser_read", "browser_act", "work_distill", "self_evolution_manage"]);
-const COMPANION_ONLY_TOOLS = new Set(["identity_write", "memory_save_raw", "rule_write", "rule_revoke", "self_evolution_manage"]);
+export const EXCLUDE_CLEAR_TOOLS = new Set(["memory_search", "conversation_history", "context_read_range", "context_outline"]);
+export const PRIVATE_SCOPE_TOOLS = new Set([
+  "memory_search",
+  "memory_write",
+  "memory_save_raw",
+  "conversation_history",
+  "rule_write",
+  "rule_revoke",
+  "runtime_audit_inspect",
+  "browser_read",
+  "browser_act",
+  "work_distill",
+  "self_evolution_manage",
+  "compress_context",
+  "working_state_update",
+  "context_outline",
+  "context_read_range",
+]);
+export const COMPANION_ONLY_TOOLS = new Set([
+  "identity_write",
+  "memory_save_raw",
+  "rule_write",
+  "rule_revoke",
+  "self_evolution_manage",
+  "compress_context",
+  "working_state_update",
+  "context_outline",
+  "context_read_range",
+]);
 export type ContextMessage = MessageRecord & { role: ModelInputMessage["role"] };
 
 export function toolAllowedInSession(name: string, kind: SessionRecord["kind"]): boolean {
@@ -267,6 +294,44 @@ export function createDreamNoticeContextContributor(
       return { text, dataClass: "personal" };
     },
   };
+}
+
+export interface WorkingStateStoreSource {
+  getWorkingState(sessionId: string): ContextWorkingState;
+  formatWorkingStateBlock(state: ContextWorkingState | null | undefined): string | null;
+}
+
+export function createWorkingStateContextContributor(store: WorkingStateStoreSource): ContextContributor {
+  return {
+    name: "working_state",
+    contribute: ({ session, scope, allowRestricted }) => {
+      if (session.kind !== "bot" || scope === "public_only") return null;
+      let state: ContextWorkingState;
+      let text: string | null;
+      try {
+        state = store.getWorkingState(session.id);
+        const isRestricted = session.dataClass === "restricted" || state.dataClass === "restricted";
+        if (isRestricted && !allowRestricted) return null;
+        text = store.formatWorkingStateBlock(state);
+      } catch {
+        return null;
+      }
+      if (!text || detectInlineSecretPattern([text])) return null;
+      const isRestricted = session.dataClass === "restricted" || state.dataClass === "restricted";
+      return {
+        text,
+        dataClass: isRestricted ? "restricted" : "personal",
+      };
+    },
+  };
+}
+
+export function formatContextBudgetHint(occupancyRatio: number, uncompressedCount: number): string | null {
+  if (!Number.isFinite(occupancyRatio) || occupancyRatio < 0.80) return null;
+  const count = Number.isFinite(uncompressedCount) ? Math.max(0, Math.floor(uncompressedCount)) : 0;
+  if (count <= 0) return null;
+  const pct = Math.min(999, Math.round(occupancyRatio * 100));
+  return `[CONTEXT BUDGET HINT] Context occupancy is ~${pct}% (${count} uncompressed messages). You may call context_outline and compress_context to fold wrapped-up earlier segments while preserving the latest turn and active working state.`;
 }
 
 export function collectDynamicTurnContext(params: {
@@ -510,6 +575,7 @@ export function buildContextManifest(params: {
   dataClass: StoredDataClass;
   allowRestricted: boolean;
   trustedConversation: boolean;
+  segmentedContext?: ContextManifest["segmentedContext"];
 }): ContextManifest {
   const baseProtocol = params.session.kind === "work" ? NEUTRAL_WORK_SESSION_INSTRUCTIONS : COMPANION_GROUNDING_PROTOCOL;
   const instructionsContentHash = shortHash(params.instructions);
@@ -576,6 +642,7 @@ export function buildContextManifest(params: {
       allowRestricted: params.allowRestricted,
       trustedConversation: params.trustedConversation,
     },
+    ...(params.segmentedContext ? { segmentedContext: params.segmentedContext } : {}),
     wireInputHash,
   };
 }

@@ -7,6 +7,13 @@ import type { KernelGateway } from "../../kernel/gateway.ts";
 import { classifyLocalSensitivity, type KernelToolGateway } from "../../kernel/tool_gateway.ts";
 import type { ApprovalRequestRecord, MessageImageAttachment, PermissionMode, RecoveryReport, SessionKind, SessionRecord, StoredDataClass } from "../../types.ts";
 import { readWorkspaceImage, saveUploadedImage } from "../core/context_builder.ts";
+import { resolveContextWindow } from "../core/rolling_context.ts";
+import {
+  SegmentedContextError,
+  type ContextCompressionRangeInput,
+  type ContextWorkingStatePatch,
+  type SegmentedContextStore,
+} from "../core/segmented_context.ts";
 import type { AssistantRuntime, SendMessageInput } from "../core/turn_loop.ts";
 import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
 import { resolveConstraints } from "../cognition/constraint_resolver.ts";
@@ -70,6 +77,7 @@ export interface ApiRouterDeps {
   dreamingService?: DreamingService;
   workDistillation?: WorkDistillationService;
   selfEvolution?: SelfEvolutionService;
+  segmentedContext?: SegmentedContextStore;
   traceStore?: TraceStore;
   traceQueries?: TraceQueryService;
   getConnectedDevices?: () => ConnectedDeviceSnapshot[];
@@ -166,6 +174,96 @@ function rejectIfSecretText(texts: ReadonlyArray<string | null | undefined>, fie
     return err(`${fieldLabel} contains sensitive secret patterns and was rejected.`, 400);
   }
   return null;
+}
+
+const VALID_WORKING_TODO_STATUSES = new Set(["pending", "in_progress", "done", "blocked"]);
+
+function segmentedContextErrorResponse(error: unknown): Response | null {
+  if (!(error instanceof SegmentedContextError)) return null;
+  const status =
+    error.code === "SESSION_NOT_FOUND" || error.code === "REF_NOT_FOUND"
+      ? 404
+      : error.code === "RESTRICTED_DENIED"
+        ? 403
+        : 400;
+  return json(
+    {
+      error: redactSecretString(error.message).value,
+      code: error.code,
+      ...(error.suggestedStartRef ? { suggestedStartRef: error.suggestedStartRef } : {}),
+      ...(error.suggestedEndRef ? { suggestedEndRef: error.suggestedEndRef } : {}),
+    },
+    status,
+  );
+}
+
+function parseAllowRestrictedFlag(
+  raw: unknown,
+  deps: ApiRouterDeps,
+  fromQuery: boolean,
+): { ok: true; allowRestricted: boolean } | { ok: false; response: Response } {
+  let allowRestricted = false;
+  if (fromQuery) {
+    if (raw !== null && raw !== undefined && raw !== "") {
+      if (raw !== "true" && raw !== "false") {
+        return { ok: false, response: err("`allowRestricted` must be 'true' or 'false'.", 400) };
+      }
+      allowRestricted = raw === "true";
+    }
+  } else if (raw !== undefined) {
+    if (typeof raw !== "boolean") {
+      return { ok: false, response: err("`allowRestricted` must be a boolean.", 400) };
+    }
+    allowRestricted = raw;
+  }
+  if (allowRestricted && deps.gateway.getChannelDataScope("companion") === "public_only") {
+    return {
+      ok: false,
+      response: json({ error: "Restricted context access is denied under public_only scope.", code: "RESTRICTED_DENIED" }, 403),
+    };
+  }
+  return { ok: true, allowRestricted };
+}
+
+function collectMessageIdsFromRefs(
+  db: KernelDatabase,
+  refs: ReadonlyArray<string | null | undefined>,
+  options: { expandSessionRefs?: boolean } = {},
+): string[] {
+  const ids = new Set<string>();
+  const expandSessionRefs = options.expandSessionRefs === true;
+  for (const raw of refs) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith("source:message:")) {
+      const id = trimmed.slice("source:message:".length).trim();
+      if (id) ids.add(id);
+    } else if (trimmed.startsWith("message:")) {
+      const id = trimmed.slice("message:".length).trim();
+      if (id) ids.add(id);
+    } else if (trimmed.startsWith("msg_")) {
+      ids.add(trimmed);
+    } else if (expandSessionRefs && (trimmed.startsWith("source:session:") || trimmed.startsWith("session:"))) {
+      const sid = trimmed.replace(/^source:/, "").slice("session:".length).trim();
+      if (sid) {
+        for (const msg of db.listMessages(sid)) ids.add(msg.id);
+      }
+    }
+  }
+  return Array.from(ids);
+}
+
+function invalidateSegmentedContextForRefs(
+  deps: ApiRouterDeps,
+  refs: ReadonlyArray<string | null | undefined>,
+  reason: string,
+  options: { sessionId?: string | null; expandSessionRefs?: boolean } = {},
+): number {
+  if (!deps.segmentedContext) return 0;
+  const messageIds = collectMessageIdsFromRefs(deps.db, refs, { expandSessionRefs: options.expandSessionRefs });
+  if (messageIds.length === 0) return 0;
+  return deps.segmentedContext.invalidateBlocksForMessages(options.sessionId ?? null, messageIds, reason);
 }
 
 function resolveSelfEvolutionProposalId(
@@ -459,7 +557,20 @@ async function reviseMessage(req: Request, url: URL, deps: ApiRouterDeps, sessio
   if (!edit) chatOptions(messages[trigger]!.metadata.chat, session, deps.gateway);
   const start = edit ? target : messages[trigger + 1];
   const supersededIds = start ? db.supersedeMessagesFrom(sessionId, start.id, b.action) : [];
-  if (supersededIds.length) expireSupersededApprovals(deps, sessionId, supersededIds);
+  if (supersededIds.length) {
+    expireSupersededApprovals(deps, sessionId, supersededIds);
+  }
+  // A09: On retry/regenerate, `messages[trigger]` becomes the latest user turn again and must not remain folded inside a compression block.
+  const invalidationIds = edit
+    ? supersededIds
+    : Array.from(new Set([...supersededIds, messages[trigger]!.id]));
+  if (invalidationIds.length) {
+    deps.segmentedContext?.invalidateBlocksForMessages(
+      sessionId,
+      invalidationIds,
+      edit ? "messages_superseded" : "message_retried_latest_turn",
+    );
+  }
   runtime.emit({ type: "messages.superseded", sessionId, messageIds: supersededIds });
   const prevTraceId = typeof messages[trigger]?.metadata?.traceId === "string" ? messages[trigger]!.metadata.traceId : undefined;
   const linkFrom = prevTraceId && isValidTraceId(prevTraceId) ? { traceId: prevTraceId, relation: "retry_of" as const } : undefined;
@@ -788,6 +899,226 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   if (m === "POST" && abortM) {
     const id = decodeURIComponent(abortM[1]!);
     return deps.db.getSession(id) ? json({ sessionId: id, aborted: deps.runtime.abortSession(id) }) : err("Session not found", 404);
+  }
+
+  // --- Phase 2B: Session-Scoped Segmented Context Compression & Working State ---
+  const ctxRouteM = /^\/api\/sessions\/([^/]+)\/context\/(outline|working-state|compress|read)$/.exec(p);
+  if (ctxRouteM) {
+    if (!deps.segmentedContext) return err("Segmented context store unavailable.", 503);
+    const sessionId = decodeURIComponent(ctxRouteM[1]!);
+    const subRoute = ctxRouteM[2]!;
+    const session = deps.db.getSession(sessionId);
+    if (!session) return err("Session not found", 404);
+    if (session.kind !== "bot") return err("Segmented context is only available for conversation sessions.", 400);
+
+    try {
+      if (subRoute === "outline" && m === "GET") {
+        let limit: number | undefined;
+        if (url.searchParams.has("limit")) {
+          const rawLimit = url.searchParams.get("limit")?.trim() ?? "";
+          const parsedLimit = Number(rawLimit);
+          if (!rawLimit || !Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 200) {
+            return err("`limit` must be an integer between 1 and 200.", 400);
+          }
+          limit = parsedLimit;
+        }
+        const allowCheck = parseAllowRestrictedFlag(url.searchParams.get("allowRestricted"), deps, true);
+        if (!allowCheck.ok) return allowCheck.response;
+        const contextWindowTokens = resolveContextWindow(deps.gateway.getSessionProviderInfo(session.id, "companion").model);
+        const outline = deps.segmentedContext.getOutline(sessionId, {
+          allowRestricted: allowCheck.allowRestricted,
+          limit,
+          contextWindowTokens,
+        });
+        return json(outline);
+      }
+
+      if (subRoute === "working-state" && m === "GET") {
+        const allowCheck = parseAllowRestrictedFlag(url.searchParams.get("allowRestricted"), deps, true);
+        if (!allowCheck.ok) return allowCheck.response;
+        const existing = deps.segmentedContext.getWorkingState(sessionId);
+        if ((session.dataClass === "restricted" || existing.dataClass === "restricted") && !allowCheck.allowRestricted) {
+          return json({ error: "Restricted working state requires explicit allowRestricted=true.", code: "RESTRICTED_DENIED" }, 403);
+        }
+        return json({ workingState: existing });
+      }
+
+      if (subRoute === "working-state" && m === "PUT") {
+        const b = await readJsonObject(req);
+        if (b.sessionId !== undefined && b.sessionId !== sessionId) {
+          return json({ error: "Cross-session working_state mutation is forbidden.", code: "A06_CROSS_SESSION_DENIED" }, 403);
+        }
+        const allowCheck = parseAllowRestrictedFlag(b.allowRestricted, deps, false);
+        if (!allowCheck.ok) return allowCheck.response;
+        const existing = deps.segmentedContext.getWorkingState(sessionId);
+        if ((session.dataClass === "restricted" || existing.dataClass === "restricted") && !allowCheck.allowRestricted) {
+          return json({ error: "Restricted working state requires explicit allowRestricted=true.", code: "RESTRICTED_DENIED" }, 403);
+        }
+        let requestedDataClass: StoredDataClass | undefined;
+        if (b.dataClass !== undefined) {
+          requestedDataClass = parseClass(b.dataClass);
+          if (!requestedDataClass) return err("`dataClass` must be 'public' | 'personal' | 'restricted'.", 400);
+          if (requestedDataClass === "restricted" && !allowCheck.allowRestricted) {
+            return json({ error: "Restricted working state requires explicit allowRestricted=true.", code: "RESTRICTED_DENIED" }, 403);
+          }
+        }
+        if (b.goal === undefined && b.notes === undefined && b.todos === undefined && b.clear === undefined) {
+          return err("At least one of `goal`, `notes`, `todos`, or `clear` must be provided.", 400);
+        }
+        if (b.clear !== undefined && typeof b.clear !== "boolean") return err("`clear` must be a boolean.", 400);
+        if (b.goal !== undefined && typeof b.goal !== "string") return err("`goal` must be a string.", 400);
+        if (b.notes !== undefined && (!Array.isArray(b.notes) || b.notes.some((n) => typeof n !== "string"))) {
+          return err("`notes` must be an array of strings.", 400);
+        }
+        const secretTexts: string[] = [];
+        if (typeof b.goal === "string") secretTexts.push(b.goal);
+        if (Array.isArray(b.notes)) secretTexts.push(...(b.notes as string[]));
+        let parsedTodos: ContextWorkingStatePatch["todos"];
+        if (b.todos !== undefined) {
+          if (!Array.isArray(b.todos)) return err("`todos` must be an array.", 400);
+          parsedTodos = [];
+          for (let i = 0; i < b.todos.length; i += 1) {
+            const entry = b.todos[i];
+            if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+              return err(`todos[${i}] must be an object.`, 400);
+            }
+            const rec = entry as Record<string, unknown>;
+            if (typeof rec.text !== "string") return err(`todos[${i}].text must be a string.`, 400);
+            if (rec.id !== undefined && typeof rec.id !== "string") return err(`todos[${i}].id must be a string.`, 400);
+            if (rec.status !== undefined && (typeof rec.status !== "string" || !VALID_WORKING_TODO_STATUSES.has(rec.status))) {
+              return err(`todos[${i}].status must be one of pending | in_progress | done | blocked.`, 400);
+            }
+            if (typeof rec.id === "string") secretTexts.push(rec.id);
+            secretTexts.push(rec.text);
+            parsedTodos.push({
+              ...(typeof rec.id === "string" ? { id: rec.id } : {}),
+              text: rec.text,
+              ...(typeof rec.status === "string" ? { status: rec.status as "pending" | "in_progress" | "done" | "blocked" } : {}),
+            });
+          }
+        }
+        const secretBlock = rejectIfSecretText(secretTexts, "Working state payload");
+        if (secretBlock) return secretBlock;
+        const patch: ContextWorkingStatePatch = {};
+        if (typeof b.clear === "boolean") patch.clear = b.clear;
+        if (typeof b.goal === "string") patch.goal = b.goal;
+        if (Array.isArray(b.notes)) patch.notes = b.notes as string[];
+        if (parsedTodos !== undefined) patch.todos = parsedTodos;
+        const workingState = deps.segmentedContext.updateWorkingState(sessionId, patch, {
+          allowRestricted: allowCheck.allowRestricted,
+          dataClass: session.dataClass === "restricted" ? "restricted" : requestedDataClass,
+        });
+        return json({ workingState });
+      }
+
+      if (subRoute === "compress" && m === "POST") {
+        const b = await readJsonObject(req);
+        if (b.sessionId !== undefined && b.sessionId !== sessionId) {
+          return json({ error: "Cross-session context compression is forbidden.", code: "A06_CROSS_SESSION_DENIED" }, 403);
+        }
+        const allowCheck = parseAllowRestrictedFlag(b.allowRestricted, deps, false);
+        if (!allowCheck.ok) return allowCheck.response;
+        if (!Array.isArray(b.ranges) || b.ranges.length === 0 || b.ranges.length > 8) {
+          return err("`ranges` must be a non-empty array of 1 to 8 range objects.", 400);
+        }
+        const ranges: ContextCompressionRangeInput[] = [];
+        const secretTexts: string[] = [];
+        const checkStringList = (val: unknown, label: string): string[] | Response => {
+          if (!Array.isArray(val) || val.some((item) => typeof item !== "string")) {
+            return err(`${label} must be an array of strings.`, 400);
+          }
+          secretTexts.push(...(val as string[]));
+          return val as string[];
+        };
+        for (let i = 0; i < b.ranges.length; i += 1) {
+          const entry = b.ranges[i];
+          if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+            return err(`ranges[${i}] must be an object.`, 400);
+          }
+          const rec = entry as Record<string, unknown>;
+          if (typeof rec.startRef !== "string" || !rec.startRef.trim()) return err(`ranges[${i}].startRef must be a non-empty string.`, 400);
+          if (typeof rec.endRef !== "string" || !rec.endRef.trim()) return err(`ranges[${i}].endRef must be a non-empty string.`, 400);
+          if (typeof rec.topic !== "string" || !rec.topic.trim()) return err(`ranges[${i}].topic must be a non-empty string.`, 400);
+          secretTexts.push(rec.topic);
+          const state = checkStringList(rec.state, `ranges[${i}].state`);
+          if (state instanceof Response) return state;
+          const decisions = rec.decisions !== undefined ? checkStringList(rec.decisions, `ranges[${i}].decisions`) : undefined;
+          if (decisions instanceof Response) return decisions;
+          const constraints = rec.constraints !== undefined ? checkStringList(rec.constraints, `ranges[${i}].constraints`) : undefined;
+          if (constraints instanceof Response) return constraints;
+          const refs = rec.refs !== undefined ? checkStringList(rec.refs, `ranges[${i}].refs`) : undefined;
+          if (refs instanceof Response) return refs;
+          ranges.push({
+            startRef: rec.startRef,
+            endRef: rec.endRef,
+            topic: rec.topic,
+            state,
+            ...(decisions !== undefined ? { decisions } : {}),
+            ...(constraints !== undefined ? { constraints } : {}),
+            ...(refs !== undefined ? { refs } : {}),
+          });
+        }
+        const secretBlock = rejectIfSecretText(secretTexts, "Compression range payload");
+        if (secretBlock) return secretBlock;
+        const activeTurn = deps.runtime.getActiveTurnSnapshot(sessionId);
+        const protectedTailMessageIds = activeTurn?.messageId ? [activeTurn.messageId] : undefined;
+        const result = deps.segmentedContext.compressRanges(sessionId, ranges, {
+          allowRestricted: allowCheck.allowRestricted,
+          protectedTailMessageIds,
+        });
+        return json(result);
+      }
+
+      if (subRoute === "read" && m === "POST") {
+        const b = await readJsonObject(req);
+        if (b.sessionId !== undefined && b.sessionId !== sessionId) {
+          return json({ error: "Cross-session context read is forbidden.", code: "A06_CROSS_SESSION_DENIED" }, 403);
+        }
+        const allowCheck = parseAllowRestrictedFlag(b.allowRestricted, deps, false);
+        if (!allowCheck.ok) return allowCheck.response;
+        if (b.blockId !== undefined && (typeof b.blockId !== "string" || !b.blockId.trim())) {
+          return err("`blockId` must be a non-empty string.", 400);
+        }
+        if (b.startRef !== undefined && (typeof b.startRef !== "string" || !b.startRef.trim())) {
+          return err("`startRef` must be a non-empty string.", 400);
+        }
+        if (b.endRef !== undefined && (typeof b.endRef !== "string" || !b.endRef.trim())) {
+          return err("`endRef` must be a non-empty string.", 400);
+        }
+        if (
+          b.maxChars !== undefined
+          && (typeof b.maxChars !== "number" || !Number.isInteger(b.maxChars) || b.maxChars < 1 || b.maxChars > 12_000)
+        ) {
+          return err("`maxChars` must be an integer between 1 and 12000.", 400);
+        }
+        const hasBlockId = typeof b.blockId === "string" && b.blockId.trim().length > 0;
+        const hasStartRef = typeof b.startRef === "string" && b.startRef.trim().length > 0;
+        const hasEndRef = typeof b.endRef === "string" && b.endRef.trim().length > 0;
+        if (!hasBlockId && !hasStartRef) {
+          return err("Either `blockId` or `startRef` is required.", 400);
+        }
+        if (hasBlockId && (hasStartRef || hasEndRef)) {
+          return err("Specify either `blockId` OR `startRef`/`endRef`, not both.", 400);
+        }
+        const secretBlock = rejectIfSecretText(
+          [b.blockId as string | undefined, b.startRef as string | undefined, b.endRef as string | undefined],
+          "Context read payload",
+        );
+        if (secretBlock) return secretBlock;
+        const result = deps.segmentedContext.readRange(sessionId, {
+          blockId: hasBlockId ? (b.blockId as string).trim() : undefined,
+          startRef: hasStartRef ? (b.startRef as string).trim() : undefined,
+          endRef: hasEndRef ? (b.endRef as string).trim() : undefined,
+          maxChars: typeof b.maxChars === "number" ? b.maxChars : undefined,
+          allowRestricted: allowCheck.allowRestricted,
+        });
+        return json(result);
+      }
+    } catch (e) {
+      const mapped = segmentedContextErrorResponse(e);
+      if (mapped) return mapped;
+      throw e;
+    }
   }
 
   // --- Budget, Backups & Audit ---
@@ -1337,9 +1668,11 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       if (!nextBody) {
         if (deps.forgetAndBackup) {
           const report = deps.forgetAndBackup.forget({ itemId: id, reason: "user_ui_removed" });
+          invalidateSegmentedContextForRefs(deps, [...rule.sourceRefs, id], "user_ui_removed");
           return json({ corrected: { id, status: "retired" }, replacement: null, revoked: report.deletedCognitiveIds.includes(id), report });
         }
         const res = deps.cognitiveIndex.revokeAndForget(id, "user_ui_removed");
+        invalidateSegmentedContextForRefs(deps, [...rule.sourceRefs, id], "user_ui_removed");
         return json({ corrected: { id, status: "retired" }, replacement: null, revoked: res.revoked });
       }
       const updated = deps.cognitiveIndex.upsertRuleAndSync({
@@ -1358,6 +1691,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     const res = deps.memoryStore.correct(id, { correctedTruth: b.correctedTruth });
     if (!b.correctedTruth?.trim() && deps.forgetAndBackup && rule) {
       deps.forgetAndBackup.forget({ itemId: id, extraMatchTokens: rule.sourceRefs, reason: "memory_corrected" });
+      invalidateSegmentedContextForRefs(deps, [...rule.sourceRefs, id], "memory_corrected");
     }
     return json(res);
   }
@@ -1365,13 +1699,17 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   if (m === "DELETE" && memPurge) {
     const id = decodeURIComponent(memPurge[1]!);
     const cogItem = deps.cognitiveIndex?.getItem(id);
+    const vaultDocRefs = deps.cognitiveIndex?.vault.readDocumentById(id)?.sourceRefs ?? [];
+    const purgeRefs = [...(cogItem?.sourceRefs ?? []), ...vaultDocRefs, id];
     const isVaultMemoryNote = cogItem?.kind === "note" && Boolean(cogItem.scope.domain?.startsWith("memory:"));
     if (cogItem && !isVaultMemoryNote && deps.cognitiveIndex) {
       if (deps.forgetAndBackup) {
         const report = deps.forgetAndBackup.forget({ itemId: id, reason: "user_privacy_purge" });
+        invalidateSegmentedContextForRefs(deps, purgeRefs, "user_privacy_purge");
         return json({ purged: report.deletedCognitiveIds.includes(id), report });
       }
       const res = deps.cognitiveIndex.revokeAndForget(id, "user_privacy_purge");
+      invalidateSegmentedContextForRefs(deps, purgeRefs, "user_privacy_purge");
       return json({ purged: res.revoked });
     }
     const vaultRes = deps.memoryStore.purge(id);
@@ -1382,8 +1720,10 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
         extraMatchTokens: cogItem?.sourceRefs,
         reason: "user_privacy_purge",
       });
+      invalidateSegmentedContextForRefs(deps, purgeRefs, "user_privacy_purge");
       return json({ purged: vaultRes.purged || report.deletedCognitiveIds.includes(id), report });
     }
+    if (vaultRes.purged) invalidateSegmentedContextForRefs(deps, purgeRefs, "user_privacy_purge");
     return json(vaultRes);
   }
 
@@ -1418,12 +1758,20 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   const ruleDel = /^\/api\/rules\/([^/]+)$/.exec(p);
   if (deps.cognitiveIndex && m === "DELETE" && ruleDel) {
     const itemId = decodeURIComponent(ruleDel[1]!);
+    const ruleRefs = [
+      ...(deps.cognitiveIndex.getItem(itemId)?.sourceRefs ?? []),
+      ...(deps.cognitiveIndex.vault.readDocumentById(itemId)?.sourceRefs ?? []),
+      itemId,
+    ];
     if (deps.forgetAndBackup) {
       // R12: Delegate rule deletion to full T5 forget pipeline (scrubs compaction_json, work_attempts briefs, outbox & spills).
       const report = deps.forgetAndBackup.forget({ itemId, reason: "user_api_revoke" });
+      invalidateSegmentedContextForRefs(deps, ruleRefs, "user_api_revoke");
       return json({ revoked: report.deletedCognitiveIds.includes(itemId), report });
     }
-    return json(deps.cognitiveIndex.revokeAndForget(itemId, "user_api_revoke"));
+    const res = deps.cognitiveIndex.revokeAndForget(itemId, "user_api_revoke");
+    invalidateSegmentedContextForRefs(deps, ruleRefs, "user_api_revoke");
+    return json(res);
   }
   if (deps.feedbackLedger && m === "POST" && p === "/api/feedback/artifacts") {
     const b = await readJson<{
@@ -1449,7 +1797,19 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   if (deps.forgetAndBackup && p === "/api/forget" && m === "POST") {
     const b = await readJson<{ itemId?: string; sourceRef?: string; matchText?: string; reason?: string }>(req);
     if (!b.itemId && !b.sourceRef) return err("`itemId` or `sourceRef` is required.");
-    return json({ report: deps.forgetAndBackup.forget(b) });
+    const itemRefs = [
+      b.itemId,
+      ...(b.itemId ? (deps.cognitiveIndex?.getItem(b.itemId)?.sourceRefs ?? []) : []),
+      ...(b.itemId ? (deps.cognitiveIndex?.vault.readDocumentById(b.itemId)?.sourceRefs ?? []) : []),
+    ];
+    const report = deps.forgetAndBackup.forget(b);
+    const reason = b.reason ?? "user_forgotten";
+    // Only expand `session:<sid>` on an explicit source-level `b.sourceRef`, NEVER from item-level `sourceRefs`.
+    if (b.sourceRef) {
+      invalidateSegmentedContextForRefs(deps, [b.sourceRef], reason, { expandSessionRefs: true });
+    }
+    invalidateSegmentedContextForRefs(deps, itemRefs, reason, { expandSessionRefs: false });
+    return json({ report });
   }
   if (deps.forgetAndBackup && p === "/api/backups/manifest" && m === "GET") {
     return json({ snapshots: deps.forgetAndBackup.listManifestBackups() });

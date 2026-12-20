@@ -23,7 +23,8 @@ import { CognitiveIndex } from "./agent/cognition/cognitive_index.ts";
 import { formatConstraintsForPrompt, resolveConstraints } from "./agent/cognition/constraint_resolver.ts";
 import { FeedbackLedger } from "./agent/cognition/feedback_ledger.ts";
 import { MarkdownVault } from "./agent/cognition/markdown_vault.ts";
-import { createAcpRosterContextContributor, createDreamNoticeContextContributor } from "./agent/core/context_builder.ts";
+import { createAcpRosterContextContributor, createDreamNoticeContextContributor, createWorkingStateContextContributor } from "./agent/core/context_builder.ts";
+import { SegmentedContextStore } from "./agent/core/segmented_context.ts";
 import { AssistantRuntime } from "./agent/core/turn_loop.ts";
 import { NotificationManager } from "./agent/execution/notifications.ts";
 import { RoutineManager } from "./agent/execution/routines.ts";
@@ -38,6 +39,7 @@ import { OpenAIResponsesProvider } from "./agent/providers/openai.ts";
 import type { ApiRouterDeps, ConnectionSettingsSnapshot, ConnectionSettingsUpdate } from "./agent/server/routes.ts";
 import { createAssistantServer, type RunningAssistantServer } from "./agent/server/server.ts";
 import { createBrowserTools, EgoLiteBrowserAdapter } from "./agent/tools/browser_tools.ts";
+import { createSegmentedContextTools } from "./agent/tools/context_tools.ts";
 import { createConversationHistoryTools } from "./agent/tools/conversation_history.ts";
 import { createPimTools, InMemoryPimBackend, MacOSPimBackend, type PimBackend } from "./agent/tools/macos_pim.ts";
 import { createRuntimeInspectTools } from "./agent/tools/runtime_inspect.ts";
@@ -127,6 +129,7 @@ export interface BootstrappedAssistant<Server = RunningAssistantServer> {
   multiDeviceSync: MultiDeviceSyncService; objectRegistry: ObjectRegistryService;
   acpExecutor: AcpExecutor; executorRouter: WorkExecutorRouter; acpCapabilityStore: AcpCapabilityStore;
   dreamingService: DreamingService; workDistillation: WorkDistillationService; selfEvolution: SelfEvolutionService;
+  segmentedContext: SegmentedContextStore;
   legacyMemoryMigration: LegacyFileMemoryMigrationReport | null; server: Server;
   notifications: NotificationManager; routines: RoutineManager;
   traceStore: TraceStore; traceQueries: TraceQueryService;
@@ -299,10 +302,39 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     },
   })) toolGateway.registerTool(t);
 
+  let segmentedContextRef: SegmentedContextStore | null = null;
   const markdownVault = new MarkdownVault(config.dataDir, {
     localDeviceId: () => db.getLocalDeviceIdentity().deviceId,
     nextSyncClock: () => db.tickSyncClock(),
     onDocumentMutated: (ev) => {
+      if ((ev.action === "purge_source" || ev.action === "revoke") && segmentedContextRef) {
+        const msgIds = new Set<string>();
+        const collectRef = (ref: string | undefined, allowSessionExpansion: boolean) => {
+          if (!ref) return;
+          const trimmed = ref.trim();
+          if (trimmed.startsWith("source:message:")) {
+            const id = trimmed.slice("source:message:".length).trim();
+            if (id) msgIds.add(id);
+          } else if (trimmed.startsWith("message:")) {
+            const id = trimmed.slice("message:".length).trim();
+            if (id) msgIds.add(id);
+          } else if (trimmed.startsWith("msg_")) {
+            msgIds.add(trimmed);
+          } else if (allowSessionExpansion && (trimmed.startsWith("source:session:") || trimmed.startsWith("session:"))) {
+            const sid = trimmed.replace(/^source:/, "").slice("session:".length).trim();
+            if (sid) {
+              for (const msg of db.listMessages(sid)) msgIds.add(msg.id);
+            }
+          }
+        };
+        // Only expand `session:<sid>` on explicit source-level purges (`ev.action === "purge_source"` on `ev.docId`),
+        // NEVER from item-level `revoke` `sourceRefs` (legacy memories carry `session:<primarySessionId>` provenance).
+        collectRef(ev.docId, ev.action === "purge_source");
+        for (const r of ev.sourceRefs ?? []) collectRef(r, false);
+        if (msgIds.size > 0) {
+          segmentedContextRef.invalidateBlocksForMessages(null, Array.from(msgIds), ev.reason ?? ev.action);
+        }
+      }
       const active = getCurrentTraceContext();
       if (!active?.traceId) return;
       const now = new Date().toISOString();
@@ -348,6 +380,13 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   })();
   for (const t of memoryStore.createTools()) toolGateway.registerTool(t);
   for (const t of createConversationHistoryTools({ db, cognitiveIndex })) toolGateway.registerTool(t);
+  const segmentedContext = new SegmentedContextStore({
+    db,
+    isMessageRevoked: (messageId) =>
+      Boolean(markdownVault.isRevoked({ sourceRefs: [`message:${messageId}`], matchItemDerivedSources: true })),
+  });
+  segmentedContextRef = segmentedContext;
+  for (const t of createSegmentedContextTools(segmentedContext)) toolGateway.registerTool(t);
   toolGateway.registerAlias("memory_record", "memory_write", (a) => ({ ...a }));
   const identity = new IdentityStore(db, sideEffectLedger, memoryStore);
   for (const t of identity.createTools()) toolGateway.registerTool(t);
@@ -505,12 +544,14 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   let acpCapabilityStoreRef: AcpCapabilityStore | null = null;
   let dreamingServiceRef: DreamingService | null = null;
   const acpRosterContributor = createAcpRosterContextContributor(() => acpCapabilityStoreRef?.renderRosterForPrompt() ?? "");
+  const workingStateContributor = createWorkingStateContextContributor(segmentedContext);
   const dreamNoticeContributor = createDreamNoticeContextContributor(
     (sessionId) => dreamingServiceRef?.consumePendingTailNotices(sessionId) ?? [],
     { db },
   );
   const runtime = new AssistantRuntime({
     db, gateway, workspaceDir: workspace.workspaceDir, identityStore: identity, toolGateway, traceStore,
+    segmentedContext,
     buildLiveWorkMap: (session, scope, allowRestricted) => workSessions.buildLiveWorkMap(session.id, scope, allowRestricted),
     onBeforeBotTurn: (session, userContent) => {
       const matched = workSessions?.matchClarificationReference(session.id, userContent);
@@ -527,6 +568,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       retiredHistoryContributor,
       memoryContributor,
       acpRosterContributor,
+      workingStateContributor,
       ...(overrides.contextContributors ?? []),
       dreamNoticeContributor,
     ],
@@ -543,6 +585,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       for (const id of event.messageIds) cognitiveIndex.removeMessageIndex(id);
       // A09: Immediately invalidate derived Wiki/candidate facts backed by edited/superseded user messages
       cognitiveIndex.invalidateSupersededSources(event.messageIds.map((id) => `message:${id}`));
+      segmentedContext.invalidateBlocksForMessages(event.sessionId, event.messageIds, "messages_superseded");
     }
   });
 
@@ -642,6 +685,24 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     identity.reloadFromDisk();
     modelSettings.reload();
     routinesRef?.reloadFromDisk();
+    const revokedMessageIds = new Set<string>();
+    for (const tomb of markdownVault.readRevocations()) {
+      if (tomb.itemId.startsWith("source:message:")) {
+        const id = tomb.itemId.slice("source:message:".length).trim();
+        if (id) revokedMessageIds.add(id);
+      }
+      for (const ref of tomb.sourceRefs) {
+        if (ref.startsWith("message:")) {
+          const id = ref.slice("message:".length).trim();
+          if (id) revokedMessageIds.add(id);
+        } else if (ref.startsWith("msg_")) {
+          revokedMessageIds.add(ref);
+        }
+      }
+    }
+    if (revokedMessageIds.size > 0) {
+      segmentedContext.invalidateBlocksForMessages(null, Array.from(revokedMessageIds), "restore_revocation_enforce");
+    }
   }, traceStore);
   forgetAndBackupRef = forgetAndBackup;
   const multiDeviceSync = new MultiDeviceSyncService(db, cognitiveIndex, overrides.syncAdapter);
@@ -700,7 +761,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     notifications, routines, browserAdapter,
     db, backupService, credBroker, gateway, toolGateway, workspace, runtime, workSessions, orchestrator, memoryStore,
     cognitiveIndex, feedbackLedger, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, executorRouter, acpCapabilityStore,
-    dreamingService, workDistillation, selfEvolution,
+    dreamingService, workDistillation, selfEvolution, segmentedContext,
     traceStore, traceQueries,
     getConnectedDevices: () => serverRef?.getConnectedDevices() ?? [],
     identity, modelSettings, sideChats, getConnectionSettings, updateConnectionSettings, clearConnectionSecret,
@@ -912,7 +973,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   return {
     config, db, backupService, credBroker, budgetLedger, gateway, toolGateway, workspace, pimBackend,
     memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, runtime, workSessions, orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, acpExecutor, executorRouter, acpCapabilityStore,
-    dreamingService, workDistillation, selfEvolution,
+    dreamingService, workDistillation, selfEvolution, segmentedContext,
     legacyMemoryMigration, server, recoveryReport,
     notifications, routines, browserAdapter, traceStore, traceQueries,
     runMaintenanceTick,
