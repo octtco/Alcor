@@ -120,8 +120,8 @@ const RECENT_TOOL_TRACE_MESSAGES = 4;
 const PROMPT_CACHE_WARM_WINDOW_MS = 5 * 60_000;
 const TOOL_CLEAR_HOT_THRESHOLD_CHARS = 40_000;
 const EXCLUDE_CLEAR_TOOLS = new Set(["memory_search", "conversation_history"]);
-export const PRIVATE_SCOPE_TOOLS = new Set(["memory_search", "memory_write", "memory_save_raw", "conversation_history", "rule_write", "rule_revoke", "runtime_audit_inspect", "browser_read", "browser_act"]);
-const COMPANION_ONLY_TOOLS = new Set(["identity_write", "memory_save_raw", "rule_write", "rule_revoke"]);
+export const PRIVATE_SCOPE_TOOLS = new Set(["memory_search", "memory_write", "memory_save_raw", "conversation_history", "rule_write", "rule_revoke", "runtime_audit_inspect", "browser_read", "browser_act", "work_distill", "self_evolution_manage"]);
+const COMPANION_ONLY_TOOLS = new Set(["identity_write", "memory_save_raw", "rule_write", "rule_revoke", "self_evolution_manage"]);
 export type ContextMessage = MessageRecord & { role: ModelInputMessage["role"] };
 
 export function toolAllowedInSession(name: string, kind: SessionRecord["kind"]): boolean {
@@ -204,6 +204,50 @@ export function createAcpRosterContextContributor(
   };
 }
 
+export type DreamNoticeSource =
+  | { consumePendingTailNotices: (sessionId: string) => readonly string[] | null | undefined }
+  | ((sessionId: string) => readonly string[] | null | undefined);
+
+export function formatDreamNoticeBlock(notices: readonly string[] | null | undefined): string | null {
+  if (!Array.isArray(notices) || notices.length === 0) return null;
+  const lines: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of notices) {
+    if (typeof raw !== "string") continue;
+    const cleaned = raw
+      .replace(/[\r\n]+/g, " ")
+      .replace(/^\s*[-*•]\s+/, "")
+      .replaceAll("[/BACKGROUND MEMORY & DREAM UPDATES]", "[/BACKGROUND MEMORY & DREAM UPDATES ESCAPED]")
+      .trim();
+    if (!cleaned || detectInlineSecretPattern([cleaned])) continue;
+    const bounded = cleaned.length > 320 ? `${cleaned.slice(0, 319)}…` : cleaned;
+    if (seen.has(bounded)) continue;
+    seen.add(bounded);
+    lines.push(`- ${bounded}`);
+    if (lines.length >= 10) break;
+  }
+  if (lines.length === 0) return null;
+  return `[BACKGROUND MEMORY & DREAM UPDATES]\n${lines.join("\n")}\n[/BACKGROUND MEMORY & DREAM UPDATES]`;
+}
+
+export function createDreamNoticeContextContributor(source: DreamNoticeSource): ContextContributor {
+  return {
+    name: "dream_notices",
+    contribute: ({ session, scope }) => {
+      if (session.kind !== "bot" || scope === "public_only") return null;
+      let raw: readonly string[] | null | undefined;
+      try {
+        raw = typeof source === "function" ? source(session.id) : source.consumePendingTailNotices(session.id);
+      } catch {
+        return null;
+      }
+      const text = formatDreamNoticeBlock(raw);
+      if (!text) return null;
+      return { text, dataClass: "personal" };
+    },
+  };
+}
+
 export function collectDynamicTurnContext(params: {
   db: KernelDatabase; session: SessionRecord; userMessage: MessageRecord; scope: ChannelDataScope;
   allowRestricted?: boolean;
@@ -211,6 +255,8 @@ export function collectDynamicTurnContext(params: {
   buildLiveWorkMap?: (session: SessionRecord, scope: ChannelDataScope, allowRestricted?: boolean) => string | { text: string; dataClass: StoredDataClass } | null;
   acpRosterText?: string | null;
   getAcpRosterText?: () => string | null | undefined;
+  dreamNotices?: readonly string[] | null;
+  consumeDreamNotices?: (sessionId: string) => readonly string[] | null | undefined;
   contextContributors: readonly ContextContributor[];
   contextAugmenter?: (p: { session: SessionRecord; userQuery: string; scope: ChannelDataScope; allowRestricted?: boolean }) => { text: string; recalledMemoryIds: string[]; dataClass: StoredDataClass } | null;
 }): DynamicTurnContextResult {
@@ -344,6 +390,28 @@ export function collectDynamicTurnContext(params: {
           contentHash: shortHash(extra.text),
           tokenEstimate: estimateTokens(extra.text),
           dataClass: extra.dataClass,
+          included: true,
+        });
+      }
+    }
+    if (session.kind === "bot") {
+      let rawDreamNotices: readonly string[] | null | undefined = params.dreamNotices;
+      if (rawDreamNotices === undefined && params.consumeDreamNotices) {
+        try {
+          rawDreamNotices = params.consumeDreamNotices(session.id);
+        } catch {
+          rawDreamNotices = null;
+        }
+      }
+      const dreamBlock = formatDreamNoticeBlock(rawDreamNotices);
+      if (dreamBlock) {
+        blocks.push(dreamBlock);
+        dataClasses.push("personal");
+        dynamicBlocks.push({
+          name: "dream_notices",
+          contentHash: shortHash(dreamBlock),
+          tokenEstimate: estimateTokens(dreamBlock),
+          dataClass: "personal",
           included: true,
         });
       }

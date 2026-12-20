@@ -378,6 +378,40 @@ export interface AcpCapabilityRosterSnapshot {
   nodes?: DeviceNodeCapability[];
 }
 
+// --- Phase 2A: Offline Dreaming, Work Distillation & Self-Evolution Contracts ---
+
+export type DreamTailNoticeSource = "dreaming" | "memory" | "evolution";
+
+export interface DreamTailNoticeInput {
+  id?: string;
+  source: DreamTailNoticeSource;
+  text: string;
+  createdAt?: string;
+}
+
+export type DreamProposalCategory = "memory_or_prompt" | "agent_code_fix" | "acp_routing";
+
+export type WorkDistillationErrorCode =
+  | "INVALID_INPUT"
+  | "NOT_FOUND"
+  | "A06_VISIBILITY_DENIED"
+  | "V05_RESTRICTED_DENIED"
+  | "PUBLIC_ONLY_DENIED";
+
+export type SelfEvolutionStatus =
+  | "draft"
+  | "implementing"
+  | "verifying"
+  | "reviewing"
+  | "awaiting_approval"
+  | "merging"
+  | "applied"
+  | "rolled_back"
+  | "rejected"
+  | "failed";
+
+export type SelfEvolutionCategory = "agent_code_fix" | "acp_routing" | "memory_or_prompt";
+
 export interface CognitiveVisibility {
   kind: "global" | "project" | "side_chat";
   id?: string;

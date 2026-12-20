@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { AcpCapabilityStore } from "./agent/orchestration/acp_capability_store.ts";
 import { CompanionOrchestrator } from "./agent/orchestration/companion_orchestrator.ts";
+import { DreamingService, type DreamGitDiffSummary } from "./agent/orchestration/dreaming_service.ts";
 import { AcpExecutor, type AcpExecutorConfig } from "./agent/orchestration/executors/acp_executor.ts";
 import { WorkExecutorRouter } from "./agent/orchestration/executors/executor_router.ts";
 import { ForgetAndBackupService } from "./agent/orchestration/forget_and_backup.ts";
@@ -9,12 +10,20 @@ import { LearningWorker, type LearningProposalExtractor, type PinnedModelCheck }
 import { MultiDeviceSyncService } from "./agent/orchestration/multi_device_sync.ts";
 import { ObjectRegistryService } from "./agent/orchestration/object_registry.ts";
 import { RecoveryWatchdog } from "./agent/orchestration/recovery_watchdog.ts";
+import {
+  createSelfEvolutionTool,
+  SelfEvolutionService,
+  type SelfEvolutionHealthCheckResult,
+  type SelfEvolutionProposal,
+  type SelfEvolutionVerifyResult,
+} from "./agent/orchestration/self_evolution_service.ts";
+import { createWorkDistillationTool, WorkDistillationService } from "./agent/orchestration/work_distillation.ts";
 import { createRuleTools } from "./agent/cognition/rule_tools.ts";
 import { CognitiveIndex } from "./agent/cognition/cognitive_index.ts";
 import { formatConstraintsForPrompt, resolveConstraints } from "./agent/cognition/constraint_resolver.ts";
 import { FeedbackLedger } from "./agent/cognition/feedback_ledger.ts";
 import { MarkdownVault } from "./agent/cognition/markdown_vault.ts";
-import { createAcpRosterContextContributor } from "./agent/core/context_builder.ts";
+import { createAcpRosterContextContributor, createDreamNoticeContextContributor } from "./agent/core/context_builder.ts";
 import { AssistantRuntime } from "./agent/core/turn_loop.ts";
 import { NotificationManager } from "./agent/execution/notifications.ts";
 import { RoutineManager } from "./agent/execution/routines.ts";
@@ -102,6 +111,7 @@ export interface MaintenanceTickReport {
   traceGcDeletedRuns: number;
   traceGcDeletedBlobs: number;
   traceGcDeletedRunFiles: number;
+  dreamRan?: boolean;
 }
 
 export interface BootstrappedAssistant<Server = RunningAssistantServer> {
@@ -112,7 +122,9 @@ export interface BootstrappedAssistant<Server = RunningAssistantServer> {
   sideChats: SideChatManager; runtime: AssistantRuntime; workSessions: WorkSessionManager; orchestrator: CompanionOrchestrator;
   learningWorker: LearningWorker; recoveryWatchdog: RecoveryWatchdog; forgetAndBackup: ForgetAndBackupService;
   multiDeviceSync: MultiDeviceSyncService; objectRegistry: ObjectRegistryService;
-  acpExecutor: AcpExecutor; executorRouter: WorkExecutorRouter; acpCapabilityStore: AcpCapabilityStore; legacyMemoryMigration: LegacyFileMemoryMigrationReport | null; server: Server;
+  acpExecutor: AcpExecutor; executorRouter: WorkExecutorRouter; acpCapabilityStore: AcpCapabilityStore;
+  dreamingService: DreamingService; workDistillation: WorkDistillationService; selfEvolution: SelfEvolutionService;
+  legacyMemoryMigration: LegacyFileMemoryMigrationReport | null; server: Server;
   notifications: NotificationManager; routines: RoutineManager;
   traceStore: TraceStore; traceQueries: TraceQueryService;
   recoveryReport: RecoveryReport;
@@ -130,6 +142,10 @@ export interface BootstrapOverrides {
   /** Reserved Multi-Device Offline-First & Bidirectional Sync hooks. */
   syncAdapter?: SyncTransportAdapter;
   acpConfig?: AcpExecutorConfig;
+  repoRoot?: string;
+  dreamingGitDiffRunner?: (repoRoot: string, sinceSha: string | null) => DreamGitDiffSummary;
+  selfEvolutionVerifyRunner?: (worktreePath: string) => Promise<SelfEvolutionVerifyResult>;
+  selfEvolutionPostMergeHealthCheck?: (proposal: SelfEvolutionProposal) => Promise<SelfEvolutionHealthCheckResult>;
   learningIntervalMs?: number;
   watchdogIntervalMs?: number;
   deviceIdentity?: Partial<Pick<LocalDeviceIdentity, "deviceId" | "label" | "platform">>;
@@ -483,7 +499,11 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   };
 
   let acpCapabilityStoreRef: AcpCapabilityStore | null = null;
+  let dreamingServiceRef: DreamingService | null = null;
   const acpRosterContributor = createAcpRosterContextContributor(() => acpCapabilityStoreRef?.renderRosterForPrompt() ?? "");
+  const dreamNoticeContributor = createDreamNoticeContextContributor((sessionId) =>
+    dreamingServiceRef?.consumePendingTailNotices(sessionId) ?? [],
+  );
   const runtime = new AssistantRuntime({
     db, gateway, workspaceDir: workspace.workspaceDir, identityStore: identity, toolGateway, traceStore,
     buildLiveWorkMap: (session, scope, allowRestricted) => workSessions.buildLiveWorkMap(session.id, scope, allowRestricted),
@@ -496,7 +516,15 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     getBudgetSummary: () => budgetLedger.getSummary(),
     maxConcurrentSessions: config.maxConcurrentSessions, maxOutputTokens: config.maxOutputTokens, trustedConversationEgress: true,
     hysteresisWindow: overrides.hysteresisWindow,
-    contextContributors: [constraintContributor, wikiRecallContributor, retiredHistoryContributor, memoryContributor, acpRosterContributor, ...(overrides.contextContributors ?? [])],
+    contextContributors: [
+      constraintContributor,
+      wikiRecallContributor,
+      retiredHistoryContributor,
+      memoryContributor,
+      acpRosterContributor,
+      ...(overrides.contextContributors ?? []),
+      dreamNoticeContributor,
+    ],
     lifecycleHooks: composedLifecycleHooks,
   });
 
@@ -544,6 +572,46 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       },
     },
   );
+  const repoRoot = overrides.repoRoot ? path.resolve(overrides.repoRoot) : path.resolve(import.meta.dir, "../..");
+  const dreamingService = new DreamingService({
+    dataDir: config.dataDir,
+    db,
+    cognitiveIndex,
+    feedbackLedger,
+    acpCapabilityStore,
+    traceQueries,
+    gateway,
+    repoRoot,
+    gitDiffRunner: overrides.dreamingGitDiffRunner,
+  });
+  dreamingServiceRef = dreamingService;
+  const workDistillation = new WorkDistillationService({
+    db,
+    workSessions,
+    traceQueries,
+    gateway,
+  });
+  const selfEvolution = new SelfEvolutionService({
+    dataDir: config.dataDir,
+    repoRoot,
+    db,
+    ledger: sideEffectLedger,
+    onInboxUpdated: (approvalId) => runtime.emit({ type: "inbox.updated", approvalId }),
+    onProposalApplied: (proposal) => {
+      const shaTag = proposal.mergedCommitSha ? ` (${proposal.mergedCommitSha.slice(0, 7)})` : "";
+      const fileCount = proposal.changedFiles.length;
+      dreamingService.enqueueTailNotice({
+        id: `evo_applied_${proposal.id}`,
+        source: "evolution",
+        text: `Self-evolution applied ${proposal.id}${shaTag}: ${proposal.title} (${fileCount} file${fileCount === 1 ? "" : "s"}).`,
+        createdAt: proposal.updatedAt,
+      });
+    },
+    verifyCommandRunner: overrides.selfEvolutionVerifyRunner,
+    postMergeHealthCheck: overrides.selfEvolutionPostMergeHealthCheck,
+  });
+  toolGateway.registerTool(createWorkDistillationTool(workDistillation));
+  toolGateway.registerTool(createSelfEvolutionTool(selfEvolution));
   const orchestrator = new CompanionOrchestrator(
     db, toolGateway, runtime, workSessions,
     (approvalId) => { acpExecutor.resolvePermission(approvalId, "cancelled"); },
@@ -626,6 +694,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     notifications, routines, browserAdapter,
     db, backupService, credBroker, gateway, toolGateway, workspace, runtime, workSessions, orchestrator, memoryStore,
     cognitiveIndex, feedbackLedger, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, executorRouter, acpCapabilityStore,
+    dreamingService, workDistillation, selfEvolution,
     traceStore, traceQueries,
     getConnectedDevices: () => serverRef?.getConnectedDevices() ?? [],
     identity, modelSettings, sideChats, getConnectionSettings, updateConnectionSettings, clearConnectionSecret,
@@ -657,6 +726,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   learningTimer?.unref?.();
 
   const DAILY_MAINTENANCE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+  let activeDreamPromise: Promise<void> | null = null;
   const runMaintenanceTick = (options: { now?: Date; force?: boolean } = {}): MaintenanceTickReport => {
     const nowDate = options.now ?? new Date();
     const nowMs = nowDate.getTime();
@@ -668,6 +738,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       traceGcDeletedRuns: 0,
       traceGcDeletedBlobs: 0,
       traceGcDeletedRunFiles: 0,
+      dreamRan: false,
     };
     if (shuttingDown) {
       report.skippedReason = "shutting_down";
@@ -703,6 +774,30 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
         db.setState("last_auto_trace_gc_at", nowIsoStr);
       } catch {
         console.error("[personal-agent] Daily automatic trace GC failed.");
+      }
+    }
+
+    const lastDreamAt = db.getState("last_auto_dream_at");
+    const lastDreamMs = lastDreamAt ? Date.parse(lastDreamAt) : NaN;
+    if (options.force || !Number.isFinite(lastDreamMs) || nowMs - lastDreamMs >= DAILY_MAINTENANCE_INTERVAL_MS) {
+      try {
+        const dreamTask = dreamingService.runDream({ force: options.force === true, now: nowDate });
+        let tracked: Promise<void> | null = null;
+        tracked = dreamTask
+          .then(
+            () => undefined,
+            () => {
+              if (!shuttingDown) console.error("[personal-agent] Daily automatic dreaming failed.");
+            },
+          )
+          .finally(() => {
+            if (activeDreamPromise === tracked) activeDreamPromise = null;
+          });
+        activeDreamPromise = tracked;
+        report.dreamRan = true;
+        db.setState("last_auto_dream_at", nowIsoStr);
+      } catch {
+        if (!shuttingDown) console.error("[personal-agent] Daily automatic dreaming failed.");
       }
     }
 
@@ -759,6 +854,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
         workSessions.quiesce(waitMs),
         executorRouter.dispose(),
         Promise.resolve(browserAdapter.dispose?.()),
+        activeDreamPromise ?? Promise.resolve(),
       ]),
       new Promise<void>((resolve) => setTimeout(resolve, waitMs + 250)),
     ]);
@@ -767,7 +863,9 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
 
   return {
     config, db, backupService, credBroker, budgetLedger, gateway, toolGateway, workspace, pimBackend,
-    memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, runtime, workSessions, orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, acpExecutor, executorRouter, acpCapabilityStore, legacyMemoryMigration, server, recoveryReport,
+    memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, runtime, workSessions, orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, acpExecutor, executorRouter, acpCapabilityStore,
+    dreamingService, workDistillation, selfEvolution,
+    legacyMemoryMigration, server, recoveryReport,
     notifications, routines, browserAdapter, traceStore, traceQueries,
     runMaintenanceTick,
     shutdown,

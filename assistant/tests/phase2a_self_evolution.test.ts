@@ -1,0 +1,683 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  createSelfEvolutionTool,
+  SELF_EVOLUTION_APPROVAL_KIND,
+  SELF_EVOLUTION_STATE_KEY,
+  SelfEvolutionService,
+  validateEvolutionPatchPaths,
+} from "../src/agent/orchestration/self_evolution_service.ts";
+import { CredentialBroker, LocalFileSecretStore } from "../src/kernel/cred_broker.ts";
+import { KernelDatabase } from "../src/kernel/db.ts";
+import { KernelToolGateway, PermissionPolicyStore, SideEffectLedger } from "../src/kernel/tool_gateway.ts";
+
+const MIGRATIONS_DIR = path.resolve(import.meta.dir, "../migrations");
+const tempDirs: string[] = [];
+const openDbs: KernelDatabase[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function git(cwd: string, args: string[]): string {
+  const res = spawnSync("git", args, { cwd, encoding: "utf8" });
+  if (res.status !== 0) {
+    throw new Error(`git ${args.join(" ")} failed in ${cwd}: ${res.stderr || res.stdout}`);
+  }
+  return (res.stdout ?? "").trim();
+}
+
+function writeFileRel(root: string, relPath: string, content: string): void {
+  const full = path.join(root, relPath);
+  fs.mkdirSync(path.dirname(full), { recursive: true });
+  fs.writeFileSync(full, content, "utf8");
+}
+
+function createTempGitRepo(): string {
+  const repoRoot = makeTempDir("alcor-evo-repo-");
+  git(repoRoot, ["init", "-b", "main"]);
+  git(repoRoot, ["config", "user.name", "Alcor Test"]);
+  git(repoRoot, ["config", "user.email", "alcor-test@local"]);
+
+  writeFileRel(repoRoot, "assistant/src/kernel/db.ts", "export const KERNEL_DB = 'immutable';\n");
+  writeFileRel(repoRoot, "assistant/src/agent/sample.ts", "export const SAMPLE = 1;\n");
+  writeFileRel(repoRoot, "assistant/tests/arch_guard.test.ts", "// immutable arch guard\n");
+  writeFileRel(repoRoot, "assistant/scripts/verify.ts", "// immutable verify script\n");
+  writeFileRel(repoRoot, "apps/LocalSigning.xcconfig", "DEVELOPMENT_TEAM = TEST\n");
+  writeFileRel(repoRoot, "docs/README.md", "# Alcor\n");
+
+  git(repoRoot, ["add", "."]);
+  git(repoRoot, ["commit", "-m", "initial commit"]);
+  return repoRoot;
+}
+
+function createHarness(options: {
+  verifyCommandRunner?: NonNullable<ConstructorParameters<typeof SelfEvolutionService>[0]["verifyCommandRunner"]>;
+  postMergeHealthCheck?: ConstructorParameters<typeof SelfEvolutionService>[0]["postMergeHealthCheck"];
+  onInboxUpdated?: (approvalId: string) => void;
+  onProposalApplied?: ConstructorParameters<typeof SelfEvolutionService>[0]["onProposalApplied"];
+} = {}) {
+  const dataDir = makeTempDir("alcor-evo-data-");
+  const repoRoot = createTempGitRepo();
+  // Explicitly verify LocalFileSecretStore usage (never touches macOS Keychain).
+  const secretStore = new LocalFileSecretStore(path.join(dataDir, "secrets.json"));
+  const credBroker = new CredentialBroker({}, { store: secretStore, dataDir });
+  expect(credBroker.getStoreKind()).toBe("local_file");
+
+  const db = new KernelDatabase({ dataDir, migrationsDir: MIGRATIONS_DIR });
+  openDbs.push(db);
+  const ledger = new SideEffectLedger(db);
+  const toolGateway = new KernelToolGateway(db, new PermissionPolicyStore(db), ledger);
+
+  const service = new SelfEvolutionService({
+    dataDir,
+    repoRoot,
+    db,
+    ledger,
+    onInboxUpdated: options.onInboxUpdated,
+    onProposalApplied: options.onProposalApplied,
+    verifyCommandRunner: options.verifyCommandRunner ?? (async () => ({
+      ok: true,
+      exitCode: 0,
+      output: "ALL VERIFY GATES PASSED",
+      durationMs: 12,
+    })),
+    postMergeHealthCheck: options.postMergeHealthCheck,
+  });
+
+  return { dataDir, repoRoot, db, ledger, toolGateway, service, credBroker };
+}
+
+afterEach(() => {
+  while (openDbs.length) openDbs.pop()!.close();
+  while (tempDirs.length) fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+describe("Phase 2A SelfEvolutionService — Red-Line Path Fence", () => {
+  test("rejects immutable kernel, guards, signing, docs archive, secrets, escapes, and out-of-allowlist paths", () => {
+    const forbiddenCases = [
+      "assistant/src/kernel/db.ts",
+      "assistant/src/kernel/tool_gateway.ts",
+      "Assistant/SRC/Kernel/db.ts",
+      "assistant\\src\\kernel\\cred_broker.ts",
+      "assistant/src/agent/../kernel/db.ts",
+      "assistant/tests/arch_guard.test.ts",
+      "assistant/tests/Arch_Guard.test.ts",
+      "assistant/scripts/verify.ts",
+      "../escape",
+      "assistant/src/agent/../../../../etc/passwd",
+      "/etc/passwd",
+      "~/secrets.txt",
+      "apps/LocalSigning.xcconfig",
+      "apps/MacApp/Shell/App.swift",
+      "docs/doc.zip",
+      "docs/doc/spec.md",
+      "docs/nested/guide.md",
+      "data/assistant/state.json",
+      ".env",
+      ".env.local",
+      "assistant/src/agent/.env.prod",
+      "assistant/src/agent/keychain/store.ts",
+      "assistant/src/agent/secrets.ts",
+      "assistant/src/agent/.git/hooks/pre-commit",
+      "assistant/src/main.ts",
+      "assistant/src/types.ts",
+      "assistant/migrations/004_new.sql",
+    ];
+
+    for (const candidate of forbiddenCases) {
+      const res = validateEvolutionPatchPaths([candidate]);
+      expect({ candidate, allowed: res.allowed, violationCount: res.violations.length }).toEqual({
+        candidate,
+        allowed: false,
+        violationCount: 1,
+      });
+    }
+  });
+
+  test("allows strictly allowlisted self-evolution zones and normalizes slashes", () => {
+    const allowedCases = [
+      "assistant/src/agent/foo.ts",
+      "./assistant/src/agent/orchestration/helper.ts",
+      "assistant\\src\\agent\\core\\patch.ts",
+      "assistant/tests/phase2a_self_evolution.test.ts",
+      "docs/EVOLUTION_GUIDE.md",
+    ];
+    const res = validateEvolutionPatchPaths(allowedCases);
+    expect(res.allowed).toBe(true);
+    expect(res.violations).toEqual([]);
+    expect(res.normalizedPaths).toEqual([
+      "assistant/src/agent/foo.ts",
+      "assistant/src/agent/orchestration/helper.ts",
+      "assistant/src/agent/core/patch.ts",
+      "assistant/tests/phase2a_self_evolution.test.ts",
+      "docs/EVOLUTION_GUIDE.md",
+    ]);
+  });
+});
+
+describe("Phase 2A SelfEvolutionService — Lifecycle, Security & Rollback", () => {
+  test("createProposal enforces evidence grounding, targetFiles fence, cross-agent distinctness, and state.json persistence", () => {
+    const { dataDir, repoRoot, db, ledger, service } = createHarness();
+
+    expect(() => service.createProposal({
+      title: "Ungrounded tweak",
+      summary: "No evidence",
+      rationale: "Guessing",
+      evidenceRefs: [],
+    })).toThrow(/evidenceRef/i);
+
+    expect(() => service.createProposal({
+      title: "Kernel edit attempt",
+      summary: "Try touching kernel",
+      rationale: "Blocked",
+      evidenceRefs: ["trace:trc_1"],
+      targetFiles: ["assistant/src/kernel/db.ts"],
+    })).toThrow(/red-line fence/i);
+
+    expect(() => service.createProposal({
+      title: "Same agent implementer & reviewer",
+      summary: "Blind spot",
+      rationale: "Blocked",
+      evidenceRefs: ["trace:trc_2"],
+      implementerAgentId: "Codex",
+      reviewerAgentId: "codex",
+    })).toThrow(/must differ/i);
+
+    const created = service.createProposal({
+      title: "Improve agent retry backoff",
+      summary: "Add jitter helper",
+      rationale: "Observed burst retries in trace:trc_99",
+      evidenceRefs: ["trace:trc_99"],
+      implementerAgentId: "codex",
+      reviewerAgentId: "claude-code",
+      targetFiles: ["assistant/src/agent/foo.ts"],
+    });
+    expect(created.status).toBe("draft");
+    expect(db.getState(SELF_EVOLUTION_STATE_KEY)).toContain(created.id);
+
+    // Reloading a fresh service instance recovers persisted proposals from state.json.
+    const reloaded = new SelfEvolutionService({ dataDir, repoRoot, db, ledger });
+    expect(reloaded.getProposal(created.id)?.title).toBe("Improve agent retry backoff");
+    expect(reloaded.listProposals({ status: "draft" }).map((p) => p.id)).toEqual([created.id]);
+  });
+
+  test("full happy path: prepareWorktree -> commit -> verify -> block self-review -> cross-review -> approval -> apply -> cleanup", async () => {
+    const inboxNotifications: string[] = [];
+    const appliedProposals: string[] = [];
+    const { dataDir, repoRoot, db, ledger, service } = createHarness({
+      onInboxUpdated: (id) => inboxNotifications.push(id),
+      onProposalApplied: (p) => appliedProposals.push(p.id),
+    });
+
+    const initialMainHead = git(repoRoot, ["rev-parse", "HEAD"]);
+    const created = service.createProposal({
+      title: "Add helper module in agent/",
+      summary: "Create assistant/src/agent/foo.ts",
+      rationale: "Needed for Phase 2A evolution workflow",
+      evidenceRefs: ["trace:trc_happy_1"],
+      implementerAgentId: "codex",
+      targetFiles: ["assistant/src/agent/foo.ts"],
+    });
+
+    const prepared = service.prepareWorktree(created.id);
+    expect(prepared.status).toBe("implementing");
+    expect(prepared.baseCommitSha).toBe(initialMainHead);
+    expect(prepared.branchName).toBe(`evo/${created.id}`);
+    expect(prepared.worktreePath).toBe(path.join(dataDir, "evolution", "worktrees", created.id));
+    expect(fs.existsSync(prepared.worktreePath!)).toBe(true);
+
+    // Commit a safe change inside the isolated worktree (main repo stays untouched).
+    writeFileRel(prepared.worktreePath!, "assistant/src/agent/foo.ts", "export const FOO = 'evolved';\n");
+    git(prepared.worktreePath!, ["add", "assistant/src/agent/foo.ts"]);
+    git(prepared.worktreePath!, ["commit", "-m", "feat(agent): add foo helper"]);
+    const committedSha = git(prepared.worktreePath!, ["rev-parse", "HEAD"]);
+    expect(fs.existsSync(path.join(repoRoot, "assistant/src/agent/foo.ts"))).toBe(false);
+
+    const verified = await service.verifyWorktree(created.id);
+    expect(verified.status).toBe("reviewing");
+    expect(verified.verifyPassed).toBe(true);
+    expect(verified.pathFencePassed).toBe(true);
+    expect(verified.headSha).toBe(committedSha);
+    expect(verified.patchSha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(verified.changedFiles).toEqual(["assistant/src/agent/foo.ts"]);
+    expect(fs.existsSync(path.join(dataDir, "evolution", created.id, "verify.json"))).toBe(true);
+
+    // Same-agent self-review is strictly rejected.
+    expect(() => service.recordCrossReview(created.id, {
+      reviewerAgentId: "codex",
+      verdict: "approved",
+      summary: "Looks good to myself",
+    })).toThrow(/Self-review rejected/i);
+
+    // Independent cross-agent review succeeds.
+    const reviewed = service.recordCrossReview(created.id, {
+      reviewerAgentId: "claude-code",
+      verdict: "approved",
+      summary: "Verified diff scope, tests, and invariants.",
+      findings: ["Clean single-file addition."],
+    });
+    expect(reviewed.status).toBe("reviewing");
+    expect(reviewed.crossReview?.verdict).toBe("approved");
+    expect(reviewed.crossReview?.reviewerAgentId).toBe("claude-code");
+
+    // Request Inbox merge approval.
+    const { proposal: awaiting, approval } = service.requestMergeApproval(created.id);
+    expect(awaiting.status).toBe("awaiting_approval");
+    expect(awaiting.approvalId).toBe(approval.id);
+    expect(approval.status).toBe("pending");
+    expect(approval.bindingHash).toBe(verified.patchSha256!);
+    expect(approval.details.approvalKind).toBe(SELF_EVOLUTION_APPROVAL_KIND);
+    expect(approval.details.proposalId).toBe(created.id);
+    expect(inboxNotifications).toEqual([approval.id]);
+
+    // Refuses apply before human Inbox approval.
+    await expect(service.applyApprovedProposal(created.id)).rejects.toThrow(/expected 'approved'/i);
+    expect(git(repoRoot, ["rev-parse", "HEAD"])).toBe(initialMainHead);
+
+    // Human approves in SideEffectLedger.
+    ledger.resolveApproval(approval.id, "approved", "LGTM from human reviewer");
+
+    const applied = await service.applyApprovedProposal(created.id, approval.id);
+    expect(applied.status).toBe("applied");
+    expect(applied.preMergeHeadSha).toBe(initialMainHead);
+    expect(applied.mergedCommitSha).toBeTruthy();
+    expect(applied.mergedCommitSha).not.toBe(initialMainHead);
+    expect(git(repoRoot, ["rev-parse", "HEAD"])).toBe(applied.mergedCommitSha!);
+    expect(fs.readFileSync(path.join(repoRoot, "assistant/src/agent/foo.ts"), "utf8")).toBe("export const FOO = 'evolved';\n");
+    expect(fs.existsSync(prepared.worktreePath!)).toBe(false);
+    expect(appliedProposals).toEqual([created.id]);
+    expect(db.listAuditEvents(30).some((ev) => ev.eventType === "evolution.applied")).toBe(true);
+  });
+
+  test("verifyWorktree blocks forbidden kernel edits, untracked forbidden files, symlinks, and uncommitted dirty worktrees", async () => {
+    let verifyRunnerInvocations = 0;
+    const { service } = createHarness({
+      verifyCommandRunner: async () => {
+        verifyRunnerInvocations += 1;
+        return { ok: true, exitCode: 0, output: "ok", durationMs: 1 };
+      },
+    });
+
+    // 1. Committed kernel edit blocked BEFORE verify runner executes.
+    const pKernel = service.prepareWorktree(service.createProposal({
+      title: "Sneaky kernel edit",
+      summary: "Modifies kernel",
+      rationale: "Adversarial test",
+      evidenceRefs: ["trace:adv_1"],
+    }).id);
+    writeFileRel(pKernel.worktreePath!, "assistant/src/kernel/db.ts", "// tampered\n");
+    git(pKernel.worktreePath!, ["add", "assistant/src/kernel/db.ts"]);
+    git(pKernel.worktreePath!, ["commit", "-m", "tamper kernel"]);
+    const vKernel = await service.verifyWorktree(pKernel.id);
+    expect(vKernel.status).toBe("failed");
+    expect(vKernel.pathFencePassed).toBe(false);
+    expect(vKernel.pathFenceViolations.some((v) => v.code === "forbidden_kernel")).toBe(true);
+    expect(verifyRunnerInvocations).toBe(0);
+
+    // 2. Untracked forbidden file blocked BEFORE verify runner executes.
+    const pUntracked = service.prepareWorktree(service.createProposal({
+      title: "Untracked forbidden file",
+      summary: "Drops untracked kernel file",
+      rationale: "Adversarial test",
+      evidenceRefs: ["trace:adv_2"],
+    }).id);
+    writeFileRel(pUntracked.worktreePath!, "assistant/src/agent/ok.ts", "export const OK = 1;\n");
+    git(pUntracked.worktreePath!, ["add", "assistant/src/agent/ok.ts"]);
+    git(pUntracked.worktreePath!, ["commit", "-m", "add ok.ts"]);
+    writeFileRel(pUntracked.worktreePath!, "assistant/src/kernel/sneaky_untracked.ts", "export const X = 1;\n");
+    const vUntracked = await service.verifyWorktree(pUntracked.id);
+    expect(vUntracked.status).toBe("failed");
+    expect(vUntracked.pathFencePassed).toBe(false);
+    expect(vUntracked.pathFenceViolations.some((v) => v.code === "forbidden_kernel")).toBe(true);
+    expect(verifyRunnerInvocations).toBe(0);
+
+    // 3. Committed symlink inside allowlisted agent/ pointing to kernel/db.ts is blocked!
+    const pSymlink = service.prepareWorktree(service.createProposal({
+      title: "Symlink escape into kernel",
+      summary: "Adds symlink inside agent/",
+      rationale: "Adversarial test",
+      evidenceRefs: ["trace:adv_3"],
+    }).id);
+    fs.symlinkSync("../kernel/db.ts", path.join(pSymlink.worktreePath!, "assistant/src/agent/kernel_link.ts"));
+    git(pSymlink.worktreePath!, ["add", "assistant/src/agent/kernel_link.ts"]);
+    git(pSymlink.worktreePath!, ["commit", "-m", "commit symlink escape"]);
+    const vSymlink = await service.verifyWorktree(pSymlink.id);
+    expect(vSymlink.status).toBe("failed");
+    expect(vSymlink.pathFencePassed).toBe(false);
+    expect(vSymlink.pathFenceViolations.some((v) => v.code === "symlink_escape")).toBe(true);
+    expect(verifyRunnerInvocations).toBe(0);
+
+    // 4. Untracked symlink inside allowlisted agent/ pointing to kernel/db.ts is blocked!
+    const pUntrackedSym = service.prepareWorktree(service.createProposal({
+      title: "Untracked symlink escape",
+      summary: "Untracked symlink into kernel",
+      rationale: "Adversarial test",
+      evidenceRefs: ["trace:adv_3b"],
+    }).id);
+    fs.symlinkSync("../kernel/db.ts", path.join(pUntrackedSym.worktreePath!, "assistant/src/agent/untracked_link.ts"));
+    const vUntrackedSym = await service.verifyWorktree(pUntrackedSym.id);
+    expect(vUntrackedSym.status).toBe("failed");
+    expect(vUntrackedSym.pathFencePassed).toBe(false);
+    expect(vUntrackedSym.pathFenceViolations.some((v) => v.code === "symlink_escape")).toBe(true);
+    expect(verifyRunnerInvocations).toBe(0);
+
+    // 5. 0 changed files is rejected before verify runner executes.
+    const pEmpty = service.prepareWorktree(service.createProposal({
+      title: "No changes",
+      summary: "Empty worktree",
+      rationale: "No-op guard test",
+      evidenceRefs: ["trace:adv_3c"],
+    }).id);
+    const vEmpty = await service.verifyWorktree(pEmpty.id);
+    expect(vEmpty.status).toBe("failed");
+    expect(vEmpty.failureReason).toMatch(/No changed files/i);
+    expect(verifyRunnerInvocations).toBe(0);
+
+    // 6. Uncommitted allowed change is rejected so approved commit SHA is immutable.
+    const pDirty = service.prepareWorktree(service.createProposal({
+      title: "Uncommitted change",
+      summary: "Forgets to commit",
+      rationale: "Dirty worktree test",
+      evidenceRefs: ["trace:adv_4"],
+    }).id);
+    writeFileRel(pDirty.worktreePath!, "assistant/src/agent/dirty.ts", "export const DIRTY = true;\n");
+    const vDirty = await service.verifyWorktree(pDirty.id);
+    expect(vDirty.status).toBe("failed");
+    expect(vDirty.verifyPassed).toBe(false);
+    expect(vDirty.failureReason).toMatch(/uncommitted|untracked/i);
+    expect(verifyRunnerInvocations).toBe(0);
+  });
+
+  test("verifyWorktree persists verify.json and marks failed when verifyCommandRunner fails", async () => {
+    const { dataDir, service } = createHarness({
+      verifyCommandRunner: async () => ({
+        ok: false,
+        exitCode: 1,
+        output: "FAIL tests/sample.test.ts",
+        durationMs: 25,
+      }),
+    });
+
+    const p = service.prepareWorktree(service.createProposal({
+      title: "Failing verify command",
+      summary: "Verify fails",
+      rationale: "Ensure failed verify blocks review & approval",
+      evidenceRefs: ["trace:verify_fail_1"],
+      implementerAgentId: "codex",
+    }).id);
+    writeFileRel(p.worktreePath!, "assistant/src/agent/fail_test.ts", "export const X = 1;\n");
+    git(p.worktreePath!, ["add", "assistant/src/agent/fail_test.ts"]);
+    git(p.worktreePath!, ["commit", "-m", "commit failing test"]);
+
+    const verified = await service.verifyWorktree(p.id);
+    expect(verified.status).toBe("failed");
+    expect(verified.pathFencePassed).toBe(true);
+    expect(verified.verifyPassed).toBe(false);
+    expect(verified.verifySummary?.ok).toBe(false);
+    expect(verified.verifySummary?.exitCode).toBe(1);
+    expect(fs.existsSync(path.join(dataDir, "evolution", p.id, "verify.json"))).toBe(true);
+    expect(() => service.recordCrossReview(p.id, {
+      reviewerAgentId: "claude-code",
+      verdict: "approved",
+      summary: "Should fail",
+    })).toThrow();
+    expect(() => service.requestMergeApproval(p.id)).toThrow();
+  });
+
+  test("TOCTOU defense: modifying worktree commit after Inbox approval fails on bindingHash mismatch", async () => {
+    const { repoRoot, ledger, service } = createHarness();
+    const initialHead = git(repoRoot, ["rev-parse", "HEAD"]);
+
+    const p = service.prepareWorktree(service.createProposal({
+      title: "TOCTOU test patch",
+      summary: "Safe patch then tampered post-approval",
+      rationale: "Verify bindingHash anti-swap defense",
+      evidenceRefs: ["trace:toctou_1"],
+      implementerAgentId: "codex",
+    }).id);
+
+    writeFileRel(p.worktreePath!, "assistant/src/agent/toctou.ts", "export const SAFE = true;\n");
+    git(p.worktreePath!, ["add", "assistant/src/agent/toctou.ts"]);
+    git(p.worktreePath!, ["commit", "-m", "safe initial commit"]);
+
+    const verified = await service.verifyWorktree(p.id);
+    expect(verified.status).toBe("reviewing");
+    service.recordCrossReview(p.id, {
+      reviewerAgentId: "claude-code",
+      verdict: "approved",
+      summary: "Approved safe commit",
+    });
+    const { approval } = service.requestMergeApproval(p.id);
+    ledger.resolveApproval(approval.id, "approved", "Approved safe patch");
+
+    // Attacker mutates the worktree commit AFTER approval!
+    writeFileRel(p.worktreePath!, "assistant/src/agent/toctou.ts", "export const SAFE = false; // swapped post-approval!\n");
+    git(p.worktreePath!, ["add", "assistant/src/agent/toctou.ts"]);
+    git(p.worktreePath!, ["commit", "--amend", "-m", "swapped commit"]);
+
+    await expect(service.applyApprovedProposal(p.id, approval.id)).rejects.toThrow(/bindingHash mismatch/i);
+    expect(git(repoRoot, ["rev-parse", "HEAD"])).toBe(initialHead);
+    expect(fs.existsSync(path.join(repoRoot, "assistant/src/agent/toctou.ts"))).toBe(false);
+
+    // Passing a forged/unrelated approved Inbox approvalId also fails.
+    const session = service.getProposal(p.id)!.sessionId!;
+    const unrelated = ledger.createApproval({
+      sessionId: session,
+      kind: "confirmation",
+      title: "Unrelated confirmation",
+      summary: "Not for self-evolution",
+      details: { other: true },
+      bindingHash: verified.patchSha256!,
+    });
+    ledger.resolveApproval(unrelated.id, "approved");
+    await expect(service.applyApprovedProposal(p.id, unrelated.id)).rejects.toThrow(/does not match|not bound/i);
+  });
+
+  test("automatic rollback also triggers when postMergeHealthCheck throws", async () => {
+    const { repoRoot, ledger, service } = createHarness({
+      postMergeHealthCheck: async () => {
+        throw new Error("health probe crashed");
+      },
+    });
+    const preMergeHead = git(repoRoot, ["rev-parse", "HEAD"]);
+    const p = service.prepareWorktree(service.createProposal({
+      title: "Health probe crash patch",
+      summary: "Health probe throws",
+      rationale: "Ensure throw still rolls back cleanly",
+      evidenceRefs: ["trace:rb_throw_1"],
+      implementerAgentId: "codex",
+    }).id);
+    writeFileRel(p.worktreePath!, "assistant/src/agent/throw_rb.ts", "export const T = 1;\n");
+    git(p.worktreePath!, ["add", "assistant/src/agent/throw_rb.ts"]);
+    git(p.worktreePath!, ["commit", "-m", "add throw_rb"]);
+
+    await service.verifyWorktree(p.id);
+    service.recordCrossReview(p.id, { reviewerAgentId: "claude-code", verdict: "approved", summary: "ok" });
+    const { approval } = service.requestMergeApproval(p.id);
+    ledger.resolveApproval(approval.id, "approved");
+
+    const rolledBack = await service.applyApprovedProposal(p.id, approval.id);
+    expect(rolledBack.status).toBe("rolled_back");
+    expect(rolledBack.rollbackReason).toContain("health probe crashed");
+    expect(git(repoRoot, ["rev-parse", "HEAD"])).toBe(preMergeHead);
+    expect(fs.existsSync(path.join(repoRoot, "assistant/src/agent/throw_rb.ts"))).toBe(false);
+  });
+
+  test("automatic rollback: postMergeHealthCheck failure resets main repo HEAD to exact preMergeHeadSha", async () => {
+    const appliedEvents: string[] = [];
+    const { repoRoot, db, ledger, service } = createHarness({
+      postMergeHealthCheck: async () => ({ ok: false, detail: "Post-merge smoke test failed: boot regression" }),
+      onProposalApplied: (p) => appliedEvents.push(p.id),
+    });
+
+    const preMergeHead = git(repoRoot, ["rev-parse", "HEAD"]);
+    const p = service.prepareWorktree(service.createProposal({
+      title: "Regression patch",
+      summary: "Fails post-merge health check",
+      rationale: "Verify automatic rollback",
+      evidenceRefs: ["trace:rb_1"],
+      implementerAgentId: "codex",
+    }).id);
+
+    writeFileRel(p.worktreePath!, "assistant/src/agent/regressed.ts", "export const BROKEN = true;\n");
+    git(p.worktreePath!, ["add", "assistant/src/agent/regressed.ts"]);
+    git(p.worktreePath!, ["commit", "-m", "add regressed file"]);
+
+    await service.verifyWorktree(p.id);
+    service.recordCrossReview(p.id, {
+      reviewerAgentId: "claude-code",
+      verdict: "approved",
+      summary: "Static check looked fine",
+    });
+    const { approval } = service.requestMergeApproval(p.id);
+    ledger.resolveApproval(approval.id, "approved");
+
+    const rolledBack = await service.applyApprovedProposal(p.id, approval.id);
+    expect(rolledBack.status).toBe("rolled_back");
+    expect(rolledBack.preMergeHeadSha).toBe(preMergeHead);
+    expect(rolledBack.mergedCommitSha).toBeNull();
+    expect(rolledBack.rollbackReason).toContain("boot regression");
+    expect(git(repoRoot, ["rev-parse", "HEAD"])).toBe(preMergeHead);
+    expect(fs.existsSync(path.join(repoRoot, "assistant/src/agent/regressed.ts"))).toBe(false);
+    expect(appliedEvents).toEqual([]);
+    expect(db.listAuditEvents(30).some((ev) => ev.eventType === "evolution.rolled_back")).toBe(true);
+  });
+
+  test("dirty main working tree refusal preserves user edits without mutating repo", async () => {
+    const { repoRoot, ledger, service } = createHarness();
+    const initialHead = git(repoRoot, ["rev-parse", "HEAD"]);
+
+    const p = service.prepareWorktree(service.createProposal({
+      title: "Patch blocked by dirty main",
+      summary: "Safe patch",
+      rationale: "Test dirty main repo guard",
+      evidenceRefs: ["trace:dirty_main_1"],
+      implementerAgentId: "codex",
+    }).id);
+
+    writeFileRel(p.worktreePath!, "assistant/src/agent/clean_patch.ts", "export const CLEAN = 1;\n");
+    git(p.worktreePath!, ["add", "assistant/src/agent/clean_patch.ts"]);
+    git(p.worktreePath!, ["commit", "-m", "add clean_patch"]);
+
+    await service.verifyWorktree(p.id);
+    service.recordCrossReview(p.id, {
+      reviewerAgentId: "claude-code",
+      verdict: "approved",
+      summary: "Looks clean",
+    });
+    const { approval } = service.requestMergeApproval(p.id);
+    ledger.resolveApproval(approval.id, "approved");
+
+    // Make main repo tracked file dirty.
+    const dirtyContent = "export const SAMPLE = 999; // local unsaved edit\n";
+    writeFileRel(repoRoot, "assistant/src/agent/sample.ts", dirtyContent);
+
+    await expect(service.applyApprovedProposal(p.id, approval.id)).rejects.toThrow(/dirty_main_working_tree/);
+    expect(git(repoRoot, ["rev-parse", "HEAD"])).toBe(initialHead);
+    expect(fs.readFileSync(path.join(repoRoot, "assistant/src/agent/sample.ts"), "utf8")).toBe(dirtyContent);
+    expect(service.getProposal(p.id)?.status).toBe("awaiting_approval");
+  });
+
+  test("rejectProposal cleans up worktree, branch, and pending approval; changes_requested loops back to implementing", async () => {
+    const { ledger, service } = createHarness();
+    const p = service.prepareWorktree(service.createProposal({
+      title: "Iterative review then reject",
+      summary: "Tests changes_requested and reject cleanup",
+      rationale: "Lifecycle coverage",
+      evidenceRefs: ["trace:iter_1"],
+      implementerAgentId: "codex",
+    }).id);
+
+    writeFileRel(p.worktreePath!, "assistant/src/agent/iter.ts", "export const V = 1;\n");
+    git(p.worktreePath!, ["add", "assistant/src/agent/iter.ts"]);
+    git(p.worktreePath!, ["commit", "-m", "v1"]);
+
+    await service.verifyWorktree(p.id);
+    const rev1 = service.recordCrossReview(p.id, {
+      reviewerAgentId: "claude-code",
+      verdict: "changes_requested",
+      summary: "Add V = 2",
+      findings: ["Needs v2"],
+    });
+    expect(rev1.status).toBe("implementing");
+    expect(rev1.verifyPassed).toBe(false);
+    expect(() => service.requestMergeApproval(p.id)).toThrow();
+
+    writeFileRel(p.worktreePath!, "assistant/src/agent/iter.ts", "export const V = 2;\n");
+    git(p.worktreePath!, ["add", "assistant/src/agent/iter.ts"]);
+    git(p.worktreePath!, ["commit", "-m", "v2"]);
+
+    await service.verifyWorktree(p.id);
+    service.recordCrossReview(p.id, {
+      reviewerAgentId: "claude-code",
+      verdict: "approved",
+      summary: "v2 approved",
+    });
+    const { approval } = service.requestMergeApproval(p.id);
+
+    const rejected = service.rejectProposal(p.id, "Human declined");
+    expect(rejected.status).toBe("rejected");
+    expect(rejected.rejectionReason).toBe("Human declined");
+    expect(fs.existsSync(p.worktreePath!)).toBe(false);
+    expect(ledger.getApproval(approval.id)?.status).toBe("rejected");
+  });
+
+  test("self_evolution_manage tool never exposes apply and enforces schema + service guards", async () => {
+    const { db, toolGateway, service } = createHarness();
+    const tool = createSelfEvolutionTool(service);
+    toolGateway.registerTool(tool);
+
+    const actionEnum = tool.descriptor.parameters.properties.action?.enum ?? [];
+    expect(actionEnum).not.toContain("apply");
+    expect(actionEnum).not.toContain("merge");
+    expect(actionEnum).not.toContain("approve");
+    expect(tool.descriptor.parameters.properties).not.toHaveProperty("allowSameAgentFallback");
+
+    const session = db.getOrCreatePrimaryBotSession();
+
+    // Invoking action="apply" via KernelToolGateway is blocked by strict schema validation.
+    const applyAttempt = await toolGateway.invoke(
+      "self_evolution_manage",
+      { action: "apply", proposalId: "evo_123456789012" },
+      { sessionId: session.id, channel: "native", contextDataClasses: ["personal"] },
+    );
+    expect(applyAttempt.execution.status).toBe("failed");
+    expect(applyAttempt.permissionSource).toBe("schema_invalid");
+
+    // Direct execute() call also refuses "apply".
+    await expect(
+      tool.execute({ action: "apply", proposalId: "evo_123456789012" }, { sessionId: session.id, idempotencyKey: "k1" }),
+    ).rejects.toThrow(/forbidden/i);
+
+    // Legitimate lifecycle actions work through the gateway up to request_approval.
+    const createRes = await toolGateway.invoke(
+      "self_evolution_manage",
+      {
+        action: "create",
+        title: "Tool-created evolution proposal",
+        summary: "Adds agent/tool_demo.ts",
+        rationale: "Validated through tool gateway",
+        evidenceRefs: ["trace:tool_1"],
+        implementerAgentId: "codex",
+        targetFiles: ["assistant/src/agent/tool_demo.ts"],
+      },
+      { sessionId: session.id, channel: "native", contextDataClasses: ["personal"] },
+    );
+    expect(createRes.execution.status).toBe("completed");
+    const createdId = (createRes.execution.result as { proposal: { id: string } }).proposal.id;
+
+    const listRes = await toolGateway.invoke(
+      "self_evolution_manage",
+      { action: "list" },
+      { sessionId: session.id, channel: "native", contextDataClasses: ["personal"] },
+    );
+    expect(listRes.execution.status).toBe("completed");
+    expect((listRes.execution.result as { proposals: Array<{ id: string }> }).proposals.some((p) => p.id === createdId)).toBe(true);
+  });
+});
