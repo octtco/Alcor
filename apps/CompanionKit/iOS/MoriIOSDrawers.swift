@@ -1140,6 +1140,7 @@ struct MoriIOSRecentsDrawer: View {
     @State private var loadFailed = false
     @State private var refreshNonce = 0
     @State private var groupCache = RecentsGroupCache()
+    @State private var showContextTab = false
 
     private var still: Bool { sysReduce || appReduce }
     private var zh: Bool { store.language == .zh }
@@ -1213,8 +1214,11 @@ struct MoriIOSRecentsDrawer: View {
             switch self {
             case .file(let f): return f.symbol
             case .side: return "arrow.triangle.branch"
-            case .approval(let a): return a.reminderDraft != nil ? "bell" : "hand.raised"
+            case .approval(let a):
+                if a.reminderDraft != nil { return "bell" }
+                return a.isSelfEvolutionMerge ? "arrow.triangle.merge" : "hand.raised"
             case .work(let w):
+                if w.isWaitingForDevice { return "wifi.slash" }
                 switch w.status {
                 case "active", "running": return "circle.dotted"
                 case "paused": return "pause.circle"
@@ -1293,12 +1297,25 @@ struct MoriIOSRecentsDrawer: View {
         )
 
         VStack(spacing: 0) {
-            // Header: 最近使用 + circular close button
+            // Header: 最近使用 / 上下文 switcher + circular close button
             HStack(spacing: 8) {
-                Text(zh ? "最近使用" : "Recent")
-                    .font(.system(size: 20, weight: .semibold))
-                    .tracking(-0.5)
-                    .foregroundStyle(MoriStyle.ink)
+                HStack(spacing: 2) {
+                    drawerTabPill(zh ? "最近" : "Recent", active: !showContextTab) {
+                        ChromaticHaptics.soft()
+                        showContextTab = false
+                    }
+                    drawerTabPill(
+                        zh ? "上下文" : "Context",
+                        active: showContextTab,
+                        highOccupancy: (store.mainContextOutline?.occupancyRatio ?? 0) >= 0.80
+                    ) {
+                        ChromaticHaptics.soft()
+                        showContextTab = true
+                    }
+                }
+                .padding(3)
+                .background(MoriStyle.mixed(0.055), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+
                 Spacer(minLength: 0)
                 Button {
                     ChromaticHaptics.soft()
@@ -1314,7 +1331,7 @@ struct MoriIOSRecentsDrawer: View {
                 }
                 .buttonStyle(.plain)
                 .padding(.trailing, -7)
-                .accessibilityLabel(zh ? "关闭最近使用" : "Close recent")
+                .accessibilityLabel(zh ? "关闭右栏" : "Close drawer")
             }
             .padding(.leading, inset)
             .padding(.trailing, max(12, inset - 6))
@@ -1322,6 +1339,12 @@ struct MoriIOSRecentsDrawer: View {
             .padding(.top, safeAreaInsets.top + 4)
 
             ScrollView(.vertical, showsIndicators: false) {
+                if showContextTab, let mainId = store.mainSession?.id {
+                    MoriContextWorkspaceView(store: store, sessionId: mainId)
+                        .padding(.horizontal, inset)
+                        .padding(.top, 10)
+                        .padding(.bottom, max(safeAreaInsets.bottom, 16) + 16)
+                } else {
                 VStack(alignment: .leading, spacing: 0) {
                     // 1. 已固定 (only if non-empty)
                     if !grouped.pins.isEmpty {
@@ -1422,6 +1445,7 @@ struct MoriIOSRecentsDrawer: View {
                 }
                 .padding(.horizontal, inset)
                 .padding(.bottom, max(safeAreaInsets.bottom, 16) + 16)
+                }
             }
             .scrollIndicators(.hidden)
         }
@@ -1462,6 +1486,24 @@ struct MoriIOSRecentsDrawer: View {
     }
 
     // MARK: - Grouping & Deduplication
+
+    private func drawerTabPill(_ title: String, active: Bool, highOccupancy: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Text(title)
+                    .font(.system(size: 14, weight: active ? .semibold : .regular))
+                    .foregroundStyle(active ? MoriStyle.ink : MoriStyle.secondary)
+                if highOccupancy {
+                    Circle().fill(Color.orange).frame(width: 6, height: 6)
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 30)
+            .background(active ? MoriStyle.elevated : .clear, in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
 
     private func computeGroups(sourceFiles: [WorkspaceFileItemDTO]) -> GroupedRecents {
         let visitRank = Dictionary(uniqueKeysWithValues: order.visits.enumerated().map { ($1, $0) })
@@ -1659,6 +1701,11 @@ struct MoriIOSRecentsDrawer: View {
     @ViewBuilder
     private func leadingGlyph(for item: RecentItem) -> some View {
         switch item {
+        case .work(let work) where work.isWaitingForDevice:
+            Image(systemName: "wifi.slash")
+                .font(.system(size: 15, weight: .light))
+                .foregroundStyle(Color.orange)
+                .frame(width: 18)
         case .work(let work) where ["active", "running", "paused"].contains(work.status):
             // Subtle progress / active ring matching iphone-05.png screen 2
             ZStack {
@@ -1704,10 +1751,12 @@ struct MoriIOSRecentsDrawer: View {
                 .font(.system(size: 12))
                 .foregroundStyle(MoriStyle.quiet)
         case .work(let work):
-            Text(workStatus(work.status, zh))
+            let waitLabel = work.waitingDeviceStatusLabel(zh)
+            Text(waitLabel ?? workStatus(work.status, zh))
                 .font(.system(size: 12))
                 .monospacedDigit()
-                .foregroundStyle(MoriStyle.quiet)
+                .foregroundStyle(waitLabel != nil ? Color.orange : MoriStyle.quiet)
+                .lineLimit(1)
         case .file, .memory, .cognitiveDoc:
             if isPinnedSection {
                 Image(systemName: "pin.fill")

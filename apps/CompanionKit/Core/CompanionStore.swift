@@ -41,6 +41,12 @@ public enum SaveEditOutcome: Sendable {
     case failed(String)
 }
 
+public enum WorkingStateSaveResult: Equatable, Sendable {
+    case saved
+    case staleServer
+    case failed(String)
+}
+
 /// Lightweight no-op shim keeping frozen iOS CompanionApp source-compatible after telemetry retirement.
 @MainActor
 public final class TelemetryTracker {
@@ -66,7 +72,14 @@ public final class CompanionStore: ObservableObject {
                 barkSettings = nil; routines = []; unseenWorkNoticeIds.removeAll()
                 workspaceRoot = nil; workspaceFiles = []; searchResults = []
                 cognitiveDocs = []; cognitiveConflicts = []; railPrefs = []; registeredObjects = []; syncStatus = nil
-                executorSettings = nil; acpExecutorStatus = nil; acpPresets = []
+                executorSettings = nil; acpExecutorStatus = nil; acpStatuses = [:]; acpPresets = []; acpRoster = nil
+                traceDegraded = false; traceHealth = nil; manifestBackups = []
+                evolutionProposalsById.removeAll()
+                nodesSnapshot = nil; contextOutlineBySession.removeAll(); workingStateBySession.removeAll()
+                isLoadingContextBySession.removeAll(); isRefreshingAcpRoster = false; probingAcpAgentIds.removeAll()
+                deviceUpdatedDebounceTask?.cancel(); deviceUpdatedDebounceTask = nil
+                nodesRefreshSeq &+= 1; rosterRefreshSeq &+= 1
+                isLoadingNodes = false
                 queuedFollowUpsBySession.removeAll()
                 ws.resetCursor()
                 workspaceSeq &+= 1; searchSeq &+= 1; historySeq &+= 1
@@ -177,8 +190,25 @@ public final class CompanionStore: ObservableObject {
     @Published public var syncStatus: SyncStatusDTO?
     @Published public var executorSettings: ExternalExecutorSettingsDTO?
     @Published public var acpExecutorStatus: AcpAgentStatusDTO?
+    @Published public var acpStatuses: [String: AcpAgentStatusDTO] = [:]
     @Published public var acpPresets: [AcpAgentPresetDTO] = []
+    @Published public var acpRoster: AcpRosterSnapshotDTO?
     @Published public var isSavingExecutorSettings = false
+    @Published public var isRefreshingAcpRoster = false
+    @Published public var probingAcpAgentIds: Set<String> = []
+
+    // MARK: - Observability, T6 Manifest Backups, Self-Evolution, Device Nodes & Context
+    @Published public var traceDegraded: Bool = false
+    @Published public var traceHealth: TraceHealthSnapshotDTO?
+    @Published public var manifestBackups: [ManifestBackupSnapshotDTO] = []
+    @Published public var evolutionProposalsById: [String: SelfEvolutionProposalDTO] = [:]
+    @Published public var nodesSnapshot: NodesListResponseDTO?
+    @Published public var isLoadingNodes = false
+    @Published public var isMutatingNodes = false
+    @Published public var contextOutlineBySession: [String: ContextOutlineSnapshotDTO] = [:]
+    @Published public var workingStateBySession: [String: ContextWorkingStateDTO] = [:]
+    @Published public var isLoadingContextBySession: Set<String> = []
+    @Published public var isSavingWorkingState = false
     @Published public var queuedFollowUpsBySession: [String: [QueuedFollowUpItem]] = [:]
     @Published public var primaryModelName: String = "未连接"
     @Published public var modelSlots: [String: ModelSlotInfoDTO] = [:]
@@ -274,8 +304,11 @@ public final class CompanionStore: ObservableObject {
     private let ws = AssistantWebSocketClient()
     private var toastTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
+    private var deviceUpdatedDebounceTask: Task<Void, Never>?
     private var scopeGeneration: Int = 0
     private var reconnectAttempt: Int = 0
+    var nodesRefreshSeq: Int = 0
+    var rosterRefreshSeq: Int = 0
     private var pendingTextDeltas: [String: (sessionId: String, messageId: String, text: String)] = [:]
     private var pendingReasoningDeltas: [String: (sessionId: String, messageId: String, text: String)] = [:]
     private var deltaFlushTask: Task<Void, Never>?
@@ -297,7 +330,18 @@ public final class CompanionStore: ObservableObject {
     public var activeSideChatCount: Int { sideChats.filter { !$0.isDistilled }.count }
     public var pendingApprovalsCount: Int { approvals.filter { $0.status == "pending" }.count }
     public var inboxBadgeCount: Int { pendingApprovalsCount + unseenWorkNoticeIds.count }
-    public var hasUnreadNotice: Bool { inboxBadgeCount > 0 || restorePaused }
+    public var hasUnreadNotice: Bool { inboxBadgeCount > 0 || restorePaused || !evolutionInterventionProposals.isEmpty }
+    public var evolutionInterventionProposals: [SelfEvolutionProposalDTO] {
+        evolutionProposalsById.values
+            .filter(\.needsManualIntervention)
+            .sorted { ($0.updatedAt ?? "") > ($1.updatedAt ?? "") }
+    }
+    public var mainContextOutline: ContextOutlineSnapshotDTO? {
+        mainSession.flatMap { contextOutlineBySession[$0.id] }
+    }
+    public var mainWorkingState: ContextWorkingStateDTO? {
+        mainSession.flatMap { workingStateBySession[$0.id] }
+    }
     public var activeSideChat: SideChatDTO? {
         if let id = activeSideChatId, let found = sideChats.first(where: { $0.sessionId == id }) { return found }
         return sideChats.first
@@ -328,11 +372,14 @@ public final class CompanionStore: ObservableObject {
         api.setApiToken(token)
         WorkspaceImageCache.shared.setApiToken(token)
         reconnectTask?.cancel(); reconnectTask = nil
+        deviceUpdatedDebounceTask?.cancel(); deviceUpdatedDebounceTask = nil
         deltaFlushTask?.cancel(); deltaFlushTask = nil
         pendingTextDeltas.removeAll(); pendingReasoningDeltas.removeAll()
         historySeq &+= 1
         workListSeq &+= 1
         workDetailSeq &+= 1
+        nodesRefreshSeq &+= 1
+        rosterRefreshSeq &+= 1
         connectionState = .connecting
         ws.disconnect()
         do {
@@ -399,6 +446,11 @@ public final class CompanionStore: ObservableObject {
             Task { await refreshRailPrefs() }
             Task { await refreshSyncStatus() }
             Task { await refreshExecutorSettings() }
+            Task { await refreshExecutorRoster() }
+            Task { await refreshManifestBackups() }
+            Task { await refreshNodes(sessionId: main.session.id) }
+            Task { await refreshEvolutionAlerts() }
+            Task { await refreshSessionContext(sessionId: main.session.id) }
             Task {
                 let previous = barkSettings
                 if let settings = try? await api.getNotificationSettings(baseURL: base),
@@ -426,6 +478,8 @@ public final class CompanionStore: ObservableObject {
         setIfChanged(\.backgroundPaused, st.pauseAllBackground ?? false)
         setIfChanged(\.restorePaused, st.restorePaused ?? false)
         setIfChanged(\.restorePausedReason, st.restorePausedReason)
+        setIfChanged(\.traceDegraded, st.traceDegraded ?? st.traceHealth?.degraded ?? false)
+        setIfChanged(\.traceHealth, st.traceHealth)
         if let model = st.provider?.model, !model.isEmpty { setIfChanged(\.primaryModelName, model) }
     }
 
@@ -505,6 +559,13 @@ public final class CompanionStore: ObservableObject {
             onDisconnect: { [weak self] in
                 Task { @MainActor in
                     guard let self, self.scopeGeneration == generation, self.connectionState.isConnected else { return }
+                    self.api.reportClientDiagnosticThrottled(
+                        baseURL: baseURL,
+                        errorKind: "ws_disconnect",
+                        summary: "WebSocket stream disconnected; scheduling reconnect",
+                        websocketState: "reconnecting",
+                        networkState: "online"
+                    )
                     self.connectionState = .connecting
                     self.scheduleReconnect()
                 }
@@ -680,12 +741,43 @@ public final class CompanionStore: ObservableObject {
             Task { await self.refreshInbox() }
         case .workUpdated(let id, _):
             Task { await refreshWork(id) }
-        case .syncResyncRequired:
+        case .deviceUpdated(let nodeId, let online, let label, _, _):
+            scheduleDeviceUpdatedRefresh()
+            if nodeId != "local" {
+                let display = (label?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? label! : nodeId
+                showToast(
+                    online
+                        ? (language == .zh ? "设备「\(display)」已上线" : "Device “\(display)” online")
+                        : (language == .zh ? "设备「\(display)」已离线" : "Device “\(display)” offline")
+                )
+            }
+        case .syncResyncRequired(let reason, let oldest, let latest):
+            api.reportClientDiagnosticThrottled(
+                baseURL: serverURL,
+                errorKind: "ws_gap",
+                summary: "WS cursor resync required (\(reason), seq \(oldest)..\(latest))",
+                websocketState: "resyncing",
+                networkState: "online"
+            )
             ws.resetCursor()
             Task { await bootstrapAndConnect() }
         case .systemStatus:
             if isHubOpen && hubSection == .inbox { Task { await refreshRoutines() } }
             Task { if let st = try? await api.getStatus(baseURL: serverURL) { applyStatus(st) } }
+        }
+    }
+
+    private func scheduleDeviceUpdatedRefresh() {
+        deviceUpdatedDebounceTask?.cancel()
+        let gen = scopeGeneration
+        let base = serverURL
+        deviceUpdatedDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard let self, !Task.isCancelled, self.scopeGeneration == gen, self.serverURL == base else { return }
+            async let n: Void = self.refreshNodes()
+            async let r: Void = self.refreshExecutorRoster()
+            async let w: Void = self.refreshWork()
+            _ = await (n, r, w)
         }
     }
 
@@ -697,8 +789,12 @@ public final class CompanionStore: ObservableObject {
         if liveApprovalsByMessage[message.id] != nil { liveApprovalsByMessage.removeValue(forKey: message.id) }
         if (pendingSteerCountBySession[sessionId] ?? 0) != 0 { pendingSteerCountBySession[sessionId] = 0 }
         turnFinishSeqBySession[sessionId, default: 0] &+= 1
-        if sessionId == mainSession?.id { setIfChanged(\.isSendingMain, false) }
-        else { setSendingSide(false, for: sessionId) }
+        if sessionId == mainSession?.id {
+            setIfChanged(\.isSendingMain, false)
+            Task { await refreshSessionContext(sessionId: sessionId) }
+        } else {
+            setSendingSide(false, for: sessionId)
+        }
 
         // Auto-dispatch next queued Follow-Up item cleanly when a turn completes normally (not on error).
         if message.status != "error", var queue = queuedFollowUpsBySession[sessionId], !queue.isEmpty {
@@ -717,6 +813,9 @@ public final class CompanionStore: ObservableObject {
         guard let list = try? await api.listInbox(baseURL: base), seq == inboxRefreshSeq, gen == scopeGeneration else { return }
         hasLoadedInbox = true
         setIfChanged(\.approvals, applyLocalApprovalOutcomes(list))
+        if list.contains(where: \.isSelfEvolutionMerge) {
+            Task { await self.refreshEvolutionAlerts() }
+        }
     }
 
     func applyLocalApprovalOutcomes(_ list: [ApprovalDTO]) -> [ApprovalDTO] {

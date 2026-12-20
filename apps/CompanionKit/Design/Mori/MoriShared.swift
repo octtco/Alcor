@@ -652,6 +652,30 @@ struct MoriWorkBoard {
     var drafts: [String: String] = [:]
 }
 
+extension SessionDTO {
+    var decodedWorkSpec: WorkTaskSpecDTO? {
+        guard kind == "work", dataClass != "restricted" else { return nil }
+        return MoriJSONCache.decodeTaskSpec(taskSpecJson)
+    }
+
+    var waitingForDeviceNodeId: String? {
+        guard status == "paused",
+              let raw = decodedWorkSpec?.waitingForNodeId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        return raw
+    }
+
+    var isWaitingForDevice: Bool { waitingForDeviceNodeId != nil }
+
+    func waitingDeviceStatusLabel(_ zh: Bool) -> String? {
+        guard let node = waitingForDeviceNodeId else { return nil }
+        if node == "any_online" {
+            return zh ? "等待设备上线" : "Waiting for device"
+        }
+        return zh ? "等待 \(node) 上线" : "Waiting for \(node)"
+    }
+}
+
 enum MoriWorkItem: Identifiable {
     case approval(ApprovalDTO), task(SessionDTO)
 
@@ -682,6 +706,11 @@ enum MoriWorkItem: Identifiable {
         if case .task(let task) = self { return task.status == "paused" }
         return false
     }
+    var waitingForDeviceNodeId: String? {
+        if case .task(let task) = self { return task.waitingForDeviceNodeId }
+        return nil
+    }
+    var isWaitingForDevice: Bool { waitingForDeviceNodeId != nil }
     var title: String {
         switch self {
         case .approval(let item): return item.reminderDraft == nil ? item.title : item.summary
@@ -692,9 +721,11 @@ enum MoriWorkItem: Identifiable {
         switch self {
         case .approval(let item):
             if item.reminderDraft != nil { return "bell" }
+            if item.isSelfEvolutionMerge { return "arrow.triangle.merge" }
             if item.isIdentityProposal { return "doc.text" }
             return item.isUnknownSideEffect ? "questionmark.circle" : "hand.raised"
         case .task(let task):
+            if task.isWaitingForDevice { return "wifi.slash" }
             switch task.status {
             case "active", "running": return "circle.dotted"
             case "paused": return "pause.circle"
@@ -706,7 +737,9 @@ enum MoriWorkItem: Identifiable {
     }
     func status(_ zh: Bool) -> String {
         switch self {
-        case .task(let task): return workStatus(task.status, zh)
+        case .task(let task):
+            if let wait = task.waitingDeviceStatusLabel(zh) { return wait }
+            return workStatus(task.status, zh)
         case .approval(let item):
             if item.details?["cancelled"]?.boolValue == true { return zh ? "已取消" : "Cancelled" }
             if item.status == "pending" { return item.isUnknownSideEffect ? (zh ? "待核实" : "Verify") : (zh ? "待确认" : "Review") }

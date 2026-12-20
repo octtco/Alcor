@@ -3,6 +3,7 @@ import SwiftUI
 struct MoriRecents: View {
     @ObservedObject var store: CompanionStore
     @Binding var order: MoriRecentOrder
+    @Binding var showContextTab: Bool
     let headerHeight: CGFloat
     let onClose: () -> Void
     let navigate: (HubSection?) -> Void
@@ -102,6 +103,7 @@ struct MoriRecents: View {
             case .file(let file): return file.isImage ? "photo" : "doc.text"
             case .side: return "arrow.triangle.branch"
             case .work(let work):
+                if work.isWaitingForDevice { return "wifi.slash" }
                 switch work.status {
                 case "active", "running": return "circle.dotted"
                 case "paused": return "pause.circle"
@@ -136,8 +138,19 @@ struct MoriRecents: View {
                         store.inspectorMemory = nil; store.inspectorPath = nil
                         inspectingTaskId = nil; inspectingApprovalId = nil
                     }
+                    Text(headerTitle).font(.system(size: 13.5, weight: .medium))
+                } else {
+                    HStack(spacing: 2) {
+                        panelTabButton(zh ? "最近" : "Recent", active: !showContextTab) {
+                            showContextTab = false
+                        }
+                        panelTabButton(zh ? "上下文" : "Context", active: showContextTab, badgeHigh: (store.mainContextOutline?.occupancyRatio ?? 0) >= 0.80) {
+                            showContextTab = true
+                        }
+                    }
+                    .padding(2)
+                    .background(MoriStyle.mixed(0.055), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
-                Text(headerTitle).font(.system(size: 13.5, weight: .medium))
                 Spacer(minLength: 0)
                 if hasDetail {
                     if let desc = activeDetailDescriptor {
@@ -164,7 +177,7 @@ struct MoriRecents: View {
                             }
                         }
                     }
-                } else {
+                } else if !showContextTab {
                     Button(managing ? (zh ? "完成" : "Done") : (zh ? "管理" : "Manage")) { managing.toggle() }
                         .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(managing ? store.accent.textColor : MoriStyle.quiet)
                 }
@@ -185,6 +198,11 @@ struct MoriRecents: View {
                         memoryDetail(memoryID)
                     } else if let approval = inspectedApproval {
                         approvalDetail(approval)
+                    } else if showContextTab, let mainId = store.mainSession?.id {
+                        MoriContextWorkspaceView(store: store, sessionId: mainId)
+                            .padding(.horizontal, 18)
+                            .padding(.top, 10)
+                            .padding(.bottom, 24)
                     } else {
                         listing.padding(.horizontal, 20).padding(.top, 13).padding(.bottom, 24)
                     }
@@ -215,6 +233,24 @@ struct MoriRecents: View {
                 loadFailed = false
             } catch { if !Task.isCancelled { loadFailed = true } }
         }
+    }
+
+    private func panelTabButton(_ title: String, active: Bool, badgeHigh: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Text(title)
+                    .font(.system(size: 12, weight: active ? .medium : .regular))
+                    .foregroundStyle(active ? MoriStyle.ink : MoriStyle.secondary)
+                if badgeHigh {
+                    Circle().fill(Color.orange).frame(width: 5, height: 5)
+                }
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 24)
+            .background(active ? MoriStyle.elevated : .clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private var fileRequest: String {
@@ -343,7 +379,11 @@ struct MoriRecents: View {
                             Text(item.title).font(.system(size: 13)).lineLimit(1)
                             Spacer(minLength: 0)
                             if case .work(let work) = item {
-                                Text(workStatus(work.status, zh)).font(.system(size: 11)).foregroundStyle(item.isActiveWork ? store.accent.textColor : MoriStyle.quiet).lineLimit(1)
+                                let waitLabel = work.waitingDeviceStatusLabel(zh)
+                                Text(waitLabel ?? workStatus(work.status, zh))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(waitLabel != nil ? Color.orange : (item.isActiveWork ? store.accent.textColor : MoriStyle.quiet))
+                                    .lineLimit(1)
                             } else if case .side(let side) = item, !managing, side.distilledSummary != nil || store.sideMessagesBySession[side.id]?.last != nil || store.sideDraftTextBySession[side.id]?.isEmpty == false {
                                 Text(LocalTimestampFormatter.timeOnly(from: item.date)).font(.system(size: 11)).foregroundStyle(MoriStyle.quiet)
                             }

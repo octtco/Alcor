@@ -24,6 +24,7 @@ struct MoriMacShell: View {
     @State private var menuID: UUID?
     @State private var hideRail = false
     @State private var hideRecents = false
+    @State private var recentsContextTab = false
     @State private var drawer: Drawer?
     @State private var fileLibrary = MoriLibraryState()
     @State private var memoryLibrary = MoriLibraryState()
@@ -196,7 +197,7 @@ struct MoriMacShell: View {
                             activeLibrary.wrappedValue.expanded = true; drawer = nil
                         }).id(store.serverURL)
                     } else {
-                        MoriRecents(store: store, order: $recentOrder, headerHeight: columns.header, onClose: {
+                        MoriRecents(store: store, order: $recentOrder, showContextTab: $recentsContextTab, headerHeight: columns.header, onClose: {
                             if floating { drawer = nil } else { hideRecents = true }
                         }, navigate: navigate).id(store.serverURL)
                     }
@@ -298,6 +299,33 @@ struct MoriMacShell: View {
             if section == .files || section == .cognitive {
                 MoriLibraryTools(store: store, state: activeLibrary, files: section == .files)
             } else {
+                if section == nil, let outline = store.mainContextOutline {
+                    let ratio = max(0, min(1, outline.occupancyRatio))
+                    let pct = Int((ratio * 100).rounded())
+                    let high = ratio >= 0.80
+                    Button {
+                        if store.isSideChatOpen { closeSide() }
+                        store.inspectorPath = nil; store.inspectorMemory = nil
+                        recentsContextTab = true
+                        if floating { drawer = .recents } else { hideRecents = false }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(high ? Color.orange : store.accent.color.opacity(0.85))
+                                .frame(width: 5.5, height: 5.5)
+                            Text("\(pct)%")
+                                .font(.system(size: 11.5, weight: high ? .semibold : .regular, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(high ? Color.orange : MoriStyle.secondary)
+                        }
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(MoriStyle.surface, in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(zh ? "上下文窗口占用 \(pct)%（点击查看工作区与分段大纲）" : "Context window \(pct)% (open working state & outline)")
+                }
                 MoriIconButton(symbol: "magnifyingglass", label: zh ? "搜索对话 (⌘K)" : "Search chats (⌘K)") {
                     store.isSearchOpen = true
                 }.disabled(store.mainSession == nil)

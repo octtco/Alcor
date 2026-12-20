@@ -182,6 +182,7 @@ private struct MoriIOSTopBarView: View {
             zh: zh,
             activeMood: activeMood,
             accent: store.accent,
+            contextHighOccupancy: (store.mainContextOutline?.occupancyRatio ?? 0) >= 0.80,
             containerWidth: containerWidth,
             onOpenLeft: {
                 ChromaticHaptics.soft()
@@ -204,6 +205,7 @@ private struct MoriIOSTopBarContent: View, Equatable {
     let zh: Bool
     let activeMood: MoriMark.Mood
     let accent: ChromaticAccent
+    let contextHighOccupancy: Bool
     let containerWidth: CGFloat
     let onOpenLeft: () -> Void
     let onOpenSearch: () -> Void
@@ -214,6 +216,7 @@ private struct MoriIOSTopBarContent: View, Equatable {
             && lhs.zh == rhs.zh
             && lhs.activeMood == rhs.activeMood
             && lhs.accent == rhs.accent
+            && lhs.contextHighOccupancy == rhs.contextHighOccupancy
             && lhs.containerWidth == rhs.containerWidth
     }
 
@@ -255,10 +258,19 @@ private struct MoriIOSTopBarContent: View, Equatable {
 
                     MoriIconButton(
                         symbol: "sidebar.right",
-                        label: zh ? "最近使用" : "Recent",
+                        label: zh ? "最近与上下文" : "Recent & Context",
                         size: narrow ? 39 : 44,
                         action: onOpenRight
                     )
+                    .overlay(alignment: .topTrailing) {
+                        if isChat && contextHighOccupancy {
+                            Circle()
+                                .fill(Color.orange)
+                                .frame(width: 6.5, height: 6.5)
+                                .offset(x: -7, y: 8)
+                                .allowsHitTesting(false)
+                        }
+                    }
                 }
             }
             .padding(.leading, isChat ? (narrow ? 5 : 11) : (narrow ? 5 : 12))

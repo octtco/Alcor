@@ -133,6 +133,17 @@ public struct DialogueStreamView: View {
         let pinnedIds = Set(pendingApprovals.map(\.id))
 
         return VStack(spacing: 0) {
+            if !store.evolutionInterventionProposals.isEmpty {
+                SelfEvolutionInterventionBanner(store: store)
+                    .frame(maxWidth: columnWidth, alignment: .leading)
+                    .padding(.horizontal, iosStreamWidth < 357 ? 16 : horizontalInset)
+                    .padding(.top, 8)
+                    .padding(.bottom, 4)
+                    .frame(maxWidth: .infinity)
+                    .background(MoriStyle.canvas)
+                    .zIndex(1)
+            }
+
             if !pendingApprovals.isEmpty {
                 iosTopApprovalDock(pending: pendingApprovals)
                     .zIndex(1)
@@ -391,6 +402,10 @@ public struct DialogueStreamView: View {
                 ScrollViewReader { proxy in
                     ScrollView(.vertical, showsIndicators: false) {
                         LazyVStack(alignment: .leading, spacing: messageSpacing) {
+                            if !store.evolutionInterventionProposals.isEmpty {
+                                SelfEvolutionInterventionBanner(store: store)
+                                    .padding(.bottom, 10)
+                            }
                             if case .offline(let detail) = store.connectionState { offlineBanner(detail: detail) }
 
                             if store.mainHasMoreMessages { olderMessagesButton(proxy: proxy) }

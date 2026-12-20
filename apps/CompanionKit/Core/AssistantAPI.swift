@@ -136,6 +136,8 @@ public final class AssistantAPIClient: @unchecked Sendable {
     private let remoteSession: URLSession
     private let tokenLock = NSLock()
     private var apiToken: String = ""
+    private var lastServerTraceId: String?
+    private var lastDiagnosticSentAt: [String: Date] = [:]
 
     public func setApiToken(_ token: String) {
         tokenLock.lock()
@@ -149,8 +151,35 @@ public final class AssistantAPIClient: @unchecked Sendable {
         return apiToken
     }
 
+    public var latestTraceId: String? {
+        tokenLock.lock()
+        defer { tokenLock.unlock() }
+        return lastServerTraceId
+    }
+
+    private func recordServerTraceId(_ traceId: String?) {
+        guard let traceId, !traceId.isEmpty else { return }
+        tokenLock.lock()
+        lastServerTraceId = traceId
+        tokenLock.unlock()
+    }
+
+    private func shouldSendDiagnostic(key: String, minInterval: TimeInterval = 12) -> Bool {
+        let now = Date()
+        tokenLock.lock()
+        defer { tokenLock.unlock() }
+        if let prev = lastDiagnosticSentAt[key], now.timeIntervalSince(prev) < minInterval {
+            return false
+        }
+        lastDiagnosticSentAt[key] = now
+        if lastDiagnosticSentAt.count > 64 {
+            lastDiagnosticSentAt = lastDiagnosticSentAt.filter { now.timeIntervalSince($0.value) < 120 }
+        }
+        return true
+    }
+
     public init() {
-        let pair = BackendSessionRouter.makeSessions(requestTimeout: 65, resourceTimeout: 90)
+        let pair = BackendSessionRouter.makeSessions(requestTimeout: 65, resourceTimeout: 180)
         self.directSession = pair.direct
         self.remoteSession = pair.remote
     }
@@ -177,25 +206,84 @@ public final class AssistantAPIClient: @unchecked Sendable {
     private func request<T: Decodable>(
         baseURL: String, path: String, method: String = "GET", body: [String: Any]? = nil, extraHeaders: [String: String] = [:]
     ) async throws -> T {
-        let data = try await authorizedRequest(baseURL: baseURL, path: path, method: method, body: body, extraHeaders: extraHeaders)
-        do { return try JSONDecoder().decode(T.self, from: data) }
-        catch { throw AssistantAPIError.decodingError(error.localizedDescription) }
+        let result = try await authorizedRequestWithMeta(baseURL: baseURL, path: path, method: method, body: body, extraHeaders: extraHeaders)
+        do { return try JSONDecoder().decode(T.self, from: result.data) }
+        catch {
+            let targetName = String(describing: T.self)
+            let safeSummary = Self.safeDecodingSummary(error)
+            if path != "/api/client-diagnostics" {
+                let diagKey = "decode_error|\(targetName)"
+                if shouldSendDiagnostic(key: diagKey) {
+                    Task.detached(priority: .utility) { [weak self] in
+                        _ = try? await self?.reportClientDiagnostic(
+                            baseURL: baseURL,
+                            errorKind: "decode_error",
+                            summary: safeSummary,
+                            clientRequestId: result.clientRequestId,
+                            traceId: result.traceId,
+                            decodeTarget: targetName
+                        )
+                    }
+                }
+            }
+            throw AssistantAPIError.decodingError(error.localizedDescription)
+        }
+    }
+
+    private static func safeDecodingSummary(_ error: Error) -> String {
+        guard let decodingError = error as? DecodingError else {
+            return String(describing: type(of: error))
+        }
+        func pathString(_ path: [CodingKey]) -> String {
+            path.isEmpty ? "<root>" : path.map(\.stringValue).joined(separator: ".")
+        }
+        switch decodingError {
+        case .keyNotFound(let key, let ctx):
+            let full = (ctx.codingPath + [key]).map(\.stringValue).joined(separator: ".")
+            return "KeyNotFound: \(full)"
+        case .typeMismatch(let type, let ctx):
+            return "TypeMismatch(\(type)): \(pathString(ctx.codingPath))"
+        case .valueNotFound(let type, let ctx):
+            return "ValueNotFound(\(type)): \(pathString(ctx.codingPath))"
+        case .dataCorrupted(let ctx):
+            return "DataCorrupted: \(pathString(ctx.codingPath))"
+        @unknown default:
+            return "DecodingError"
+        }
     }
 
     private func authorizedRequest(
         baseURL: String, path: String, method: String = "GET", body: [String: Any]? = nil,
         accept: String = "application/json", extraHeaders: [String: String] = [:]
     ) async throws -> Data {
+        try await authorizedRequestWithMeta(
+            baseURL: baseURL, path: path, method: method, body: body, accept: accept, extraHeaders: extraHeaders
+        ).data
+    }
+
+    private func authorizedRequestWithMeta(
+        baseURL: String, path: String, method: String = "GET", body: [String: Any]? = nil,
+        accept: String = "application/json", extraHeaders: [String: String] = [:],
+        allowNon2xxStatusCodes: Set<Int> = []
+    ) async throws -> (data: Data, statusCode: Int, traceId: String?, clientRequestId: String) {
         let root = try normalizedBase(baseURL)
         guard let url = URL(string: path, relativeTo: root) else { throw AssistantAPIError.invalidURL("\(baseURL)\(path)") }
         var req = URLRequest(url: url)
         req.httpMethod = method
-        if path.hasPrefix("/api/inbox/"), path.hasSuffix("/approve") { req.timeoutInterval = 80 }
+        if (path.hasPrefix("/api/inbox/") && path.hasSuffix("/approve"))
+            || (path.hasPrefix("/api/evolution/proposals/") && (path.hasSuffix("/apply") || path.hasSuffix("/verify"))) {
+            req.timeoutInterval = 150
+        } else if path.hasPrefix("/api/executors/capabilities/refresh") {
+            req.timeoutInterval = 45
+        }
+        let clientRequestId = extraHeaders["X-Client-Request-Id"]
+            ?? ("req_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased())
         req.setValue(accept, forHTTPHeaderField: "Accept")
         req.setValue(ClientDeviceIdentity.deviceId, forHTTPHeaderField: "X-Mori-Device-Id")
         req.setValue(ClientDeviceIdentity.platform, forHTTPHeaderField: "X-Mori-Platform")
         req.setValue(ClientDeviceIdentity.deviceName, forHTTPHeaderField: "X-Mori-Device-Name")
         req.setValue(ClientDeviceIdentity.clientVersion, forHTTPHeaderField: "X-Mori-Client-Version")
+        req.setValue(clientRequestId, forHTTPHeaderField: "X-Client-Request-Id")
         for (k, v) in extraHeaders where !v.isEmpty { req.setValue(v, forHTTPHeaderField: k) }
         let tok = currentToken()
         if !tok.isEmpty { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
@@ -205,17 +293,26 @@ public final class AssistantAPIClient: @unchecked Sendable {
         }
         let (data, response) = try await session(for: url).data(for: req)
         guard let http = response as? HTTPURLResponse else { throw AssistantAPIError.httpError(statusCode: 0, message: "无响应") }
+        let traceId = http.value(forHTTPHeaderField: "X-Trace-Id") ?? http.value(forHTTPHeaderField: "X-Mori-Trace-Id")
+        recordServerTraceId(traceId)
         if http.statusCode == 409,
            let payload = try? JSONDecoder().decode(ConflictPayloadDTO.self, from: data),
            payload.conflict == true {
             throw AssistantAPIError.conflict(payload)
         }
-        guard (200..<300).contains(http.statusCode) else {
-            let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
-                ?? String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
+        guard (200..<300).contains(http.statusCode) || allowNon2xxStatusCodes.contains(http.statusCode) else {
+            let parsed = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let rawMsg = parsed?["error"] as? String
+            let code = parsed?["code"] as? String
+            let msg: String
+            if let rawMsg, let code, !code.isEmpty, !rawMsg.contains(code) {
+                msg = "\(rawMsg) [\(code)]"
+            } else {
+                msg = rawMsg ?? String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
+            }
             throw AssistantAPIError.httpError(statusCode: http.statusCode, message: msg)
         }
-        return data
+        return (data, http.statusCode, traceId, clientRequestId)
     }
 
     private func queryString(_ values: [String: String?]) -> String {
@@ -336,7 +433,17 @@ public final class AssistantAPIClient: @unchecked Sendable {
         (try await request(baseURL: baseURL, path: "/api/inbox") as InboxResponseDTO).approvals
     }
 
-    public func resolveApproval(baseURL: String, approval: ApprovalDTO, approve: Bool, continueInChat: Bool = false, due: Date? = nil, allowSimilar: Bool = false, optionId: String? = nil) async throws -> ApproveInboxResponseDTO? {
+    public func resolveApproval(
+        baseURL: String,
+        approval: ApprovalDTO,
+        approve: Bool,
+        continueInChat: Bool = false,
+        due: Date? = nil,
+        allowSimilar: Bool = false,
+        optionId: String? = nil,
+        applyNow: Bool = false,
+        note: String? = nil
+    ) async throws -> ApproveInboxResponseDTO? {
         let action = approve ? "approve" : "reject"
         if approval.isIdentityProposal, let propId = approval.proposalId {
             let _: JSONValue = try await request(baseURL: baseURL, path: "/api/identity/proposals/\(encodePath(propId))/\(action)", method: "POST", body: [:])
@@ -345,12 +452,42 @@ public final class AssistantAPIClient: @unchecked Sendable {
         var body: [String: Any] = (approve && continueInChat) ? ["continueInChat": true] : [:]
         if approve && allowSimilar { body["allowSimilar"] = true }
         if approve, let optionId, !optionId.isEmpty { body["optionId"] = optionId }
+        if approve && approval.isSelfEvolutionMerge { body["applyNow"] = applyNow }
+        if let note = note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty { body["note"] = note }
         if let due, approve, approval.reminderDraft != nil { body["dueIso"] = LocalTimestampFormatter.isoString(from: due) }
         if approve {
+            if approval.isSelfEvolutionMerge {
+                let res = try await authorizedRequestWithMeta(
+                    baseURL: baseURL,
+                    path: "/api/inbox/\(encodePath(approval.id))/approve",
+                    method: "POST",
+                    body: body,
+                    allowNon2xxStatusCodes: [400]
+                )
+                if let decoded = try? JSONDecoder().decode(ApproveInboxResponseDTO.self, from: res.data),
+                   res.statusCode < 300 || decoded.approval != nil || decoded.evolutionProposalId != nil || decoded.proposal != nil {
+                    return decoded
+                }
+                let msg = (try? JSONSerialization.jsonObject(with: res.data) as? [String: Any])?["error"] as? String
+                    ?? String(data: res.data, encoding: .utf8) ?? "HTTP \(res.statusCode)"
+                throw AssistantAPIError.httpError(statusCode: res.statusCode, message: msg)
+            }
             return try await request(baseURL: baseURL, path: "/api/inbox/\(encodePath(approval.id))/approve", method: "POST", body: body)
         }
-        let _: JSONValue = try await request(baseURL: baseURL, path: "/api/inbox/\(encodePath(approval.id))/reject", method: "POST", body: body)
-        return nil
+        let res: RejectInboxResponseDTO = try await request(baseURL: baseURL, path: "/api/inbox/\(encodePath(approval.id))/reject", method: "POST", body: body)
+        return ApproveInboxResponseDTO(
+            outcome: nil,
+            approval: res.approval,
+            continuedSessionId: nil,
+            continuedMessageId: nil,
+            continuationError: nil,
+            resumedWork: nil,
+            proposal: res.proposal,
+            applied: false,
+            evolutionProposalId: res.proposal?.id,
+            applyPath: nil,
+            error: nil
+        )
     }
 
     public func resolveUnknownApproval(baseURL: String, approvalId: String, outcome: String, note: String? = nil) async throws {
@@ -617,11 +754,104 @@ public final class AssistantAPIClient: @unchecked Sendable {
         try await request(baseURL: baseURL, path: "/api/sync/status")
     }
 
+    public func listManifestBackups(baseURL: String) async throws -> [ManifestBackupSnapshotDTO] {
+        (try await request(baseURL: baseURL, path: "/api/backups/manifest") as ManifestBackupsListResponseDTO).snapshots
+    }
+
     public func createManifestBackup(baseURL: String, reason: String = "manual") async throws -> ManifestBackupSnapshotDTO {
         (try await request(baseURL: baseURL, path: "/api/backups/manifest", method: "POST", body: ["reason": reason]) as ManifestBackupResponseDTO).snapshot
     }
 
-    // MARK: - Phase 2 Unified ACP External Coding Agent Executors
+    public func restoreManifestBackup(baseURL: String, name: String? = nil, snapshotDir: String? = nil) async throws -> ManifestRestoreResponseDTO {
+        var body: [String: Any] = [:]
+        if let snapshotDir, !snapshotDir.isEmpty { body["snapshotDir"] = snapshotDir }
+        else if let name, !name.isEmpty { body["name"] = name }
+        let res = try await authorizedRequestWithMeta(
+            baseURL: baseURL,
+            path: "/api/backups/manifest/restore",
+            method: "POST",
+            body: body,
+            allowNon2xxStatusCodes: [400]
+        )
+        if let decoded = try? JSONDecoder().decode(ManifestRestoreResponseDTO.self, from: res.data) {
+            return decoded
+        }
+        let msg = (try? JSONSerialization.jsonObject(with: res.data) as? [String: Any])?["error"] as? String
+            ?? String(data: res.data, encoding: .utf8) ?? "HTTP \(res.statusCode)"
+        throw AssistantAPIError.httpError(statusCode: res.statusCode, message: msg)
+    }
+
+    // MARK: - Observability Client Diagnostics
+
+    @discardableResult
+    public func reportClientDiagnostic(
+        baseURL: String,
+        errorKind: String,
+        summary: String,
+        clientRequestId: String? = nil,
+        traceId: String? = nil,
+        websocketState: String? = nil,
+        networkState: String? = nil,
+        decodeTarget: String? = nil
+    ) async throws -> ClientDiagnosticsResponseDTO {
+        var body: [String: Any] = [
+            "errorKind": errorKind,
+            "summary": String(summary.prefix(480)),
+            "clientVersion": ClientDeviceIdentity.clientVersion,
+        ]
+        if let clientRequestId, !clientRequestId.isEmpty { body["clientRequestId"] = clientRequestId }
+        if let traceId, !traceId.isEmpty { body["traceId"] = traceId }
+        if let websocketState, !websocketState.isEmpty { body["websocketState"] = websocketState }
+        if let networkState, !networkState.isEmpty { body["networkState"] = networkState }
+        if let decodeTarget, !decodeTarget.isEmpty { body["decodeTarget"] = decodeTarget }
+        return try await request(baseURL: baseURL, path: "/api/client-diagnostics", method: "POST", body: body)
+    }
+
+    public func reportClientDiagnosticThrottled(
+        baseURL: String,
+        errorKind: String,
+        summary: String,
+        websocketState: String? = nil,
+        networkState: String? = nil,
+        minInterval: TimeInterval = 30
+    ) {
+        guard shouldSendDiagnostic(key: "\(errorKind)|\(websocketState ?? "")", minInterval: minInterval) else { return }
+        let traceId = latestTraceId
+        Task.detached(priority: .utility) { [weak self] in
+            _ = try? await self?.reportClientDiagnostic(
+                baseURL: baseURL,
+                errorKind: errorKind,
+                summary: summary,
+                traceId: traceId,
+                websocketState: websocketState,
+                networkState: networkState
+            )
+        }
+    }
+
+    // MARK: - Phase 2A Controlled Self-Evolution Proposals
+
+    public func listEvolutionProposals(baseURL: String, status: String? = nil) async throws -> [SelfEvolutionProposalDTO] {
+        (try await request(baseURL: baseURL, path: "/api/evolution/proposals" + queryString(["status": status])) as SelfEvolutionProposalsListResponseDTO).proposals
+    }
+
+    public func getEvolutionProposal(baseURL: String, id: String) async throws -> SelfEvolutionProposalDTO {
+        (try await request(baseURL: baseURL, path: "/api/evolution/proposals/\(encodePath(id))") as SelfEvolutionProposalEnvelopeDTO).proposal
+    }
+
+    public func applyEvolutionProposal(baseURL: String, id: String, approvalId: String? = nil) async throws -> SelfEvolutionProposalDTO {
+        var body: [String: Any] = [:]
+        if let approvalId, !approvalId.isEmpty { body["approvalId"] = approvalId }
+        return (try await request(baseURL: baseURL, path: "/api/evolution/proposals/\(encodePath(id))/apply", method: "POST", body: body) as SelfEvolutionProposalEnvelopeDTO).proposal
+    }
+
+    public func rejectEvolutionProposal(baseURL: String, id: String, reason: String? = nil) async throws -> SelfEvolutionProposalDTO {
+        var body: [String: Any] = [:]
+        if let reason, !reason.isEmpty { body["reason"] = reason }
+        return (try await request(baseURL: baseURL, path: "/api/evolution/proposals/\(encodePath(id))/reject", method: "POST", body: body) as SelfEvolutionProposalEnvelopeDTO).proposal
+    }
+
+    // MARK: - Phase 1 & 2 Unified ACP Multi-Agent Pool & Roster
 
     public func getExecutorSettings(baseURL: String) async throws -> ExecutorSettingsSnapshotDTO {
         try await request(baseURL: baseURL, path: "/api/settings/executors")
@@ -631,10 +861,126 @@ public final class AssistantAPIClient: @unchecked Sendable {
         try await request(baseURL: baseURL, path: "/api/settings/executors", method: "PUT", body: patch)
     }
 
+    public func updateAcpAgentProfile(baseURL: String, agentId: String, patch: [String: Any]) async throws -> ExecutorSettingsSnapshotDTO {
+        try await request(baseURL: baseURL, path: "/api/settings/executors/profiles/\(encodePath(agentId))", method: "PUT", body: patch)
+    }
+
     public func probeAcpExecutor(baseURL: String, agentId: String? = nil) async throws -> AcpAgentStatusDTO {
         var body: [String: Any] = [:]
         if let agentId, !agentId.isEmpty { body["agentId"] = agentId }
         return (try await request(baseURL: baseURL, path: "/api/settings/executors/acp/probe", method: "POST", body: body) as AcpProbeResponseDTO).acpStatus
+    }
+
+    public func getExecutorRoster(baseURL: String) async throws -> AcpRosterSnapshotDTO {
+        try await request(baseURL: baseURL, path: "/api/executors/roster")
+    }
+
+    public func refreshExecutorCapabilities(baseURL: String, writeWiki: Bool = false) async throws -> AcpRosterSnapshotDTO {
+        try await request(baseURL: baseURL, path: "/api/executors/capabilities/refresh", method: "POST", body: ["writeWiki": writeWiki])
+    }
+
+    // MARK: - Phase 3 Multi-Device Thin Nodes (alcor-node)
+
+    public func listNodes(baseURL: String, sessionId: String? = nil, allowRestricted: Bool? = nil) async throws -> NodesListResponseDTO {
+        let query = queryString([
+            "sessionId": sessionId,
+            "allowRestricted": allowRestricted.map { $0 ? "true" : "false" },
+        ])
+        return try await request(baseURL: baseURL, path: "/api/nodes" + query)
+    }
+
+    public func pairNode(baseURL: String, nodeId: String, label: String? = nil) async throws -> NodePairResponseDTO {
+        var body: [String: Any] = ["nodeId": nodeId]
+        if let label = label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty { body["label"] = label }
+        return try await request(baseURL: baseURL, path: "/api/nodes/pair", method: "POST", body: body)
+    }
+
+    public func revokeNode(baseURL: String, nodeId: String, reason: String? = nil) async throws -> NodeRevokeResponseDTO {
+        var body: [String: Any] = [:]
+        if let reason = reason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty { body["reason"] = reason }
+        return try await request(baseURL: baseURL, path: "/api/nodes/\(encodePath(nodeId))/revoke", method: "POST", body: body)
+    }
+
+    public func drainNode(baseURL: String, nodeId: String) async throws -> NodeDrainResponseDTO {
+        try await request(baseURL: baseURL, path: "/api/nodes/\(encodePath(nodeId))/drain", method: "POST", body: [:])
+    }
+
+    // MARK: - Phase 2B Segmented Context Outline & Working State
+
+    public func getContextOutline(
+        baseURL: String,
+        sessionId: String,
+        limit: Int = 80,
+        allowRestricted: Bool? = nil
+    ) async throws -> ContextOutlineSnapshotDTO {
+        let query = queryString([
+            "limit": "\(max(1, min(200, limit)))",
+            "allowRestricted": allowRestricted.map { $0 ? "true" : "false" },
+        ])
+        return try await request(baseURL: baseURL, path: "/api/sessions/\(encodePath(sessionId))/context/outline" + query)
+    }
+
+    public func getContextWorkingState(
+        baseURL: String,
+        sessionId: String,
+        allowRestricted: Bool? = nil
+    ) async throws -> ContextWorkingStateDTO {
+        let query = queryString([
+            "allowRestricted": allowRestricted.map { $0 ? "true" : "false" },
+        ])
+        return (try await request(baseURL: baseURL, path: "/api/sessions/\(encodePath(sessionId))/context/working-state" + query) as ContextWorkingStateEnvelopeDTO).workingState
+    }
+
+    public func updateContextWorkingState(
+        baseURL: String,
+        sessionId: String,
+        goal: String? = nil,
+        notes: [String]? = nil,
+        todos: [ContextWorkingTodoDTO]? = nil,
+        clear: Bool? = nil,
+        dataClass: String? = nil,
+        allowRestricted: Bool? = nil
+    ) async throws -> ContextWorkingStateDTO {
+        var body: [String: Any] = [:]
+        if let clear { body["clear"] = clear }
+        if let goal { body["goal"] = goal }
+        if let notes { body["notes"] = notes }
+        if let todos {
+            body["todos"] = todos.map { ["id": $0.id, "text": $0.text, "status": $0.status] }
+        }
+        if let dataClass, !dataClass.isEmpty { body["dataClass"] = dataClass }
+        if let allowRestricted { body["allowRestricted"] = allowRestricted }
+        return (try await request(
+            baseURL: baseURL,
+            path: "/api/sessions/\(encodePath(sessionId))/context/working-state",
+            method: "PUT",
+            body: body
+        ) as ContextWorkingStateEnvelopeDTO).workingState
+    }
+
+    public func readContextRange(
+        baseURL: String,
+        sessionId: String,
+        blockId: String? = nil,
+        startRef: String? = nil,
+        endRef: String? = nil,
+        maxChars: Int = 6000,
+        allowRestricted: Bool? = nil
+    ) async throws -> ContextReadRangeResultDTO {
+        var body: [String: Any] = ["maxChars": max(1, min(12000, maxChars))]
+        if let blockId, !blockId.isEmpty {
+            body["blockId"] = blockId
+        } else if let startRef, !startRef.isEmpty {
+            body["startRef"] = startRef
+            if let endRef, !endRef.isEmpty { body["endRef"] = endRef }
+        }
+        if let allowRestricted { body["allowRestricted"] = allowRestricted }
+        return try await request(
+            baseURL: baseURL,
+            path: "/api/sessions/\(encodePath(sessionId))/context/read",
+            method: "POST",
+            body: body
+        )
     }
 }
 
@@ -808,6 +1154,15 @@ public final class AssistantWebSocketClient: @unchecked Sendable {
             return .inboxUpdated(approvalId: (root["approvalId"] as? String) ?? "")
         case "work.updated":
             return .workUpdated(sessionId: (root["sessionId"] as? String) ?? "", status: (root["status"] as? String) ?? "")
+        case "device.updated":
+            guard let nodeId = root["nodeId"] as? String, let online = root["online"] as? Bool else { return nil }
+            return .deviceUpdated(
+                nodeId: nodeId,
+                online: online,
+                label: root["label"] as? String,
+                platform: root["platform"] as? String,
+                reason: root["reason"] as? String
+            )
         case "sync.resync_required":
             return .syncResyncRequired(
                 reason: (root["reason"] as? String) ?? "cursor_evicted",

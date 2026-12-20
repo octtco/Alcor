@@ -10,11 +10,6 @@ struct MoriIOSDeviceSettingsView<CaptureSection: View>: View {
 
     @Environment(\.moriSettingsInset) private var inset
 
-    @State private var backupMessage: String?
-    @State private var backupVerifications: [String: BackupVerificationDTO] = [:]
-    @State private var verifyingFilenames: Set<String> = []
-    @State private var restoreTarget: BackupInfoDTO?
-
     private var zh: Bool { store.language == .zh }
     private var localDeviceId: String { MoriIOSDeviceIdentityCache.deviceId }
 
@@ -26,7 +21,13 @@ struct MoriIOSDeviceSettingsView<CaptureSection: View>: View {
                 VStack(alignment: .leading, spacing: 0) {
                     MoriSettingsChapterTitle(text: MoriIOSSettingsCategory.devices.title(zh))
 
+                    if store.traceDegraded {
+                        MoriTraceDegradedNotice(store: store)
+                            .padding(.bottom, 16)
+                    }
+
                     deviceAndConnectionGroup
+                    deviceNodesGroup
                     captureBridgeGroup
                     backupsGroup
                 }
@@ -43,28 +44,9 @@ struct MoriIOSDeviceSettingsView<CaptureSection: View>: View {
             guard !Task.isCancelled, store.connectionState.isConnected else { return }
             await store.refreshSyncStatus()
             guard !Task.isCancelled, store.connectionState.isConnected else { return }
-            await store.refreshBackups()
-        }
-        .onChange(of: store.serverURL) { _, _ in
-            backupMessage = nil
-            backupVerifications = [:]
-        }
-        .alert(
-            zh ? "从备份恢复数据？" : "Restore from backup?",
-            isPresented: Binding(get: { restoreTarget != nil }, set: { if !$0 { restoreTarget = nil } }),
-            presenting: restoreTarget
-        ) { backup in
-            Button(zh ? "取消" : "Cancel", role: .cancel) {}
-            Button(zh ? "确认恢复" : "Restore", role: .destructive) {
-                Task {
-                    let ok = await store.restoreBackup(filename: backup.filename)
-                    if ok {
-                        backupMessage = zh ? "已从 \(backup.filename) 恢复，后台任务已暂停待核实" : "Restored from \(backup.filename); background work paused"
-                    }
-                }
-            }
-        } message: { _ in
-            Text(zh ? "恢复前会自动创建当前状态安全快照，恢复后后台任务将默认暂停等待你核实。" : "A safety snapshot is created first, and background tasks stay paused until you verify.")
+            await store.refreshNodes()
+            guard !Task.isCancelled, store.connectionState.isConnected else { return }
+            await store.refreshManifestBackups()
         }
     }
 
@@ -162,6 +144,19 @@ struct MoriIOSDeviceSettingsView<CaptureSection: View>: View {
         }
     }
 
+    // MARK: - Group 1.5: 多设备瘦节点 (alcor-node)
+
+    private var deviceNodesGroup: some View {
+        MoriSettingsGroup(
+            title: zh ? "多设备节点 (alcor-node)" : "Device Nodes (alcor-node)",
+            caption: zh ? "管理配对的远端 Mac 或工作站节点、查看离线等待队列与手动续跑。" : "Manage paired remote nodes, capabilities, and offline waiting task queues.",
+            topSpacing: 34
+        ) {
+            MoriDeviceNodesSection(store: store)
+                .padding(.top, 4)
+        }
+    }
+
     // MARK: - Group 2: Apple Watch 与健康采集同步 (Embedded Frozen Bridge Card)
 
     private var captureBridgeGroup: some View {
@@ -178,142 +173,13 @@ struct MoriIOSDeviceSettingsView<CaptureSection: View>: View {
     // MARK: - Group 3: 本地快照与备份 (T6)
 
     private var backupsGroup: some View {
-        let lastBackup = store.status?.lastBackupAt.map {
-            LocalTimestampFormatter.dialogueHeader(from: $0, isZh: zh)
-        }
-
-        return MoriSettingsGroup(
+        MoriSettingsGroup(
             title: zh ? "本地快照与备份 (T6)" : "Local Snapshots & Backups (T6)",
-            caption: zh ? "清单快照会连同 SQLite 数据库、1C Markdown 记忆库与产物生成 SHA-256 校验清单（不含隐私清除墓碑）。" : "Manifest snapshots bundle SQLite, 1C Markdown vault, and artifacts with SHA-256 verification (tombstone-safe).",
             topSpacing: 34
         ) {
-            MoriSettingsActionRow(
-                title: zh ? "立即创建清单快照" : "Create manifest snapshot",
-                symbol: "shippingbox",
-                accent: store.accent.textColor,
-                busy: store.isManagingBackups,
-                disabled: !store.connectionState.isConnected
-            ) {
-                backupMessage = nil
-                Task {
-                    if let snap = await store.createManifestBackup(reason: "ios_manual") {
-                        backupMessage = zh
-                            ? "已生成清单快照（\(snap.fileCount) 个文件）"
-                            : "Manifest snapshot created (\(snap.fileCount) files)"
-                    }
-                }
-            }
-
-            MoriSettingsActionRow(
-                title: zh ? "立即创建数据库热备" : "Create hot SQLite backup",
-                symbol: "externaldrive.badge.plus",
-                accent: store.accent.textColor,
-                busy: store.isManagingBackups,
-                disabled: !store.connectionState.isConnected
-            ) {
-                backupMessage = nil
-                Task {
-                    if await store.createManualBackup() {
-                        backupMessage = zh ? "已完成数据库热备并校验通过" : "Database backup created & verified"
-                    }
-                }
-            }
-
-            if let lastBackup {
-                Text((zh ? "上次自动/手动备份：" : "Last backup: ") + lastBackup)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(MoriStyle.quiet)
-                    .padding(.top, 4)
-            }
-
-            if let backupMessage {
-                Text(backupMessage)
-                    .font(.system(size: 13))
-                    .foregroundStyle(store.accent.textColor)
-                    .padding(.top, 6)
-            }
-
-            if store.backups.isEmpty {
-                Text(store.connectionState.isConnected
-                     ? (zh ? "暂无历史快照记录。" : "No backup snapshots yet.")
-                     : (zh ? "连接服务端后可查看与恢复快照。" : "Connect to server to view and restore snapshots."))
-                    .font(.system(size: 13))
-                    .foregroundStyle(MoriStyle.quiet)
-                    .padding(.top, 10)
-            } else {
-                VStack(spacing: 10) {
-                    ForEach(store.backups.prefix(10)) { item in
-                        backupItemRow(item)
-                    }
-                }
-                .padding(.top, 12)
-            }
+            MoriManifestBackupsSection(store: store)
+                .padding(.top, 4)
         }
-    }
-
-    private func backupItemRow(_ item: BackupInfoDTO) -> some View {
-        let verification = backupVerifications[item.filename]
-        let isVerifying = verifyingFilenames.contains(item.filename)
-
-        return HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(LocalTimestampFormatter.dialogueHeader(from: item.createdAt, isZh: zh))
-                    .font(.system(size: 14.5, weight: .medium))
-                    .foregroundStyle(MoriStyle.ink)
-                Text([item.reason ?? "backup", ByteFormatHelper.format(item.sizeBytes)].joined(separator: " · "))
-                    .font(.system(size: 12))
-                    .foregroundStyle(MoriStyle.quiet)
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 6)
-
-            if isVerifying {
-                ProgressView()
-                    .controlSize(.small)
-                    .frame(width: 44, height: 36)
-            } else if let verification {
-                Text(verification.ok ? (zh ? "完整" : "OK") : (zh ? "异常" : "Invalid"))
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(verification.ok ? store.accent.textColor : MoriStyle.danger)
-                    .padding(.horizontal, 6)
-            } else {
-                Button {
-                    ChromaticHaptics.soft()
-                    Task {
-                        verifyingFilenames.insert(item.filename)
-                        if let res = await store.verifyBackup(filename: item.filename) {
-                            backupVerifications[item.filename] = res
-                        }
-                        verifyingFilenames.remove(item.filename)
-                    }
-                } label: {
-                    Text(zh ? "校验" : "Verify")
-                        .font(.system(size: 13.5))
-                        .foregroundStyle(MoriStyle.secondary)
-                        .frame(minWidth: 44, minHeight: 38)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(!store.connectionState.isConnected || store.isManagingBackups)
-            }
-
-            Button {
-                ChromaticHaptics.soft()
-                restoreTarget = item
-            } label: {
-                Text(zh ? "恢复" : "Restore")
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(MoriStyle.quiet)
-                    .frame(minWidth: 44, minHeight: 38)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(!store.connectionState.isConnected || store.isManagingBackups)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
     }
 
     // MARK: - Connection Helpers

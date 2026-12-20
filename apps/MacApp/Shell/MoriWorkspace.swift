@@ -26,6 +26,7 @@ struct MoriWorkspace: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 23) {
                         Color.clear.frame(height: 0).id("work-top")
+                        SelfEvolutionInterventionBanner(store: store)
                         if store.restorePaused { recovery }
                         if list.visible.isEmpty { empty }
                         ForEach(list.sections) { section in
@@ -146,6 +147,7 @@ private struct MoriWorkRow: View {
     private func taskSummary(_ task: SessionDTO) -> String? {
         if task.dataClass != "restricted",
            let spec = MoriJSONCache.decodeTaskSpec(task.taskSpecJson) {
+            if item.paused, let waitReason = spec.waitingForDeviceReason, !waitReason.isEmpty { return waitReason }
             if item.paused, let reason = spec.pendingClarification?.question ?? spec.pauseReason { return reason }
             if let goal = spec.goal, goal != task.title, !goal.isEmpty { return goal }
         }
@@ -164,7 +166,7 @@ private struct MoriWorkRow: View {
             Button(action: open) {
                 HStack(spacing: 11) {
                     Image(systemName: item.symbol).font(.system(size: 17, weight: .light)).frame(width: 28)
-                        .foregroundStyle(selected || hover ? store.accent.color : MoriStyle.secondary)
+                        .foregroundStyle(item.isWaitingForDevice ? Color.orange : (selected || hover ? store.accent.color : MoriStyle.secondary))
                         .rotationEffect(.degrees(hover && !still ? -5 : 0))
                     VStack(alignment: .leading, spacing: 4) {
                         Text(item.title).font(.system(size: 14, weight: item.phase == .history ? .regular : .medium))

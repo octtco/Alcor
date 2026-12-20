@@ -536,15 +536,87 @@ public extension CompanionStore {
     }
 
     @discardableResult
-    func resolveApproval(_ approval: ApprovalDTO, approve: Bool, continueInChat: Bool = false, surface: String = "dialogue", allowSimilar: Bool = false, optionId: String? = nil) async -> Bool {
+    func resolveApproval(
+        _ approval: ApprovalDTO,
+        approve: Bool,
+        continueInChat: Bool = false,
+        surface: String = "dialogue",
+        allowSimilar: Bool = false,
+        optionId: String? = nil,
+        applyNow: Bool = false,
+        note: String? = nil
+    ) async -> Bool {
         guard !busyApprovalIds.contains(approval.id) else { return false }
         busyApprovalIds.insert(approval.id)
         defer { busyApprovalIds.remove(approval.id) }
         let source = serverURL
         let preFinishSeq = approval.sessionId.map { turnFinishSeqBySession[$0] ?? 0 } ?? 0
         do {
-            let res = try await api.resolveApproval(baseURL: serverURL, approval: approval, approve: approve, continueInChat: continueInChat, due: reminderDates[approval.id], allowSimilar: allowSimilar, optionId: optionId)
+            let res = try await api.resolveApproval(
+                baseURL: serverURL,
+                approval: approval,
+                approve: approve,
+                continueInChat: continueInChat,
+                due: reminderDates[approval.id],
+                allowSimilar: allowSimilar,
+                optionId: optionId,
+                applyNow: applyNow,
+                note: note
+            )
             guard source == serverURL else { return false }
+            if approval.isSelfEvolutionMerge {
+                var resolvedProposal = res?.proposal
+                if let prop = resolvedProposal {
+                    evolutionProposalsById[prop.id] = prop
+                } else if let pid = res?.evolutionProposalId ?? approval.evolutionProposalId {
+                    if let fetched = try? await api.getEvolutionProposal(baseURL: source, id: pid), source == serverURL {
+                        evolutionProposalsById[fetched.id] = fetched
+                        resolvedProposal = fetched
+                    }
+                }
+                let propStatus = resolvedProposal?.status
+                let applyError = res?.error?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let hasApplyFailure = (applyError?.isEmpty == false)
+                    || propStatus == "rollback_failed"
+                    || resolvedProposal?.needsManualIntervention == true
+                    || propStatus == "rolled_back"
+                    || propStatus == "failed"
+                let nextStatus: String
+                if !approve {
+                    nextStatus = "rejected"
+                } else if hasApplyFailure {
+                    nextStatus = "approved_failed"
+                } else {
+                    nextStatus = "approved"
+                }
+                inboxRefreshSeq &+= 1
+                resolvedApprovalStatusById[approval.id] = nextStatus
+                if let updated = res?.approval, let i = approvals.firstIndex(where: { $0.id == approval.id }) {
+                    var copy = updated
+                    copy.status = nextStatus
+                    approvals[i] = copy
+                } else if let i = approvals.firstIndex(where: { $0.id == approval.id }) {
+                    approvals[i].status = nextStatus
+                }
+
+                if !approve {
+                    showToast(language == .zh ? "已拒绝自进化提案" : "Self-evolution proposal rejected")
+                } else if let prop = resolvedProposal, prop.needsManualIntervention {
+                    let reason = prop.rollbackBlockedReason ?? prop.rollbackReason ?? applyError ?? (language == .zh ? "请立即人工检查仓库状态" : "Inspect repository state manually")
+                    showToast(language == .zh ? "自动回滚失败：\(reason)" : "Rollback failed: \(reason)")
+                } else if propStatus == "rolled_back" {
+                    let reason = resolvedProposal?.rollbackReason ?? applyError ?? (language == .zh ? "合入后健康检查未通过" : "Post-merge health check failed")
+                    showToast(language == .zh ? "已自动回滚：\(reason)" : "Auto rolled back: \(reason)")
+                } else if let applyError, !applyError.isEmpty {
+                    showToast(language == .zh ? "已批准，但自动合入失败：\(applyError)" : "Approved, merge failed: \(applyError)")
+                } else if applyNow && (res?.applied == true || propStatus == "applied") {
+                    showToast(language == .zh ? "已批准并合入主分支" : "Approved & merged")
+                } else {
+                    showToast(language == .zh ? "已批准自进化提案（尚未合入）" : "Proposal approved (not yet merged)")
+                }
+                await refreshInbox()
+                return !approve || (!hasApplyFailure && (res?.applied != false || !applyNow))
+            }
             if approval.reminderDraft != nil {
                 if let updated = res?.approval {
                     if let index = approvals.firstIndex(where: { $0.id == approval.id }) { approvals[index] = updated }
@@ -600,8 +672,55 @@ public extension CompanionStore {
             return true
         } catch {
             await refreshInbox()
+            if approval.isSelfEvolutionMerge, let pid = approval.evolutionProposalId {
+                if let fetched = try? await api.getEvolutionProposal(baseURL: source, id: pid), source == serverURL {
+                    evolutionProposalsById[fetched.id] = fetched
+                }
+            }
             showToast(language == .zh ? "请求异常（\(error.localizedDescription)），请稍后重试" : "Request error (\(error.localizedDescription))")
             return false
+        }
+    }
+
+    @discardableResult
+    func applyEvolutionProposal(id: String, approvalId: String? = nil) async -> SelfEvolutionProposalDTO? {
+        let base = serverURL
+        let lockKey = approvalId ?? "evo:\(id)"
+        guard !busyApprovalIds.contains(lockKey) else { return nil }
+        busyApprovalIds.insert(lockKey)
+        defer { busyApprovalIds.remove(lockKey) }
+        do {
+            let prop = try await api.applyEvolutionProposal(baseURL: base, id: id, approvalId: approvalId)
+            guard base == serverURL else { return nil }
+            evolutionProposalsById[prop.id] = prop
+            if prop.needsManualIntervention {
+                showToast(language == .zh ? "自动回滚失败，请人工检查仓库状态" : "Rollback failed — manual inspection required")
+            } else if prop.status == "rolled_back" {
+                showToast(language == .zh ? "合入后检查未通过，已自动回滚" : "Health check failed; rolled back")
+            } else if prop.status == "applied" {
+                showToast(language == .zh ? "自进化提案已合入" : "Proposal merged")
+            }
+            await refreshInbox()
+            return prop
+        } catch {
+            if let fetched = try? await api.getEvolutionProposal(baseURL: base, id: id), base == serverURL {
+                evolutionProposalsById[fetched.id] = fetched
+            }
+            showToast(error.localizedDescription)
+            return nil
+        }
+    }
+
+    func refreshEvolutionAlerts() async {
+        let base = serverURL
+        if let failed = try? await api.listEvolutionProposals(baseURL: base, status: "rollback_failed"), base == serverURL {
+            for prop in failed { evolutionProposalsById[prop.id] = prop }
+        }
+        let linkedIds = Set(approvals.compactMap(\.evolutionProposalId))
+        for pid in linkedIds where evolutionProposalsById[pid] == nil {
+            if let prop = try? await api.getEvolutionProposal(baseURL: base, id: pid), base == serverURL {
+                evolutionProposalsById[prop.id] = prop
+            }
         }
     }
 
@@ -1242,13 +1361,23 @@ public extension CompanionStore {
         }
     }
 
+    func refreshManifestBackups() async {
+        let base = serverURL
+        if let list = try? await api.listManifestBackups(baseURL: base), base == serverURL {
+            setIfChanged(\.manifestBackups, list)
+        }
+    }
+
     func createManifestBackup(reason: String = "manual") async -> ManifestBackupSnapshotDTO? {
         guard !isManagingBackups else { return nil }
         isManagingBackups = true
         defer { isManagingBackups = false }
+        let base = serverURL
         do {
-            let snap = try await api.createManifestBackup(baseURL: serverURL, reason: reason)
-            await refreshBackups()
+            let snap = try await api.createManifestBackup(baseURL: base, reason: reason)
+            guard base == serverURL else { return nil }
+            await refreshManifestBackups()
+            if let st = try? await api.getStatus(baseURL: base) { applyStatus(st) }
             return snap
         } catch {
             showToast(error.localizedDescription)
@@ -1256,13 +1385,46 @@ public extension CompanionStore {
         }
     }
 
-    // MARK: - Phase 2 Unified ACP External Coding Agent Executors
+    @discardableResult
+    func restoreManifestBackup(name: String? = nil, snapshotDir: String? = nil) async -> ManifestRestoreResultDTO? {
+        guard !isManagingBackups else { return nil }
+        isManagingBackups = true
+        defer { isManagingBackups = false }
+        let base = serverURL
+        do {
+            let res = try await api.restoreManifestBackup(baseURL: base, name: name, snapshotDir: snapshotDir)
+            guard base == serverURL else { return nil }
+            if let updated = res.snapshots {
+                setIfChanged(\.manifestBackups, updated)
+            }
+            if res.result.ok {
+                await bootstrapAndConnect()
+                await refreshManifestBackups()
+            } else {
+                let err = res.result.error ?? (language == .zh ? "清单校验未通过，未执行恢复" : "Manifest verification failed")
+                showToast(err)
+            }
+            return res.result
+        } catch {
+            showToast(error.localizedDescription)
+            return nil
+        }
+    }
+
+    // MARK: - Phase 1 & 2 Unified ACP Multi-Agent Pool & Capability Roster
 
     func refreshExecutorSettings() async {
         let base = serverURL
         if let snap = try? await api.getExecutorSettings(baseURL: base), base == serverURL {
             setIfChanged(\.executorSettings, snap.settings)
             setIfChanged(\.acpExecutorStatus, snap.acpStatus)
+            if let map = snap.acpStatuses, !map.isEmpty {
+                setIfChanged(\.acpStatuses, map)
+            } else {
+                var merged = acpStatuses
+                merged[snap.acpStatus.agentId] = snap.acpStatus
+                setIfChanged(\.acpStatuses, merged)
+            }
             if let presets = snap.acpPresets { setIfChanged(\.acpPresets, presets) }
         }
     }
@@ -1271,20 +1433,232 @@ public extension CompanionStore {
         guard !isSavingExecutorSettings else { return }
         isSavingExecutorSettings = true
         defer { isSavingExecutorSettings = false }
+        let base = serverURL
         do {
-            let snap = try await api.updateExecutorSettings(baseURL: serverURL, patch: patch)
+            let snap = try await api.updateExecutorSettings(baseURL: base, patch: patch)
+            guard base == serverURL else { return }
             setIfChanged(\.executorSettings, snap.settings)
             setIfChanged(\.acpExecutorStatus, snap.acpStatus)
+            if let map = snap.acpStatuses, !map.isEmpty { setIfChanged(\.acpStatuses, map) }
             if let presets = snap.acpPresets { setIfChanged(\.acpPresets, presets) }
+            await refreshExecutorRoster()
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    @discardableResult
+    func updateAcpAgentProfile(agentId: String, patch: [String: Any]) async -> Bool {
+        guard !isSavingExecutorSettings else { return false }
+        isSavingExecutorSettings = true
+        defer { isSavingExecutorSettings = false }
+        let base = serverURL
+        do {
+            let snap = try await api.updateAcpAgentProfile(baseURL: base, agentId: agentId, patch: patch)
+            guard base == serverURL else { return false }
+            setIfChanged(\.executorSettings, snap.settings)
+            setIfChanged(\.acpExecutorStatus, snap.acpStatus)
+            if let map = snap.acpStatuses, !map.isEmpty { setIfChanged(\.acpStatuses, map) }
+            if let presets = snap.acpPresets { setIfChanged(\.acpPresets, presets) }
+            await refreshExecutorRoster()
+            return true
+        } catch {
+            showToast(error.localizedDescription)
+            return false
+        }
+    }
+
+    func refreshExecutorRoster() async {
+        rosterRefreshSeq &+= 1
+        let seq = rosterRefreshSeq
+        let base = serverURL
+        if let snap = try? await api.getExecutorRoster(baseURL: base),
+           seq == rosterRefreshSeq, base == serverURL {
+            setIfChanged(\.acpRoster, snap)
+        }
+    }
+
+    func refreshExecutorCapabilities(writeWiki: Bool = false) async {
+        guard !isRefreshingAcpRoster else { return }
+        isRefreshingAcpRoster = true
+        defer { isRefreshingAcpRoster = false }
+        let base = serverURL
+        do {
+            let snap = try await api.refreshExecutorCapabilities(baseURL: base, writeWiki: writeWiki)
+            guard base == serverURL else { return }
+            setIfChanged(\.acpRoster, snap)
+            await refreshExecutorSettings()
+            showToast(language == .zh ? "已刷新 \(snap.readyCount) / \(snap.entries.count) 个 ACP 代理状态" : "Refreshed \(snap.readyCount) / \(snap.entries.count) ACP agents")
         } catch {
             showToast(error.localizedDescription)
         }
     }
 
     func probeAcpExecutor(agentId: String? = nil) async {
+        let targetId = agentId ?? executorSettings?.acpAgentId ?? "agy"
+        probingAcpAgentIds.insert(targetId)
+        defer { probingAcpAgentIds.remove(targetId) }
         let base = serverURL
-        if let st = try? await api.probeAcpExecutor(baseURL: base, agentId: agentId), base == serverURL {
-            setIfChanged(\.acpExecutorStatus, st)
+        do {
+            let st = try await api.probeAcpExecutor(baseURL: base, agentId: agentId)
+            guard base == serverURL else { return }
+            if agentId == nil || agentId == executorSettings?.acpAgentId {
+                setIfChanged(\.acpExecutorStatus, st)
+            }
+            var merged = acpStatuses
+            merged[st.agentId] = st
+            setIfChanged(\.acpStatuses, merged)
+            await refreshExecutorRoster()
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    // MARK: - Phase 3 Multi-Device Thin Nodes (alcor-node)
+
+    func refreshNodes(sessionId: String? = nil) async {
+        nodesRefreshSeq &+= 1
+        let seq = nodesRefreshSeq
+        let base = serverURL
+        let sid = sessionId ?? mainSession?.id
+        isLoadingNodes = true
+        defer { if seq == nodesRefreshSeq && base == serverURL { isLoadingNodes = false } }
+        if let snap = try? await api.listNodes(baseURL: base, sessionId: sid),
+           seq == nodesRefreshSeq, base == serverURL {
+            setIfChanged(\.nodesSnapshot, snap)
+        }
+    }
+
+    func pairNode(nodeId: String, label: String? = nil) async -> NodePairResponseDTO? {
+        guard !isMutatingNodes else { return nil }
+        isMutatingNodes = true
+        defer { isMutatingNodes = false }
+        let base = serverURL
+        do {
+            let res = try await api.pairNode(baseURL: base, nodeId: nodeId, label: label)
+            guard base == serverURL else { return nil }
+            await refreshNodes()
+            return res
+        } catch {
+            showToast(error.localizedDescription)
+            return nil
+        }
+    }
+
+    @discardableResult
+    func revokeNode(nodeId: String, reason: String? = nil) async -> Bool {
+        guard !isMutatingNodes else { return false }
+        isMutatingNodes = true
+        defer { isMutatingNodes = false }
+        let base = serverURL
+        do {
+            _ = try await api.revokeNode(baseURL: base, nodeId: nodeId, reason: reason)
+            guard base == serverURL else { return false }
+            await refreshNodes()
+            await refreshExecutorRoster()
+            showToast(language == .zh ? "已吊销设备节点「\(nodeId)」" : "Revoked node “\(nodeId)”")
+            return true
+        } catch {
+            showToast(error.localizedDescription)
+            return false
+        }
+    }
+
+    @discardableResult
+    func drainNode(nodeId: String) async -> [String]? {
+        guard !isMutatingNodes else { return nil }
+        isMutatingNodes = true
+        defer { isMutatingNodes = false }
+        let base = serverURL
+        do {
+            let res = try await api.drainNode(baseURL: base, nodeId: nodeId)
+            guard base == serverURL else { return nil }
+            await refreshNodes()
+            await refreshWork()
+            let count = res.resumedWorkSessionIds.count
+            showToast(
+                count > 0
+                    ? (language == .zh ? "已续跑 \(count) 项排队任务" : "Resumed \(count) queued task(s)")
+                    : (language == .zh ? "当前无立即可续跑的排队任务" : "No queued tasks ready to resume")
+            )
+            return res.resumedWorkSessionIds
+        } catch {
+            showToast(error.localizedDescription)
+            return nil
+        }
+    }
+
+    // MARK: - Phase 2B Segmented Context Outline & Working State
+
+    func refreshSessionContext(sessionId: String) async {
+        guard !sessionId.isEmpty else { return }
+        let base = serverURL
+        isLoadingContextBySession.insert(sessionId)
+        defer { isLoadingContextBySession.remove(sessionId) }
+        async let outlineReq = try? api.getContextOutline(baseURL: base, sessionId: sessionId)
+        async let stateReq = try? api.getContextWorkingState(baseURL: base, sessionId: sessionId)
+        let (outline, workingState) = await (outlineReq, stateReq)
+        guard base == serverURL else { return }
+        if let outline, contextOutlineBySession[sessionId] != outline {
+            contextOutlineBySession[sessionId] = outline
+        }
+        if let workingState, workingStateBySession[sessionId] != workingState {
+            workingStateBySession[sessionId] = workingState
+        }
+    }
+
+    func saveWorkingState(
+        sessionId: String,
+        goal: String? = nil,
+        notes: [String]? = nil,
+        todos: [ContextWorkingTodoDTO]? = nil,
+        clear: Bool? = nil
+    ) async -> WorkingStateSaveResult {
+        guard !isSavingWorkingState else { return .failed(language == .zh ? "正在保存中…" : "Saving…") }
+        isSavingWorkingState = true
+        defer { isSavingWorkingState = false }
+        let base = serverURL
+        do {
+            let updated = try await api.updateContextWorkingState(
+                baseURL: base,
+                sessionId: sessionId,
+                goal: goal,
+                notes: notes,
+                todos: todos,
+                clear: clear
+            )
+            guard base == serverURL else { return .staleServer }
+            workingStateBySession[sessionId] = updated
+            if let outline = try? await api.getContextOutline(baseURL: base, sessionId: sessionId), base == serverURL {
+                contextOutlineBySession[sessionId] = outline
+            }
+            showToast(clear == true ? (language == .zh ? "已清空工作区状态" : "Working state cleared") : (language == .zh ? "已保存工作区状态" : "Working state saved"))
+            return .saved
+        } catch {
+            guard base == serverURL else { return .staleServer }
+            let raw = error.localizedDescription
+            if raw.contains("BUDGET_EXCEEDED") {
+                return .failed(language == .zh ? "超出工作区预算上限（最大 12 KB 且不超过 2048 tokens），请精简目标、要点或待办后重试。" : "Working state exceeds budget (max 12 KB and 2048 tokens). Trim goal, notes, or todos and retry.")
+            }
+            if raw.contains("SECRET_DETECTED") {
+                return .failed(language == .zh ? "检测到疑似密钥或敏感凭证，工作区状态禁止写入密钥。" : "Possible secret detected. Working state cannot store credentials.")
+            }
+            if raw.contains("RESTRICTED_DENIED") {
+                return .failed(language == .zh ? "当前工作区包含受限内容，需先授权受限访问。" : "Restricted content access denied.")
+            }
+            return .failed(raw)
+        }
+    }
+
+    func readContextBlock(sessionId: String, blockId: String) async -> ContextReadRangeResultDTO? {
+        let base = serverURL
+        do {
+            let result = try await api.readContextRange(baseURL: base, sessionId: sessionId, blockId: blockId)
+            guard base == serverURL else { return nil }
+            return result
+        } catch {
+            if base == serverURL { showToast(error.localizedDescription) }
+            return nil
         }
     }
 }

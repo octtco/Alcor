@@ -51,6 +51,25 @@ public struct BudgetSummaryDTO: Codable, Equatable, Sendable {
     public let promptCacheHitRate: Double?
 }
 
+public struct TraceHealthSnapshotDTO: Codable, Equatable, Sendable {
+    public let ok: Bool?
+    public let degraded: Bool?
+    public let reason: String?
+    public let lastDegradedAt: String?
+    public let lastDegradedReason: String?
+    public let queuedOps: Int?
+    public let droppedOps: Int?
+    public let spoolFiles: Int?
+    public let fingerprintId: String?
+    public let debugWireCapture: String?
+    public let sidecarPath: String?
+}
+
+public struct ClientDiagnosticsResponseDTO: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let traceId: String?
+}
+
 public struct StatusResponseDTO: Codable, Equatable, Sendable {
     public let online: Bool?
     public let slice: String?
@@ -66,6 +85,8 @@ public struct StatusResponseDTO: Codable, Equatable, Sendable {
     public let device: LocalDeviceIdentityDTO?
     public let latestEventSeq: Int?
     public let connectedDevices: [ConnectedDeviceDTO]?
+    public let traceDegraded: Bool?
+    public let traceHealth: TraceHealthSnapshotDTO?
 }
 
 public struct LocalDeviceIdentityDTO: Codable, Equatable, Sendable {
@@ -190,15 +211,63 @@ public struct RailPrefsBundleDTO: Codable, Equatable, Sendable {
     public let objects: [ObjectRegistryEntryDTO]
 }
 
-public struct ManifestBackupSnapshotDTO: Codable, Equatable, Sendable {
+public struct ManifestBackupSnapshotDTO: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { name ?? snapshotDir }
+    public let name: String?
     public let snapshotDir: String
-    public let manifestPath: String
+    public let manifestPath: String?
+    public let reason: String?
     public let fileCount: Int
     public let createdAt: String
+
+    public var displayName: String {
+        if let name, !name.isEmpty { return name }
+        return (snapshotDir as NSString).lastPathComponent
+    }
 }
 
 public struct ManifestBackupResponseDTO: Codable, Sendable {
     public let snapshot: ManifestBackupSnapshotDTO
+}
+
+public struct ManifestBackupsListResponseDTO: Codable, Sendable {
+    public let snapshots: [ManifestBackupSnapshotDTO]
+}
+
+public struct ManifestRestoreResultDTO: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let restoredFrom: String?
+    public let restorePaused: Bool?
+    public let missingFiles: [String]?
+    public let corruptedFiles: [String]?
+    public let scrubbedRevokedFiles: Int?
+    public let scrubbedRevokedSnapshots: Int?
+    public let rebuiltIndexCount: Int?
+    public let scrubbedAuditEvents: Int?
+    public let mergedTraceTombstones: Int?
+    public let tombstonedTraceBlobs: Int?
+    public let orphanedTracesAfterRestore: Int?
+    public let error: String?
+}
+
+public struct ManifestRestoreResponseDTO: Codable, Equatable, Sendable {
+    public let result: ManifestRestoreResultDTO
+    public let snapshots: [ManifestBackupSnapshotDTO]?
+}
+
+public struct AcpAgentProfileDTO: Codable, Equatable, Sendable {
+    public let agentId: String
+    public let enabled: Bool?
+    public let nodeId: String?
+    public let roleTag: String?
+    public let binaryPath: String?
+    public let customArgs: String?
+    public let mode: String?
+    public let model: String?
+    public let effort: String?
+    public let sandbox: Bool?
+    public let worktreeIsolation: Bool?
+    public let timeoutSec: Int?
 }
 
 public struct ExternalExecutorSettingsDTO: Codable, Equatable, Sendable {
@@ -213,6 +282,7 @@ public struct ExternalExecutorSettingsDTO: Codable, Equatable, Sendable {
     public let acpWorktreeIsolation: Bool
     public let acpTimeoutSec: Int
     public let acpIdleTtlSec: Int
+    public let acpProfiles: [String: AcpAgentProfileDTO]?
 }
 
 public struct AcpAgentPresetDTO: Codable, Identifiable, Equatable, Sendable {
@@ -249,11 +319,312 @@ public struct AcpAgentStatusDTO: Codable, Equatable, Sendable {
 public struct ExecutorSettingsSnapshotDTO: Codable, Equatable, Sendable {
     public let settings: ExternalExecutorSettingsDTO
     public let acpStatus: AcpAgentStatusDTO
+    public let acpStatuses: [String: AcpAgentStatusDTO]?
     public let acpPresets: [AcpAgentPresetDTO]?
 }
 
 public struct AcpProbeResponseDTO: Codable, Sendable {
     public let acpStatus: AcpAgentStatusDTO
+}
+
+public struct AcpTaskKindStatsDTO: Codable, Equatable, Sendable {
+    public let totalRuns: Int
+    public let completedRuns: Int
+    public let failedRuns: Int
+    public let pausedRuns: Int
+    public let reworkCount: Int
+    public let avgDurationMs: Double
+}
+
+public struct AcpEmpiricalStatsDTO: Codable, Equatable, Sendable {
+    public let totalRuns: Int
+    public let completedRuns: Int
+    public let failedRuns: Int
+    public let pausedRuns: Int
+    public let reworkCount: Int
+    public let avgDurationMs: Double
+    public let byTaskKind: [String: AcpTaskKindStatsDTO]?
+    public let lastRunAt: String?
+}
+
+public struct AcpRosterEntryDTO: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { "\(nodeId)::\(agentId)" }
+    public let nodeId: String
+    public let agentId: String
+    public let displayName: String
+    public let enabled: Bool
+    public let roleTag: String?
+    public let model: String?
+    public let mode: String?
+    public let effort: String?
+    public let sandbox: Bool?
+    public let worktreeIsolation: Bool?
+    public let available: Bool
+    public let authenticated: Bool
+    public let ready: Bool
+    public let version: String?
+    public let previousVersion: String?
+    public let binaryPath: String?
+    public let commandPreview: String?
+    public let detail: String?
+    public let needsResearch: Bool?
+    public let versionChangedAt: String?
+    public let lastProbedAt: String?
+    public let stats: AcpEmpiricalStatsDTO?
+}
+
+public struct AcpRosterSnapshotDTO: Codable, Equatable, Sendable {
+    public let generatedAt: String
+    public let defaultNodeId: String
+    public let defaultAgentId: String
+    public let codingExecutor: String
+    public let entries: [AcpRosterEntryDTO]
+    public let readyCount: Int
+    public let needsResearchAgents: [String]?
+}
+
+// MARK: - Phase 3 Multi-Device Thin Nodes (alcor-node) & Offline Waiting Queue
+
+public struct DeviceHubInfoDTO: Codable, Equatable, Sendable {
+    public let deviceId: String
+    public let label: String
+    public let platform: String
+    public let mode: String
+}
+
+public struct DeviceNodeAcpCapabilityDTO: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { agentId }
+    public let agentId: String
+    public let available: Bool
+    public let authenticated: Bool
+    public let version: String?
+    public let binaryPath: String?
+    public let detail: String?
+}
+
+public struct DeviceNodeCapabilitiesDTO: Codable, Equatable, Sendable {
+    public let acpAgents: [DeviceNodeAcpCapabilityDTO]
+    public let pim: Bool
+    public let worktree: Bool
+    public let workspaceRoot: String?
+}
+
+public struct DeviceNodeDTO: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { nodeId }
+    public let nodeId: String
+    public let label: String
+    public let platform: String
+    public let isLocal: Bool
+    public let online: Bool
+    public let enabled: Bool
+    public let revoked: Bool
+    public let capabilities: DeviceNodeCapabilitiesDTO
+    public let activeTaskCount: Int
+    public let lastSeenAt: String?
+    public let connectedAt: String?
+    public let tokenMasked: String?
+    public let hostname: String?
+    public let nodeVersion: String?
+}
+
+public struct WaitingWorkSessionDTO: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { workSessionId }
+    public let workSessionId: String
+    public let title: String
+    public let waitingForNodeId: String
+    public let nodePolicy: String
+    public let since: String?
+    public let reason: String?
+    public let agentId: String?
+    public let dataClass: String?
+}
+
+public struct NodesListResponseDTO: Codable, Equatable, Sendable {
+    public let hub: DeviceHubInfoDTO
+    public let nodes: [DeviceNodeDTO]
+    public let waitingWorkSessions: [WaitingWorkSessionDTO]
+}
+
+public struct NodePairResponseDTO: Codable, Equatable, Sendable {
+    public let nodeId: String
+    public let label: String
+    public let token: String
+    public let tokenMasked: String
+    public let issuedAt: String
+    public let connectHint: String
+
+    public var fullConnectCommand: String {
+        connectHint.replacingOccurrences(of: "<NODE_TOKEN>", with: token)
+    }
+}
+
+public struct NodeRevokeResponseDTO: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let nodeId: String
+    public let revoked: Bool
+    public let disconnected: Bool
+}
+
+public struct NodeDrainResponseDTO: Codable, Equatable, Sendable {
+    public let nodeId: String
+    public let resumedWorkSessionIds: [String]
+}
+
+// MARK: - Phase 2A Controlled Self-Evolution Proposals
+
+public struct SelfEvolutionPathFenceViolationDTO: Codable, Equatable, Sendable {
+    public let rawPath: String
+    public let normalizedPath: String
+    public let code: String
+    public let reason: String
+}
+
+public struct SelfEvolutionVerifySummaryDTO: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let exitCode: Int?
+    public let durationMs: Double?
+    public let outputPreview: String?
+    public let artifactPath: String?
+    public let ranAt: String?
+}
+
+public struct SelfEvolutionCrossReviewDTO: Codable, Equatable, Sendable {
+    public let reviewerAgentId: String
+    public let verdict: String
+    public let summary: String
+    public let findings: [String]?
+    public let workSessionId: String?
+    public let allowSameAgentFallback: Bool?
+    public let reviewedAt: String?
+}
+
+public struct SelfEvolutionProposalDTO: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let summary: String
+    public let rationale: String?
+    public let category: String?
+    public let status: String
+    public let evidenceRefs: [String]?
+    public let implementerAgentId: String?
+    public let reviewerAgentId: String?
+    public let targetFiles: [String]?
+    public let sessionId: String?
+    public let baseCommitSha: String?
+    public let headSha: String?
+    public let patchSha256: String?
+    public let branchName: String?
+    public let worktreePath: String?
+    public let changedFiles: [String]?
+    public let pathFencePassed: Bool?
+    public let pathFenceViolations: [SelfEvolutionPathFenceViolationDTO]?
+    public let verifyPassed: Bool?
+    public let verifySummary: SelfEvolutionVerifySummaryDTO?
+    public let crossReview: SelfEvolutionCrossReviewDTO?
+    public let approvalId: String?
+    public let preMergeHeadSha: String?
+    public let mergedCommitSha: String?
+    public let rollbackReason: String?
+    public let rollbackBlockedReason: String?
+    public let requiresManualIntervention: Bool?
+    public let rejectionReason: String?
+    public let failureReason: String?
+    public let createdAt: String?
+    public let updatedAt: String?
+
+    public var needsManualIntervention: Bool {
+        status == "rollback_failed" || requiresManualIntervention == true
+    }
+}
+
+public struct SelfEvolutionProposalEnvelopeDTO: Codable, Sendable {
+    public let proposal: SelfEvolutionProposalDTO
+}
+
+public struct SelfEvolutionProposalsListResponseDTO: Codable, Sendable {
+    public let proposals: [SelfEvolutionProposalDTO]
+}
+
+// MARK: - Phase 2B Segmented Context Compression & Working State
+
+public struct ContextOutlineEntryDTO: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { ref }
+    public let kind: String
+    public let ref: String
+    public let blockId: String?
+    public let messageId: String?
+    public let range: String?
+    public let startRef: String?
+    public let endRef: String?
+    public let role: String
+    public let topic: String?
+    public let coveredCount: Int?
+    public let createdAt: String
+    public let dataClass: String
+    public let preview: String
+    public let estimatedTokens: Int
+    public let compressible: Bool
+}
+
+public struct ContextOutlineSnapshotDTO: Codable, Equatable, Sendable {
+    public let sessionId: String
+    public let generatedAt: String
+    public let totalMessages: Int
+    public let activeBlockCount: Int
+    public let uncompressedCount: Int
+    public let compressedMessageCount: Int
+    public let protectedTailStartRef: String?
+    public let contextWindowTokens: Int
+    public let estimatedRawTokens: Int
+    public let estimatedProjectedTokens: Int
+    public let savedTokens: Int
+    public let occupancyRatio: Double
+    public let truncated: Bool
+    public let entries: [ContextOutlineEntryDTO]
+}
+
+public struct ContextWorkingTodoDTO: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public var text: String
+    public var status: String
+
+    public init(id: String = "t_" + String(UUID().uuidString.prefix(8)).lowercased(), text: String, status: String = "pending") {
+        self.id = id
+        self.text = text
+        self.status = status
+    }
+}
+
+public struct ContextWorkingStateDTO: Codable, Equatable, Sendable {
+    public let sessionId: String
+    public var goal: String
+    public var notes: [String]
+    public var todos: [ContextWorkingTodoDTO]
+    public let dataClass: String?
+    public let sourceMessageIds: [String]?
+    public let updatedAt: String
+}
+
+public struct ContextWorkingStateEnvelopeDTO: Codable, Equatable, Sendable {
+    public let workingState: ContextWorkingStateDTO
+}
+
+public struct ContextReadRangeItemDTO: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { "\(ref):\(messageId)" }
+    public let ref: String
+    public let messageId: String
+    public let role: String
+    public let createdAt: String
+    public let dataClass: String
+    public let content: String
+}
+
+public struct ContextReadRangeResultDTO: Codable, Equatable, Sendable {
+    public let sessionId: String
+    public let rangeLabel: String
+    public let totalMatched: Int
+    public let truncated: Bool
+    public let items: [ContextReadRangeItemDTO]
 }
 
 // MARK: - Core Wire DTOs (Guarded 1-field-per-line by arch_guard.test.ts)
@@ -556,10 +927,30 @@ public struct ApprovalDTO: Codable, Identifiable, Equatable, Sendable {
 
     public var reminderDraft: [String: JSONValue]? { details?["reminderDraft"]?.objectValue }
     public var isAcpPermission: Bool { details?["acpPermission"] != nil }
-    public var isIdentityProposal: Bool { details?["docKey"] != nil || details?["proposalId"] != nil }
+    public var isSelfEvolutionMerge: Bool {
+        kind == "self_evolution_merge"
+            || details?["approvalKind"]?.stringValue == "self_evolution_merge"
+            || details?["selfEvolutionMerge"]?.boolValue == true
+    }
+    public var isIdentityProposal: Bool {
+        !isSelfEvolutionMerge && (details?["docKey"] != nil || details?["proposalId"] != nil)
+    }
     public var isUnknownSideEffect: Bool { kind == "unknown_side_effect" }
-    public var supportsContinueInChat: Bool { !isIdentityProposal && !isUnknownSideEffect && toolExecutionId != nil }
+    public var supportsContinueInChat: Bool {
+        !isIdentityProposal && !isSelfEvolutionMerge && !isUnknownSideEffect && toolExecutionId != nil
+    }
     public var proposalId: String? { details?["revisionId"]?.stringValue ?? details?["proposalId"]?.stringValue }
+    public var evolutionProposalId: String? { isSelfEvolutionMerge ? details?["proposalId"]?.stringValue : nil }
+    public var evolutionBranchName: String? { details?["branchName"]?.stringValue }
+    public var evolutionPatchSha256: String? { details?["patchSha256"]?.stringValue }
+    public var evolutionChangedFiles: [String] {
+        details?["changedFiles"]?.arrayValue?.compactMap(\.stringValue) ?? []
+    }
+    public var evolutionVerifyPassed: Bool { details?["verifyPassed"]?.boolValue == true }
+    public var evolutionImplementerAgentId: String? { details?["implementerAgentId"]?.stringValue }
+    public var evolutionReviewerAgentId: String? { details?["reviewerAgentId"]?.stringValue }
+    public var evolutionReviewSummary: String? { details?["reviewSummary"]?.stringValue }
+    public var evolutionReviewVerdict: String? { details?["reviewVerdict"]?.stringValue }
 
     public var browserActionSummary: String? {
         guard let tool = details?["toolName"]?.stringValue, ["browser_act", "browser_read"].contains(tool),
@@ -587,6 +978,7 @@ public struct ApprovalDTO: Codable, Identifiable, Equatable, Sendable {
     }
 
     public var kindLabel: String {
+        if isSelfEvolutionMerge { return "自进化合入审批" }
         if isIdentityProposal { return "人设与档案修订" }
         switch kind {
         case "tool_approval": return "受控动作提权"
@@ -596,12 +988,14 @@ public struct ApprovalDTO: Codable, Identifiable, Equatable, Sendable {
     }
 
     public var scopeHintZh: String {
+        if isSelfEvolutionMerge { return "受控自进化补丁 · SHA-256 绑定与独立审查" }
         if isUnknownSideEffect { return "系统未盲目重试 · 请核实外部结果后标记" }
         if isIdentityProposal { return "核心认知文档修订 · 哈希绑定" }
         return "仅针对本次调用生效"
     }
 
     public var scopeHintEn: String {
+        if isSelfEvolutionMerge { return "Controlled self-evolution patch · SHA-256 bound" }
         if isUnknownSideEffect { return "Not retried automatically · verify external outcome" }
         if isIdentityProposal { return "Core identity revision · hash bound" }
         return "Applies to this single action"
@@ -641,6 +1035,16 @@ public struct ApproveInboxResponseDTO: Codable, Sendable {
     public let continuedMessageId: String?
     public let continuationError: String?
     public let resumedWork: Bool?
+    public let proposal: SelfEvolutionProposalDTO?
+    public let applied: Bool?
+    public let evolutionProposalId: String?
+    public let applyPath: String?
+    public let error: String?
+}
+
+public struct RejectInboxResponseDTO: Codable, Sendable {
+    public let approval: ApprovalDTO?
+    public let proposal: SelfEvolutionProposalDTO?
 }
 
 public struct MainChatResponseDTO: Codable, Sendable {
@@ -822,6 +1226,20 @@ public struct WorkSessionDetailDTO: Codable, Sendable {
     public let factCard: WorkFactCardDTO?
 }
 
+public struct WorkHandoffContextDTO: Codable, Equatable, Sendable {
+    public let sourceWorkSessionId: String
+    public let sourceTitle: String
+    public let sourceExecutor: String?
+    public let sourceAgentId: String?
+    public let sourceStatus: String?
+    public let worktreePath: String?
+    public let branch: String?
+    public let changedFiles: [String]?
+    public let diffSummary: String?
+    public let artifactSummary: String?
+    public let deliverySummary: String?
+}
+
 public struct WorkTaskSpecDTO: Codable, Equatable, Sendable {
     public let goal: String?
     public let parentSessionId: String?
@@ -831,6 +1249,78 @@ public struct WorkTaskSpecDTO: Codable, Equatable, Sendable {
     public let pendingClarification: WorkPendingClarificationDTO?
     public let clarificationCount: Int?
     public let pauseReason: String?
+    public let executor: String?
+    public let acpAgentId: String?
+    public let worktreePath: String?
+    public let worktreeBranch: String?
+    public let changedFiles: [String]?
+    public let diffSummary: String?
+    public let handoffFromWorkSessionId: String?
+    public let handoffContext: WorkHandoffContextDTO?
+    public let nodeId: String?
+    public let nodePolicy: String?
+    public let waitingForNodeId: String?
+    public let waitingForDeviceSince: String?
+    public let waitingForDeviceReason: String?
+
+    public init(
+        goal: String? = nil,
+        parentSessionId: String? = nil,
+        profile: String? = nil,
+        confirmedNotes: [String]? = nil,
+        pendingUpdates: [WorkPendingUpdateDTO]? = nil,
+        pendingClarification: WorkPendingClarificationDTO? = nil,
+        clarificationCount: Int? = nil,
+        pauseReason: String? = nil,
+        executor: String? = nil,
+        acpAgentId: String? = nil,
+        worktreePath: String? = nil,
+        worktreeBranch: String? = nil,
+        changedFiles: [String]? = nil,
+        diffSummary: String? = nil,
+        handoffFromWorkSessionId: String? = nil,
+        handoffContext: WorkHandoffContextDTO? = nil,
+        nodeId: String? = nil,
+        nodePolicy: String? = nil,
+        waitingForNodeId: String? = nil,
+        waitingForDeviceSince: String? = nil,
+        waitingForDeviceReason: String? = nil
+    ) {
+        self.goal = goal
+        self.parentSessionId = parentSessionId
+        self.profile = profile
+        self.confirmedNotes = confirmedNotes
+        self.pendingUpdates = pendingUpdates
+        self.pendingClarification = pendingClarification
+        self.clarificationCount = clarificationCount
+        self.pauseReason = pauseReason
+        self.executor = executor
+        self.acpAgentId = acpAgentId
+        self.worktreePath = worktreePath
+        self.worktreeBranch = worktreeBranch
+        self.changedFiles = changedFiles
+        self.diffSummary = diffSummary
+        self.handoffFromWorkSessionId = handoffFromWorkSessionId
+        self.handoffContext = handoffContext
+        self.nodeId = nodeId
+        self.nodePolicy = nodePolicy
+        self.waitingForNodeId = waitingForNodeId
+        self.waitingForDeviceSince = waitingForDeviceSince
+        self.waitingForDeviceReason = waitingForDeviceReason
+    }
+
+    public var isWaitingForDevice: Bool {
+        guard let target = waitingForNodeId?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+        return !target.isEmpty
+    }
+
+    public func waitingDeviceLabel(zh: Bool) -> String? {
+        guard let raw = waitingForNodeId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        if raw == "any_online" {
+            return zh ? "等待可用设备上线" : "Waiting for an online device"
+        }
+        return zh ? "等待设备 \(raw) 上线" : "Waiting for \(raw)"
+    }
 }
 
 public struct WorkPendingUpdateDTO: Codable, Equatable, Sendable {
@@ -1300,6 +1790,7 @@ public enum RuntimeStreamEvent: Sendable {
     case identityUpdated(docKey: String)
     case inboxUpdated(approvalId: String)
     case workUpdated(sessionId: String, status: String)
+    case deviceUpdated(nodeId: String, online: Bool, label: String?, platform: String?, reason: String?)
     case syncResyncRequired(reason: String, oldestEventSeq: Int, latestEventSeq: Int)
     case systemStatus
 }

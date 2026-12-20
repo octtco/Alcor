@@ -89,9 +89,6 @@ struct MoriSettings: View {
     @State private var clearToken = false
     @State private var savingDepth = false
     @State private var pending: [MoriModelRole: String] = [:]
-    @State private var backupMessage: String?
-    @State private var backupVerifications: [String: BackupVerificationDTO] = [:]
-    @State private var restoreTarget: BackupInfoDTO?
     @AppStorage("mori.minimal") private var minimal = false
     @AppStorage("mori.multi") private var multi = true
     @AppStorage(MoriMascotStyle.storageKey) private var mascotStyleRaw = MoriMascotStyle.classicBean.rawValue
@@ -187,11 +184,23 @@ struct MoriSettings: View {
         .font(.system(size: 13.5)).tint(store.accent.color).controlSize(.small).toggleStyle(.switch)
         .moriMenus(store: store, selection: $menu)
         .onAppear { server = store.serverURL }
-        .onChange(of: store.serverURL) { server = store.serverURL; token = ""; editing = nil; editingProvider = nil; pending = [:]; backupMessage = nil; backupVerifications = [:] }
+        .onChange(of: store.serverURL) { server = store.serverURL; token = ""; editing = nil; editingProvider = nil; pending = [:] }
         .onChange(of: page) { _, next in
-            if next == .models { Task { await store.refreshExecutorSettings() } }
+            if next == .models {
+                Task {
+                    await store.refreshExecutorSettings()
+                    await store.refreshExecutorRoster()
+                    await store.refreshNodes()
+                }
+            }
             if next == .memory { Task { await store.refreshLearningSettings(); await store.refreshCognitiveVault() } }
-            if next == .device { Task { await store.refreshBackups(); await store.refreshSyncStatus() } }
+            if next == .device {
+                Task {
+                    await store.refreshManifestBackups()
+                    await store.refreshNodes()
+                    await store.refreshSyncStatus()
+                }
+            }
             if next == .privacy { Task { await store.refreshBrowserSettings() } }
         }
         .sheet(item: $editing) { role in MoriProviderEditor(store: store, role: role) }
@@ -212,19 +221,6 @@ struct MoriSettings: View {
                         if await store.rollbackIdentityDoc(docKey: doc.id, targetVersion: rev.version) {
                             showingVersions = false
                         }
-                    }
-                },
-                secondaryButton: .cancel()
-            )
-        }
-        .alert(item: $restoreTarget) { backup in
-            Alert(
-                title: Text(zh ? "从备份恢复数据？" : "Restore from backup?"),
-                message: Text(zh ? "恢复前会自动创建当前状态快照，恢复后后台任务将默认暂停等待你核实。" : "A safety snapshot is taken first, and background work pauses until verified."),
-                primaryButton: .destructive(Text(zh ? "恢复" : "Restore")) {
-                    Task {
-                        let ok = await store.restoreBackup(filename: backup.filename)
-                        backupMessage = ok ? (zh ? "已从 \(backup.filename) 恢复" : "Restored from \(backup.filename)") : nil
                     }
                 },
                 secondaryButton: .cancel()
@@ -578,6 +574,9 @@ struct MoriSettings: View {
                         set: { next in Task { await store.updateExecutorSettings(["acpWorktreeIsolation": next]) } }
                     )).labelsHidden()
                 }.disabled(!store.connectionState.isConnected || store.isSavingExecutorSettings)
+
+                MoriAcpPoolSection(store: store)
+                    .padding(.top, 12)
             }
         }
     }
@@ -947,6 +946,7 @@ struct MoriSettings: View {
     private var connection: some View {
         let canConnect = !server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && store.connectionState != .connecting
         return VStack(alignment: .leading, spacing: 10) {
+            MoriTraceDegradedNotice(store: store)
             row(zh ? "当前设备" : "This device") { Text(Host.current().localizedName ?? "Mac").foregroundStyle(MoriStyle.secondary) }
             row(zh ? "连接状态" : "Status") {
                 HStack(spacing: 6) {
@@ -999,74 +999,20 @@ struct MoriSettings: View {
                 .buttonStyle(.plain).disabled(!canConnect)
             }.padding(.top, 8)
 
+            heading(zh ? "多设备节点（alcor-node）" : "Device Nodes (alcor-node)", top: 20)
+            MoriDeviceNodesSection(store: store)
+
             heading(zh ? "数据备份与恢复" : "Backups & Restore", top: 20)
-            let lastBackup = store.status?.lastBackupAt.map { LocalTimestampFormatter.dialogueHeader(from: $0, isZh: zh) }
-            row(zh ? "热备份数据库" : "Database backup", subtitle: lastBackup.map { (zh ? "上次备份：" : "Last backup: ") + $0 } ?? (zh ? "自动做完整性校验，保留历史快照" : "Verified SQLite snapshots")) {
-                Button {
-                    backupMessage = nil
-                    Task {
-                        if await store.createManualBackup() {
-                            backupMessage = zh ? "已完成热备份并校验通过" : "Backup created & verified"
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        if store.isManagingBackups { ProgressView().controlSize(.mini) }
-                        Text(zh ? "立即备份" : "Back up now")
-                    }
-                    .font(.system(size: 12.5, weight: .medium)).foregroundStyle(store.accent.textColor)
-                }.buttonStyle(.plain).disabled(!store.connectionState.isConnected || store.isManagingBackups)
-            }
-            row(zh ? "一致性清单备份（T6）" : "Manifest snapshot (T6)", subtitle: zh ? "连同 SQLite、1C Markdown 记忆与产物一起做 SHA-256 打包（不含墓碑）" : "Bundles SQLite, Markdown memory & artifacts with SHA-256 manifest") {
-                Button {
-                    backupMessage = nil
-                    Task {
-                        if let snap = await store.createManifestBackup(reason: "mac_manual") {
-                            backupMessage = zh ? "已生成清单快照（\(snap.fileCount) 个文件）" : "Manifest snapshot created (\(snap.fileCount) files)"
-                        }
-                    }
-                } label: {
-                    Text(zh ? "生成清单快照" : "Create manifest")
-                        .font(.system(size: 12.5, weight: .medium)).foregroundStyle(store.accent.textColor)
-                }.buttonStyle(.plain).disabled(!store.connectionState.isConnected || store.isManagingBackups)
-            }
-            if let backupMessage {
-                Text(backupMessage).font(.system(size: 12)).foregroundStyle(store.accent.textColor)
-            }
-            if !store.backups.isEmpty {
-                VStack(spacing: 6) {
-                    ForEach(store.backups.prefix(5)) { item in
-                        HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(LocalTimestampFormatter.dialogueHeader(from: item.createdAt, isZh: zh))
-                                    .font(.system(size: 12.5, weight: .medium))
-                                Text([item.reason ?? "backup", ByteFormatHelper.format(item.sizeBytes)].joined(separator: " · "))
-                                    .font(.system(size: 11)).foregroundStyle(MoriStyle.quiet)
-                            }
-                            Spacer()
-                            if let result = backupVerifications[item.filename] {
-                                Text(result.ok ? (zh ? "完整" : "OK") : (zh ? "异常" : "Invalid"))
-                                    .font(.system(size: 11.5)).foregroundStyle(result.ok ? store.accent.textColor : MoriStyle.danger)
-                            } else {
-                                Button(zh ? "校验" : "Verify") {
-                                    Task {
-                                        if let v = await store.verifyBackup(filename: item.filename) {
-                                            backupVerifications[item.filename] = v
-                                        }
-                                    }
-                                }.buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(MoriStyle.secondary)
-                            }
-                            Button(zh ? "恢复" : "Restore") { restoreTarget = item }
-                                .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(MoriStyle.quiet)
-                                .disabled(store.isManagingBackups)
-                        }
-                        .padding(.horizontal, 12).padding(.vertical, 8)
-                        .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
+            MoriManifestBackupsSection(store: store)
+        }
+        .onAppear {
+            if store.connectionState.isConnected {
+                Task {
+                    await store.refreshNodes()
+                    await store.refreshManifestBackups()
                 }
             }
         }
-        .onAppear { if store.connectionState.isConnected { Task { await store.refreshBackups() } } }
         .alert(zh ? "清除本机保存的访问密钥？" : "Clear the saved access token?", isPresented: $clearToken) {
             Button(zh ? "取消" : "Cancel", role: .cancel) {}
             Button(zh ? "清除" : "Clear", role: .destructive) {

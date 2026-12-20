@@ -193,6 +193,8 @@ struct MoriIOSModelsSettingsView: View {
             try? await Task.sleep(for: .milliseconds(280))
             guard !Task.isCancelled, store.connectionState.isConnected else { return }
             await store.refreshExecutorSettings()
+            await store.refreshExecutorRoster()
+            await store.refreshNodes()
         }
         .sheet(item: $depthSheetSlot) { target in
             MoriSettingsDepthSheet(store: store, slot: target.slot, title: target.title)
@@ -577,6 +579,9 @@ struct MoriIOSModelsSettingsView: View {
                     accent: store.accent.color,
                     disabled: !store.connectionState.isConnected || store.isSavingExecutorSettings
                 )
+
+                MoriAcpPoolSection(store: store)
+                    .padding(.top, 12)
             }
 
             // Live Probe Card

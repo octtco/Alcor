@@ -76,6 +76,9 @@ struct MoriIOSWorkspaceView: View {
                         LazyVStack(alignment: .leading, spacing: 0) {
                             Color.clear.frame(height: 0).id("ios-work-top")
 
+                            SelfEvolutionInterventionBanner(store: store)
+                                .padding(.bottom, store.evolutionInterventionProposals.isEmpty ? 0 : 12)
+
                             if store.restorePaused {
                                 restorePausedBanner
                                     .padding(.bottom, 12)
@@ -414,6 +417,9 @@ private struct MoriIOSWorkRowView: View, Equatable {
 
     private func taskSummary(_ task: SessionDTO) -> String? {
         if let spec = taskSpec {
+            if item.paused, let waitReason = spec.waitingForDeviceReason, !waitReason.isEmpty {
+                return waitReason
+            }
             if item.paused, let reason = spec.pendingClarification?.question ?? spec.pauseReason, !reason.isEmpty {
                 return reason
             }
@@ -450,7 +456,8 @@ private struct MoriIOSWorkRowView: View, Equatable {
 
             if case .task = item, hasInlineControl {
                 let needsDetailToResume = isPausedTask && (
-                    taskSpec?.pendingClarification != nil
+                    item.isWaitingForDevice
+                    || taskSpec?.pendingClarification != nil
                     || hasPendingApproval
                     || restorePaused
                     || backgroundPaused
@@ -494,7 +501,12 @@ private struct MoriIOSWorkRowView: View, Equatable {
                 .foregroundStyle(approval.status == "pending" ? accent.color : MoriStyle.secondary)
                 .frame(width: 24, height: 24)
         case .task(let task):
-            if item.phase == .running {
+            if item.isWaitingForDevice {
+                Image(systemName: "wifi.slash")
+                    .font(.system(size: 17, weight: .light))
+                    .foregroundStyle(Color.orange)
+                    .frame(width: 24, height: 24)
+            } else if item.phase == .running {
                 MoriIOSProgressRing(
                     size: 19,
                     progress: nil,
@@ -523,9 +535,10 @@ private struct MoriIOSWorkRowView: View, Equatable {
                     .lineLimit(1)
             }
         } else if isPausedTask {
-            Text(zh ? "已暂停" : "Paused")
-                .font(.system(size: narrow ? 12 : 12.5))
-                .foregroundStyle(MoriStyle.quiet)
+            let isWaitDevice = item.isWaitingForDevice
+            Text(isWaitDevice ? (zh ? "等待设备" : "Waiting") : (zh ? "已暂停" : "Paused"))
+                .font(.system(size: narrow ? 12 : 12.5, weight: isWaitDevice ? .medium : .regular))
+                .foregroundStyle(isWaitDevice ? Color.orange : MoriStyle.quiet)
                 .lineLimit(1)
         } else if item.phase == .history {
             Text(LocalTimestampFormatter.timeOnly(from: item.timestamp))
@@ -826,6 +839,7 @@ struct MoriIOSApprovalSheet: View {
 
     private var headerTitle: String {
         guard let approval else { return zh ? "待确认" : "Review" }
+        if approval.isSelfEvolutionMerge { return zh ? "自进化合入审批" : "Self-evolution merge" }
         if approval.isUnknownSideEffect { return zh ? "核实外部结果" : "Verify outcome" }
         if approval.isIdentityProposal { return zh ? "档案修订确认" : "Profile revision" }
         return zh ? "待确认操作" : "Approval"
@@ -1134,7 +1148,9 @@ struct MoriIOSWorkTaskSheet: View {
     }
 
     private func taskFocusHeader(work: SessionDTO, isPaused: Bool, isCompleted: Bool) -> some View {
+        let waitingLabel = isPaused ? (detail?.spec?.waitingDeviceLabel(zh: zh) ?? work.waitingDeviceStatusLabel(zh)) : nil
         let statusText: String = {
+            if let waitingLabel { return waitingLabel }
             if isPaused && detail?.spec?.pendingClarification != nil {
                 return zh ? "等你回复" : "Needs your reply"
             }
@@ -1195,6 +1211,12 @@ struct MoriIOSWorkTaskSheet: View {
                 parts.append(side.topic)
             }
         }
+        if let agent = detail?.spec?.acpAgentId, !agent.isEmpty {
+            parts.append("ACP · \(agent)")
+        }
+        if let node = detail?.spec?.nodeId, !node.isEmpty, node != "local" {
+            parts.append(zh ? "节点 \(node)" : "Node \(node)")
+        }
         let date = LocalTimestampFormatter.dialogueHeader(from: work.updatedAt ?? work.createdAt, isZh: zh)
         if !date.isEmpty {
             parts.append(zh ? "\(date) 更新" : "Updated \(date)")
@@ -1204,6 +1226,98 @@ struct MoriIOSWorkTaskSheet: View {
 
     @ViewBuilder
     private func attentionSection(_ detail: WorkSessionDetailDTO, isPaused: Bool, pending: [ApprovalDTO]) -> some View {
+        if isPaused, let waitNode = detail.spec?.waitingForNodeId?.trimmingCharacters(in: .whitespacesAndNewlines), !waitNode.isEmpty {
+            let isTargetOnline = waitNode != "any_online"
+                && store.nodesSnapshot?.nodes.first(where: { $0.nodeId == waitNode })?.online == true
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "wifi.slash")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(Color.orange)
+                    Text(detail.spec?.waitingDeviceLabel(zh: zh) ?? (zh ? "等待设备上线" : "Waiting for device"))
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(MoriStyle.ink)
+                    Spacer(minLength: 4)
+                    if isTargetOnline {
+                        Button {
+                            ChromaticHaptics.light()
+                            Task { _ = await store.drainNode(nodeId: waitNode) }
+                        } label: {
+                            Text(zh ? "立即续跑" : "Drain now")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(store.accent.textColor)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.isMutatingNodes || !store.connectionState.isConnected)
+                    }
+                }
+                if let reason = detail.spec?.waitingForDeviceReason, !reason.isEmpty {
+                    Text(reason)
+                        .font(.system(size: 13.5))
+                        .lineSpacing(4)
+                        .foregroundStyle(MoriStyle.secondary)
+                        .textSelection(.enabled)
+                }
+                let sinceText = LocalTimestampFormatter.dialogueHeader(from: detail.spec?.waitingForDeviceSince, isZh: zh)
+                let policy = detail.spec?.nodePolicy
+                let foot = [
+                    sinceText.isEmpty ? nil : (zh ? "排队于 \(sinceText)" : "Queued \(sinceText)"),
+                    policy.map { zh ? "路由策略：\($0)" : "Policy: \($0)" }
+                ].compactMap { $0 }.joined(separator: " · ")
+                if !foot.isEmpty {
+                    Text(foot)
+                        .font(.system(size: 12))
+                        .foregroundStyle(MoriStyle.quiet)
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.orange.opacity(0.28), lineWidth: 0.7))
+        }
+
+        if let branch = detail.spec?.worktreeBranch, !branch.isEmpty {
+            let changedCount = detail.spec?.changedFiles?.count ?? 0
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(MoriStyle.quiet)
+                Text(branch)
+                    .font(.system(size: 12.5, design: .monospaced))
+                    .foregroundStyle(MoriStyle.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 4)
+                if changedCount > 0 {
+                    Text(zh ? "\(changedCount) 个文件改动" : "\(changedCount) files")
+                        .font(.system(size: 12))
+                        .foregroundStyle(MoriStyle.quiet)
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 9)
+            .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        }
+
+        if let handoff = detail.spec?.handoffContext {
+            VStack(alignment: .leading, spacing: 5) {
+                Label(
+                    zh ? "交接自「\(handoff.sourceTitle)」" : "Handed off from “\(handoff.sourceTitle)”",
+                    systemImage: "arrow.triangle.swap"
+                )
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(MoriStyle.secondary)
+                if let summary = handoff.diffSummary ?? handoff.deliverySummary, !summary.isEmpty {
+                    Text(summary)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(MoriStyle.quiet)
+                        .lineLimit(3)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+
         if isPaused, let question = detail.spec?.pendingClarification?.question, !question.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 Label(zh ? "Alcor 想先确认" : "Alcor asks", systemImage: "questionmark.bubble")
@@ -1220,13 +1334,13 @@ struct MoriIOSWorkTaskSheet: View {
             .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
 
-        if isPaused, let reason = detail.spec?.pauseReason, !reason.isEmpty {
+        if isPaused, detail.spec?.isWaitingForDevice != true, let reason = detail.spec?.pauseReason, !reason.isEmpty {
             Text(reason)
                 .font(.system(size: 13.5))
                 .lineSpacing(4)
                 .foregroundStyle(MoriStyle.secondary)
                 .textSelection(.enabled)
-        } else if isPaused && detail.messages?.last?.metadata?["stepLimitReached"]?.boolValue == true {
+        } else if isPaused && detail.spec?.isWaitingForDevice != true && detail.messages?.last?.metadata?["stepLimitReached"]?.boolValue == true {
             Text(zh ? "已达到本轮步数上限，可以继续下一轮。" : "Step limit reached for this run.")
                 .font(.system(size: 13.5))
                 .foregroundStyle(MoriStyle.secondary)
@@ -1635,6 +1749,7 @@ struct MoriIOSWorkTaskSheet: View {
     }
 
     private func controlsSection(_ detail: WorkSessionDetailDTO, work: SessionDTO, isPaused: Bool, pending: [ApprovalDTO]) -> some View {
+        let waitingDevice = detail.spec?.isWaitingForDevice == true
         let needsReply = detail.spec?.pendingClarification != nil
         let note = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         let blocked = !pending.isEmpty
@@ -1642,10 +1757,14 @@ struct MoriIOSWorkTaskSheet: View {
             || detail.executions?.contains(where: { $0.status == "awaiting_approval" }) == true
         let suspended = store.restorePaused || store.backgroundPaused
         let prompt = needsReply ? (zh ? "回复 Alcor…" : "Reply to Alcor…") : (zh ? "补充要求…" : "Add instructions…")
-        let canResume = !(blocked || suspended || (note.isEmpty && needsReply))
+        let canResume = !(waitingDevice || blocked || suspended || (note.isEmpty && needsReply))
 
         return VStack(alignment: .leading, spacing: 12) {
-            if isPaused && (blocked || suspended) {
+            if isPaused && waitingDevice {
+                Text(zh ? "目标设备重新上线后将自动续跑；若设备已在线请点击上方「立即续跑」。" : "Resumes automatically when the target device comes online, or tap Drain now above.")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(MoriStyle.secondary)
+            } else if isPaused && (blocked || suspended) {
                 Text(blocked
                      ? (zh ? "请先核实或确认待处理的操作。" : "Review pending actions first.")
                      : (zh ? "后台任务已全局暂停。" : "Background work is paused."))
@@ -1653,75 +1772,77 @@ struct MoriIOSWorkTaskSheet: View {
                     .foregroundStyle(MoriStyle.secondary)
             }
 
-            HStack(alignment: .bottom, spacing: 8) {
-                TextField(
-                    prompt,
-                    text: $draft,
-                    prompt: Text(prompt).foregroundStyle(MoriStyle.quiet),
-                    axis: .vertical
-                )
-                .textFieldStyle(.plain)
-                .font(.system(size: 15))
-                .foregroundStyle(MoriStyle.ink)
-                .focused($composing)
-                .lineLimit(1...5)
-                .padding(.vertical, 6)
+            if !(isPaused && waitingDevice) {
+                HStack(alignment: .bottom, spacing: 8) {
+                    TextField(
+                        prompt,
+                        text: $draft,
+                        prompt: Text(prompt).foregroundStyle(MoriStyle.quiet),
+                        axis: .vertical
+                    )
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 15))
+                    .foregroundStyle(MoriStyle.ink)
+                    .focused($composing)
+                    .lineLimit(1...5)
+                    .padding(.vertical, 6)
 
-                if !note.isEmpty && !isPaused {
-                    Button {
-                        ChromaticHaptics.light()
-                        control("update", note: draft)
-                    } label: {
-                        Image(systemName: "arrow.up")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(MoriStyle.canvas)
-                            .frame(width: 30, height: 30)
-                            .background(store.accent.color, in: Circle())
+                    if !note.isEmpty && !isPaused {
+                        Button {
+                            ChromaticHaptics.light()
+                            control("update", note: draft)
+                        } label: {
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(MoriStyle.canvas)
+                                .frame(width: 30, height: 30)
+                                .background(store.accent.color, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(zh ? "提交补充" : "Send instructions")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(zh ? "提交补充" : "Send instructions")
                 }
-            }
-            .padding(.leading, 14).padding(.trailing, 8).padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(composing ? MoriStyle.canvas : MoriStyle.composer)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(composing ? MoriStyle.line : .clear, lineWidth: 0.7)
-            )
-
-            Button {
-                ChromaticHaptics.light()
-                if isPaused {
-                    control("resume", note: note.isEmpty ? nil : draft)
-                } else {
-                    control("pause")
-                }
-            } label: {
-                HStack(spacing: 7) {
-                    if isBusy {
-                        ProgressView().controlSize(.small).tint(MoriStyle.canvas)
-                    } else {
-                        Image(systemName: isPaused ? "play.fill" : "pause.fill")
-                            .font(.system(size: 13))
-                    }
-                    Text(isPaused
-                         ? (note.isEmpty ? (zh ? "继续任务" : "Resume task") : (zh ? "提交并继续" : "Send & resume"))
-                         : (zh ? "暂停任务" : "Pause task"))
-                        .font(.system(size: 15, weight: .medium))
-                }
-                .frame(maxWidth: .infinity)
-                .frame(height: 45)
-                .foregroundStyle((isPaused ? canResume : true) ? MoriStyle.canvas : MoriStyle.quiet)
+                .padding(.leading, 14).padding(.trailing, 8).padding(.vertical, 6)
                 .background(
-                    (isPaused ? canResume : true) ? MoriStyle.ink : MoriStyle.bubble,
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(composing ? MoriStyle.canvas : MoriStyle.composer)
                 )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(composing ? MoriStyle.line : .clear, lineWidth: 0.7)
+                )
+
+                Button {
+                    ChromaticHaptics.light()
+                    if isPaused {
+                        control("resume", note: note.isEmpty ? nil : draft)
+                    } else {
+                        control("pause")
+                    }
+                } label: {
+                    HStack(spacing: 7) {
+                        if isBusy {
+                            ProgressView().controlSize(.small).tint(MoriStyle.canvas)
+                        } else {
+                            Image(systemName: isPaused ? "play.fill" : "pause.fill")
+                                .font(.system(size: 13))
+                        }
+                        Text(isPaused
+                             ? (note.isEmpty ? (zh ? "继续任务" : "Resume task") : (zh ? "提交并继续" : "Send & resume"))
+                             : (zh ? "暂停任务" : "Pause task"))
+                            .font(.system(size: 15, weight: .medium))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 45)
+                    .foregroundStyle((isPaused ? canResume : true) ? MoriStyle.canvas : MoriStyle.quiet)
+                    .background(
+                        (isPaused ? canResume : true) ? MoriStyle.ink : MoriStyle.bubble,
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(isPaused ? !canResume : false)
             }
-            .buttonStyle(.plain)
-            .disabled(isPaused ? !canResume : false)
 
             Button {
                 ChromaticHaptics.light()

@@ -12,11 +12,13 @@ public struct InlineApprovalCard: View {
     public let onSelectLayer: (ApprovalLayer) -> Void
     public let onApprove: () -> Void
     public let onApproveAndContinue: (() -> Void)?
+    public let onApproveAndApply: (() -> Void)?
     public let onApproveSimilar: (() -> Void)?
     public let onReject: () -> Void
     public let onResolveUnknown: ((String) -> Void)?
 
     @State private var inspectorDiffOpen = false
+    @State private var showAllEvolutionFiles = false
 
     public init(
         store: CompanionStore? = nil,
@@ -31,14 +33,31 @@ public struct InlineApprovalCard: View {
         onReject: @escaping () -> Void,
         onResolveUnknown: ((String) -> Void)? = nil,
         inInspector: Bool = false,
-        onApproveSimilar: (() -> Void)? = nil
+        onApproveSimilar: (() -> Void)? = nil,
+        onApproveAndApply: (() -> Void)? = nil
     ) {
         self.store = store
         self.inInspector = inInspector
         self.approval = approval; self.layer = layer; self.accent = accent; self.isZh = isZh; self.isBusy = isBusy
         self.onSelectLayer = onSelectLayer; self.onApprove = onApprove
         self.onApproveAndContinue = onApproveAndContinue; self.onApproveSimilar = onApproveSimilar
+        self.onApproveAndApply = onApproveAndApply
         self.onReject = onReject; self.onResolveUnknown = onResolveUnknown
+    }
+
+    private var linkedProposal: SelfEvolutionProposalDTO? {
+        guard let store, let pid = approval.evolutionProposalId else { return nil }
+        return store.evolutionProposalsById[pid]
+    }
+
+    private func triggerApproveAndApply() {
+        if let onApproveAndApply {
+            onApproveAndApply()
+        } else if let store {
+            Task { await store.resolveApproval(approval, approve: true, continueInChat: false, surface: inInspector ? "hub" : "dialogue", applyNow: true) }
+        } else {
+            onApprove()
+        }
     }
 
     public var body: some View {
@@ -51,21 +70,26 @@ public struct InlineApprovalCard: View {
     private var moriInline: some View {
         Group {
             if approval.status != "pending" {
-                HStack(spacing: 8) {
-                    Image(systemName: approval.status == "approved" || approval.status == "resolved" ? "checkmark" : "minus")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(approval.status == "approved_failed" ? MoriStyle.danger : accent.textColor)
-                    Text("\(approval.title) · \(resolvedLabel)")
-                        .font(.system(size: 13))
-                        .foregroundStyle(MoriStyle.quiet)
-                        .lineLimit(1)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Image(systemName: approval.status == "approved" || approval.status == "resolved" ? "checkmark" : "minus")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(approval.status == "approved_failed" ? MoriStyle.danger : accent.textColor)
+                        Text("\(approval.title) · \(resolvedLabel)")
+                            .font(.system(size: 13))
+                            .foregroundStyle(MoriStyle.quiet)
+                            .lineLimit(1)
+                    }
+                    if approval.isSelfEvolutionMerge {
+                        selfEvolutionPostStatusBlock
+                    }
                 }
                 .padding(.top, 2)
             } else {
                 VStack(alignment: .leading, spacing: 11) {
                     HStack(alignment: .center, spacing: 10) {
                         HStack(spacing: 8) {
-                            Circle().fill(accent.color).frame(width: 6, height: 6)
+                            Circle().fill(approval.isSelfEvolutionMerge ? Color.orange : accent.color).frame(width: 6, height: 6)
                             Text(approval.title)
                                 .font(.system(size: 13.5, weight: .medium))
                                 .foregroundStyle(MoriStyle.ink)
@@ -76,6 +100,9 @@ public struct InlineApprovalCard: View {
                     }
 
                     if layer == .summary {
+                        if approval.isSelfEvolutionMerge {
+                            selfEvolutionAuditBlock
+                        }
                         if let action = approval.browserActionSummary {
                             Text(verbatim: action)
                                 .font(.system(size: 12.5, design: .monospaced))
@@ -178,6 +205,10 @@ public struct InlineApprovalCard: View {
                 moriButton(isZh ? "未生效" : "Not Applied", primary: false) { onResolveUnknown("failed") }
                 moriButton(isZh ? "已生效" : "Applied", primary: true) { onResolveUnknown("completed") }
             }
+        } else if approval.isSelfEvolutionMerge {
+            moriButton(isZh ? "拒绝" : "Reject", primary: false, action: onReject)
+            moriButton(isZh ? "仅批准" : "Approve only", primary: false, action: onApprove)
+            moriButton(isZh ? "批准并合入" : "Approve & Merge", primary: true, action: triggerApproveAndApply)
         } else {
             moriButton(isZh ? "暂不调整" : "Skip", primary: false, action: onReject)
             if let onApproveSimilar, approval.isAcpPermission {
@@ -218,6 +249,10 @@ public struct InlineApprovalCard: View {
 
     private var inspector: some View {
         VStack(alignment: .leading, spacing: 14) {
+            if approval.isSelfEvolutionMerge {
+                selfEvolutionAuditBlock
+                selfEvolutionPostStatusBlock
+            }
             if let action = approval.browserActionSummary {
                 Text(verbatim: action).font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
             }
@@ -248,7 +283,166 @@ public struct InlineApprovalCard: View {
         }
     }
 
+    @ViewBuilder
+    private var selfEvolutionAuditBlock: some View {
+        let files = linkedProposal?.changedFiles ?? approval.evolutionChangedFiles
+        let branch = linkedProposal?.branchName ?? approval.evolutionBranchName
+        let sha = linkedProposal?.patchSha256 ?? approval.evolutionPatchSha256
+        let verifyOk = linkedProposal?.verifyPassed ?? approval.evolutionVerifyPassed
+        let implementer = linkedProposal?.implementerAgentId ?? approval.evolutionImplementerAgentId
+        let reviewer = linkedProposal?.reviewerAgentId ?? linkedProposal?.crossReview?.reviewerAgentId ?? approval.evolutionReviewerAgentId
+        let verdict = linkedProposal?.crossReview?.verdict ?? approval.evolutionReviewVerdict
+        let reviewSummary = linkedProposal?.crossReview?.summary ?? approval.evolutionReviewSummary
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Label(
+                    verifyOk ? (isZh ? "验证通过" : "Verify passed") : (isZh ? "待验证" : "Unverified"),
+                    systemImage: verifyOk ? "checkmark.seal.fill" : "exclamationmark.triangle"
+                )
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(verifyOk ? accent.textColor : Color.orange)
+
+                if let reviewer, !reviewer.isEmpty {
+                    Text("·").foregroundStyle(MoriStyle.quiet)
+                    let reviewPair = (implementer?.isEmpty == false) ? "\(implementer!) → \(reviewer)" : reviewer
+                    Text(verdict == "approved" ? "\(reviewPair) ✓" : reviewPair)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(MoriStyle.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+
+            if let branch, !branch.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(MoriStyle.quiet)
+                    Text(branch)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(MoriStyle.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let sha, !sha.isEmpty {
+                        Spacer(minLength: 4)
+                        Text("sha:\(String(sha.prefix(12)))")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(MoriStyle.quiet)
+                    }
+                }
+            } else if let sha, !sha.isEmpty {
+                Text("patch sha256: \(String(sha.prefix(16)))…")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(MoriStyle.quiet)
+            }
+
+            if let reviewSummary, !reviewSummary.isEmpty {
+                Text(reviewSummary)
+                    .font(.system(size: 12))
+                    .lineSpacing(3)
+                    .foregroundStyle(MoriStyle.secondary)
+                    .lineLimit(3)
+            }
+
+            if !files.isEmpty {
+                let shown = showAllEvolutionFiles ? files : Array(files.prefix(4))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(isZh ? "改动文件（\(files.count)）" : "Changed files (\(files.count))")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(MoriStyle.quiet)
+                    ForEach(shown, id: \.self) { file in
+                        Text(file)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(MoriStyle.ink)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                    }
+                    if files.count > 4 {
+                        Button(showAllEvolutionFiles ? (isZh ? "收起文件列表" : "Show fewer") : (isZh ? "展开全部 \(files.count) 个文件" : "Show all \(files.count) files")) {
+                            showAllEvolutionFiles.toggle()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(accent.textColor)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(MoriStyle.canvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(MoriStyle.line, lineWidth: 0.6))
+    }
+
+    @ViewBuilder
+    private var selfEvolutionPostStatusBlock: some View {
+        if let prop = linkedProposal {
+            if prop.needsManualIntervention {
+                SelfEvolutionInterventionCard(proposal: prop, isZh: isZh)
+            } else if prop.status == "rolled_back" {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label(isZh ? "合入后健康检查未通过，已自动回滚" : "Health check failed — auto rolled back", systemImage: "arrow.uturn.backward.circle")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Color.orange)
+                    if let reason = prop.rollbackReason, !reason.isEmpty {
+                        Text(reason)
+                            .font(.system(size: 12))
+                            .foregroundStyle(MoriStyle.secondary)
+                            .textSelection(.enabled)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            } else if prop.status == "applied" {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(accent.color)
+                    Text(isZh ? "已成功合入主分支" : "Merged into main branch")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(accent.textColor)
+                    if let sha = prop.mergedCommitSha, !sha.isEmpty {
+                        Text(String(sha.prefix(8)))
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(MoriStyle.quiet)
+                    }
+                }
+            } else if approval.status == "approved",
+                      prop.status == "awaiting_approval" || prop.status == "approved",
+                      let store {
+                HStack(spacing: 8) {
+                    Text(isZh ? "提案已批准，尚未合入主分支" : "Approved, not merged yet")
+                        .font(.system(size: 12))
+                        .foregroundStyle(MoriStyle.secondary)
+                    Spacer(minLength: 4)
+                    moriButton(isZh ? "立即合入" : "Merge now", primary: true) {
+                        Task { _ = await store.applyEvolutionProposal(id: prop.id, approvalId: approval.id) }
+                    }
+                }
+            } else if prop.status == "failed", let reason = prop.failureReason, !reason.isEmpty {
+                Text(reason)
+                    .font(.system(size: 12))
+                    .foregroundStyle(MoriStyle.danger)
+                    .textSelection(.enabled)
+            }
+        }
+    }
+
     private var resolvedLabel: String {
+        if let prop = linkedProposal {
+            switch prop.status {
+            case "applied": return isZh ? "已批准并合入" : "Approved & Merged"
+            case "rolled_back": return isZh ? "已自动回滚" : "Auto Rolled Back"
+            case "rollback_failed": return isZh ? "回滚失败 · 需人工介入" : "Rollback Failed"
+            case "failed": return isZh ? "合入失败" : "Merge Failed"
+            case "rejected": return isZh ? "已拒绝" : "Rejected"
+            default: break
+            }
+        }
         switch approval.status {
         case "approved": return isZh ? "已批准" : "Approved"
         case "approved_failed": return isZh ? "已批准 · 执行失败" : "Approved · Failed"
@@ -256,6 +450,80 @@ public struct InlineApprovalCard: View {
         case "resolved": return isZh ? "已核实归档" : "Resolved"
         case "expired": return isZh ? "已过期归档" : "Expired"
         default: return isZh ? "已拒绝并归档" : "Rejected"
+        }
+    }
+}
+
+public struct SelfEvolutionInterventionCard: View {
+    public let proposal: SelfEvolutionProposalDTO
+    public let isZh: Bool
+
+    public init(proposal: SelfEvolutionProposalDTO, isZh: Bool) {
+        self.proposal = proposal
+        self.isZh = isZh
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 7) {
+                Image(systemName: "exclamationmark.octagon.fill")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(MoriStyle.danger)
+                Text(isZh ? "自进化自动回滚失败 · 需要人工检查仓库" : "Self-evolution rollback failed — manual intervention required")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(MoriStyle.danger)
+            }
+            Text(proposal.title)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(MoriStyle.ink)
+            if let blocked = proposal.rollbackBlockedReason, !blocked.isEmpty {
+                Text(blocked)
+                    .font(.system(size: 12))
+                    .lineSpacing(3)
+                    .foregroundStyle(MoriStyle.ink)
+                    .textSelection(.enabled)
+            } else if let reason = proposal.rollbackReason, !reason.isEmpty {
+                Text(reason)
+                    .font(.system(size: 12))
+                    .lineSpacing(3)
+                    .foregroundStyle(MoriStyle.ink)
+                    .textSelection(.enabled)
+            }
+            HStack(spacing: 8) {
+                if let branch = proposal.branchName, !branch.isEmpty {
+                    Text(branch)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(MoriStyle.secondary)
+                }
+                if let head = proposal.preMergeHeadSha, !head.isEmpty {
+                    Text("pre-merge: \(String(head.prefix(8)))")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(MoriStyle.secondary)
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(MoriStyle.danger.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(MoriStyle.danger.opacity(0.55), lineWidth: 1))
+    }
+}
+
+public struct SelfEvolutionInterventionBanner: View {
+    @ObservedObject var store: CompanionStore
+
+    public init(store: CompanionStore) {
+        self.store = store
+    }
+
+    public var body: some View {
+        let items = store.evolutionInterventionProposals
+        if !items.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(items) { prop in
+                    SelfEvolutionInterventionCard(proposal: prop, isZh: store.language == .zh)
+                }
+            }
         }
     }
 }
