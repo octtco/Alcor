@@ -176,11 +176,41 @@ export interface DynamicTurnContextResult {
   sourceRefs: TraceBlobSourceRef[];
 }
 
+export function formatAcpRosterBlock(rawText: string | null | undefined): string | null {
+  const trimmed = typeof rawText === "string" ? rawText.trim() : "";
+  if (!trimmed) return null;
+  return trimmed.startsWith("[AVAILABLE ACP ROSTER]")
+    ? trimmed
+    : `[AVAILABLE ACP ROSTER]\n${trimmed}\n[/AVAILABLE ACP ROSTER]`;
+}
+
+export function createAcpRosterContextContributor(
+  getAcpRosterText: () => string | null | undefined,
+): ContextContributor {
+  return {
+    name: "acp_roster",
+    contribute: ({ session, scope }) => {
+      if (session.kind !== "bot" || scope === "public_only") return null;
+      let raw: string | null | undefined;
+      try {
+        raw = getAcpRosterText();
+      } catch {
+        return null;
+      }
+      const text = formatAcpRosterBlock(raw);
+      if (!text) return null;
+      return { text, dataClass: "public" };
+    },
+  };
+}
+
 export function collectDynamicTurnContext(params: {
   db: KernelDatabase; session: SessionRecord; userMessage: MessageRecord; scope: ChannelDataScope;
   allowRestricted?: boolean;
   onBeforeBotTurn?: (session: SessionRecord, userContent: string) => string | null;
   buildLiveWorkMap?: (session: SessionRecord, scope: ChannelDataScope, allowRestricted?: boolean) => string | { text: string; dataClass: StoredDataClass } | null;
+  acpRosterText?: string | null;
+  getAcpRosterText?: () => string | null | undefined;
   contextContributors: readonly ContextContributor[];
   contextAugmenter?: (p: { session: SessionRecord; userQuery: string; scope: ChannelDataScope; allowRestricted?: boolean }) => { text: string; recalledMemoryIds: string[]; dataClass: StoredDataClass } | null;
 }): DynamicTurnContextResult {
@@ -241,6 +271,26 @@ export function collectDynamicTurnContext(params: {
       blocks.push(mapText);
       dataClasses.push(mapClass);
       dynamicBlocks.push({ name: "live_work_map", contentHash: shortHash(mapText), tokenEstimate: estimateTokens(mapText), dataClass: mapClass, included: true });
+    }
+    let rawRoster: string | null | undefined = params.acpRosterText;
+    if (rawRoster === undefined && params.getAcpRosterText) {
+      try {
+        rawRoster = params.getAcpRosterText();
+      } catch {
+        rawRoster = null;
+      }
+    }
+    const rosterBlock = formatAcpRosterBlock(rawRoster);
+    if (rosterBlock) {
+      blocks.push(rosterBlock);
+      dataClasses.push("public");
+      dynamicBlocks.push({
+        name: "acp_roster",
+        contentHash: shortHash(rosterBlock),
+        tokenEstimate: estimateTokens(rosterBlock),
+        dataClass: "public",
+        included: true,
+      });
     }
   }
 

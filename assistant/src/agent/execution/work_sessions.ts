@@ -3,8 +3,11 @@ import fs from "node:fs";
 import path from "node:path";
 import type { KernelDatabase } from "../../kernel/db.ts";
 import { resolveEffectiveDataClass, type KernelGateway } from "../../kernel/gateway.ts";
-import type { SideEffectLedger, ToolHandler } from "../../kernel/tool_gateway.ts";
-import type { ChannelDataScope, ModelInputMessage, SessionRecord, StoredDataClass, StructuredFactCard, ToolExecutionRecord, ToolExecutionStatus } from "../../types.ts";
+import { classifyLocalSensitivity, type SideEffectLedger, type ToolHandler } from "../../kernel/tool_gateway.ts";
+import type {
+  ChannelDataScope, ModelInputMessage, NodeExecutionPolicy, SessionRecord, StoredDataClass, StructuredFactCard,
+  ToolExecutionRecord, ToolExecutionStatus, WorkCompletionOutcome, WorkHandoffContext,
+} from "../../types.ts";
 import type { CognitiveIndex } from "../cognition/cognitive_index.ts";
 import { formatConstraintsForPrompt, resolveConstraints, type TemporaryConstraintOverride } from "../cognition/constraint_resolver.ts";
 import type { FeedbackLedger } from "../cognition/feedback_ledger.ts";
@@ -20,8 +23,46 @@ export interface ArtifactRecord {
   content: string; version: number; dataClass: StoredDataClass; createdAt: string; updatedAt: string;
 }
 
-export type WorkExecutorChoice = "internal" | "acp" | "agy_cli" | "agy" | "claude_code" | "codex" | "opencode" | "custom";
-const VALID_EXECUTOR_CHOICES = new Set<string>(["internal", "acp", "agy_cli", "agy", "claude_code", "codex", "opencode", "custom"]);
+export type WorkExecutorChoice = "internal" | "acp" | "agy_cli" | "agy" | "claude_code" | "codex" | "opencode" | "pi" | "custom";
+export const VALID_EXECUTOR_CHOICES = new Set<string>(["internal", "acp", "agy_cli", "agy", "claude_code", "codex", "opencode", "pi", "custom"]);
+const ACP_AGENT_EXECUTOR_CHOICES = new Set<string>(["agy", "claude_code", "codex", "opencode", "pi", "custom"]);
+export const VALID_NODE_POLICIES = new Set<NodeExecutionPolicy>(["local", "any_online", "pinned_node"]);
+
+function resolveExplicitExecutorChoice(executor?: WorkExecutorChoice, acpAgentId?: string | null): WorkExecutorChoice | undefined {
+  if (executor) return executor;
+  const trimmedAgentId = acpAgentId?.trim();
+  return trimmedAgentId && ACP_AGENT_EXECUTOR_CHOICES.has(trimmedAgentId)
+    ? (trimmedAgentId as WorkExecutorChoice)
+    : undefined;
+}
+
+const MAX_HANDOFF_CHANGED_FILES = 40;
+const MAX_HANDOFF_DIFF_CHARS = 800;
+const MAX_HANDOFF_ARTIFACT_SUMMARY_CHARS = 1600;
+const MAX_HANDOFF_DELIVERY_CHARS = 1000;
+const MAX_HANDOFF_BLOCK_CHARS = 4200;
+
+export interface WorkSessionManagerOptions {
+  onWorkCompleted?: (outcome: WorkCompletionOutcome) => void;
+}
+
+type ExtendedTaskExecutionResult = TaskExecutionResult & {
+  branch?: string | null;
+  worktreeBranch?: string | null;
+  headSha?: string | null;
+  agentId?: string | null;
+  nodeId?: string | null;
+  handoffMetadata?: {
+    worktreePath?: string | null;
+    branch?: string | null;
+    headSha?: string | null;
+    changedFiles?: string[];
+    changedFilesSummary?: string;
+    diffStat?: string;
+    nodeId?: string | null;
+    agentId?: string | null;
+  };
+};
 
 export interface WorkTaskSpec {
   goal: string; parentSessionId: string | null; pendingUpdates: Array<{ id?: string; text: string; createdAt: string }>;
@@ -38,12 +79,87 @@ export interface WorkTaskSpec {
   requireHardBudgetCap?: boolean;
   externalConversationId?: string | null;
   worktreePath?: string | null;
+  worktreeBranch?: string | null;
+  changedFiles?: string[];
+  diffSummary?: string | null;
+  handoffFromWorkSessionId?: string | null;
+  handoffContext?: WorkHandoffContext | null;
+  nodeId?: string;
+  nodePolicy?: NodeExecutionPolicy;
+}
+
+function sanitizeHandoffExcerpt(raw: string | null | undefined, maxChars: number): string | null {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!trimmed) return null;
+  if (classifyLocalSensitivity(trimmed).level === "secret") return "[redacted sensitive content]";
+  return trimmed.length > maxChars ? `${trimmed.slice(0, maxChars)}…` : trimmed;
+}
+
+function parseHandoffContext(raw: unknown): WorkHandoffContext | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  if (typeof o.sourceWorkSessionId !== "string" || !o.sourceWorkSessionId.trim()) return null;
+  const status = o.sourceStatus === "active" || o.sourceStatus === "paused" || o.sourceStatus === "completed" || o.sourceStatus === "cancelled"
+    ? o.sourceStatus
+    : "completed";
+  return {
+    sourceWorkSessionId: o.sourceWorkSessionId.trim(),
+    sourceTitle: typeof o.sourceTitle === "string" ? o.sourceTitle : "",
+    sourceExecutor: typeof o.sourceExecutor === "string" && o.sourceExecutor.trim() ? o.sourceExecutor.trim() : null,
+    sourceAgentId: typeof o.sourceAgentId === "string" && o.sourceAgentId.trim() ? o.sourceAgentId.trim() : null,
+    sourceStatus: status,
+    worktreePath: typeof o.worktreePath === "string" && o.worktreePath.trim() ? o.worktreePath.trim() : null,
+    branch: typeof o.branch === "string" && o.branch.trim() ? o.branch.trim() : null,
+    changedFiles: Array.isArray(o.changedFiles)
+      ? o.changedFiles.filter((f): f is string => typeof f === "string" && f.trim().length > 0).map((f) => f.trim().slice(0, 200)).slice(0, MAX_HANDOFF_CHANGED_FILES)
+      : [],
+    ...(typeof o.diffSummary === "string" && o.diffSummary.trim() ? { diffSummary: o.diffSummary.trim().slice(0, MAX_HANDOFF_DIFF_CHARS) } : {}),
+    artifactSummary: typeof o.artifactSummary === "string" && o.artifactSummary.trim() ? o.artifactSummary.trim().slice(0, MAX_HANDOFF_ARTIFACT_SUMMARY_CHARS) : null,
+    deliverySummary: typeof o.deliverySummary === "string" && o.deliverySummary.trim() ? o.deliverySummary.trim().slice(0, MAX_HANDOFF_DELIVERY_CHARS) : null,
+  };
+}
+
+export function formatCrossWorkerHandoffBlock(ctx: WorkHandoffContext): string {
+  const lines: string[] = [
+    "[CROSS-WORKER HANDOFF]",
+    `sourceWorkSessionId: ${ctx.sourceWorkSessionId}`,
+    `sourceTitle: ${ctx.sourceTitle || "(untitled)"}`,
+    `sourceExecutor: ${ctx.sourceExecutor ?? "unknown"}`,
+    `sourceAgentId: ${ctx.sourceAgentId ?? "none"}`,
+    `sourceStatus: ${ctx.sourceStatus}`,
+  ];
+  if (ctx.worktreePath) lines.push(`worktreePath: ${ctx.worktreePath}`);
+  if (ctx.branch) lines.push(`branch: ${ctx.branch}`);
+  if (ctx.changedFiles.length > 0) {
+    const shown = ctx.changedFiles.slice(0, 30);
+    const suffix = ctx.changedFiles.length > shown.length ? ` (+${ctx.changedFiles.length - shown.length} more)` : "";
+    lines.push(`changedFiles: ${shown.join(", ")}${suffix}`);
+  }
+  if (ctx.diffSummary) {
+    lines.push(`diffSummary:\n${ctx.diffSummary.slice(0, MAX_HANDOFF_DIFF_CHARS)}`);
+  }
+  if (ctx.artifactSummary) {
+    lines.push(`artifacts:\n${ctx.artifactSummary.slice(0, MAX_HANDOFF_ARTIFACT_SUMMARY_CHARS)}`);
+  }
+  if (ctx.deliverySummary) {
+    lines.push(`deliverySummary:\n${ctx.deliverySummary.slice(0, MAX_HANDOFF_DELIVERY_CHARS)}`);
+  }
+  const footer = "[/CROSS-WORKER HANDOFF]";
+  const body = lines.join("\n");
+  if (body.length + footer.length + 1 <= MAX_HANDOFF_BLOCK_CHARS) {
+    return `${body}\n${footer}`;
+  }
+  const clipped = body.slice(0, Math.max(200, MAX_HANDOFF_BLOCK_CHARS - footer.length - 4));
+  return `${clipped}…\n${footer}`;
 }
 
 function parseTaskSpec(raw: string | null): WorkTaskSpec {
-  if (!raw) return { goal: "", parentSessionId: null, pendingUpdates: [] };
+  if (!raw) return { goal: "", parentSessionId: null, pendingUpdates: [], nodeId: "local", nodePolicy: "local" };
   try {
     const p = JSON.parse(raw) as Partial<WorkTaskSpec>;
+    const rawNodePolicy = typeof p.nodePolicy === "string" && VALID_NODE_POLICIES.has(p.nodePolicy as NodeExecutionPolicy)
+      ? (p.nodePolicy as NodeExecutionPolicy)
+      : "local";
     return {
       goal: typeof p.goal === "string" ? p.goal : "", parentSessionId: typeof p.parentSessionId === "string" ? p.parentSessionId : null,
       pendingUpdates: Array.isArray(p.pendingUpdates) ? p.pendingUpdates : [], profile: p.profile === "coding" ? "coding" : "general",
@@ -74,8 +190,17 @@ function parseTaskSpec(raw: string | null): WorkTaskSpec {
       requireHardBudgetCap: p.requireHardBudgetCap === true,
       externalConversationId: typeof p.externalConversationId === "string" && p.externalConversationId.trim() ? p.externalConversationId.trim() : null,
       worktreePath: typeof p.worktreePath === "string" && p.worktreePath.trim() ? p.worktreePath.trim() : null,
+      worktreeBranch: typeof p.worktreeBranch === "string" && p.worktreeBranch.trim() ? p.worktreeBranch.trim().slice(0, 160) : null,
+      changedFiles: Array.isArray(p.changedFiles)
+        ? p.changedFiles.filter((f): f is string => typeof f === "string" && f.trim().length > 0).map((f) => f.trim().slice(0, 200)).slice(0, MAX_HANDOFF_CHANGED_FILES)
+        : undefined,
+      diffSummary: typeof p.diffSummary === "string" && p.diffSummary.trim() ? p.diffSummary.trim().slice(0, 2000) : null,
+      handoffFromWorkSessionId: typeof p.handoffFromWorkSessionId === "string" && p.handoffFromWorkSessionId.trim() ? p.handoffFromWorkSessionId.trim() : null,
+      handoffContext: parseHandoffContext(p.handoffContext),
+      nodeId: typeof p.nodeId === "string" && p.nodeId.trim() ? p.nodeId.trim().slice(0, 80) : "local",
+      nodePolicy: rawNodePolicy,
     };
-  } catch { return { goal: "", parentSessionId: null, pendingUpdates: [] }; }
+  } catch { return { goal: "", parentSessionId: null, pendingUpdates: [], nodeId: "local", nodePolicy: "local" }; }
 }
 
 function escapeRegExp(s: string): string {
@@ -100,7 +225,9 @@ function composeWorkPrompt(spec: WorkTaskSpec, executions: ReturnType<SideEffect
     const detail = e.errorText ?? JSON.stringify(e.result ?? "");
     return `- ${e.toolName} [${e.status}] ${JSON.stringify(e.args).slice(0, 120)} → ${detail.slice(0, 180)}`;
   });
+  const handoffBlock = spec.handoffContext ? formatCrossWorkerHandoffBlock(spec.handoffContext) : "";
   return [
+    handoffBlock,
     `任务目标：${spec.goal}`,
     `已确认的约束与澄清：\n${spec.confirmedNotes?.join("\n") || "（无）"}`,
     spec.pendingClarification ? `仍待用户确认：${spec.pendingClarification.question}` : "",
@@ -148,14 +275,17 @@ export class WorkSessionManager {
   private readonly steerPauseReasons = new Map<string, string>();
   private ownerGeneration = 1;
   private executor: TaskExecutor;
+  private onWorkCompleted?: (outcome: WorkCompletionOutcome) => void;
 
   constructor(
     private readonly db: KernelDatabase, private readonly sideEffects: SideEffectLedger, private readonly runtime: AssistantRuntime,
     private readonly gateway?: KernelGateway, private readonly identity?: IdentityStore, executor?: TaskExecutor,
     private readonly cognitiveIndex?: CognitiveIndex, private readonly feedbackLedger?: FeedbackLedger,
     private readonly traceStore?: TraceStore,
+    options?: WorkSessionManagerOptions,
   ) {
     this.executor = executor ?? new RuntimeTaskExecutor(runtime);
+    this.onWorkCompleted = options?.onWorkCompleted;
     this.artifactsDir = path.join(db.dataDir, "work_artifacts");
     this.artifactsPath = path.join(this.artifactsDir, "index.json");
     if (fs.existsSync(this.artifactsPath)) {
@@ -168,6 +298,15 @@ export class WorkSessionManager {
   }
 
   public setTaskExecutor(executor: TaskExecutor): void { this.executor = executor; }
+  public setOnWorkCompleted(callback: ((outcome: WorkCompletionOutcome) => void) | undefined): void { this.onWorkCompleted = callback; }
+  private notifyWorkCompleted(outcome: WorkCompletionOutcome): void {
+    if (!this.onWorkCompleted) return;
+    try {
+      this.onWorkCompleted(outcome);
+    } catch {
+      // Outcome telemetry hook never disrupts work completion.
+    }
+  }
   public getOwnerGeneration(): number { return this.ownerGeneration; }
   public bumpOwnerGeneration(): number { this.ownerGeneration += 1; return this.ownerGeneration; }
   public getActiveAttemptId(workSessionId: string): string | null { return this.activeAttempts.get(workSessionId) ?? null; }
@@ -306,17 +445,154 @@ export class WorkSessionManager {
     return sessionId ? this.artifacts.filter((a) => a.sessionId === sessionId) : this.artifacts.slice(0, 100);
   }
 
+  private buildCrossWorkerHandoffContext(params: {
+    sourceWorkSessionId: string;
+    targetParentSessionId: string | null;
+    targetDataClass: StoredDataClass;
+    allowRestrictedModelEgress: boolean;
+    targetIsExternal: boolean;
+    targetExecutorName: string;
+    callerScope?: ChannelDataScope;
+  }): { context: WorkHandoffContext; sourceDataClass: StoredDataClass } {
+    const sourceId = params.sourceWorkSessionId.trim();
+    const sourceSession = this.db.getSession(sourceId);
+    if (!sourceSession || sourceSession.kind !== "work") {
+      throw new Error(`Handoff source work session not found: ${sourceId}`);
+    }
+    const sourceSpec = parseTaskSpec(sourceSession.taskSpecJson);
+    const sourceOwnerId = sourceSession.parentSessionId ?? sourceSpec.parentSessionId ?? null;
+    const sourceOwner = sourceOwnerId ? this.db.getSession(sourceOwnerId) : null;
+    const targetParent = params.targetParentSessionId ? this.db.getSession(params.targetParentSessionId) : null;
+
+    if (params.callerScope === "public_only" && sourceSession.dataClass !== "public") {
+      throw new Error(`Cross-visibility handoff denied: public_only caller cannot hand off non-public work session "${sourceId}".`);
+    }
+
+    // A06 cross-visibility guard: side chats and distinct parent sessions cannot read each other's work sessions.
+    if (targetParent?.channel === "web_sidechat") {
+      if (sourceOwnerId !== params.targetParentSessionId) {
+        throw new Error(`Cross-visibility handoff denied: side chat cannot hand off from work session "${sourceId}".`);
+      }
+    } else if (sourceOwner?.channel === "web_sidechat") {
+      if (params.targetParentSessionId !== sourceOwnerId) {
+        throw new Error(`Cross-visibility handoff denied: private side-chat work session "${sourceId}" cannot be handed off outside its side chat.`);
+      }
+    } else if (sourceOwnerId && params.targetParentSessionId && sourceOwnerId !== params.targetParentSessionId) {
+      throw new Error(`Cross-visibility handoff denied: work session "${sourceId}" belongs to a different parent session.`);
+    }
+
+    // V05 restricted data-class isolation guard.
+    if (sourceSession.dataClass === "restricted") {
+      if (!params.allowRestrictedModelEgress || params.targetDataClass === "public") {
+        throw new Error(`Cross-visibility handoff denied: restricted work session "${sourceId}" requires explicit restricted authorization.`);
+      }
+      if (params.targetIsExternal) {
+        throw new Error(`Cross-visibility handoff denied: restricted work session "${sourceId}" cannot be handed off to external executor "${params.targetExecutorName}".`);
+      }
+    }
+
+    const allowRestrictedContent = sourceSession.dataClass === "restricted" && params.allowRestrictedModelEgress && !params.targetIsExternal;
+    const latestAttempt = this.db.listWorkAttempts(sourceSession.id, 1)[0] ?? null;
+    let parsedBrief: Record<string, unknown> = {};
+    if (latestAttempt?.briefJson) {
+      try {
+        const parsed = JSON.parse(latestAttempt.briefJson);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) parsedBrief = parsed as Record<string, unknown>;
+      } catch {
+        // Ignore malformed attempt brief JSON; fall back to taskSpec metadata.
+      }
+    }
+
+    const briefStr = (key: string): string | null => {
+      const v = parsedBrief[key];
+      return typeof v === "string" && v.trim() ? v.trim() : null;
+    };
+    const briefFiles = Array.isArray(parsedBrief.changedFiles)
+      ? parsedBrief.changedFiles.filter((f): f is string => typeof f === "string" && f.trim().length > 0).map((f) => f.trim())
+      : [];
+    const changedSet = new Set<string>();
+    for (const f of [...(sourceSpec.changedFiles ?? []), ...briefFiles]) {
+      if (changedSet.size >= MAX_HANDOFF_CHANGED_FILES) break;
+      const clipped = f.trim().slice(0, 200);
+      if (clipped) changedSet.add(clipped);
+    }
+
+    const worktreePath = sourceSpec.worktreePath ?? briefStr("worktreePath");
+    const branch = sourceSpec.worktreeBranch ?? briefStr("branch") ?? briefStr("worktreeBranch");
+    const diffSummary = sanitizeHandoffExcerpt(sourceSpec.diffSummary ?? briefStr("diffSummary"), MAX_HANDOFF_DIFF_CHARS);
+
+    const sourceArtifacts = this.listArtifacts(sourceSession.id)
+      .filter((a) => allowRestrictedContent || a.dataClass !== "restricted")
+      .slice(0, 3);
+    const artifactLines: string[] = [];
+    for (let i = 0; i < sourceArtifacts.length; i += 1) {
+      const art = sourceArtifacts[i]!;
+      const excerptBudget = i === 0 ? 900 : 350;
+      const excerpt = sanitizeHandoffExcerpt(art.content, excerptBudget) ?? "(empty)";
+      artifactLines.push(`- [${art.id}] ${art.title} (${art.kind}, v${art.version}): ${excerpt}`);
+    }
+    const artifactSummary = artifactLines.length > 0
+      ? sanitizeHandoffExcerpt(artifactLines.join("\n"), MAX_HANDOFF_ARTIFACT_SUMMARY_CHARS)
+      : null;
+
+    let rawDelivery: string | null = null;
+    const workerMsgs = this.db.listRecentCommittedMessages(sourceSession.id, 6)
+      .filter((m) => m.role === "assistant" && m.content.trim().length > 0 && (allowRestrictedContent || m.dataClass !== "restricted"));
+    if (workerMsgs.length > 0) {
+      rawDelivery = workerMsgs[workerMsgs.length - 1]!.content;
+    } else if (sourceOwnerId) {
+      const parentMsgs = this.db.listRecentCommittedMessages(sourceOwnerId, 20)
+        .filter((m) => m.role === "assistant" && m.content.trim().length > 0 && (allowRestrictedContent || m.dataClass !== "restricted"));
+      const digestMsg = parentMsgs.findLast((m) => {
+        const digest = m.metadata.workerDigest as { workSessionId?: unknown } | undefined;
+        return digest && digest.workSessionId === sourceSession.id;
+      });
+      if (digestMsg) rawDelivery = digestMsg.content;
+    }
+    const deliverySummary = sanitizeHandoffExcerpt(rawDelivery, MAX_HANDOFF_DELIVERY_CHARS);
+
+    const sourceExecutor = sourceSpec.executor ?? latestAttempt?.executorName ?? null;
+    const sourceAgentId = sourceSpec.acpAgentId
+      ?? (sourceSpec.executor && ACP_AGENT_EXECUTOR_CHOICES.has(sourceSpec.executor) ? sourceSpec.executor : null)
+      ?? briefStr("agentId");
+
+    return {
+      sourceDataClass: sourceSession.dataClass,
+      context: {
+        sourceWorkSessionId: sourceSession.id,
+        sourceTitle: sourceSession.title,
+        sourceExecutor,
+        sourceAgentId,
+        sourceStatus: sourceSession.status,
+        worktreePath,
+        branch,
+        changedFiles: Array.from(changedSet),
+        ...(diffSummary ? { diffSummary } : {}),
+        artifactSummary,
+        deliverySummary,
+      },
+    };
+  }
+
   public spawnWorkSession(params: {
     parentSessionId?: string | null; title: string; goal: string; dataClass?: StoredDataClass;
     projectId?: string | null; taskKind?: string | null; domain?: string | null;
     temporaryOverrides?: Array<Omit<TemporaryConstraintOverride, "taskRevision"> & { taskRevision?: number }>;
     sharedSideChatRuleIds?: string[]; hardBudget?: boolean;
     profile?: "general" | "coding"; executor?: WorkExecutorChoice; acpAgentId?: string | null; cwd?: string | null;
+    handoffFromWorkSessionId?: string | null;
+    nodeId?: string | null;
+    nodePolicy?: NodeExecutionPolicy;
+    callerScope?: ChannelDataScope;
     fromCompanionTool?: boolean; allowRestrictedModelEgress?: boolean;
   }): { workSession: SessionRecord; completion: Promise<void> } {
     if (this.db.getState("restore_paused") === "true") throw new Error("数据库恢复暂停期间禁止新建后台事务，请先核实并解除暂停。");
     if (this.db.getState("pause_all_background") === "true") throw new Error("全局后台暂停开关已开启，暂不启动新的后台事务。");
-    const target = this.executor.resolveExecutionTarget?.({ profile: params.profile ?? "general", explicitExecutor: params.executor }) ?? {
+    if (params.nodePolicy !== undefined && !VALID_NODE_POLICIES.has(params.nodePolicy)) {
+      throw new Error(`Invalid nodePolicy: ${String(params.nodePolicy)}`);
+    }
+    const effectiveExplicitExecutor = resolveExplicitExecutorChoice(params.executor, params.acpAgentId);
+    const target = this.executor.resolveExecutionTarget?.({ profile: params.profile ?? "general", explicitExecutor: effectiveExplicitExecutor }) ?? {
       executorName: this.executor.name,
       budgetCapMode: this.executor.budgetCapMode ?? "hard_cap",
       isExternal: this.executor.name !== "runtime_worker",
@@ -325,11 +601,29 @@ export class WorkSessionManager {
       throw new Error(`当前执行器「${target.executorName}」的预算能力为 ${target.budgetCapMode}，无法提供硬预算强制封顶（hard_cap），已拒绝派发该硬预算任务。`);
     }
 
-    const dataClass: StoredDataClass = params.dataClass ?? "personal";
+    const requestedDataClass: StoredDataClass = params.dataClass ?? "personal";
+    const handoffId = params.handoffFromWorkSessionId?.trim() || null;
+    const handoff = handoffId
+      ? this.buildCrossWorkerHandoffContext({
+          sourceWorkSessionId: handoffId,
+          targetParentSessionId: params.parentSessionId ?? null,
+          targetDataClass: requestedDataClass,
+          allowRestrictedModelEgress: params.allowRestrictedModelEgress === true,
+          targetIsExternal: target.isExternal,
+          targetExecutorName: target.executorName,
+          callerScope: params.callerScope,
+        })
+      : null;
+
+    const dataClass: StoredDataClass = handoff
+      ? (resolveEffectiveDataClass([requestedDataClass, handoff.sourceDataClass]) as StoredDataClass)
+      : requestedDataClass;
     const safeTitle = dataClass === "restricted" ? `受限事务 #${randomUUID().slice(0, 4)}` : params.title.trim().slice(0, 80);
     const projectId = params.projectId?.trim() ? params.projectId.trim().toLowerCase() : null;
     const taskKind = params.taskKind?.trim() ? params.taskKind.trim().toLowerCase() : null;
     const domain = params.domain?.trim() ? params.domain.trim().toLowerCase() : null;
+    const nodeId = params.nodeId?.trim() ? params.nodeId.trim().slice(0, 80) : "local";
+    const nodePolicy: NodeExecutionPolicy = params.nodePolicy ?? "local";
     const temporaryOverrides: TemporaryConstraintOverride[] = (params.temporaryOverrides ?? []).map((ov) => ({
       ...ov, taskRevision: ov.taskRevision ?? 1,
     }));
@@ -337,10 +631,13 @@ export class WorkSessionManager {
       goal: params.goal.trim(), parentSessionId: params.parentSessionId ?? null, pendingUpdates: [],
       projectId, taskKind, domain, temporaryOverrides, sharedSideChatRuleIds: params.sharedSideChatRuleIds ?? [],
       profile: params.profile ?? "general", clarificationCount: 0, allowRestrictedModelEgress: params.allowRestrictedModelEgress === true,
+      nodeId,
+      nodePolicy,
       ...(params.executor ? { executor: params.executor } : {}),
       ...(params.acpAgentId?.trim() ? { acpAgentId: params.acpAgentId.trim() } : {}),
       ...(params.cwd?.trim() ? { cwd: params.cwd.trim() } : {}),
       ...(params.hardBudget === true ? { requireHardBudgetCap: true } : {}),
+      ...(handoff ? { handoffFromWorkSessionId: handoff.context.sourceWorkSessionId, handoffContext: handoff.context } : {}),
     };
     const workSession = this.db.createSession({
       kind: "work", title: safeTitle, channel: "work", dataClass, taskSpecJson: JSON.stringify(spec),
@@ -348,6 +645,27 @@ export class WorkSessionManager {
     });
     this.gateway?.pinWorkerSession(workSession.id);
     const locked = this.db.getSession(workSession.id) ?? workSession;
+    if (handoff) {
+      this.db.appendAuditEvent({
+        eventType: "work.handoff_created",
+        sessionId: locked.id,
+        actor: "agent",
+        dataClass,
+        payload: {
+          sourceWorkSessionId: handoff.context.sourceWorkSessionId,
+          targetWorkSessionId: locked.id,
+          sourceExecutor: handoff.context.sourceExecutor,
+          sourceAgentId: handoff.context.sourceAgentId,
+          targetExecutor: target.executorName,
+          targetAgentId: spec.acpAgentId ?? (spec.executor && ACP_AGENT_EXECUTOR_CHOICES.has(spec.executor) ? spec.executor : null),
+          nodeId,
+          nodePolicy,
+          hasWorktree: Boolean(handoff.context.worktreePath),
+          changedFileCount: handoff.context.changedFiles.length,
+          hasArtifactSummary: Boolean(handoff.context.artifactSummary),
+        },
+      });
+    }
     this.runtime.emit({ type: "work.updated", sessionId: locked.id, status: "active" });
 
     if (params.parentSessionId && !params.fromCompanionTool) {
@@ -538,7 +856,8 @@ export class WorkSessionManager {
     if (action === "update" && (options?.temporaryOverride || options?.bumpTaskRevision === true)) {
       spec.pendingRevision = nextTaskRevision;
     }
-    const targetInfo = this.executor.resolveExecutionTarget?.({ profile: spec.profile ?? "general", explicitExecutor: spec.executor });
+    const effectiveExplicitExecutor = resolveExplicitExecutorChoice(spec.executor, spec.acpAgentId);
+    const targetInfo = this.executor.resolveExecutionTarget?.({ profile: spec.profile ?? "general", explicitExecutor: effectiveExplicitExecutor });
     const canLiveSteerExternal = action === "update" && session.status === "active" && Boolean(activeRun) && Boolean(note?.trim())
       && targetInfo?.isExternal === true && typeof this.executor.steer === "function" && !options?.temporaryOverride && !options?.bumpTaskRevision;
 
@@ -750,7 +1069,8 @@ export class WorkSessionManager {
     const hadPendingRevision = initSpec.pendingRevision != null && initSpec.pendingRevision <= taskRevision;
     if (hadPendingRevision) initSpec.pendingRevision = null;
     const prior = this.sideEffects.listExecutions(workSessionId, 12);
-    const target = this.executor.resolveExecutionTarget?.({ profile: initSpec.profile ?? "general", explicitExecutor: initSpec.executor }) ?? {
+    const effectiveExplicitExecutor = resolveExplicitExecutorChoice(initSpec.executor, initSpec.acpAgentId);
+    const target = this.executor.resolveExecutionTarget?.({ profile: initSpec.profile ?? "general", explicitExecutor: effectiveExplicitExecutor }) ?? {
       executorName: this.executor.name,
       budgetCapMode: this.executor.budgetCapMode ?? "hard_cap",
       isExternal: this.executor.name !== "runtime_worker",
@@ -773,6 +1093,10 @@ export class WorkSessionManager {
     const attemptSpanId = newSpanId();
     const ownsAttemptRun = !activeTrace?.traceId;
     const attemptCarrier = buildTraceCarrier({ traceId: attemptTraceId, originSpanId: attemptSpanId, rootKind: activeTrace?.rootKind ?? "user_turn" });
+    const requestedAgentId = initSpec.acpAgentId
+      ?? (initSpec.executor && ACP_AGENT_EXECUTOR_CHOICES.has(initSpec.executor) ? initSpec.executor : null);
+    const nodeId = initSpec.nodeId?.trim() || "local";
+    const nodePolicy = initSpec.nodePolicy ?? "local";
     const attempt = this.db.createWorkAttempt({
       taskId: workSessionId,
       taskRevision,
@@ -783,6 +1107,12 @@ export class WorkSessionManager {
         goal: initSpec.goal,
         projectId: initSpec.projectId ?? null,
         taskKind: initSpec.taskKind ?? null,
+        agentId: requestedAgentId,
+        nodeId,
+        nodePolicy,
+        handoffFromWorkSessionId: initSpec.handoffFromWorkSessionId ?? null,
+        worktreePath: initSpec.worktreePath ?? null,
+        branch: initSpec.worktreeBranch ?? null,
         audience,
         appliedRuleIds: resolution?.applied.map((r) => `${r.itemId}@${r.version}`) ?? [],
         overrideCount: resolution?.activeOverrides.length ?? 0,
@@ -792,7 +1122,7 @@ export class WorkSessionManager {
     if (this.traceStore && ownsAttemptRun) {
       this.traceStore.startRun({
         traceId: attemptTraceId,
-        rootKind: "user_turn",
+        rootKind: initSpec.handoffFromWorkSessionId ? "work_handoff" : "user_turn",
         sessionId: workSessionId,
         taskId: workSessionId,
         taskRevision,
@@ -809,8 +1139,38 @@ export class WorkSessionManager {
       taskId: workSessionId,
       taskRevision,
       attemptId: attempt.id,
-      summary: { executorName: target.executorName, budgetCapMode: target.budgetCapMode, audience },
+      summary: {
+        executorName: target.executorName,
+        budgetCapMode: target.budgetCapMode,
+        audience,
+        agentId: requestedAgentId,
+        nodeId,
+        handoffFromWorkSessionId: initSpec.handoffFromWorkSessionId ?? null,
+      },
     });
+    if (this.traceStore && initSpec.handoffFromWorkSessionId) {
+      const sourceAttempt = this.db.listWorkAttempts(initSpec.handoffFromWorkSessionId, 1)[0] ?? null;
+      if (sourceAttempt?.briefJson) {
+        try {
+          const parsed = parseTraceCarrier(JSON.parse(sourceAttempt.briefJson));
+          if (parsed.valid && parsed.carrier && parsed.carrier.traceId !== attemptTraceId) {
+            this.traceStore.addLink({
+              fromTraceId: parsed.carrier.traceId,
+              toTraceId: attemptTraceId,
+              fromSpanId: parsed.carrier.originSpanId,
+              toSpanId: attemptSpanId,
+              relation: "handoff_from",
+              metadata: {
+                sourceWorkSessionId: initSpec.handoffFromWorkSessionId,
+                targetWorkSessionId: workSessionId,
+              },
+            });
+          }
+        } catch {
+          // Ignore malformed source attempt brief JSON during trace linking.
+        }
+      }
+    }
     const finishAttemptTrace = (status: "ok" | "error" | "aborted", patch?: Record<string, unknown>, errorCode?: string | null) => {
       this.traceStore?.finishSpan({
         spanId: attemptSpanId,
@@ -826,7 +1186,10 @@ export class WorkSessionManager {
       this.feedbackLedger.recordResolutionDelivery({ taskId: workSessionId, taskRevision, attemptId: attempt.id, resolution });
     }
     const briefBlock = resolution ? formatConstraintsForPrompt(resolution) : "";
-    const basePrompt = initial && !updates.length ? `任务目标：${initSpec.goal}` : composeWorkPrompt(initSpec, prior, updates);
+    const handoffBlock = initSpec.handoffContext ? formatCrossWorkerHandoffBlock(initSpec.handoffContext) : "";
+    const basePrompt = initial && !updates.length
+      ? [handoffBlock, `任务目标：${initSpec.goal}`].filter(Boolean).join("\n\n")
+      : composeWorkPrompt(initSpec, prior, updates);
     const prompt = briefBlock ? `${briefBlock}\n\n${basePrompt}` : basePrompt;
     if (updates.length || hadPendingRevision) {
       if (updates.length) rememberNotes(initSpec, updates);
@@ -862,7 +1225,8 @@ export class WorkSessionManager {
         progressEmitTimer.unref?.();
       }
     };
-    let result: TaskExecutionResult;
+    const attemptStartedAtMs = Date.now();
+    let result: ExtendedTaskExecutionResult;
     try {
       result = await runWithTraceContext(
         { traceId: attemptTraceId, spanId: attemptSpanId, rootKind: activeTrace?.rootKind ?? "user_turn", clientRequestId: activeTrace?.clientRequestId },
@@ -871,6 +1235,7 @@ export class WorkSessionManager {
           prompt,
           dataClass,
           allowRestrictedModelEgress: initSpec.allowRestrictedModelEgress === true,
+          targetDeviceId: nodeId !== "local" ? nodeId : undefined,
           cwd: initSpec.cwd ?? undefined,
           agentId: initSpec.acpAgentId ?? undefined,
           externalConversationId: initSpec.externalConversationId ?? null,
@@ -895,7 +1260,18 @@ export class WorkSessionManager {
         }),
       );
     } catch (err) {
-      finishAttemptTrace("error", { error: (err instanceof Error ? err.message : String(err)).slice(0, 300) }, "work_attempt_exception");
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      this.notifyWorkCompleted({
+        workSessionId,
+        status: "failed",
+        executor: target.executorName,
+        agentId: requestedAgentId,
+        nodeId,
+        taskKind: initSpec.taskKind ?? current.taskKind ?? null,
+        durationMs: Math.max(0, Date.now() - attemptStartedAtMs),
+        errorText: errorMessage.slice(0, 500),
+      });
+      finishAttemptTrace("error", { error: errorMessage.slice(0, 300) }, "work_attempt_exception");
       throw err;
     } finally {
       if (progressEmitTimer) {
@@ -910,12 +1286,39 @@ export class WorkSessionManager {
       if (result.toolExecutions.length > 0) {
         this.persistUnrecordedToolExecutions(workSessionId, taskRevision, attempt.id, result.toolExecutions);
       }
-      if (result.externalConversationId || result.worktreePath) {
+      const hm = result.handoffMetadata;
+      const resultWorktreePath = result.worktreePath ?? (typeof hm?.worktreePath === "string" && hm.worktreePath.trim() ? hm.worktreePath.trim() : null);
+      const rawHeadSha = (typeof result.headSha === "string" && result.headSha.trim() ? result.headSha.trim() : null)
+        ?? (typeof hm?.headSha === "string" && hm.headSha.trim() ? hm.headSha.trim() : null);
+      const resultBranch = (typeof result.branch === "string" && result.branch.trim() ? result.branch.trim() : null)
+        ?? (typeof result.worktreeBranch === "string" && result.worktreeBranch.trim() ? result.worktreeBranch.trim() : null)
+        ?? (typeof hm?.branch === "string" && hm.branch.trim() ? hm.branch.trim() : null)
+        ?? (rawHeadSha ? `detached@${rawHeadSha.slice(0, 12)}` : null);
+      const resultChangedFiles = result.changedFiles?.length
+        ? result.changedFiles
+        : (hm?.changedFiles?.length ? hm.changedFiles : undefined);
+      const resultDiffSummary = result.diffSummary?.trim()
+        || hm?.diffStat?.trim()
+        || hm?.changedFilesSummary?.trim()
+        || null;
+      const hasMetaUpdate = Boolean(
+        result.externalConversationId
+        || resultWorktreePath
+        || resultBranch
+        || resultChangedFiles?.length
+        || resultDiffSummary,
+      );
+      if (hasMetaUpdate) {
         const curForMeta = this.db.getSession(workSessionId);
         if (curForMeta) {
           const nextMetaSpec = parseTaskSpec(curForMeta.taskSpecJson);
           if (result.externalConversationId) nextMetaSpec.externalConversationId = result.externalConversationId;
-          if (result.worktreePath) nextMetaSpec.worktreePath = result.worktreePath;
+          if (resultWorktreePath) nextMetaSpec.worktreePath = resultWorktreePath;
+          if (resultBranch) nextMetaSpec.worktreeBranch = resultBranch.slice(0, 160);
+          if (resultChangedFiles?.length) {
+            nextMetaSpec.changedFiles = Array.from(new Set(resultChangedFiles.map((f) => f.trim().slice(0, 200)).filter(Boolean))).slice(0, MAX_HANDOFF_CHANGED_FILES);
+          }
+          if (resultDiffSummary) nextMetaSpec.diffSummary = resultDiffSummary.slice(0, 2000);
           this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(nextMetaSpec));
         }
       }
@@ -1051,6 +1454,25 @@ export class WorkSessionManager {
       this.runtime.emit({ type: "message.created", sessionId: parent.id, message: msg });
     }
     this.runtime.emit({ type: "work.updated", sessionId: workSessionId, status: sessionStatus, factCard });
+    const resolvedAgentId = (typeof result.agentId === "string" && result.agentId.trim() ? result.agentId.trim() : null)
+      ?? (typeof result.handoffMetadata?.agentId === "string" && result.handoffMetadata.agentId.trim() ? result.handoffMetadata.agentId.trim() : null)
+      ?? spec.acpAgentId
+      ?? (spec.executor && ACP_AGENT_EXECUTOR_CHOICES.has(spec.executor) ? spec.executor : null)
+      ?? requestedAgentId;
+    const resolvedNodeId = (typeof result.nodeId === "string" && result.nodeId.trim() ? result.nodeId.trim() : null)
+      ?? (typeof result.handoffMetadata?.nodeId === "string" && result.handoffMetadata.nodeId.trim() ? result.handoffMetadata.nodeId.trim() : null)
+      ?? spec.nodeId
+      ?? nodeId;
+    this.notifyWorkCompleted({
+      workSessionId,
+      status: result.error ? "failed" : sessionStatus,
+      executor: target.executorName,
+      agentId: resolvedAgentId,
+      nodeId: resolvedNodeId,
+      taskKind: spec.taskKind ?? current.taskKind ?? null,
+      durationMs: Math.max(0, Date.now() - attemptStartedAtMs),
+      errorText: result.error ?? null,
+    });
     finishAttemptTrace(
       result.error ? "error" : result.aborted ? "aborted" : "ok",
       {
@@ -1199,12 +1621,15 @@ export class WorkSessionManager {
               title: { type: "string", minLength: 1, maxLength: 80 },
               goal: { type: "string", minLength: 1, maxLength: 2000 },
               projectId: { type: "string", maxLength: 80 },
-              taskKind: { type: "string", maxLength: 80 },
+              taskKind: { type: "string", maxLength: 80, description: "可选任务类型标签，如 architecture_plan / backend_refactor / code_review / quick_fix / research。" },
               domain: { type: "string", maxLength: 80 },
               profile: { type: "string", enum: ["general", "coding"] },
-              executor: { type: "string", enum: ["internal", "acp", "agy", "claude_code", "codex", "opencode", "custom"] },
-              acpAgentId: { type: "string", enum: ["agy", "claude_code", "codex", "opencode", "custom"] },
+              executor: { type: "string", enum: ["internal", "acp", "agy", "claude_code", "codex", "opencode", "pi", "custom"] },
+              acpAgentId: { type: "string", enum: ["agy", "claude_code", "codex", "opencode", "pi", "custom"] },
               cwd: { type: "string", maxLength: 300 },
+              handoffFromWorkSessionId: { type: "string", minLength: 3, maxLength: 80, description: "可选：跨 Worker 交接的源 workSessionId，系统将自动注入其 worktree/产物/结论摘要。" },
+              nodeId: { type: "string", minLength: 1, maxLength: 80, description: "目标执行节点 ID（默认 local）。" },
+              nodePolicy: { type: "string", enum: ["local", "any_online", "pinned_node"], description: "多设备节点路由策略（默认 local）。" },
               temporaryOverride: { type: "string", maxLength: 600 },
               overrideKey: { type: "string", maxLength: 120 },
               suppressKeys: { type: "array", items: { type: "string" } },
@@ -1245,6 +1670,11 @@ export class WorkSessionManager {
                   suppressKeys: Array.isArray(args.suppressKeys) ? args.suppressKeys.map(String) : undefined,
                 }]
               : undefined;
+            const handoffFromWorkSessionId = typeof args.handoffFromWorkSessionId === "string" && args.handoffFromWorkSessionId.trim()
+              ? args.handoffFromWorkSessionId.trim()
+              : undefined;
+            const nodeId = typeof args.nodeId === "string" && args.nodeId.trim() ? args.nodeId.trim() : undefined;
+            const nodePolicy = typeof args.nodePolicy === "string" ? (args.nodePolicy as NodeExecutionPolicy) : undefined;
             const { workSession, completion } = this.spawnWorkSession({
               parentSessionId: ctx.sessionId, title, goal,
               projectId: typeof args.projectId === "string" ? args.projectId : undefined,
@@ -1254,11 +1684,25 @@ export class WorkSessionManager {
               executor: typeof args.executor === "string" && VALID_EXECUTOR_CHOICES.has(args.executor) ? (args.executor as WorkExecutorChoice) : undefined,
               acpAgentId: typeof args.acpAgentId === "string" ? args.acpAgentId : undefined,
               cwd: typeof args.cwd === "string" ? args.cwd : undefined,
+              handoffFromWorkSessionId,
+              nodeId,
+              nodePolicy,
+              callerScope: ctx.channelDataScope,
               temporaryOverrides,
               dataClass: ctx.contextDataClass ?? "personal", fromCompanionTool: true,
             });
             completion.catch(() => undefined);
-            return { output: { workSessionId: workSession.id, title: workSession.title, status: workSession.status }, dataClass: "personal" };
+            return {
+              output: {
+                workSessionId: workSession.id,
+                title: workSession.title,
+                status: workSession.status,
+                ...(handoffFromWorkSessionId ? { handoffFromWorkSessionId } : {}),
+                nodeId: nodeId ?? "local",
+                nodePolicy: nodePolicy ?? "local",
+              },
+              dataClass: "personal",
+            };
           }
           const workerId = String(args.workSessionId ?? "").trim();
           if (!workerId) throw new Error("`workSessionId` is required.");

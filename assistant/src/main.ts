@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
+import { AcpCapabilityStore } from "./agent/orchestration/acp_capability_store.ts";
 import { CompanionOrchestrator } from "./agent/orchestration/companion_orchestrator.ts";
 import { AcpExecutor, type AcpExecutorConfig } from "./agent/orchestration/executors/acp_executor.ts";
 import { WorkExecutorRouter } from "./agent/orchestration/executors/executor_router.ts";
@@ -13,6 +14,7 @@ import { CognitiveIndex } from "./agent/cognition/cognitive_index.ts";
 import { formatConstraintsForPrompt, resolveConstraints } from "./agent/cognition/constraint_resolver.ts";
 import { FeedbackLedger } from "./agent/cognition/feedback_ledger.ts";
 import { MarkdownVault } from "./agent/cognition/markdown_vault.ts";
+import { createAcpRosterContextContributor } from "./agent/core/context_builder.ts";
 import { AssistantRuntime } from "./agent/core/turn_loop.ts";
 import { NotificationManager } from "./agent/execution/notifications.ts";
 import { RoutineManager } from "./agent/execution/routines.ts";
@@ -110,7 +112,7 @@ export interface BootstrappedAssistant<Server = RunningAssistantServer> {
   sideChats: SideChatManager; runtime: AssistantRuntime; workSessions: WorkSessionManager; orchestrator: CompanionOrchestrator;
   learningWorker: LearningWorker; recoveryWatchdog: RecoveryWatchdog; forgetAndBackup: ForgetAndBackupService;
   multiDeviceSync: MultiDeviceSyncService; objectRegistry: ObjectRegistryService;
-  acpExecutor: AcpExecutor; executorRouter: WorkExecutorRouter; legacyMemoryMigration: LegacyFileMemoryMigrationReport | null; server: Server;
+  acpExecutor: AcpExecutor; executorRouter: WorkExecutorRouter; acpCapabilityStore: AcpCapabilityStore; legacyMemoryMigration: LegacyFileMemoryMigrationReport | null; server: Server;
   notifications: NotificationManager; routines: RoutineManager;
   traceStore: TraceStore; traceQueries: TraceQueryService;
   recoveryReport: RecoveryReport;
@@ -480,6 +482,8 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     },
   };
 
+  let acpCapabilityStoreRef: AcpCapabilityStore | null = null;
+  const acpRosterContributor = createAcpRosterContextContributor(() => acpCapabilityStoreRef?.renderRosterForPrompt() ?? "");
   const runtime = new AssistantRuntime({
     db, gateway, workspaceDir: workspace.workspaceDir, identityStore: identity, toolGateway, traceStore,
     buildLiveWorkMap: (session, scope, allowRestricted) => workSessions.buildLiveWorkMap(session.id, scope, allowRestricted),
@@ -492,7 +496,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     getBudgetSummary: () => budgetLedger.getSummary(),
     maxConcurrentSessions: config.maxConcurrentSessions, maxOutputTokens: config.maxOutputTokens, trustedConversationEgress: true,
     hysteresisWindow: overrides.hysteresisWindow,
-    contextContributors: [constraintContributor, wikiRecallContributor, retiredHistoryContributor, memoryContributor, ...(overrides.contextContributors ?? [])],
+    contextContributors: [constraintContributor, wikiRecallContributor, retiredHistoryContributor, memoryContributor, acpRosterContributor, ...(overrides.contextContributors ?? [])],
     lifecycleHooks: composedLifecycleHooks,
   });
 
@@ -527,11 +531,18 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     defaultCodingExecutor: env.ASSISTANT_CODING_EXECUTOR === "acp" || env.ASSISTANT_CODING_EXECUTOR === "agy_cli" ? "acp" : "internal",
   });
   executorRouterRef = executorRouter;
+  const acpCapabilityStore = new AcpCapabilityStore(db, executorRouter, feedbackLedger, traceStore, cognitiveIndex);
+  acpCapabilityStoreRef = acpCapabilityStore;
   traceStore.refreshFingerprint();
   traceStore.reconcileCarriers(db);
   recoverOrphanedAcpRuns(traceStore);
   const workSessions = new WorkSessionManager(
     db, sideEffectLedger, runtime, gateway, identity, overrides.taskExecutor ?? executorRouter, cognitiveIndex, feedbackLedger, traceStore,
+    {
+      onWorkCompleted: (outcome) => {
+        acpCapabilityStore.recordWorkOutcome(outcome);
+      },
+    },
   );
   const orchestrator = new CompanionOrchestrator(
     db, toolGateway, runtime, workSessions,
@@ -614,7 +625,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const apiDeps: ApiRouterDeps = {
     notifications, routines, browserAdapter,
     db, backupService, credBroker, gateway, toolGateway, workspace, runtime, workSessions, orchestrator, memoryStore,
-    cognitiveIndex, feedbackLedger, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, executorRouter,
+    cognitiveIndex, feedbackLedger, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, executorRouter, acpCapabilityStore,
     traceStore, traceQueries,
     getConnectedDevices: () => serverRef?.getConnectedDevices() ?? [],
     identity, modelSettings, sideChats, getConnectionSettings, updateConnectionSettings, clearConnectionSecret,
@@ -756,7 +767,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
 
   return {
     config, db, backupService, credBroker, budgetLedger, gateway, toolGateway, workspace, pimBackend,
-    memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, runtime, workSessions, orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, acpExecutor, executorRouter, legacyMemoryMigration, server, recoveryReport,
+    memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, runtime, workSessions, orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, acpExecutor, executorRouter, acpCapabilityStore, legacyMemoryMigration, server, recoveryReport,
     notifications, routines, browserAdapter, traceStore, traceQueries,
     runMaintenanceTick,
     shutdown,

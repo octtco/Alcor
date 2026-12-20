@@ -13,11 +13,12 @@ import { resolveConstraints } from "../cognition/constraint_resolver.ts";
 import type { FeedbackLedger } from "../cognition/feedback_ledger.ts";
 import type {
   CognitiveAudience, CognitiveIndexRecord, CognitiveScope, CognitiveVisibility, ConnectedDeviceSnapshot,
-  DeviceContext, DevicePlatform, RegisteredObjectKind, SyncDeltaBundle,
+  DeviceContext, DevicePlatform, NodeExecutionPolicy, RegisteredObjectKind, SyncDeltaBundle,
 } from "../../types.ts";
 import { SYNC_DOMAIN_POLICY } from "../../types.ts";
+import type { AcpCapabilityStore } from "../orchestration/acp_capability_store.ts";
 import type { CompanionOrchestrator } from "../orchestration/companion_orchestrator.ts";
-import { VALID_ACP_AGENT_IDS, type AcpAgentPresetId } from "../orchestration/executors/acp_registry.ts";
+import { VALID_ACP_AGENT_IDS, type AcpAgentPresetId, type AcpAgentProfile } from "../orchestration/executors/acp_registry.ts";
 import type { WorkExecutorRouter } from "../orchestration/executors/executor_router.ts";
 import type { ForgetAndBackupService } from "../orchestration/forget_and_backup.ts";
 import type { LearningWorker } from "../orchestration/learning_worker.ts";
@@ -27,7 +28,9 @@ import type { RecoveryWatchdog } from "../orchestration/recovery_watchdog.ts";
 import type { NotificationManager } from "../execution/notifications.ts";
 import type { RoutineManager } from "../execution/routines.ts";
 import type { SideChatManager } from "../execution/side_chats.ts";
-import type { WorkSessionManager } from "../execution/work_sessions.ts";
+import {
+  VALID_EXECUTOR_CHOICES, VALID_NODE_POLICIES, type WorkExecutorChoice, type WorkSessionManager,
+} from "../execution/work_sessions.ts";
 import type { BrowserAdapter, MemoryKind, MemoryModule } from "../extensions/types.ts";
 import type { DocKey, IdentityStore } from "../identity/identity_store.ts";
 import type { ModelSettings, ModelSettingsManager } from "../providers/model_settings.ts";
@@ -54,6 +57,7 @@ export interface ApiRouterDeps {
   learningWorker?: LearningWorker; recoveryWatchdog?: RecoveryWatchdog; forgetAndBackup?: ForgetAndBackupService;
   multiDeviceSync?: MultiDeviceSyncService; objectRegistry?: ObjectRegistryService;
   executorRouter?: WorkExecutorRouter;
+  acpCapabilityStore?: AcpCapabilityStore;
   traceStore?: TraceStore;
   traceQueries?: TraceQueryService;
   getConnectedDevices?: () => ConnectedDeviceSnapshot[];
@@ -980,19 +984,29 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       parentSessionId?: string; title?: string; goal?: string; dataClass?: string;
       profile?: string; executor?: string; acpAgentId?: string; cwd?: string; hardBudget?: boolean;
       projectId?: string; taskKind?: string;
+      handoffFromWorkSessionId?: string; nodeId?: string; nodePolicy?: string;
+      allowRestrictedModelEgress?: boolean;
     }>(req);
     if (!b.title?.trim() || !b.goal?.trim()) return err("`title` and `goal` are required.");
-    const validExec = b.executor === "internal" || b.executor === "acp" || b.executor === "agy_cli"
-      || (typeof b.executor === "string" && VALID_ACP_AGENT_IDS.has(b.executor as AcpAgentPresetId));
+    if (b.nodePolicy !== undefined && (typeof b.nodePolicy !== "string" || !VALID_NODE_POLICIES.has(b.nodePolicy as NodeExecutionPolicy))) {
+      return err("`nodePolicy` must be one of 'local' | 'any_online' | 'pinned_node'.");
+    }
+    const validExec = typeof b.executor === "string" && VALID_EXECUTOR_CHOICES.has(b.executor);
+    const validAgentId = typeof b.acpAgentId === "string"
+      && (VALID_ACP_AGENT_IDS.has(b.acpAgentId as AcpAgentPresetId) || b.acpAgentId === "pi");
     const { workSession, completion } = deps.workSessions.spawnWorkSession({
       parentSessionId: b.parentSessionId ?? null, title: b.title, goal: b.goal, dataClass: parseClass(b.dataClass) ?? "personal",
       profile: b.profile === "coding" ? "coding" : "general",
-      executor: validExec ? (b.executor as "internal" | "acp" | "agy_cli" | AcpAgentPresetId) : undefined,
-      acpAgentId: typeof b.acpAgentId === "string" && VALID_ACP_AGENT_IDS.has(b.acpAgentId as AcpAgentPresetId) ? b.acpAgentId : undefined,
+      executor: validExec ? (b.executor as WorkExecutorChoice) : undefined,
+      acpAgentId: validAgentId ? b.acpAgentId : undefined,
       cwd: typeof b.cwd === "string" ? b.cwd : undefined,
       hardBudget: b.hardBudget === true,
       projectId: typeof b.projectId === "string" ? b.projectId : undefined,
       taskKind: typeof b.taskKind === "string" ? b.taskKind : undefined,
+      handoffFromWorkSessionId: typeof b.handoffFromWorkSessionId === "string" ? b.handoffFromWorkSessionId : undefined,
+      nodeId: typeof b.nodeId === "string" ? b.nodeId : undefined,
+      nodePolicy: typeof b.nodePolicy === "string" ? (b.nodePolicy as NodeExecutionPolicy) : undefined,
+      allowRestrictedModelEgress: b.allowRestrictedModelEgress === true,
     });
     if (url.searchParams.get("sync") === "true") { await completion; return json({ detail: deps.workSessions.getWorkSessionDetail(workSession.id) }, 201); }
     completion.catch(() => undefined);
@@ -1353,6 +1367,18 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       const patch = await readJson<Record<string, unknown>>(req);
       return json(deps.executorRouter.updateSettings(patch));
     }
+    const profileM = /^\/api\/settings\/executors\/profiles\/([^/]+)$/.exec(p);
+    if (profileM && m === "PUT") {
+      const agentId = decodeURIComponent(profileM[1]!);
+      if (!VALID_ACP_AGENT_IDS.has(agentId as AcpAgentPresetId)) {
+        return err(`Unsupported acpAgentId: ${agentId}`, 400);
+      }
+      const patch = await readJson<Partial<AcpAgentProfile>>(req);
+      if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+        return err("Profile update payload must be a JSON object.", 400);
+      }
+      return json(deps.executorRouter.updateProfile(agentId as AcpAgentPresetId, patch));
+    }
     if ((p === "/api/settings/executors/acp/probe" || p === "/api/settings/executors/agy/probe") && m === "POST") {
       const body = await readJson<{ agentId?: string }>(req).catch(() => ({ agentId: undefined }));
       const agentId = body?.agentId && VALID_ACP_AGENT_IDS.has(body.agentId as AcpAgentPresetId)
@@ -1361,6 +1387,17 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       const acpStatus = deps.executorRouter.probeStatus(agentId);
       return json({ acpStatus });
     }
+  }
+  if (p === "/api/executors/roster" && m === "GET") {
+    if (!deps.acpCapabilityStore) return err("ACP capability store unavailable.", 503);
+    return json(deps.acpCapabilityStore.getRosterSnapshot());
+  }
+  if (p === "/api/executors/capabilities/refresh" && m === "POST") {
+    if (!deps.acpCapabilityStore) return err("ACP capability store unavailable.", 503);
+    const body = req.headers.get("content-length") === "0"
+      ? {}
+      : await readJson<{ writeWiki?: boolean }>(req).catch(() => ({ writeWiki: false }));
+    return json(deps.acpCapabilityStore.refreshStatuses({ writeWiki: body?.writeWiki === true }));
   }
 
   // --- Reserved Multi-Device Offline-First & Bidirectional Sync Endpoints ---

@@ -276,6 +276,108 @@ export interface SyncMergeReport {
   rebuiltIndexCount: number;
 }
 
+// --- Multi-ACP Orchestration, Cross-Worker Handoff & Multi-Device Execution Contracts ---
+
+export type NodeExecutionPolicy = "local" | "any_online" | "pinned_node";
+
+export interface DeviceNodeCapability {
+  nodeId: string;
+  label: string;
+  platform: DevicePlatform;
+  online: boolean;
+  isLocal: boolean;
+  lastSeenAt: string;
+  acpAgents: string[];
+  capabilities?: {
+    localFiles?: boolean;
+    localBrowser?: boolean;
+    applePim?: boolean;
+    localModels?: boolean;
+    worktreeIsolation?: boolean;
+  };
+}
+
+export interface WorkHandoffContext {
+  sourceWorkSessionId: string;
+  sourceTitle: string;
+  sourceExecutor: string | null;
+  sourceAgentId: string | null;
+  sourceStatus: SessionStatus;
+  worktreePath: string | null;
+  branch: string | null;
+  changedFiles: string[];
+  diffSummary?: string | null;
+  artifactSummary: string | null;
+  deliverySummary: string | null;
+}
+
+export interface WorkCompletionOutcome {
+  workSessionId: string;
+  status: string;
+  executor: string;
+  agentId?: string | null;
+  nodeId: string;
+  taskKind?: string | null;
+  durationMs: number;
+  errorText?: string | null;
+}
+
+export interface AcpTaskKindStats {
+  totalRuns: number;
+  completedRuns: number;
+  failedRuns: number;
+  pausedRuns: number;
+  reworkCount: number;
+  avgDurationMs: number;
+}
+
+export interface AcpEmpiricalStats {
+  totalRuns: number;
+  completedRuns: number;
+  failedRuns: number;
+  pausedRuns: number;
+  reworkCount: number;
+  avgDurationMs: number;
+  byTaskKind: Record<string, AcpTaskKindStats>;
+  lastRunAt: string | null;
+}
+
+export interface AcpRosterEntry {
+  nodeId: string;
+  agentId: string;
+  displayName: string;
+  enabled: boolean;
+  roleTag: string;
+  model: string;
+  mode: string;
+  effort: string;
+  sandbox: boolean;
+  worktreeIsolation: boolean;
+  available: boolean;
+  authenticated: boolean;
+  ready: boolean;
+  version: string | null;
+  previousVersion: string | null;
+  binaryPath: string | null;
+  commandPreview: string;
+  detail: string;
+  needsResearch: boolean;
+  versionChangedAt: string | null;
+  lastProbedAt: string | null;
+  stats: AcpEmpiricalStats;
+}
+
+export interface AcpCapabilityRosterSnapshot {
+  generatedAt: string;
+  defaultNodeId: string;
+  defaultAgentId: string;
+  codingExecutor: "internal" | "acp";
+  entries: AcpRosterEntry[];
+  readyCount: number;
+  needsResearchAgents: string[];
+  nodes?: DeviceNodeCapability[];
+}
+
 export interface CognitiveVisibility {
   kind: "global" | "project" | "side_chat";
   id?: string;
