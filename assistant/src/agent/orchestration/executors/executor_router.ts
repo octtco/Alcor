@@ -1,12 +1,14 @@
 import type { KernelDatabase } from "../../../kernel/db.ts";
-import type { BudgetCapMode, ExecutorCapabilities } from "../../../types.ts";
+import type { BudgetCapMode, ExecutorCapabilities, NodeExecutionPolicy } from "../../../types.ts";
 import type { TaskExecutionRequest, TaskExecutionResult, TaskExecutor } from "../../extensions/types.ts";
+import type { DeviceNodeHub } from "../device_node_hub.ts";
 import { AcpExecutor, type AcpEffortLevel, type AcpExecutionMode } from "./acp_executor.ts";
 import {
   ALL_ACP_AGENT_IDS, createDefaultAcpAgentProfile, createDefaultAcpProfiles, DEFAULT_ACP_NODE_ID,
   detectSensitiveAcpArgs, listAcpAgentPresets, parseArgsString, redactAcpCommandPreview, VALID_ACP_AGENT_IDS,
   type AcpAgentPresetId, type AcpAgentPresetMeta, type AcpAgentProfile, type AcpAgentStatus,
 } from "./acp_registry.ts";
+import { RemoteNodeExecutor } from "./remote_node_executor.ts";
 
 export type CodingExecutorId = "internal" | "acp";
 
@@ -318,14 +320,18 @@ export class WorkExecutorRouter implements TaskExecutor {
   private readonly activeBySession = new Map<string, TaskExecutor>();
   private readonly cachedStatuses = new Map<AcpAgentPresetId, AcpAgentStatus>();
   private readonly defaultCodingExecutor: CodingExecutorId;
+  private readonly deviceNodeHub?: DeviceNodeHub;
+  public readonly remoteNodeExecutor?: RemoteNodeExecutor;
 
   constructor(
     private readonly db: KernelDatabase,
     private readonly internalExecutor: TaskExecutor,
     public readonly acpExecutor: AcpExecutor,
-    options: { defaultCodingExecutor?: CodingExecutorId } = {},
+    options: { defaultCodingExecutor?: CodingExecutorId; deviceNodeHub?: DeviceNodeHub } = {},
   ) {
     this.defaultCodingExecutor = options.defaultCodingExecutor ?? "internal";
+    this.deviceNodeHub = options.deviceNodeHub;
+    this.remoteNodeExecutor = options.deviceNodeHub ? new RemoteNodeExecutor(options.deviceNodeHub) : undefined;
     this.syncAcpConfig();
   }
 
@@ -526,7 +532,74 @@ export class WorkExecutorRouter implements TaskExecutor {
     }
   }
 
-  public resolveExecutionTarget(params: { profile?: "general" | "coding"; explicitExecutor?: string; acpAgentId?: string; allowDisabled?: boolean }): {
+  private localHasAgent(settings: ExternalExecutorSettings, agentId: AcpAgentPresetId): boolean {
+    const profile = settings.acpProfiles[agentId];
+    if (profile && profile.enabled === false) return false;
+    const status = this.cachedStatuses.get(agentId) ?? this.acpExecutor.checkStatus(agentId);
+    this.cachedStatuses.set(agentId, status);
+    return Boolean(status.available && status.authenticated);
+  }
+
+  public resolveNodeRoute(params: {
+    profile?: "general" | "coding";
+    explicitExecutor?: string;
+    acpAgentId?: string;
+    nodeId?: string;
+    nodePolicy?: NodeExecutionPolicy;
+  }): {
+    status: "ready" | "offline" | "unavailable";
+    targetNodeId: string;
+    isLocal: boolean;
+    reason?: string;
+  } {
+    const settings = this.getSettings();
+    const selected = this.pickExecutor(params.profile, params.explicitExecutor, params.acpAgentId, settings);
+    if (selected !== this.acpExecutor) {
+      return { status: "ready", targetNodeId: DEFAULT_ACP_NODE_ID, isLocal: true };
+    }
+    const rawRequestedNodeId = params.nodeId?.trim() || undefined;
+    const requestedNodeId = rawRequestedNodeId && rawRequestedNodeId.toLowerCase() === DEFAULT_ACP_NODE_ID
+      ? DEFAULT_ACP_NODE_ID
+      : rawRequestedNodeId;
+    const requestedPolicy: NodeExecutionPolicy = params.nodePolicy ?? (requestedNodeId && requestedNodeId !== DEFAULT_ACP_NODE_ID ? "pinned_node" : "local");
+    const wantsRemoteResolution = Boolean(
+      this.deviceNodeHub
+      && (requestedPolicy === "pinned_node"
+        || requestedPolicy === "any_online"
+        || (requestedNodeId && requestedNodeId !== DEFAULT_ACP_NODE_ID)),
+    );
+    if (!wantsRemoteResolution || !this.deviceNodeHub) {
+      return { status: "ready", targetNodeId: DEFAULT_ACP_NODE_ID, isLocal: true };
+    }
+    const targetAgentId = this.resolveTargetAcpAgentId(settings, params.explicitExecutor, params.acpAgentId);
+    const effectiveNodeId = requestedPolicy === "any_online" && requestedNodeId === DEFAULT_ACP_NODE_ID
+      ? undefined
+      : requestedNodeId;
+    const resolved = this.deviceNodeHub.resolveTargetNode({
+      nodeId: effectiveNodeId,
+      nodePolicy: requestedPolicy,
+      agentId: targetAgentId,
+      localHasAgent: (aid) => this.localHasAgent(settings, aid),
+    });
+    if (resolved.status === "ready") {
+      return { status: "ready", targetNodeId: resolved.targetNodeId, isLocal: resolved.isLocal };
+    }
+    return {
+      status: resolved.status,
+      targetNodeId: resolved.targetNodeId,
+      isLocal: false,
+      reason: resolved.reason,
+    };
+  }
+
+  public resolveExecutionTarget(params: {
+    profile?: "general" | "coding";
+    explicitExecutor?: string;
+    acpAgentId?: string;
+    allowDisabled?: boolean;
+    nodeId?: string;
+    nodePolicy?: NodeExecutionPolicy;
+  }): {
     executorName: string;
     budgetCapMode: BudgetCapMode;
     isExternal: boolean;
@@ -534,9 +607,19 @@ export class WorkExecutorRouter implements TaskExecutor {
     const settings = this.getSettings();
     const selected = this.pickExecutor(params.profile, params.explicitExecutor, params.acpAgentId, settings);
     const isExternal = selected === this.acpExecutor;
-    if (isExternal && params.allowDisabled !== true) {
-      const targetAgentId = this.resolveTargetAcpAgentId(settings, params.explicitExecutor, params.acpAgentId);
-      this.assertAcpAgentEnabled(settings, targetAgentId);
+    if (isExternal) {
+      const route = this.resolveNodeRoute(params);
+      if (this.remoteNodeExecutor && !route.isLocal) {
+        return {
+          executorName: this.remoteNodeExecutor.name,
+          budgetCapMode: this.remoteNodeExecutor.budgetCapMode,
+          isExternal: true,
+        };
+      }
+      if (params.allowDisabled !== true) {
+        const targetAgentId = this.resolveTargetAcpAgentId(settings, params.explicitExecutor, params.acpAgentId);
+        this.assertAcpAgentEnabled(settings, targetAgentId);
+      }
     }
     return {
       executorName: selected.name,
@@ -570,12 +653,27 @@ export class WorkExecutorRouter implements TaskExecutor {
     let profile: "general" | "coding" = "general";
     let explicitExecutor: string | undefined;
     let explicitAgentId: string | undefined = request.agentId;
+    let nodeId: string | undefined = request.nodeId?.trim() || request.targetDeviceId?.trim() || undefined;
+    let nodePolicy: NodeExecutionPolicy | undefined = request.nodePolicy;
     try {
-      const spec = JSON.parse(request.workSession.taskSpecJson ?? "{}") as { profile?: string; executor?: string; acpAgentId?: string };
+      const spec = JSON.parse(request.workSession.taskSpecJson ?? "{}") as {
+        profile?: string;
+        executor?: string;
+        acpAgentId?: string;
+        nodeId?: string;
+        nodePolicy?: string;
+      };
       if (spec.profile === "coding") profile = "coding";
       if (typeof spec.executor === "string") explicitExecutor = spec.executor;
       if (typeof spec.acpAgentId === "string" && spec.acpAgentId.trim()) explicitAgentId = spec.acpAgentId.trim();
       else if (explicitExecutor && VALID_ACP_AGENT_IDS.has(explicitExecutor as AcpAgentPresetId)) explicitAgentId = explicitExecutor;
+      if (!nodeId && typeof spec.nodeId === "string" && spec.nodeId.trim()) nodeId = spec.nodeId.trim();
+      if (
+        !nodePolicy
+        && (spec.nodePolicy === "local" || spec.nodePolicy === "any_online" || spec.nodePolicy === "pinned_node")
+      ) {
+        nodePolicy = spec.nodePolicy;
+      }
     } catch {
       // Malformed taskSpecJson falls back to general
     }
@@ -585,6 +683,50 @@ export class WorkExecutorRouter implements TaskExecutor {
     const chosen = this.pickExecutor(profile, explicitExecutor, explicitAgentId, settings);
     if (chosen === this.acpExecutor) {
       const targetAgentId = this.resolveTargetAcpAgentId(settings, explicitExecutor, explicitAgentId);
+      if (this.deviceNodeHub && this.remoteNodeExecutor) {
+        const route = this.resolveNodeRoute({
+          profile,
+          explicitExecutor,
+          acpAgentId: explicitAgentId,
+          nodeId,
+          nodePolicy,
+        });
+        if (route.status === "offline") {
+          return {
+            outputText: "",
+            toolExecutions: [],
+            aborted: false,
+            deviceOffline: true,
+            waitingForNodeId: route.targetNodeId,
+            nodeId: route.targetNodeId,
+            error: route.reason,
+          };
+        }
+        if (route.status === "unavailable") {
+          return {
+            outputText: "",
+            toolExecutions: [],
+            aborted: false,
+            nodeId: route.targetNodeId,
+            error: route.reason,
+          };
+        }
+        if (!route.isLocal) {
+          this.activeBySession.set(request.workSession.id, this.remoteNodeExecutor);
+          try {
+            return await this.remoteNodeExecutor.execute({
+              ...request,
+              agentId: targetAgentId,
+              nodeId: route.targetNodeId,
+              nodePolicy: "pinned_node",
+            });
+          } finally {
+            if (this.activeBySession.get(request.workSession.id) === this.remoteNodeExecutor) {
+              this.activeBySession.delete(request.workSession.id);
+            }
+          }
+        }
+      }
       const targetProfile = settings.acpProfiles[targetAgentId];
       if (targetProfile && targetProfile.enabled === false) {
         return {
@@ -614,12 +756,14 @@ export class WorkExecutorRouter implements TaskExecutor {
   public cancel(sessionId: string): boolean {
     const active = this.activeBySession.get(sessionId);
     if (active?.cancel) return active.cancel(sessionId);
+    const r = this.remoteNodeExecutor?.cancel(sessionId) ?? false;
     const a = this.acpExecutor.cancel(sessionId);
     const b = this.internalExecutor.cancel?.(sessionId) ?? false;
-    return a || b;
+    return r || a || b;
   }
 
   public async dispose(): Promise<void> {
+    this.remoteNodeExecutor?.dispose();
     await this.acpExecutor.dispose();
   }
 }

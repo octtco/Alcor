@@ -1094,6 +1094,7 @@ export type RuntimeEvent = (
   | { type: "side_chat.updated"; sideChat: SideChatRecord }
   | { type: "inbox.updated"; botId?: string; approvalId: string }
   | { type: "work.updated"; sessionId: string; status: SessionStatus; factCard?: StructuredFactCard }
+  | { type: "device.updated"; nodeId: string; online: boolean; label?: string; platform?: DevicePlatform; reason?: string }
   | { type: "sync.resync_required"; reason: string; oldestEventSeq: number; latestEventSeq: number }
   | { type: "system.status"; status: Record<string, unknown> }
 ) & RuntimeEventEnvelope;

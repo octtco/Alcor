@@ -231,6 +231,30 @@ export function createAcpRosterContextContributor(
   };
 }
 
+export function createDeviceNodesContextContributor(
+  hub: { renderNodesForPrompt: (opts?: { maxChars?: number }) => string },
+): ContextContributor {
+  return {
+    name: "device_nodes",
+    contribute: ({ session, scope }) => {
+      if (session.kind !== "bot" || scope === "public_only") return null;
+      let raw: string;
+      try {
+        raw = hub.renderNodesForPrompt({ maxChars: 900 });
+      } catch {
+        // Device node status rendering never blocks a turn.
+        return null;
+      }
+      const trimmed = typeof raw === "string" ? raw.trim() : "";
+      if (!trimmed || detectInlineSecretPattern([trimmed])) return null;
+      const text = trimmed.startsWith("[DEVICE NODES]")
+        ? trimmed
+        : `[DEVICE NODES]\n${trimmed}\n[/DEVICE NODES]`;
+      return { text, dataClass: "public" };
+    },
+  };
+}
+
 export type DreamNoticeSource =
   | { consumePendingTailNotices: (sessionId: string) => readonly string[] | null | undefined }
   | ((sessionId: string) => readonly string[] | null | undefined);

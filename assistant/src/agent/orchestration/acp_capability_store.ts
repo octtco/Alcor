@@ -14,6 +14,7 @@ import {
   type AcpAgentPresetId, type AcpAgentStatus,
 } from "./executors/acp_registry.ts";
 import type { CodingExecutorId, WorkExecutorRouter } from "./executors/executor_router.ts";
+import type { DeviceNodeHub, DeviceNodeView } from "./device_node_hub.ts";
 
 export interface AcpTaskKindStats {
   totalRuns: number;
@@ -293,13 +294,22 @@ function formatDurationShort(ms: number): string {
  * - Optionally syncs readable Vault-valid Wiki cards under `memory/wiki/global/agents/` when explicitly requested.
  */
 export class AcpCapabilityStore {
+  private readonly deviceNodeHub?: DeviceNodeHub;
+
   constructor(
     private readonly db: KernelDatabase,
     private readonly executorRouter: WorkExecutorRouter,
     private readonly feedbackLedger: FeedbackLedger,
     private readonly traceStore?: TraceStore,
     private readonly cognitiveIndex?: CognitiveIndex,
-  ) {}
+    deviceNodeHubOrOptions?: DeviceNodeHub | { deviceNodeHub?: DeviceNodeHub },
+  ) {
+    if (deviceNodeHubOrOptions && typeof (deviceNodeHubOrOptions as DeviceNodeHub).getNode === "function") {
+      this.deviceNodeHub = deviceNodeHubOrOptions as DeviceNodeHub;
+    } else if (deviceNodeHubOrOptions && typeof deviceNodeHubOrOptions === "object" && "deviceNodeHub" in deviceNodeHubOrOptions) {
+      this.deviceNodeHub = deviceNodeHubOrOptions.deviceNodeHub;
+    }
+  }
 
   private loadState(): PersistedCapabilityState {
     const raw = this.db.getState(STATE_KEY);
@@ -387,7 +397,7 @@ export class AcpCapabilityStore {
     if (exec && VALID_ACP_AGENT_IDS.has(exec as AcpAgentPresetId)) {
       return exec as AcpAgentPresetId;
     }
-    if (exec === "acp" || exec === "acp_orchestrator" || exec === "agy_cli") {
+    if (exec === "acp" || exec === "acp_orchestrator" || exec === "remote_node_acp" || exec === "agy_cli") {
       return defaultAgentId;
     }
     return null;
@@ -408,9 +418,12 @@ export class AcpCapabilityStore {
       const key = makeCardKey(nodeId, agentId);
 
       // Remove stale capability cards for this agent from previous nodeIds so migrated profiles
-      // never leave ghost ready entries on superseded nodes.
+      // never leave ghost ready entries on superseded nodes (while preserving registered remote nodes).
       for (const [existingKey, existingCard] of Object.entries(state.cards)) {
-        if (existingCard.agentId === agentId && existingKey !== key) {
+        const existingRemote = existingCard.nodeId !== DEFAULT_ACP_NODE_ID
+          ? this.deviceNodeHub?.getNode(existingCard.nodeId)
+          : null;
+        if (existingCard.agentId === agentId && existingKey !== key && !(existingRemote && !existingRemote.isLocal)) {
           delete state.cards[existingKey];
         }
       }
@@ -481,6 +494,112 @@ export class AcpCapabilityStore {
       this.syncWikiSummaries(snapshot);
     }
     return snapshot;
+  }
+
+  /** Syncs ACP agent capabilities reported by an online remote device node (zero disk write if unchanged). */
+  public syncRemoteNodeCapabilities(node: DeviceNodeView): void {
+    if (node.isLocal) return;
+    const nodeId = normalizeNodeId(node.nodeId);
+    if (nodeId === DEFAULT_ACP_NODE_ID) return;
+
+    const now = new Date().toISOString();
+    const state = this.loadState();
+    let changed = false;
+    const seenAgents = new Set<AcpAgentPresetId>();
+
+    for (const cap of node.capabilities.acpAgents) {
+      const agentId = cap.agentId;
+      if (!VALID_ACP_AGENT_IDS.has(agentId)) continue;
+      seenAgents.add(agentId);
+
+      const key = makeCardKey(nodeId, agentId);
+      const prev = state.cards[key];
+      const nextAvailable = Boolean(cap.available);
+      const nextAuthenticated = Boolean(cap.authenticated);
+      const nextVersion = typeof cap.version === "string" && cap.version.trim() ? cap.version.trim() : null;
+      const nextBinaryPath = typeof cap.binaryPath === "string" && cap.binaryPath.trim() ? cap.binaryPath.trim() : null;
+      const nextDetail = typeof cap.detail === "string" ? cap.detail.trim() : "";
+
+      const prevKnownVersion = prev?.lastKnownVersion ?? prev?.version ?? null;
+      const versionChanged = Boolean(prevKnownVersion && nextVersion && prevKnownVersion !== nextVersion);
+
+      const differs = !prev
+        || prev.available !== nextAvailable
+        || prev.authenticated !== nextAuthenticated
+        || prev.version !== nextVersion
+        || prev.binaryPath !== nextBinaryPath
+        || prev.detail !== nextDetail
+        || versionChanged;
+
+      if (!differs) continue;
+
+      state.cards[key] = {
+        nodeId,
+        agentId,
+        available: nextAvailable,
+        authenticated: nextAuthenticated,
+        version: nextVersion,
+        lastKnownVersion: nextVersion ?? prevKnownVersion,
+        previousVersion: versionChanged ? prevKnownVersion : (prev?.previousVersion ?? null),
+        binaryPath: nextBinaryPath,
+        commandPreview: prev?.commandPreview ?? "",
+        detail: nextDetail,
+        needsResearch: versionChanged ? true : (prev?.needsResearch ?? false),
+        versionChangedAt: versionChanged ? now : (prev?.versionChangedAt ?? null),
+        lastProbedAt: now,
+      };
+      changed = true;
+
+      if (versionChanged && prevKnownVersion && nextVersion) {
+        this.db.appendAuditEvent({
+          eventType: "acp.agent_version_changed",
+          actor: "system",
+          dataClass: "public",
+          payload: {
+            nodeId,
+            agentId,
+            previousVersion: prevKnownVersion,
+            version: nextVersion,
+            binaryPath: nextBinaryPath,
+          },
+        });
+      }
+    }
+
+    for (const card of Object.values(state.cards)) {
+      if (card.nodeId !== nodeId || seenAgents.has(card.agentId)) continue;
+      if (card.available || card.authenticated) {
+        card.available = false;
+        card.authenticated = false;
+        card.detail = "远程节点未上报该代理。";
+        card.lastProbedAt = now;
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      this.saveState(state);
+    }
+  }
+
+  /** Marks cached capability cards for a disconnected remote node as offline (zero disk write on no-op). */
+  public markRemoteNodeOffline(nodeId: string): void {
+    const normalized = normalizeNodeId(nodeId);
+    if (normalized === DEFAULT_ACP_NODE_ID) return;
+
+    const state = this.loadState();
+    const offlineDetail = `节点 ${normalized} 当前离线`;
+    let changed = false;
+    for (const card of Object.values(state.cards)) {
+      if (card.nodeId !== normalized) continue;
+      if (card.detail !== offlineDetail) {
+        card.detail = offlineDetail;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.saveState(state);
+    }
   }
 
   /** Marks a version-changed agent's capability research as completed, clearing `needsResearch`. */
@@ -661,6 +780,7 @@ export class AcpCapabilityStore {
       ].find((id) => VALID_ACP_AGENT_IDS.has(id as AcpAgentPresetId)) as AcpAgentPresetId | undefined;
 
       const isAcpExecutor = row.executor_name === "acp_orchestrator"
+        || row.executor_name === "remote_node_acp"
         || spec.executor === "acp"
         || spec.executor === "agy_cli"
         || Boolean(candidateAgent);
@@ -762,13 +882,23 @@ export class AcpCapabilityStore {
       const persisted = state.cards[key];
       const available = persisted?.available ?? false;
       const authenticated = persisted?.authenticated ?? false;
-      const ready = Boolean(profile.enabled && available && authenticated);
+      const remoteNode = nodeId !== DEFAULT_ACP_NODE_ID ? this.deviceNodeHub?.getNode(nodeId) : null;
+      const isRegisteredRemote = Boolean(remoteNode && !remoteNode.isLocal);
+      const enabled = isRegisteredRemote
+        ? Boolean(profile.enabled && remoteNode!.enabled && !remoteNode!.revoked)
+        : profile.enabled;
+      const ready = isRegisteredRemote
+        ? Boolean(remoteNode!.online && enabled && available && authenticated)
+        : Boolean(profile.enabled && available && authenticated);
+      const detail = isRegisteredRemote && !remoteNode!.online
+        ? `节点 ${nodeId} 当前离线`
+        : (persisted?.detail ?? (persisted ? "" : "尚未探测该代理状态。"));
 
       entries.push({
         nodeId,
         agentId,
         displayName: preset.displayName,
-        enabled: profile.enabled,
+        enabled,
         roleTag: profile.roleTag,
         model: profile.model,
         mode: profile.mode,
@@ -782,7 +912,7 @@ export class AcpCapabilityStore {
         previousVersion: persisted?.previousVersion ?? null,
         binaryPath: persisted?.binaryPath ?? (profile.binaryPath || null),
         commandPreview: redactAcpCommandPreview(persisted?.commandPreview ?? ""),
-        detail: persisted?.detail ?? (persisted ? "" : "尚未探测该代理状态。"),
+        detail,
         needsResearch: persisted?.needsResearch ?? false,
         versionChangedAt: persisted?.versionChangedAt ?? null,
         lastProbedAt: persisted?.lastProbedAt ?? null,
@@ -790,18 +920,27 @@ export class AcpCapabilityStore {
       });
     }
 
-    // Preserve additional non-local node cards (future multi-device hub-and-spoke nodes),
-    // but never reuse a migrated profile's enabled flag to mark stale/unconfigured nodes ready.
+    // Preserve additional non-local node cards (registered remote device nodes reflect live online/enabled state;
+    // unregistered/stale/revoked nodes remain disabled & not ready for backward compatibility).
     for (const [key, persisted] of Object.entries(state.cards)) {
       if (seenKeys.has(key)) continue;
       seenKeys.add(key);
       const profile = settings.acpProfiles[persisted.agentId];
       const preset = getAcpAgentPreset(persisted.agentId);
+      const remoteNode = persisted.nodeId !== DEFAULT_ACP_NODE_ID ? this.deviceNodeHub?.getNode(persisted.nodeId) : null;
+      const isActiveRemote = Boolean(remoteNode && !remoteNode.isLocal && !remoteNode.revoked);
+      const enabled = isActiveRemote ? remoteNode!.enabled : false;
+      const ready = isActiveRemote
+        ? Boolean(remoteNode!.online && remoteNode!.enabled && persisted.available && persisted.authenticated)
+        : false;
+      const detail = isActiveRemote && !remoteNode!.online
+        ? `节点 ${remoteNode!.nodeId} 当前离线`
+        : persisted.detail;
       entries.push({
         nodeId: persisted.nodeId,
         agentId: persisted.agentId,
         displayName: preset.displayName,
-        enabled: false,
+        enabled,
         roleTag: profile.roleTag,
         model: profile.model,
         mode: profile.mode,
@@ -810,13 +949,13 @@ export class AcpCapabilityStore {
         worktreeIsolation: profile.worktreeIsolation,
         available: persisted.available,
         authenticated: persisted.authenticated,
-        ready: false,
+        ready,
         version: persisted.version,
         previousVersion: persisted.previousVersion,
         binaryPath: persisted.binaryPath,
         commandPreview: redactAcpCommandPreview(persisted.commandPreview),
-        detail: persisted.detail,
-        needsResearch: false,
+        detail,
+        needsResearch: isActiveRemote ? persisted.needsResearch : false,
         versionChangedAt: persisted.versionChangedAt,
         lastProbedAt: persisted.lastProbedAt,
         stats: finalizeAccumulator(statsByKey.get(key)),

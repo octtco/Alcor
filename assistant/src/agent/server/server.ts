@@ -2,11 +2,13 @@ import { randomUUID } from "node:crypto";
 import type { Server, ServerWebSocket } from "bun";
 import type { ConnectedDeviceSnapshot, DeviceContext } from "../../types.ts";
 import { newSpanId, newTraceId } from "../observability/trace_context.ts";
+import type { DeviceNodeConnectionAuth } from "../orchestration/device_node_hub.ts";
 import { type ApiRouterDeps, extractDeviceContext, handleApiRequest } from "./routes.ts";
 
 export interface AssistantServerOptions { host: string; port: number; deps: ApiRouterDeps; apiToken?: string; }
 
-export interface WsClientData {
+export interface WsUiClientData {
+  kind: "client";
   connectionId: string;
   device: DeviceContext;
   connectedAt: string;
@@ -15,6 +17,15 @@ export interface WsClientData {
   activeSessionId?: string;
   afterEventSeq?: number;
 }
+
+export interface WsDeviceNodeData {
+  kind: "node";
+  connectionId: string;
+  auth: DeviceNodeConnectionAuth;
+  connectedAt: string;
+}
+
+export type WsClientData = WsUiClientData | WsDeviceNodeData;
 
 export interface RunningAssistantServer {
   server: Server<WsClientData>;
@@ -39,7 +50,8 @@ function isAuthorized(req: Request, url: URL, expectedToken?: string): boolean {
 }
 
 export function createAssistantServer(options: AssistantServerOptions): RunningAssistantServer {
-  const sockets = new Set<ServerWebSocket<WsClientData>>();
+  const sockets = new Set<ServerWebSocket<WsUiClientData>>();
+  const nodeSockets = new Set<ServerWebSocket<WsDeviceNodeData>>();
   const unsubscribe = options.deps.runtime.subscribeEnveloped((event) => {
     const payload = JSON.stringify(event);
     for (const ws of sockets) {
@@ -53,6 +65,36 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
     idleTimeout: 120,
     async fetch(req, bunServer) {
       const url = new URL(req.url);
+      if (url.pathname === "/ws/node") {
+        if (!options.deps.deviceNodeHub) {
+          return Response.json({ error: "Device node hub unavailable." }, { status: 503 });
+        }
+        const authHeader = req.headers.get("Authorization")?.trim() ?? "";
+        const headerToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+        const queryToken = url.searchParams.get("token")?.trim() ?? "";
+        const bearerToken = headerToken || queryToken || null;
+        const nodeIdHint = url.searchParams.get("nodeId")?.trim() || null;
+        const authResult = options.deps.deviceNodeHub.authenticateConnection({
+          bearerToken,
+          nodeIdHint,
+          hubApiToken: options.apiToken ?? null,
+        });
+        if (!authResult.ok) {
+          return Response.json({ error: authResult.error }, { status: authResult.status });
+        }
+        const remoteAddress = bunServer.requestIP(req)?.address ?? null;
+        const data: WsDeviceNodeData = {
+          kind: "node",
+          connectionId: `nodews_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
+          auth: {
+            authKind: authResult.authKind,
+            boundNodeId: authResult.boundNodeId,
+            remoteAddress,
+          },
+          connectedAt: new Date().toISOString(),
+        };
+        return bunServer.upgrade(req, { data }) ? undefined : new Response("WebSocket upgrade failed", { status: 400 });
+      }
       if (url.pathname === "/ws") {
         if (!isAllowedLocalOrigin(req)) return Response.json({ error: "Forbidden cross-origin request" }, { status: 403 });
         if (!isAuthorized(req, url, options.apiToken)) return Response.json({ error: "Unauthorized" }, { status: 401 });
@@ -60,7 +102,8 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
         const device = extractDeviceContext(req, url) ?? { deviceId: "legacy_client", platform: "unknown" };
         const rawAfter = url.searchParams.get("afterEventSeq");
         const parsedAfter = rawAfter !== null && rawAfter.trim() !== "" ? Number(rawAfter) : undefined;
-        const data: WsClientData = {
+        const data: WsUiClientData = {
+          kind: "client",
           connectionId: `ws_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
           device,
           connectedAt: now,
@@ -84,10 +127,24 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
     },
     websocket: {
       open(ws) {
-        sockets.add(ws);
+        if (ws.data.kind === "node") {
+          const nodeWs = ws as ServerWebSocket<WsDeviceNodeData>;
+          nodeSockets.add(nodeWs);
+          options.deps.deviceNodeHub?.attachSocket(
+            ws.data.connectionId,
+            {
+              send: (payload) => { nodeWs.send(payload); },
+              close: (code, reason) => { nodeWs.close(code, reason); },
+            },
+            ws.data.auth,
+          );
+          return;
+        }
+        const clientWs = ws as ServerWebSocket<WsUiClientData>;
+        sockets.add(clientWs);
         const localDevice = options.deps.db.getLocalDeviceIdentity();
         const latestEventSeq = options.deps.runtime.getLatestEventSeq();
-        ws.send(JSON.stringify({
+        clientWs.send(JSON.stringify({
           type: "system.status",
           eventSeq: latestEventSeq,
           emittedAt: new Date().toISOString(),
@@ -100,11 +157,11 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
           },
         }));
         let gapDetected = false;
-        if (ws.data.afterEventSeq !== undefined) {
-          const replay = options.deps.runtime.getEventsSince(ws.data.afterEventSeq);
+        if (clientWs.data.afterEventSeq !== undefined) {
+          const replay = options.deps.runtime.getEventsSince(clientWs.data.afterEventSeq);
           gapDetected = replay.gapDetected;
           if (replay.gapDetected) {
-            ws.send(JSON.stringify({
+            clientWs.send(JSON.stringify({
               type: "sync.resync_required",
               reason: "cursor_evicted",
               oldestEventSeq: replay.oldestEventSeq,
@@ -114,7 +171,7 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
             }));
           } else {
             for (const ev of replay.events) {
-              try { ws.send(JSON.stringify(ev)); } catch { break; }
+              try { clientWs.send(JSON.stringify(ev)); } catch { break; }
             }
           }
         }
@@ -133,11 +190,11 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
             endedAt: at,
             errorCode: gapDetected ? "ws.cursor_evicted" : null,
             summary: {
-              connectionId: ws.data.connectionId,
-              deviceId: ws.data.device.deviceId,
-              platform: ws.data.device.platform,
-              clientVersion: ws.data.device.clientVersion ?? null,
-              afterEventSeq: ws.data.afterEventSeq ?? null,
+              connectionId: clientWs.data.connectionId,
+              deviceId: clientWs.data.device.deviceId,
+              platform: clientWs.data.device.platform,
+              clientVersion: clientWs.data.device.clientVersion ?? null,
+              afterEventSeq: clientWs.data.afterEventSeq ?? null,
               latestEventSeq,
               gapDetected,
             },
@@ -146,8 +203,12 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
         }
       },
       message(ws, msg) {
-        // Commands use HTTP POST; WS accepts optional lightweight presence heartbeat frames.
         const raw = typeof msg === "string" ? msg : Buffer.from(msg).toString("utf8");
+        if (ws.data.kind === "node") {
+          options.deps.deviceNodeHub?.handleMessage(ws.data.connectionId, raw);
+          return;
+        }
+        // Commands use HTTP POST; WS accepts optional lightweight presence heartbeat frames.
         try {
           const parsed = JSON.parse(raw) as { type?: string; focused?: boolean; activeSessionId?: string };
           if (parsed?.type === "client.presence") {
@@ -157,7 +218,17 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
           }
         } catch { /* ignore non-JSON or unrecognized frames */ }
       },
-      close(ws) { sockets.delete(ws); },
+      close(ws, code, reason) {
+        if (ws.data.kind === "node") {
+          nodeSockets.delete(ws as ServerWebSocket<WsDeviceNodeData>);
+          options.deps.deviceNodeHub?.detachSocket(
+            ws.data.connectionId,
+            reason || `WebSocket closed (${code})`,
+          );
+          return;
+        }
+        sockets.delete(ws as ServerWebSocket<WsUiClientData>);
+      },
     },
   });
 
@@ -180,6 +251,11 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
       unsubscribe();
       for (const ws of sockets) { try { ws.close(); } catch { /* closing */ } }
       sockets.clear();
+      for (const ws of nodeSockets) {
+        try { ws.close(1001, "Server shutting down"); } catch { /* closing */ }
+        options.deps.deviceNodeHub?.detachSocket(ws.data.connectionId, "Server shutting down");
+      }
+      nodeSockets.clear();
       server.stop(true);
     },
   };

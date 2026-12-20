@@ -11,6 +11,7 @@
     "lint": "bun run scripts/verify.ts --only=lint",
     "verify": "bun run scripts/verify.ts",
     "backup": "bun run src/main.ts --backup-only",
-    "trace": "bun run scripts/trace.ts"
+    "trace": "bun run scripts/trace.ts",
+    "node": "bun run src/node/alcor_node_cli.ts"
   }
 }

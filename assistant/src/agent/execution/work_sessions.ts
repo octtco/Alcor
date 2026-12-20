@@ -86,6 +86,9 @@ export interface WorkTaskSpec {
   handoffContext?: WorkHandoffContext | null;
   nodeId?: string;
   nodePolicy?: NodeExecutionPolicy;
+  waitingForNodeId?: string | null;
+  waitingForDeviceSince?: string | null;
+  waitingForDeviceReason?: string | null;
 }
 
 function sanitizeHandoffExcerpt(raw: string | null | undefined, maxChars: number): string | null {
@@ -153,13 +156,20 @@ export function formatCrossWorkerHandoffBlock(ctx: WorkHandoffContext): string {
   return `${clipped}…\n${footer}`;
 }
 
+function normalizeWorkNodeId(raw?: string | null): string {
+  const trimmed = typeof raw === "string" ? raw.trim().slice(0, 80) : "";
+  if (!trimmed || trimmed.toLowerCase() === "local") return "local";
+  return trimmed;
+}
+
 function parseTaskSpec(raw: string | null): WorkTaskSpec {
   if (!raw) return { goal: "", parentSessionId: null, pendingUpdates: [], nodeId: "local", nodePolicy: "local" };
   try {
     const p = JSON.parse(raw) as Partial<WorkTaskSpec>;
-    const rawNodePolicy = typeof p.nodePolicy === "string" && VALID_NODE_POLICIES.has(p.nodePolicy as NodeExecutionPolicy)
+    const parsedNodeId = normalizeWorkNodeId(p.nodeId);
+    const rawNodePolicy: NodeExecutionPolicy = typeof p.nodePolicy === "string" && VALID_NODE_POLICIES.has(p.nodePolicy as NodeExecutionPolicy)
       ? (p.nodePolicy as NodeExecutionPolicy)
-      : "local";
+      : (parsedNodeId !== "local" ? "pinned_node" : "local");
     return {
       goal: typeof p.goal === "string" ? p.goal : "", parentSessionId: typeof p.parentSessionId === "string" ? p.parentSessionId : null,
       pendingUpdates: Array.isArray(p.pendingUpdates) ? p.pendingUpdates : [], profile: p.profile === "coding" ? "coding" : "general",
@@ -197,8 +207,11 @@ function parseTaskSpec(raw: string | null): WorkTaskSpec {
       diffSummary: typeof p.diffSummary === "string" && p.diffSummary.trim() ? p.diffSummary.trim().slice(0, 2000) : null,
       handoffFromWorkSessionId: typeof p.handoffFromWorkSessionId === "string" && p.handoffFromWorkSessionId.trim() ? p.handoffFromWorkSessionId.trim() : null,
       handoffContext: parseHandoffContext(p.handoffContext),
-      nodeId: typeof p.nodeId === "string" && p.nodeId.trim() ? p.nodeId.trim().slice(0, 80) : "local",
+      nodeId: parsedNodeId,
       nodePolicy: rawNodePolicy,
+      waitingForNodeId: typeof p.waitingForNodeId === "string" && p.waitingForNodeId.trim() ? p.waitingForNodeId.trim().slice(0, 80) : null,
+      waitingForDeviceSince: typeof p.waitingForDeviceSince === "string" && p.waitingForDeviceSince.trim() ? p.waitingForDeviceSince.trim() : null,
+      waitingForDeviceReason: typeof p.waitingForDeviceReason === "string" && p.waitingForDeviceReason.trim() ? p.waitingForDeviceReason.trim().slice(0, 400) : null,
     };
   } catch { return { goal: "", parentSessionId: null, pendingUpdates: [], nodeId: "local", nodePolicy: "local" }; }
 }
@@ -604,10 +617,14 @@ export class WorkSessionManager {
       throw new Error(`Invalid nodePolicy: ${String(params.nodePolicy)}`);
     }
     const effectiveExplicitExecutor = resolveExplicitExecutorChoice(params.executor, params.acpAgentId);
+    const nodeId = normalizeWorkNodeId(params.nodeId);
+    const nodePolicy: NodeExecutionPolicy = params.nodePolicy ?? (nodeId !== "local" ? "pinned_node" : "local");
     const target = this.executor.resolveExecutionTarget?.({
       profile: params.profile ?? "general",
       explicitExecutor: effectiveExplicitExecutor,
       acpAgentId: params.acpAgentId?.trim() || undefined,
+      nodeId,
+      nodePolicy,
     }) ?? {
       executorName: this.executor.name,
       budgetCapMode: this.executor.budgetCapMode ?? "hard_cap",
@@ -634,21 +651,47 @@ export class WorkSessionManager {
     const dataClass: StoredDataClass = handoff
       ? (resolveEffectiveDataClass([requestedDataClass, handoff.sourceDataClass]) as StoredDataClass)
       : requestedDataClass;
+    const route = this.executor.resolveNodeRoute?.({
+      profile: params.profile ?? "general",
+      explicitExecutor: effectiveExplicitExecutor,
+      acpAgentId: params.acpAgentId?.trim() || undefined,
+      nodeId,
+      nodePolicy,
+    });
+    if (dataClass === "restricted" && params.allowRestrictedModelEgress !== true && route && !route.isLocal) {
+      throw new Error(`V05: 受限（restricted）后台事务禁止派发到远程设备节点「${route.targetNodeId}」，需显式授权 allowRestrictedModelEgress。`);
+    }
+    if (route?.status === "unavailable") {
+      throw new Error(route.reason ?? `目标设备节点「${route.targetNodeId}」当前不可用，无法执行该后台事务。`);
+    }
     const safeTitle = dataClass === "restricted" ? `受限事务 #${randomUUID().slice(0, 4)}` : params.title.trim().slice(0, 80);
     const projectId = params.projectId?.trim() ? params.projectId.trim().toLowerCase() : null;
     const taskKind = params.taskKind?.trim() ? params.taskKind.trim().toLowerCase() : null;
     const domain = params.domain?.trim() ? params.domain.trim().toLowerCase() : null;
-    const nodeId = params.nodeId?.trim() ? params.nodeId.trim().slice(0, 80) : "local";
-    const nodePolicy: NodeExecutionPolicy = params.nodePolicy ?? "local";
     const temporaryOverrides: TemporaryConstraintOverride[] = (params.temporaryOverrides ?? []).map((ov) => ({
       ...ov, taskRevision: ov.taskRevision ?? 1,
     }));
+    const waitingOffline = route?.status === "offline";
+    const waitingNow = waitingOffline ? new Date().toISOString() : null;
+    const waitingTargetNodeId = waitingOffline ? (route.targetNodeId || nodeId || "any_online") : null;
+    const waitingReason = waitingOffline
+      ? (route.reason?.trim() || `目标设备节点「${waitingTargetNodeId}」当前离线。`).slice(0, 400)
+      : null;
+    const resolvedNodeId = route?.status === "ready" ? route.targetNodeId : nodeId;
     const spec: WorkTaskSpec = {
       goal: params.goal.trim(), parentSessionId: params.parentSessionId ?? null, pendingUpdates: [],
       projectId, taskKind, domain, temporaryOverrides, sharedSideChatRuleIds: params.sharedSideChatRuleIds ?? [],
       profile: params.profile ?? "general", clarificationCount: 0, allowRestrictedModelEgress: params.allowRestrictedModelEgress === true,
-      nodeId,
+      nodeId: resolvedNodeId,
       nodePolicy,
+      ...(waitingOffline && waitingTargetNodeId
+        ? {
+            waitingForNodeId: waitingTargetNodeId,
+            waitingForDeviceSince: waitingNow,
+            waitingForDeviceReason: waitingReason,
+            pauseReason: `等待设备节点「${waitingTargetNodeId}」上线后自动执行（${waitingReason}）`,
+          }
+        : {}),
       ...(params.executor ? { executor: params.executor } : {}),
       ...(params.acpAgentId?.trim() ? { acpAgentId: params.acpAgentId.trim() } : {}),
       ...(params.cwd?.trim() ? { cwd: params.cwd.trim() } : {}),
@@ -660,6 +703,9 @@ export class WorkSessionManager {
       parentSessionId: params.parentSessionId ?? null, projectId, taskKind,
     });
     this.gateway?.pinWorkerSession(workSession.id);
+    if (waitingOffline && waitingTargetNodeId) {
+      this.db.updateSessionStatus(workSession.id, "paused");
+    }
     const locked = this.db.getSession(workSession.id) ?? workSession;
     if (handoff) {
       this.db.appendAuditEvent({
@@ -674,13 +720,44 @@ export class WorkSessionManager {
           sourceAgentId: handoff.context.sourceAgentId,
           targetExecutor: target.executorName,
           targetAgentId: spec.acpAgentId ?? (spec.executor && ACP_AGENT_EXECUTOR_CHOICES.has(spec.executor) ? spec.executor : null),
-          nodeId,
+          nodeId: resolvedNodeId,
           nodePolicy,
           hasWorktree: Boolean(handoff.context.worktreePath),
           changedFileCount: handoff.context.changedFiles.length,
           hasArtifactSummary: Boolean(handoff.context.artifactSummary),
         },
       });
+    }
+    if (waitingOffline && waitingTargetNodeId) {
+      this.db.appendAuditEvent({
+        eventType: "work.waiting_for_device",
+        sessionId: locked.id,
+        actor: "system",
+        dataClass,
+        payload: {
+          workSessionId: locked.id,
+          waitingForNodeId: waitingTargetNodeId,
+          nodePolicy,
+          reason: waitingReason,
+          agentId: spec.acpAgentId ?? (spec.executor && ACP_AGENT_EXECUTOR_CHOICES.has(spec.executor) ? spec.executor : null),
+        },
+      });
+      this.runtime.emit({ type: "work.updated", sessionId: locked.id, status: "paused" });
+      if (params.parentSessionId) {
+        const msg = this.db.insertMessage({
+          sessionId: params.parentSessionId,
+          role: "assistant",
+          status: "committed",
+          dataClass,
+          content: `后台事务「${safeTitle}」已进入排队，等待设备「${waitingTargetNodeId}」上线后将自动恢复执行。`,
+          metadata: {
+            workSessionCard: { workSessionId: locked.id, title: safeTitle, status: "paused" },
+            waitingForDevice: { workSessionId: locked.id, waitingForNodeId: waitingTargetNodeId, since: waitingNow, reason: waitingReason },
+          },
+        });
+        this.runtime.emit({ type: "message.created", sessionId: params.parentSessionId, message: msg });
+      }
+      return { workSession: locked, completion: Promise.resolve() };
     }
     this.runtime.emit({ type: "work.updated", sessionId: locked.id, status: "active" });
 
@@ -753,13 +830,157 @@ export class WorkSessionManager {
     });
   }
 
+  private waitingForDeviceByParent(parentSessionId: string) {
+    return this.db.listSessions("work").filter((w) => w.status === "paused").flatMap((w) => {
+      const spec = parseTaskSpec(w.taskSpecJson);
+      const ownerId = w.parentSessionId ?? spec.parentSessionId ?? null;
+      if (ownerId !== parentSessionId || !spec.waitingForNodeId) return [];
+      const agentId = spec.acpAgentId
+        ?? (spec.executor && ACP_AGENT_EXECUTOR_CHOICES.has(spec.executor) ? spec.executor : null);
+      return [{
+        workSessionId: w.id,
+        title: w.title,
+        waitingForNodeId: spec.waitingForNodeId,
+        nodePolicy: spec.nodePolicy ?? "local",
+        since: spec.waitingForDeviceSince ?? null,
+        reason: spec.waitingForDeviceReason ?? null,
+        agentId,
+        dataClass: w.dataClass,
+      }];
+    });
+  }
+
+  public listWaitingForDeviceWorkSessions(): Array<{
+    workSessionId: string;
+    title: string;
+    waitingForNodeId: string;
+    nodePolicy: NodeExecutionPolicy;
+    since: string | null;
+    reason: string | null;
+    agentId: string | null;
+    dataClass: StoredDataClass;
+  }> {
+    return this.db.listSessions("work").filter((w) => w.status === "paused").flatMap((w) => {
+      const spec = parseTaskSpec(w.taskSpecJson);
+      if (!spec.waitingForNodeId) return [];
+      const agentId = spec.acpAgentId
+        ?? (spec.executor && ACP_AGENT_EXECUTOR_CHOICES.has(spec.executor) ? spec.executor : null);
+      return [{
+        workSessionId: w.id,
+        title: w.title,
+        waitingForNodeId: spec.waitingForNodeId,
+        nodePolicy: spec.nodePolicy ?? "local",
+        since: spec.waitingForDeviceSince ?? null,
+        reason: spec.waitingForDeviceReason ?? spec.pauseReason ?? null,
+        agentId,
+        dataClass: w.dataClass,
+      }];
+    });
+  }
+
+  public drainWaitingForDevice(onlineNodeId: string): string[] {
+    if (this.backgroundPaused()) return [];
+    const normalizedNodeId = onlineNodeId.trim();
+    if (!normalizedNodeId) return [];
+
+    const resumed: string[] = [];
+    for (const w of this.db.listSessions("work")) {
+      if (w.status !== "paused") continue;
+      if (this.isRunning(w.id) || this.activeAttempts.has(w.id)) continue;
+      const spec = parseTaskSpec(w.taskSpecJson);
+      if (!spec.waitingForNodeId || spec.pendingClarification) continue;
+      if (w.dataClass === "restricted" && spec.allowRestrictedModelEgress !== true && normalizedNodeId !== "local") {
+        continue;
+      }
+
+      const effectiveExplicitExecutor = resolveExplicitExecutorChoice(spec.executor, spec.acpAgentId);
+      const policy: NodeExecutionPolicy = spec.nodePolicy ?? "local";
+      let matched = false;
+      if (spec.waitingForNodeId === normalizedNodeId) {
+        if (this.executor.resolveNodeRoute) {
+          const check = this.executor.resolveNodeRoute({
+            profile: spec.profile ?? "general",
+            explicitExecutor: effectiveExplicitExecutor,
+            acpAgentId: spec.acpAgentId?.trim() || undefined,
+            nodeId: normalizedNodeId,
+            nodePolicy: policy === "any_online" ? "any_online" : "pinned_node",
+          });
+          matched = check.status === "ready" && check.targetNodeId === normalizedNodeId;
+        } else {
+          matched = true;
+        }
+      } else if (policy === "any_online" && this.executor.resolveNodeRoute) {
+        const check = this.executor.resolveNodeRoute({
+          profile: spec.profile ?? "general",
+          explicitExecutor: effectiveExplicitExecutor,
+          acpAgentId: spec.acpAgentId?.trim() || undefined,
+          nodeId: normalizedNodeId,
+          nodePolicy: "any_online",
+        });
+        matched = check.status === "ready" && check.targetNodeId === normalizedNodeId;
+      }
+      if (!matched) continue;
+
+      const claimed = this.db.raw.transaction(() => {
+        const fresh = this.db.getSession(w.id);
+        if (!fresh || fresh.kind !== "work" || fresh.status !== "paused") return false;
+        if (this.isRunning(w.id) || this.activeAttempts.has(w.id)) return false;
+        const freshSpec = parseTaskSpec(fresh.taskSpecJson);
+        if (!freshSpec.waitingForNodeId || freshSpec.pendingClarification) return false;
+        freshSpec.waitingForNodeId = null;
+        freshSpec.waitingForDeviceSince = null;
+        freshSpec.waitingForDeviceReason = null;
+        freshSpec.pauseReason = undefined;
+        freshSpec.nodeId = normalizedNodeId;
+        this.db.updateSessionTaskSpec(w.id, JSON.stringify(freshSpec));
+        this.db.updateSessionStatus(w.id, "active");
+        this.db.appendAuditEvent({
+          eventType: "work.device_resumed",
+          sessionId: w.id,
+          actor: "system",
+          dataClass: fresh.dataClass,
+          payload: {
+            workSessionId: w.id,
+            nodeId: normalizedNodeId,
+            nodePolicy: policy,
+            agentId: freshSpec.acpAgentId ?? (freshSpec.executor && ACP_AGENT_EXECUTOR_CHOICES.has(freshSpec.executor) ? freshSpec.executor : null),
+          },
+        });
+        return true;
+      }).immediate();
+      if (!claimed) continue;
+
+      this.runtime.emit({ type: "work.updated", sessionId: w.id, status: "active" });
+      this.startWorkPass(w.id, false).catch(() => undefined);
+      resumed.push(w.id);
+    }
+    return resumed;
+  }
+
   public buildLiveWorkMap(parentSessionId: string, scope: ChannelDataScope = "full_trust", allowRestricted = false) {
     const waiting = this.waitingClarifications(parentSessionId)
       .filter((w) => (allowRestricted && scope === "full_trust") || w.dataClass !== "restricted");
-    if (!waiting.length) return null;
+    const waitingDevices = this.waitingForDeviceByParent(parentSessionId)
+      .filter((w) => (allowRestricted && scope === "full_trust") || w.dataClass !== "restricted");
+    if (!waiting.length && !waitingDevices.length) return null;
+    const sections: string[] = [];
+    if (waiting.length > 0) {
+      sections.push(
+        `以下事务暂停等待澄清。请结合用户自然语言意图决策：\n- 仅当用户已完整回答所有待答问题且同意立即执行时，调用 work_session(action="resume", workSessionId=对应ID, note=用户答案)。\n- 若用户提供了部分或完整信息但要求暂缓/稍后再做，调用 work_session(action="update", workSessionId=对应ID, note=已确认信息) 仅记录信息并保持暂停（执行次数为 0；默认保留原待答问题，如只需继续追问剩余项可传 remainingQuestion，全部答完才传 clearPendingClarification=true）。\n- 若用户表示推迟/明天再说/先放一放/尚未决定，不要调用 resume，也不要写入确认记录，保留原待答问题即可。\n${JSON.stringify(waiting)}`,
+      );
+    }
+    if (waitingDevices.length > 0) {
+      sections.push(
+        `[WAITING FOR DEVICE]\n以下后台事务已排队等待目标设备上线，设备重新连接后会自动恢复执行（只读状态，勿重复创建）：\n${JSON.stringify(waitingDevices)}\n[/WAITING FOR DEVICE]`,
+      );
+    }
     return {
-      text: `[LIVE WORK MAP]\n以下事务暂停等待澄清。请结合用户自然语言意图决策：\n- 仅当用户已完整回答所有待答问题且同意立即执行时，调用 work_session(action="resume", workSessionId=对应ID, note=用户答案)。\n- 若用户提供了部分或完整信息但要求暂缓/稍后再做，调用 work_session(action="update", workSessionId=对应ID, note=已确认信息) 仅记录信息并保持暂停（执行次数为 0；默认保留原待答问题，如只需继续追问剩余项可传 remainingQuestion，全部答完才传 clearPendingClarification=true）。\n- 若用户表示推迟/明天再说/先放一放/尚未决定，不要调用 resume，也不要写入确认记录，保留原待答问题即可。\n${JSON.stringify(waiting)}\n[/LIVE WORK MAP]`,
-      dataClass: resolveEffectiveDataClass(["personal", ...waiting.map((w) => w.dataClass)]) as StoredDataClass,
+      text: `[LIVE WORK MAP]\n${sections.join("\n\n")}\n[/LIVE WORK MAP]`,
+      dataClass: resolveEffectiveDataClass([
+        "personal",
+        ...waiting.map((w) => w.dataClass),
+        ...waitingDevices.map((w) => w.dataClass),
+      ]) as StoredDataClass,
     };
   }
 
@@ -824,7 +1045,7 @@ export class WorkSessionManager {
       const spec = parseTaskSpec(session.taskSpecJson);
       spec.pendingUpdates.push({ text: prompt, createdAt: new Date().toISOString() });
       this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(spec));
-      if (spec.pendingClarification) return { resumed: false, status: session.status };
+      if (spec.pendingClarification || spec.waitingForNodeId) return { resumed: false, status: session.status };
       this.controlWorkSession(workSessionId, "resume");
       return { resumed: true, status: "active" as const };
     }
@@ -862,7 +1083,12 @@ export class WorkSessionManager {
       nextTaskRevision = this.db.bumpSessionTaskRevision(workSessionId);
     }
     const spec = parseTaskSpec(session.taskSpecJson);
-    if (action !== "update") spec.pauseReason = action === "pause" ? note?.trim() : undefined;
+    if (action !== "update") {
+      spec.pauseReason = action === "pause" ? note?.trim() : undefined;
+      spec.waitingForNodeId = null;
+      spec.waitingForDeviceSince = null;
+      spec.waitingForDeviceReason = null;
+    }
     if (options?.temporaryOverride) {
       spec.temporaryOverrides = [
         ...(spec.temporaryOverrides ?? []),
@@ -878,6 +1104,8 @@ export class WorkSessionManager {
       explicitExecutor: effectiveExplicitExecutor,
       acpAgentId: spec.acpAgentId?.trim() || undefined,
       allowDisabled: action !== "resume",
+      nodeId: spec.nodeId,
+      nodePolicy: spec.nodePolicy,
     });
     const canLiveSteerExternal = action === "update" && session.status === "active" && Boolean(activeRun) && Boolean(note?.trim())
       && targetInfo?.isExternal === true && typeof this.executor.steer === "function" && !options?.temporaryOverride && !options?.bumpTaskRevision;
@@ -1086,16 +1314,121 @@ export class WorkSessionManager {
     const initSpec = parseTaskSpec(current.taskSpecJson);
     const taskRevision = current.taskRevision ?? 1;
     const ownerGeneration = this.ownerGeneration;
-    const updates = initSpec.pendingUpdates.splice(0).map((u) => u.text);
+    const prior = this.sideEffects.listExecutions(workSessionId, 12);
+    const dataClass = resolveEffectiveDataClass([current.dataClass, ...prior.map((e) => e.dataClass)]) as StoredDataClass;
+    if (dataClass !== current.dataClass) this.db.updateSessionDataClass(workSessionId, dataClass);
+    const effectiveExplicitExecutor = resolveExplicitExecutorChoice(initSpec.executor, initSpec.acpAgentId);
+    const requestedAgentId = initSpec.acpAgentId
+      ?? (initSpec.executor && ACP_AGENT_EXECUTOR_CHOICES.has(initSpec.executor) ? initSpec.executor : null);
+    const specNodeId = initSpec.nodeId?.trim() || "local";
+    const nodePolicy = initSpec.nodePolicy ?? "local";
+    const route = this.executor.resolveNodeRoute?.({
+      profile: initSpec.profile ?? "general",
+      explicitExecutor: effectiveExplicitExecutor,
+      acpAgentId: initSpec.acpAgentId?.trim() || undefined,
+      nodeId: specNodeId,
+      nodePolicy,
+    });
+    if (dataClass === "restricted" && initSpec.allowRestrictedModelEgress !== true && route && !route.isLocal) {
+      const v05Reason = `V05: 受限（restricted）后台事务禁止派发到远程设备节点「${route.targetNodeId}」，需显式授权 allowRestrictedModelEgress。`;
+      initSpec.pauseReason = v05Reason;
+      initSpec.waitingForNodeId = null;
+      initSpec.waitingForDeviceSince = null;
+      initSpec.waitingForDeviceReason = null;
+      this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(initSpec));
+      this.db.updateSessionStatus(workSessionId, "paused");
+      this.runTokens.set(workSessionId, token + 1);
+      this.runtime.emit({ type: "work.updated", sessionId: workSessionId, status: "paused" });
+      if (initSpec.parentSessionId) {
+        const msg = this.db.insertMessage({
+          sessionId: initSpec.parentSessionId,
+          role: "assistant",
+          status: "committed",
+          dataClass,
+          content: `「${current.title}」已暂停：${v05Reason}`,
+          metadata: { workSessionCard: { workSessionId, title: current.title, status: "paused" } },
+        });
+        this.runtime.emit({ type: "message.created", sessionId: initSpec.parentSessionId, message: msg });
+      }
+      return;
+    }
+    if (route?.status === "offline") {
+      const now = new Date().toISOString();
+      const targetNodeId = route.targetNodeId || specNodeId || "any_online";
+      const reason = (route.reason?.trim() || `目标设备节点「${targetNodeId}」当前离线。`).slice(0, 400);
+      initSpec.waitingForNodeId = targetNodeId;
+      initSpec.waitingForDeviceSince = now;
+      initSpec.waitingForDeviceReason = reason;
+      initSpec.pauseReason = `等待设备节点「${targetNodeId}」上线后自动执行（${reason}）`;
+      this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(initSpec));
+      this.db.updateSessionStatus(workSessionId, "paused");
+      this.runTokens.set(workSessionId, token + 1);
+      this.db.appendAuditEvent({
+        eventType: "work.waiting_for_device",
+        sessionId: workSessionId,
+        actor: "system",
+        dataClass,
+        payload: {
+          workSessionId,
+          waitingForNodeId: targetNodeId,
+          nodePolicy,
+          reason,
+          agentId: requestedAgentId,
+        },
+      });
+      this.runtime.emit({ type: "work.updated", sessionId: workSessionId, status: "paused" });
+      if (initSpec.parentSessionId) {
+        const msg = this.db.insertMessage({
+          sessionId: initSpec.parentSessionId,
+          role: "assistant",
+          status: "committed",
+          dataClass,
+          content: `后台事务「${current.title}」已暂停排队，等待设备「${targetNodeId}」重新上线后将自动恢复执行。`,
+          metadata: {
+            workSessionCard: { workSessionId, title: current.title, status: "paused" },
+            waitingForDevice: { workSessionId, waitingForNodeId: targetNodeId, since: now, reason },
+          },
+        });
+        this.runtime.emit({ type: "message.created", sessionId: initSpec.parentSessionId, message: msg });
+      }
+      return;
+    }
+    if (route?.status === "unavailable") {
+      const reason = (route.reason?.trim() || `目标设备节点「${route.targetNodeId}」当前不可用。`).slice(0, 400);
+      initSpec.waitingForNodeId = null;
+      initSpec.waitingForDeviceSince = null;
+      initSpec.waitingForDeviceReason = null;
+      initSpec.pauseReason = reason;
+      this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(initSpec));
+      this.db.updateSessionStatus(workSessionId, "paused");
+      this.runTokens.set(workSessionId, token + 1);
+      this.runtime.emit({ type: "work.updated", sessionId: workSessionId, status: "paused" });
+      if (initSpec.parentSessionId) {
+        const msg = this.db.insertMessage({
+          sessionId: initSpec.parentSessionId,
+          role: "assistant",
+          status: "committed",
+          dataClass,
+          content: `「${current.title}」已暂停：${reason}`,
+          metadata: { workSessionCard: { workSessionId, title: current.title, status: "paused" } },
+        });
+        this.runtime.emit({ type: "message.created", sessionId: initSpec.parentSessionId, message: msg });
+      }
+      return;
+    }
+
+    const nodeId = route?.status === "ready" ? route.targetNodeId : specNodeId;
+    const rawPoppedUpdates = initSpec.pendingUpdates.splice(0);
+    const updates = rawPoppedUpdates.map((u) => u.text);
     const hadPendingRevision = initSpec.pendingRevision != null && initSpec.pendingRevision <= taskRevision;
     if (hadPendingRevision) initSpec.pendingRevision = null;
-    const prior = this.sideEffects.listExecutions(workSessionId, 12);
-    const effectiveExplicitExecutor = resolveExplicitExecutorChoice(initSpec.executor, initSpec.acpAgentId);
     const target = this.executor.resolveExecutionTarget?.({
       profile: initSpec.profile ?? "general",
       explicitExecutor: effectiveExplicitExecutor,
       acpAgentId: initSpec.acpAgentId?.trim() || undefined,
       allowDisabled: true,
+      nodeId,
+      nodePolicy,
     }) ?? {
       executorName: this.executor.name,
       budgetCapMode: this.executor.budgetCapMode ?? "hard_cap",
@@ -1119,10 +1452,6 @@ export class WorkSessionManager {
     const attemptSpanId = newSpanId();
     const ownsAttemptRun = !activeTrace?.traceId;
     const attemptCarrier = buildTraceCarrier({ traceId: attemptTraceId, originSpanId: attemptSpanId, rootKind: activeTrace?.rootKind ?? "user_turn" });
-    const requestedAgentId = initSpec.acpAgentId
-      ?? (initSpec.executor && ACP_AGENT_EXECUTOR_CHOICES.has(initSpec.executor) ? initSpec.executor : null);
-    const nodeId = initSpec.nodeId?.trim() || "local";
-    const nodePolicy = initSpec.nodePolicy ?? "local";
     const attempt = this.db.createWorkAttempt({
       taskId: workSessionId,
       taskRevision,
@@ -1221,8 +1550,6 @@ export class WorkSessionManager {
       if (updates.length) rememberNotes(initSpec, updates);
       this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(initSpec));
     }
-    const dataClass = resolveEffectiveDataClass([current.dataClass, ...prior.map((e) => e.dataClass)]) as StoredDataClass;
-    if (dataClass !== current.dataClass) this.db.updateSessionDataClass(workSessionId, dataClass);
     const WORK_PROGRESS_THROTTLE_MS = 250;
     let lastProgressEmitAt = 0;
     let progressEmitTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1262,6 +1589,8 @@ export class WorkSessionManager {
           dataClass,
           allowRestrictedModelEgress: initSpec.allowRestrictedModelEgress === true,
           targetDeviceId: nodeId !== "local" ? nodeId : undefined,
+          nodeId,
+          nodePolicy,
           cwd: initSpec.cwd ?? undefined,
           agentId: initSpec.acpAgentId ?? undefined,
           externalConversationId: initSpec.externalConversationId ?? null,
@@ -1413,6 +1742,9 @@ export class WorkSessionManager {
       } else {
         this.db.updateWorkAttempt(attempt.id, { status: "superseded", finishedAt: new Date().toISOString() });
       }
+      if (this.activeAttempts.get(workSessionId) === attempt.id) {
+        this.activeAttempts.delete(workSessionId);
+      }
       finishAttemptTrace("aborted", { staleFence: true, stopReason: result.stopReason ?? null }, "work_attempt_superseded");
       // If a live update / temporaryOverride bumped taskRevision while active (even with empty note, #10),
       // atomically claim the next pass for that requested pendingRevision instead of stranding in `active`!
@@ -1431,7 +1763,93 @@ export class WorkSessionManager {
       return;
     }
     if (!latest) {
+      if (this.activeAttempts.get(workSessionId) === attempt.id) {
+        this.activeAttempts.delete(workSessionId);
+      }
       finishAttemptTrace("aborted", { sessionMissing: true }, "work_session_missing");
+      return;
+    }
+
+    if (result.deviceOffline === true) {
+      const now = new Date().toISOString();
+      const latestSpec = parseTaskSpec(latest.taskSpecJson);
+      const effectiveDataClassOffline = resolveEffectiveDataClass([latest.dataClass, ...result.toolExecutions.map((e) => e.dataClass)]) as StoredDataClass;
+      if (effectiveDataClassOffline !== latest.dataClass) this.db.updateSessionDataClass(workSessionId, effectiveDataClassOffline);
+      const waitingNodeId = result.waitingForNodeId?.trim() || (nodePolicy === "any_online" ? "any_online" : nodeId);
+      const waitingReason = (result.error?.trim() || `远程设备节点「${waitingNodeId}」离线或中途断开连接。`).slice(0, 400);
+      if (rawPoppedUpdates.length > 0) {
+        const existingIds = new Set(latestSpec.pendingUpdates.map((u) => u.id).filter((id): id is string => Boolean(id)));
+        const toRestore = rawPoppedUpdates.filter((u) => !u.id || !existingIds.has(u.id));
+        latestSpec.pendingUpdates = [...toRestore, ...latestSpec.pendingUpdates];
+      }
+      latestSpec.waitingForNodeId = waitingNodeId;
+      latestSpec.waitingForDeviceSince = now;
+      latestSpec.waitingForDeviceReason = waitingReason;
+      latestSpec.pauseReason = `等待设备节点「${waitingNodeId}」重新上线后自动继续（${waitingReason}）`;
+      this.db.updateWorkAttempt(attempt.id, {
+        status: "paused",
+        errorText: waitingReason,
+        finishedAt: now,
+      });
+      this.db.updateSessionTaskSpec(workSessionId, JSON.stringify(latestSpec));
+      this.db.updateSessionStatus(workSessionId, "paused");
+      if (this.activeAttempts.get(workSessionId) === attempt.id) {
+        this.activeAttempts.delete(workSessionId);
+      }
+      this.runTokens.set(workSessionId, token + 1);
+      this.db.appendAuditEvent({
+        eventType: "work.waiting_for_device",
+        sessionId: workSessionId,
+        actor: "system",
+        dataClass: effectiveDataClassOffline,
+        payload: {
+          workSessionId,
+          waitingForNodeId: waitingNodeId,
+          nodePolicy: latestSpec.nodePolicy ?? "local",
+          reason: waitingReason,
+          agentId: requestedAgentId,
+          midTaskDisconnect: true,
+        },
+      });
+      const offlineState = this.workState(workSessionId, result.toolExecutions);
+      const offlineFactCard = this.buildWorkFactCard({ ...latest, status: "paused", dataClass: effectiveDataClassOffline }, offlineState, this.listArtifacts(workSessionId));
+      const parentOffline = latestSpec.parentSessionId ? this.db.getSession(latestSpec.parentSessionId) : null;
+      if (parentOffline) {
+        const msg = this.db.insertMessage({
+          sessionId: parentOffline.id,
+          role: "assistant",
+          status: "committed",
+          dataClass: effectiveDataClassOffline,
+          content: `后台事务「${latest.title}」因设备「${waitingNodeId}」断开连接已暂存排队，待设备重新上线后将自动恢复继续执行。`,
+          metadata: {
+            factCard: offlineFactCard,
+            workSessionCard: { workSessionId, title: latest.title, status: "paused" },
+            waitingForDevice: { workSessionId, waitingForNodeId: waitingNodeId, since: now, reason: waitingReason, midTaskDisconnect: true },
+          },
+        });
+        this.runtime.emit({ type: "message.created", sessionId: parentOffline.id, message: msg });
+      }
+      this.runtime.emit({ type: "work.updated", sessionId: workSessionId, status: "paused", factCard: offlineFactCard });
+      finishAttemptTrace("aborted", { waitingForNodeId: waitingNodeId, midTaskDisconnect: true }, "work_waiting_for_device");
+      // Race guard: if the target node reconnected before this pass finished settling, trigger drain on next microtask.
+      if (!this.backgroundPaused() && this.executor.resolveNodeRoute) {
+        const recheck = this.executor.resolveNodeRoute({
+          profile: latestSpec.profile ?? "general",
+          explicitExecutor: effectiveExplicitExecutor,
+          acpAgentId: latestSpec.acpAgentId?.trim() || undefined,
+          nodeId: (latestSpec.nodePolicy ?? "local") === "any_online" ? undefined : waitingNodeId,
+          nodePolicy: latestSpec.nodePolicy ?? "local",
+        });
+        if (recheck.status === "ready" && !recheck.isLocal) {
+          queueMicrotask(() => {
+            try {
+              this.drainWaitingForDevice(recheck.targetNodeId);
+            } catch {
+              // Best-effort post-disconnect drain retry.
+            }
+          });
+        }
+      }
       return;
     }
 
@@ -1511,6 +1929,9 @@ export class WorkSessionManager {
       this.db.updateSessionTaskSpec(workSessionId, JSON.stringify({ ...currentSpec, pauseReason: reason }));
     }
     this.db.updateSessionStatus(workSessionId, sessionStatus);
+    if (this.activeAttempts.get(workSessionId) === attempt.id) {
+      this.activeAttempts.delete(workSessionId);
+    }
     if (parent && digested) {
       const msg = this.db.insertMessage({
         sessionId: parent.id, role: "assistant", content: digested.text, status: "committed", dataClass: effectiveDataClass,
@@ -1763,14 +2184,18 @@ export class WorkSessionManager {
               dataClass: ctx.contextDataClass ?? "personal", fromCompanionTool: true,
             });
             completion.catch(() => undefined);
+            const spawnedSpec = parseTaskSpec(workSession.taskSpecJson);
             return {
               output: {
                 workSessionId: workSession.id,
                 title: workSession.title,
                 status: workSession.status,
                 ...(handoffFromWorkSessionId ? { handoffFromWorkSessionId } : {}),
-                nodeId: nodeId ?? "local",
-                nodePolicy: nodePolicy ?? "local",
+                ...(spawnedSpec.waitingForNodeId
+                  ? { waitingForNodeId: spawnedSpec.waitingForNodeId, waitingForDeviceReason: spawnedSpec.waitingForDeviceReason ?? null }
+                  : {}),
+                nodeId: spawnedSpec.nodeId ?? nodeId ?? "local",
+                nodePolicy: spawnedSpec.nodePolicy ?? nodePolicy ?? "local",
               },
               dataClass: "personal",
             };

@@ -25,6 +25,8 @@ import type {
 import { SYNC_DOMAIN_POLICY } from "../../types.ts";
 import type { AcpCapabilityStore } from "../orchestration/acp_capability_store.ts";
 import type { CompanionOrchestrator } from "../orchestration/companion_orchestrator.ts";
+import type { DeviceNodeHub } from "../orchestration/device_node_hub.ts";
+import { validateRemoteNodeId, type DeviceNodeCapabilities } from "../orchestration/device_node_protocol.ts";
 import type { DreamingService } from "../orchestration/dreaming_service.ts";
 import { VALID_ACP_AGENT_IDS, type AcpAgentPresetId, type AcpAgentProfile } from "../orchestration/executors/acp_registry.ts";
 import type { WorkExecutorRouter } from "../orchestration/executors/executor_router.ts";
@@ -74,6 +76,7 @@ export interface ApiRouterDeps {
   multiDeviceSync?: MultiDeviceSyncService; objectRegistry?: ObjectRegistryService;
   executorRouter?: WorkExecutorRouter;
   acpCapabilityStore?: AcpCapabilityStore;
+  deviceNodeHub?: DeviceNodeHub;
   dreamingService?: DreamingService;
   workDistillation?: WorkDistillationService;
   selfEvolution?: SelfEvolutionService;
@@ -2221,6 +2224,101 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     const id = decodeURIComponent(evoGetM[1]!);
     const proposal = deps.selfEvolution.getProposal(id);
     return proposal ? json({ proposal }) : err("Self-evolution proposal not found.", 404);
+  }
+
+  // --- Phase 3: Outbound Device Nodes Control Plane ---
+  if (p === "/api/nodes" && m === "GET") {
+    if (!deps.deviceNodeHub) return err("Device node hub unavailable.", 503);
+    const localDevice = deps.db.getLocalDeviceIdentity();
+    let localCapabilities: DeviceNodeCapabilities | undefined;
+    if (deps.acpCapabilityStore) {
+      const roster = deps.acpCapabilityStore.getRosterSnapshot();
+      localCapabilities = {
+        acpAgents: roster.entries
+          .filter((e) => e.nodeId === "local")
+          .map((e) => ({
+            agentId: e.agentId,
+            available: e.available,
+            authenticated: e.authenticated,
+            version: e.version,
+            binaryPath: e.binaryPath,
+            detail: e.detail,
+          })),
+        pim: process.platform === "darwin",
+        worktree: true,
+        workspaceRoot: deps.workspace?.workspaceDir ?? null,
+      };
+    }
+    return json({
+      hub: {
+        deviceId: localDevice.deviceId,
+        label: localDevice.label,
+        platform: localDevice.platform,
+        mode: process.platform === "darwin" ? "macos_hub" : "linux_hub",
+      },
+      nodes: deps.deviceNodeHub.listNodes({ localCapabilities }),
+      waitingWorkSessions: deps.workSessions.listWaitingForDeviceWorkSessions(),
+    });
+  }
+  if (p === "/api/nodes/pair" && m === "POST") {
+    if (!deps.deviceNodeHub) return err("Device node hub unavailable.", 503);
+    const b = await readJsonObject(req);
+    const idCheck = validateRemoteNodeId(b.nodeId);
+    if (!idCheck.ok) return err(idCheck.error, 400);
+    if (b.label !== undefined && typeof b.label !== "string") {
+      return err("`label` must be a string.", 400);
+    }
+    const secretBlock = rejectIfSecretText([b.label as string | undefined], "label");
+    if (secretBlock) return secretBlock;
+    const issued = deps.deviceNodeHub.issueNodeToken({
+      nodeId: idCheck.nodeId,
+      label: typeof b.label === "string" ? b.label : undefined,
+    });
+    const hubOrigin = `${url.protocol}//${url.host}`;
+    return json(
+      {
+        nodeId: issued.nodeId,
+        label: issued.label,
+        token: issued.token,
+        tokenMasked: issued.tokenMasked,
+        issuedAt: issued.issuedAt,
+        connectHint: `bun run node --hub ${hubOrigin} --node-id ${issued.nodeId} --token <NODE_TOKEN>`,
+      },
+      201,
+    );
+  }
+  const nodeRevokeM = /^\/api\/nodes\/([^/]+)\/revoke$/.exec(p);
+  if (nodeRevokeM && m === "POST") {
+    if (!deps.deviceNodeHub) return err("Device node hub unavailable.", 503);
+    const rawId = decodeURIComponent(nodeRevokeM[1]!);
+    const idCheck = validateRemoteNodeId(rawId);
+    if (!idCheck.ok) return err(idCheck.error, 400);
+    const b = await readOptionalJsonObject(req);
+    if (b.reason !== undefined && typeof b.reason !== "string") {
+      return err("`reason` must be a string.", 400);
+    }
+    const secretBlock = rejectIfSecretText([b.reason as string | undefined], "reason");
+    if (secretBlock) return secretBlock;
+    const res = deps.deviceNodeHub.revokeNode(idCheck.nodeId, typeof b.reason === "string" ? b.reason : undefined);
+    return json({ ok: true, nodeId: idCheck.nodeId, revoked: res.revoked, disconnected: res.disconnected });
+  }
+  const nodeDrainM = /^\/api\/nodes\/([^/]+)\/drain$/.exec(p);
+  if (nodeDrainM && m === "POST") {
+    if (!deps.deviceNodeHub) return err("Device node hub unavailable.", 503);
+    const rawId = decodeURIComponent(nodeDrainM[1]!);
+    const idCheck = validateRemoteNodeId(rawId);
+    if (!idCheck.ok) return err(idCheck.error, 400);
+    const resumedWorkSessionIds = deps.workSessions.drainWaitingForDevice(idCheck.nodeId);
+    return json({ nodeId: idCheck.nodeId, resumedWorkSessionIds });
+  }
+  const nodeDeleteM = /^\/api\/nodes\/([^/]+)$/.exec(p);
+  if (nodeDeleteM && m === "DELETE") {
+    if (!deps.deviceNodeHub) return err("Device node hub unavailable.", 503);
+    const rawId = decodeURIComponent(nodeDeleteM[1]!);
+    const idCheck = validateRemoteNodeId(rawId);
+    if (!idCheck.ok) return err(idCheck.error, 400);
+    const res = deps.deviceNodeHub.revokeNode(idCheck.nodeId, "Deleted via API");
+    return json({ ok: true, nodeId: idCheck.nodeId, revoked: res.revoked, disconnected: res.disconnected });
   }
 
   // --- Reserved Multi-Device Offline-First & Bidirectional Sync Endpoints ---

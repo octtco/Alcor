@@ -1,6 +1,6 @@
 import type { ToolHandler } from "../../kernel/tool_gateway.ts";
 import type {
-  BudgetCapMode, ChannelDataScope, CognitiveVisibility, ContextContributionDiagnostics, DevicePlatform, ExecutorCapabilities, MessageRecord, SessionRecord,
+  BudgetCapMode, ChannelDataScope, CognitiveVisibility, ContextContributionDiagnostics, DevicePlatform, ExecutorCapabilities, MessageRecord, NodeExecutionPolicy, SessionRecord,
   StoredDataClass, SyncCursor, SyncDeltaBundle, SyncMergeReport, ToolExecutionRecord,
 } from "../../types.ts";
 
@@ -60,6 +60,9 @@ export interface TaskExecutionRequest {
   workSession: SessionRecord; prompt: string; dataClass: StoredDataClass; allowRestrictedModelEgress?: boolean;
   /** Reserved multi-device execution routing target (omit for local execution). */
   targetDeviceId?: string;
+  /** Optional Phase 3 explicit node ID & multi-device routing policy. */
+  nodeId?: string;
+  nodePolicy?: NodeExecutionPolicy;
   /** Optional working directory, resume ID, attempt ID, agent override & hard-cap flag for external coding agents (Phase 2). */
   cwd?: string;
   agentId?: string;
@@ -87,15 +90,37 @@ export interface TaskExecutionResult {
   changedFiles?: string[];
   diffSummary?: string;
   externalUsage?: ExternalExecutorUsage;
+  deviceOffline?: boolean;
+  waitingForNodeId?: string;
+  nodeId?: string | null;
 }
 export interface TaskExecutor {
   readonly name: string;
   readonly budgetCapMode?: BudgetCapMode;
   readonly capabilities?: ExecutorCapabilities;
-  resolveExecutionTarget?(params: { profile?: "general" | "coding"; explicitExecutor?: string; acpAgentId?: string; allowDisabled?: boolean }): {
+  resolveExecutionTarget?(params: {
+    profile?: "general" | "coding";
+    explicitExecutor?: string;
+    acpAgentId?: string;
+    allowDisabled?: boolean;
+    nodeId?: string;
+    nodePolicy?: NodeExecutionPolicy;
+  }): {
     executorName: string;
     budgetCapMode: BudgetCapMode;
     isExternal: boolean;
+  };
+  resolveNodeRoute?(params: {
+    profile?: "general" | "coding";
+    explicitExecutor?: string;
+    acpAgentId?: string;
+    nodeId?: string;
+    nodePolicy?: NodeExecutionPolicy;
+  }): {
+    status: "ready" | "offline" | "unavailable";
+    targetNodeId: string;
+    isLocal: boolean;
+    reason?: string;
   };
   execute(request: TaskExecutionRequest): Promise<TaskExecutionResult>;
   steer?(sessionId: string, note: string): Promise<boolean | { accepted: boolean; truncated?: boolean; stopReason?: string }>;

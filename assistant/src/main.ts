@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { AcpCapabilityStore } from "./agent/orchestration/acp_capability_store.ts";
 import { CompanionOrchestrator } from "./agent/orchestration/companion_orchestrator.ts";
+import { DeviceNodeHub, type DeviceNodeHubOptions } from "./agent/orchestration/device_node_hub.ts";
 import { DreamingService, type DreamGitDiffSummary, type DreamRunResult } from "./agent/orchestration/dreaming_service.ts";
 import { AcpExecutor, type AcpExecutorConfig } from "./agent/orchestration/executors/acp_executor.ts";
 import { WorkExecutorRouter } from "./agent/orchestration/executors/executor_router.ts";
@@ -10,6 +11,7 @@ import { LearningWorker, type LearningProposalExtractor, type PinnedModelCheck }
 import { MultiDeviceSyncService } from "./agent/orchestration/multi_device_sync.ts";
 import { ObjectRegistryService } from "./agent/orchestration/object_registry.ts";
 import { RecoveryWatchdog } from "./agent/orchestration/recovery_watchdog.ts";
+import { HubPimBackend } from "./agent/orchestration/remote_pim_backend.ts";
 import {
   createSelfEvolutionTool,
   SelfEvolutionService,
@@ -23,7 +25,12 @@ import { CognitiveIndex } from "./agent/cognition/cognitive_index.ts";
 import { formatConstraintsForPrompt, resolveConstraints } from "./agent/cognition/constraint_resolver.ts";
 import { FeedbackLedger } from "./agent/cognition/feedback_ledger.ts";
 import { MarkdownVault } from "./agent/cognition/markdown_vault.ts";
-import { createAcpRosterContextContributor, createDreamNoticeContextContributor, createWorkingStateContextContributor } from "./agent/core/context_builder.ts";
+import {
+  createAcpRosterContextContributor,
+  createDeviceNodesContextContributor,
+  createDreamNoticeContextContributor,
+  createWorkingStateContextContributor,
+} from "./agent/core/context_builder.ts";
 import { SegmentedContextStore } from "./agent/core/segmented_context.ts";
 import { AssistantRuntime } from "./agent/core/turn_loop.ts";
 import { NotificationManager } from "./agent/execution/notifications.ts";
@@ -117,6 +124,7 @@ export interface MaintenanceTickReport {
   dreamTriggered?: boolean;
   dreamRan?: boolean;
   dreamTask?: Promise<DreamRunResult | null>;
+  staleNodesReaped?: number;
 }
 
 export interface BootstrappedAssistant<Server = RunningAssistantServer> {
@@ -128,6 +136,7 @@ export interface BootstrappedAssistant<Server = RunningAssistantServer> {
   learningWorker: LearningWorker; recoveryWatchdog: RecoveryWatchdog; forgetAndBackup: ForgetAndBackupService;
   multiDeviceSync: MultiDeviceSyncService; objectRegistry: ObjectRegistryService;
   acpExecutor: AcpExecutor; executorRouter: WorkExecutorRouter; acpCapabilityStore: AcpCapabilityStore;
+  deviceNodeHub: DeviceNodeHub;
   dreamingService: DreamingService; workDistillation: WorkDistillationService; selfEvolution: SelfEvolutionService;
   segmentedContext: SegmentedContextStore;
   legacyMemoryMigration: LegacyFileMemoryMigrationReport | null; server: Server;
@@ -148,6 +157,7 @@ export interface BootstrapOverrides {
   /** Reserved Multi-Device Offline-First & Bidirectional Sync hooks. */
   syncAdapter?: SyncTransportAdapter;
   acpConfig?: AcpExecutorConfig;
+  deviceNodeHubOptions?: DeviceNodeHubOptions;
   repoRoot?: string;
   dreamingGitDiffRunner?: (repoRoot: string, sinceSha: string | null) => DreamGitDiffSummary;
   selfEvolutionVerifyRunner?: (worktreePath: string) => Promise<SelfEvolutionVerifyResult>;
@@ -276,7 +286,15 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const browserAdapter: BrowserAdapter = overrides.browserAdapter ?? new EgoLiteBrowserAdapter({ env, state: db });
   for (const t of createBrowserTools({ adapter: browserAdapter, workspace })) toolGateway.registerTool(t);
 
-  const pimBackend: PimBackend = overrides.pimBackend ?? (process.platform === "darwin" && env.ASSISTANT_PIM_BACKEND !== "memory" ? new MacOSPimBackend() : new InMemoryPimBackend());
+  const deviceNodeHub = new DeviceNodeHub(db, overrides.deviceNodeHubOptions);
+  const pimBackend: PimBackend = overrides.pimBackend
+    ?? (env.ASSISTANT_PIM_BACKEND === "memory"
+      ? new InMemoryPimBackend()
+      : env.ASSISTANT_PIM_BACKEND === "hub"
+        ? new HubPimBackend(deviceNodeHub)
+        : process.platform === "darwin"
+          ? new MacOSPimBackend()
+          : new HubPimBackend(deviceNodeHub));
   for (const t of createPimTools(pimBackend)) toolGateway.registerTool(t);
   for (const t of createRuntimeInspectTools({ db, sideEffectLedger, traceQueries })) toolGateway.registerTool(t);
 
@@ -562,6 +580,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   let acpCapabilityStoreRef: AcpCapabilityStore | null = null;
   let dreamingServiceRef: DreamingService | null = null;
   const acpRosterContributor = createAcpRosterContextContributor(() => acpCapabilityStoreRef?.renderRosterForPrompt() ?? "");
+  const deviceNodesContributor = createDeviceNodesContextContributor(deviceNodeHub);
   const workingStateContributor = createWorkingStateContextContributor(segmentedContext);
   const dreamNoticeContributor = createDreamNoticeContextContributor(
     (sessionId) => dreamingServiceRef?.consumePendingTailNotices(sessionId) ?? [],
@@ -586,6 +605,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       retiredHistoryContributor,
       memoryContributor,
       acpRosterContributor,
+      deviceNodesContributor,
       workingStateContributor,
       ...(overrides.contextContributors ?? []),
       dreamNoticeContributor,
@@ -624,9 +644,10 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   );
   const executorRouter = new WorkExecutorRouter(db, new RuntimeTaskExecutor(runtime), acpExecutor, {
     defaultCodingExecutor: env.ASSISTANT_CODING_EXECUTOR === "acp" || env.ASSISTANT_CODING_EXECUTOR === "agy_cli" ? "acp" : "internal",
+    deviceNodeHub,
   });
   executorRouterRef = executorRouter;
-  const acpCapabilityStore = new AcpCapabilityStore(db, executorRouter, feedbackLedger, traceStore, cognitiveIndex);
+  const acpCapabilityStore = new AcpCapabilityStore(db, executorRouter, feedbackLedger, traceStore, cognitiveIndex, deviceNodeHub);
   acpCapabilityStoreRef = acpCapabilityStore;
   traceStore.refreshFingerprint();
   traceStore.reconcileCarriers(db);
@@ -652,6 +673,54 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     gitDiffRunner: overrides.dreamingGitDiffRunner,
   });
   dreamingServiceRef = dreamingService;
+  const unsubscribeDeviceNodes = deviceNodeHub.subscribe({
+    onNodeOnline: (node) => {
+      if (shuttingDown) return;
+      acpCapabilityStore.syncRemoteNodeCapabilities(node);
+      runtime.emit({
+        type: "device.updated",
+        nodeId: node.nodeId,
+        online: true,
+        label: node.label,
+        platform: node.platform,
+      });
+      const resumedIds = workSessions.drainWaitingForDevice(node.nodeId);
+      if (resumedIds.length > 0) {
+        db.appendAuditEvent({
+          eventType: "node.auto_drained",
+          actor: "system",
+          dataClass: "public",
+          payload: { nodeId: node.nodeId, resumedWorkSessionIds: resumedIds },
+        });
+        dreamingService.enqueueTailNotice({
+          id: `node_drain_${node.nodeId}_${Date.now()}`,
+          source: "dreaming",
+          text: `设备节点「${node.label}」(${node.nodeId}) 已重新上线，自动恢复了 ${resumedIds.length} 项排队中的后台事务。`,
+        });
+      }
+    },
+    onNodeUpdated: (node) => {
+      if (shuttingDown) return;
+      acpCapabilityStore.syncRemoteNodeCapabilities(node);
+      runtime.emit({
+        type: "device.updated",
+        nodeId: node.nodeId,
+        online: node.online,
+        label: node.label,
+        platform: node.platform,
+      });
+    },
+    onNodeOffline: (nodeId, reason) => {
+      if (shuttingDown) return;
+      acpCapabilityStore.markRemoteNodeOffline(nodeId);
+      runtime.emit({
+        type: "device.updated",
+        nodeId,
+        online: false,
+        reason,
+      });
+    },
+  });
   const workDistillation = new WorkDistillationService({
     db,
     workSessions,
@@ -808,7 +877,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   const apiDeps: ApiRouterDeps = {
     notifications, routines, browserAdapter,
     db, backupService, credBroker, gateway, toolGateway, workspace, runtime, workSessions, orchestrator, memoryStore,
-    cognitiveIndex, feedbackLedger, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, executorRouter, acpCapabilityStore,
+    cognitiveIndex, feedbackLedger, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, executorRouter, acpCapabilityStore, deviceNodeHub,
     dreamingService, workDistillation, selfEvolution, segmentedContext,
     traceStore, traceQueries,
     getConnectedDevices: () => serverRef?.getConnectedDevices() ?? [],
@@ -828,6 +897,11 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
 
   const watchdogTimer = overrides.disableBackgroundTimers ? undefined : setInterval(() => {
     if (shuttingDown) return;
+    try {
+      deviceNodeHub.reapStaleNodes();
+    } catch {
+      console.error("[personal-agent] DeviceNodeHub stale reaper failed.");
+    }
     void recoveryWatchdog.runSweep().catch(() => console.error("[personal-agent] RecoveryWatchdog sweep failed."));
   }, Math.max(100, overrides.watchdogIntervalMs ?? 60_000));
   watchdogTimer?.unref?.();
@@ -856,10 +930,16 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       traceGcDeletedRunFiles: 0,
       dreamTriggered: false,
       dreamRan: false,
+      staleNodesReaped: 0,
     };
     if (shuttingDown) {
       report.skippedReason = "shutting_down";
       return report;
+    }
+    try {
+      report.staleNodesReaped = deviceNodeHub.reapStaleNodes(nowDate).length;
+    } catch {
+      console.error("[personal-agent] DeviceNodeHub stale reaper failed during maintenance tick.");
     }
     if (!options.force && (db.getState("restore_paused") === "true" || db.getState("pause_all_background") === "true")) {
       report.skippedReason = "background_paused";
@@ -995,6 +1075,8 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     if (shutdownComplete) return;
     shutdownComplete = true;
     clearBackgroundTimers();
+    unsubscribeDeviceNodes();
+    deviceNodeHub.dispose();
     void workSessions.quiesce(500);
     void executorRouter.dispose();
     notifications.dispose();
@@ -1020,7 +1102,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
 
   return {
     config, db, backupService, credBroker, budgetLedger, gateway, toolGateway, workspace, pimBackend,
-    memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, runtime, workSessions, orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, acpExecutor, executorRouter, acpCapabilityStore,
+    memoryStore, markdownVault, cognitiveIndex, feedbackLedger, identity, modelSettings, sideChats, runtime, workSessions, orchestrator, learningWorker, recoveryWatchdog, forgetAndBackup, multiDeviceSync, objectRegistry, acpExecutor, executorRouter, acpCapabilityStore, deviceNodeHub,
     dreamingService, workDistillation, selfEvolution, segmentedContext,
     legacyMemoryMigration, server, recoveryReport,
     notifications, routines, browserAdapter, traceStore, traceQueries,
