@@ -308,7 +308,9 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     nextSyncClock: () => db.tickSyncClock(),
     onDocumentMutated: (ev) => {
       if ((ev.action === "purge_source" || ev.action === "revoke") && segmentedContextRef) {
+        const reason = ev.reason ?? ev.action;
         const msgIds = new Set<string>();
+        const explicitSessionIds = new Set<string>();
         const collectRef = (ref: string | undefined, allowSessionExpansion: boolean) => {
           if (!ref) return;
           const trimmed = ref.trim();
@@ -323,6 +325,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
           } else if (allowSessionExpansion && (trimmed.startsWith("source:session:") || trimmed.startsWith("session:"))) {
             const sid = trimmed.replace(/^source:/, "").slice("session:".length).trim();
             if (sid) {
+              explicitSessionIds.add(sid);
               for (const msg of db.listMessages(sid)) msgIds.add(msg.id);
             }
           }
@@ -331,8 +334,13 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
         // NEVER from item-level `revoke` `sourceRefs` (legacy memories carry `session:<primarySessionId>` provenance).
         collectRef(ev.docId, ev.action === "purge_source");
         for (const r of ev.sourceRefs ?? []) collectRef(r, false);
+        for (const sid of explicitSessionIds) {
+          segmentedContextRef.clearSessionState(sid, reason);
+        }
         if (msgIds.size > 0) {
-          segmentedContextRef.invalidateBlocksForMessages(null, Array.from(msgIds), ev.reason ?? ev.action);
+          const ids = Array.from(msgIds);
+          segmentedContextRef.invalidateBlocksForMessages(null, ids, reason);
+          segmentedContextRef.invalidateWorkingStateForMessages(null, ids, reason);
         }
       }
       const active = getCurrentTraceContext();
@@ -368,9 +376,19 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
   cognitiveIndex.backfillMessages({ batchSize: 1000 });
   const feedbackLedger = new FeedbackLedger(db);
   let forgetAndBackupRef: ForgetAndBackupService | null = null;
-  for (const t of createRuleTools(db, cognitiveIndex, (itemId, reason) =>
-    forgetAndBackupRef ? forgetAndBackupRef.forget({ itemId, reason }) : cognitiveIndex.revokeAndForget(itemId, reason),
-  )) toolGateway.registerTool(t);
+  for (const t of createRuleTools(db, cognitiveIndex, (itemId, reason) => {
+    const existingItem = cognitiveIndex.getItem(itemId);
+    const existingDoc = markdownVault.readDocumentById(itemId);
+    const result = forgetAndBackupRef
+      ? forgetAndBackupRef.forget({ itemId, reason })
+      : cognitiveIndex.revokeAndForget(itemId, reason);
+    const scrubTokens = [itemId, existingItem?.title, existingItem?.body, existingDoc?.title, existingDoc?.body]
+      .filter((tok): tok is string => typeof tok === "string" && tok.trim().length >= 3);
+    if (segmentedContextRef && scrubTokens.length > 0) {
+      segmentedContextRef.scrubWorkingStateByMatchText(null, scrubTokens, reason);
+    }
+    return result;
+  })) toolGateway.registerTool(t);
 
   let legacyMemoryMigration: LegacyFileMemoryMigrationReport | null = null;
   const memoryStore: MemoryModule = overrides.memoryModule ?? (() => {
@@ -586,6 +604,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       // A09: Immediately invalidate derived Wiki/candidate facts backed by edited/superseded user messages
       cognitiveIndex.invalidateSupersededSources(event.messageIds.map((id) => `message:${id}`));
       segmentedContext.invalidateBlocksForMessages(event.sessionId, event.messageIds, "messages_superseded");
+      segmentedContext.invalidateWorkingStateForMessages(event.sessionId, event.messageIds, "messages_superseded");
     }
   });
 
@@ -680,16 +699,31 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     worktreesBaseDir,
   );
   let routinesRef: RoutineManager | null = null;
-  const forgetAndBackup = new ForgetAndBackupService(db, cognitiveIndex, () => {
+  const forgetAndBackup = new ForgetAndBackupService(db, cognitiveIndex, (context) => {
     workSessions.reloadArtifactsFromDisk();
     identity.reloadFromDisk();
     modelSettings.reload();
     routinesRef?.reloadFromDisk();
+    if (context?.restoreKind === "sqlite_only") {
+      segmentedContext.clearAllStateForSqliteOnlyRestore("sqlite_only_restore_reset");
+      return;
+    }
+    const revokedSessionIds = new Set<string>();
     const revokedMessageIds = new Set<string>();
+    const revokedItemIds = new Set<string>();
     for (const tomb of markdownVault.readRevocations()) {
-      if (tomb.itemId.startsWith("source:message:")) {
+      const scopeKind = tomb.scopeKind ?? (tomb.itemId.startsWith("source:") ? "source" : "item");
+      if (tomb.itemId.startsWith("source:session:")) {
+        const sid = tomb.itemId.slice("source:session:".length).trim();
+        if (sid) {
+          revokedSessionIds.add(sid);
+          for (const msg of db.listMessages(sid)) revokedMessageIds.add(msg.id);
+        }
+      } else if (tomb.itemId.startsWith("source:message:")) {
         const id = tomb.itemId.slice("source:message:".length).trim();
         if (id) revokedMessageIds.add(id);
+      } else if (scopeKind === "item" && tomb.itemId && !tomb.itemId.startsWith("source:") && !tomb.itemId.startsWith("session:")) {
+        revokedItemIds.add(tomb.itemId);
       }
       for (const ref of tomb.sourceRefs) {
         if (ref.startsWith("message:")) {
@@ -697,11 +731,25 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
           if (id) revokedMessageIds.add(id);
         } else if (ref.startsWith("msg_")) {
           revokedMessageIds.add(ref);
+        } else if (scopeKind === "source" && (ref.startsWith("source:session:") || ref.startsWith("session:"))) {
+          const sid = ref.replace(/^source:/, "").slice("session:".length).trim();
+          if (sid) {
+            revokedSessionIds.add(sid);
+            for (const msg of db.listMessages(sid)) revokedMessageIds.add(msg.id);
+          }
         }
       }
     }
+    for (const sid of revokedSessionIds) {
+      segmentedContext.clearSessionState(sid, "restore_revocation_enforce");
+    }
     if (revokedMessageIds.size > 0) {
-      segmentedContext.invalidateBlocksForMessages(null, Array.from(revokedMessageIds), "restore_revocation_enforce");
+      const ids = Array.from(revokedMessageIds);
+      segmentedContext.invalidateBlocksForMessages(null, ids, "restore_revocation_enforce");
+      segmentedContext.invalidateWorkingStateForMessages(null, ids, "restore_revocation_enforce");
+    }
+    if (revokedItemIds.size > 0) {
+      segmentedContext.scrubWorkingStateByMatchText(null, Array.from(revokedItemIds), "restore_revocation_enforce");
     }
   }, traceStore);
   forgetAndBackupRef = forgetAndBackup;

@@ -93,6 +93,10 @@ function walkFiles(dir: string, root = dir): string[] {
   return out.sort();
 }
 
+export interface ArtifactsRestoredContext {
+  restoreKind: "manifest" | "sqlite_only";
+}
+
 /**
  * T5 Full Forget & T6 Manifest Consistent Backup/Restore Service (V1.3 §6.2 / A10 / R11 / V05).
  */
@@ -100,7 +104,7 @@ export class ForgetAndBackupService {
   constructor(
     private readonly db: KernelDatabase,
     private readonly cognitiveIndex: CognitiveIndex,
-    private readonly onArtifactsRestored?: () => void,
+    private readonly onArtifactsRestored?: (context?: ArtifactsRestoredContext) => void,
     private readonly traceStore?: TraceStore,
   ) {}
 
@@ -470,7 +474,7 @@ export class ForgetAndBackupService {
 
     const rebuilt = this.cognitiveIndex.rebuildFromScratch();
     this.cognitiveIndex.backfillMessages({ reset: true, batchSize: 1000 });
-    this.onArtifactsRestored?.();
+    this.onArtifactsRestored?.({ restoreKind: "manifest" });
 
     this.db.appendAuditEvent({
       eventType: "db.manifest_restored", actor: "kernel", dataClass: "public",
@@ -597,7 +601,7 @@ export class ForgetAndBackupService {
       : { mergedTombstones: 0, tombstonedBlobs: 0, deletedBlobFiles: 0, deletedRunFiles: 0, scrubbedExportLines: 0, orphanedTraces: 0 };
     const rebuilt = this.cognitiveIndex.rebuildFromScratch();
     this.cognitiveIndex.backfillMessages({ reset: true, batchSize: 1000 });
-    this.onArtifactsRestored?.();
+    this.onArtifactsRestored?.({ restoreKind: "sqlite_only" });
     return {
       scrubbedFiles: scrubbed.scrubbedFiles,
       scrubbedSnapshots: scrubbed.scrubbedSnapshots,

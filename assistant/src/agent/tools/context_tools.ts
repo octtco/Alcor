@@ -156,9 +156,15 @@ export function createSegmentedContextTools(store: SegmentedContextStore): ToolH
         if (args.notes !== undefined) patch.notes = args.notes as string[];
         if (args.todos !== undefined) patch.todos = args.todos as ContextWorkingStatePatch["todos"];
 
+        const turnSourceIds: string[] = [];
+        const latestUserId = store.getLatestUserMessageId(ctx.sessionId);
+        if (latestUserId) turnSourceIds.push(latestUserId);
+        if (ctx.messageId) turnSourceIds.push(ctx.messageId);
+
         const workingState = store.updateWorkingState(ctx.sessionId, patch, {
           allowRestricted,
           dataClass: allowRestricted ? "restricted" : "personal",
+          sourceMessageIds: turnSourceIds,
         });
         return {
           output: {

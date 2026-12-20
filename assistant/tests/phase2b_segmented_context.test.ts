@@ -1025,4 +1025,177 @@ describe("Phase 2B — SegmentedContextStore & Context Tools", () => {
       db.close();
     }
   });
+
+  test("regression #5 (Finding #1): working_state sourceMessageIds provenance, clear/invalidate/scrub methods & A06 isolation", async () => {
+    const { dataDir, db, store, revoked, toolGateway } = createHarness({
+      fixedNow: new Date("2026-12-20T13:00:00.000Z"),
+    });
+    let db2: KernelDatabase | null = null;
+    try {
+      const sessA = db.createSession({ kind: "bot", title: "Session A" });
+      const sessB = db.createSession({ kind: "bot", title: "Session B" });
+
+      const msgsA = seedTurns(db, sessA.id, [
+        { role: "user", content: "Session A turn 1" }, // m00001
+        { role: "assistant", content: "Session A reply 1" }, // m00002
+        { role: "user", content: "Session A turn 2" }, // m00003
+        { role: "assistant", content: "Session A reply 2" }, // m00004
+      ]);
+      const msgsB = seedTurns(db, sessB.id, [
+        { role: "user", content: "Session B turn 1" }, // m00001
+        { role: "assistant", content: "Session B reply 1" }, // m00002
+      ]);
+
+      // 1. Tool working_state_update captures both latest user message and ctx.messageId; clear:true resets provenance.
+      const wsToolRes = await toolGateway.invoke(
+        "working_state_update",
+        { goal: "Track A turn 2", notes: ["Initial note"] },
+        { sessionId: sessA.id, messageId: msgsA[3]!.id, channel: "native", contextDataClasses: ["personal"], channelDataScope: "full_trust" },
+      );
+      expect(wsToolRes.execution.status).toBe("completed");
+      expect(store.getWorkingState(sessA.id).sourceMessageIds).toEqual([msgsA[2]!.id, msgsA[3]!.id]);
+
+      // Bounding & deduplication at max 64 IDs.
+      const seventyIds = Array.from({ length: 70 }, (_, idx) => `msg_prov_${idx + 1}`);
+      const bounded = store.updateWorkingState(
+        sessA.id,
+        { clear: true, goal: "Bounded provenance" },
+        { sourceMessageIds: seventyIds },
+      );
+      expect(bounded.sourceMessageIds).toHaveLength(64);
+      expect(bounded.sourceMessageIds![0]).toBe("msg_prov_7");
+      expect(bounded.sourceMessageIds!.at(-1)).toBe("msg_prov_70");
+
+      // 2. Auto-capture latest user message on direct/REST updateWorkingState & clear:true reset.
+      const wsA = store.updateWorkingState(sessA.id, {
+        clear: true,
+        goal: "Discuss ALPHA_PRIVATE_GOAL",
+        notes: ["Keep note referencing m00001", "Unrelated note"],
+        todos: [{ id: "todo_1", text: "Follow up on BETA_SECRET_TODO", status: "pending" }],
+      });
+      expect(wsA.sourceMessageIds).toEqual([msgsA[2]!.id]);
+
+      // Session B also references its OWN local short ref m00001 (must remain isolated under A06!).
+      store.updateWorkingState(sessB.id, {
+        goal: "Session B safe goal",
+        notes: ["Session B references m00001 safely"],
+      });
+      expect(store.getWorkingState(sessB.id).sourceMessageIds).toEqual([msgsB[0]!.id]);
+
+      // 3. Defense-in-depth: revoking a linked source message immediately hides working state on getWorkingState.
+      revoked.add(msgsA[2]!.id);
+      expect(store.getWorkingState(sessA.id).goal).toBe("");
+      revoked.delete(msgsA[2]!.id);
+      expect(store.getWorkingState(sessA.id).goal).toBe("Discuss ALPHA_PRIVATE_GOAL");
+
+      // 4. scrubWorkingStateByMatchText ignores short tokens (<3) & session:* refs; scrubs matching notes/todos while keeping state intact.
+      expect(store.scrubWorkingStateByMatchText(null, ["ab", `session:${sessA.id}`, `source:session:${sessA.id}`], "ignored")).toBe(0);
+      const scrubbedTodos = store.scrubWorkingStateByMatchText(null, ["beta_secret_todo"], "match_todo");
+      expect(scrubbedTodos).toBe(1);
+      const afterTodoScrub = store.getWorkingState(sessA.id);
+      expect(afterTodoScrub.goal).toBe("Discuss ALPHA_PRIVATE_GOAL");
+      expect(afterTodoScrub.todos).toEqual([]);
+      expect(afterTodoScrub.sourceMessageIds).toEqual([msgsA[2]!.id]);
+
+      // Matching goal deletes the entire working state & audits without sensitive text.
+      const scrubbedGoal = store.scrubWorkingStateByMatchText(null, ["alpha_private_goal"], "match_goal");
+      expect(scrubbedGoal).toBe(1);
+      expect(db.getState(`${CONTEXT_WORKING_STATE_PREFIX}${sessA.id}`)).toBeNull();
+      expect(store.getWorkingState(sessB.id).goal).toBe("Session B safe goal");
+
+      // 5. Local short-ref match invalidates ONLY Session A (m00001 -> msgsA[0]), leaving Session B's m00001 intact (A06).
+      store.updateWorkingState(
+        sessA.id,
+        { goal: "Ref check", notes: ["Details from m00001"] },
+        { sourceMessageIds: [] },
+      );
+      const removedByShortRef = store.invalidateWorkingStateForMessages(null, [`source:message:${msgsA[0]!.id}`], "t5_short_ref");
+      expect(removedByShortRef).toBe(1);
+      expect(db.getState(`${CONTEXT_WORKING_STATE_PREFIX}${sessA.id}`)).toBeNull();
+      expect(store.getWorkingState(sessB.id).goal).toBe("Session B safe goal");
+
+      // 6. sourceMessageIds survives DB restart and invalidateWorkingStateForMessages works with empty touchedSessionIds.
+      db.close();
+      db2 = new KernelDatabase({ dataDir, migrationsDir });
+      const store2 = new SegmentedContextStore({ db: db2 });
+      expect(store2.getWorkingState(sessB.id).sourceMessageIds).toEqual([msgsB[0]!.id]);
+      const removedAfterRestart = store2.invalidateWorkingStateForMessages(null, [msgsB[0]!.id], "post_restart_t5");
+      expect(removedAfterRestart).toBe(1);
+      expect(db2.getState(`${CONTEXT_WORKING_STATE_PREFIX}${sessB.id}`)).toBeNull();
+      expect(store2.clearWorkingState(sessB.id, "noop_already_gone")).toBe(false);
+
+      const auditLog = fs.readFileSync(db2.auditPath, "utf8");
+      expect(auditLog).toContain("context.working_state_scrubbed");
+      expect(auditLog).toContain("context.working_state_invalidated");
+      expect(auditLog).not.toContain("ALPHA_PRIVATE_GOAL");
+      expect(auditLog).not.toContain("BETA_SECRET_TODO");
+    } finally {
+      try { db2?.close(); } catch { /* already closed */ }
+      try { db.close(); } catch { /* already closed */ }
+    }
+  });
+
+  test("regression #6 (Findings #1 & #2): clearSessionState & clearAllStateForSqliteOnlyRestore scrub orphan state.json keys across restarts", () => {
+    const { dataDir, db, store } = createHarness();
+    let db2: KernelDatabase | null = null;
+    try {
+      const sessA = db.createSession({ kind: "bot", title: "Session A" });
+      const sessB = db.createSession({ kind: "bot", title: "Session B" });
+      seedTurns(db, sessA.id, [
+        { role: "user", content: "A1" },
+        { role: "assistant", content: "A2" },
+        { role: "user", content: "A3 latest" },
+      ]);
+      seedTurns(db, sessB.id, [
+        { role: "user", content: "B1" },
+        { role: "assistant", content: "B2" },
+        { role: "user", content: "B3 latest" },
+      ]);
+
+      store.compressRanges(sessA.id, [{ startRef: "m00001", endRef: "m00002", topic: "A seg", state: ["A_SEG_CANARY"] }]);
+      store.updateWorkingState(sessA.id, { goal: "A_WS_CANARY" });
+      store.compressRanges(sessB.id, [{ startRef: "m00001", endRef: "m00002", topic: "B seg", state: ["B_SEG_CANARY"] }]);
+      store.updateWorkingState(sessB.id, { goal: "B_WS_CANARY" });
+
+      // clearSessionState wipes ONLY Session A (segments + working_state), preserving Session B.
+      const clearedA = store.clearSessionState(sessA.id, "explicit_session_purge");
+      expect(clearedA).toEqual({ removedBlocks: 1, clearedWorkingState: true });
+      expect(db.getState(`${CONTEXT_SEGMENTS_STATE_PREFIX}${sessA.id}`)).toBeNull();
+      expect(db.getState(`${CONTEXT_WORKING_STATE_PREFIX}${sessA.id}`)).toBeNull();
+      expect(store.listBlocks(sessB.id)).toHaveLength(1);
+      expect(store.getWorkingState(sessB.id).goal).toBe("B_WS_CANARY");
+
+      // Inject orphan post-backup keys in state.json for a session ID not present in SQLite, plus an unrelated setting key.
+      db.setState(`${CONTEXT_SEGMENTS_STATE_PREFIX}sess_orphan_future`, JSON.stringify({ schemaVersion: 1, nextBlockSeq: 2, blocks: [] }));
+      db.setState(`${CONTEXT_WORKING_STATE_PREFIX}sess_orphan_future`, JSON.stringify({ sessionId: "sess_orphan_future", goal: "ORPHAN_GOAL", notes: [], todos: [], updatedAt: "" }));
+      db.setState("unrelated_setting_keep", "true");
+      db.close();
+
+      // Reopen fresh DB & store (empty touchedSessionIds) and invoke clearAllStateForSqliteOnlyRestore.
+      db2 = new KernelDatabase({ dataDir, migrationsDir });
+      const store2 = new SegmentedContextStore({ db: db2 });
+      const res = store2.clearAllStateForSqliteOnlyRestore("sqlite_only_restore_reset");
+      expect(res.removedSegmentKeys).toBe(2); // sessB + sess_orphan_future
+      expect(res.removedWorkingStateKeys).toBe(2); // sessB + sess_orphan_future
+
+      const rawStateFile = fs.readFileSync(db2.statePath, "utf8");
+      expect(rawStateFile).not.toContain(CONTEXT_SEGMENTS_STATE_PREFIX);
+      expect(rawStateFile).not.toContain(CONTEXT_WORKING_STATE_PREFIX);
+      expect(rawStateFile).not.toContain("B_SEG_CANARY");
+      expect(rawStateFile).not.toContain("B_WS_CANARY");
+      expect(rawStateFile).not.toContain("ORPHAN_GOAL");
+      expect(db2.getState("unrelated_setting_keep")).toBe("true");
+
+      // Verify audit log contains NO sensitive content from scrubbed/cleared working state.
+      const auditText = fs.readFileSync(db2.auditPath, "utf8");
+      expect(auditText).toContain("context.working_state_invalidated");
+      expect(auditText).toContain("context.state_cleared_for_restore");
+      expect(auditText).not.toContain("A_WS_CANARY");
+      expect(auditText).not.toContain("B_WS_CANARY");
+      expect(auditText).not.toContain("ORPHAN_GOAL");
+    } finally {
+      try { db2?.close(); } catch { /* already closed */ }
+      try { db.close(); } catch { /* already closed */ }
+    }
+  });
 });

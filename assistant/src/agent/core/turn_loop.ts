@@ -440,6 +440,7 @@ export class AssistantRuntime {
       throw new Error("User message not found.");
     }
     this.segmentedContext?.invalidateBlocksForMessages(session.id, [userMessage.id], "message_retried_latest_turn");
+    this.segmentedContext?.invalidateWorkingStateForMessages(session.id, [userMessage.id], "message_retried_latest_turn");
     const traceId = params.traceId && isValidTraceId(params.traceId) ? params.traceId : newTraceId();
     const turnSpanId = newSpanId();
     if (this.opts.traceStore) {

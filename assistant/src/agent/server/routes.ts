@@ -254,6 +254,23 @@ function collectMessageIdsFromRefs(
   return Array.from(ids);
 }
 
+function collectSessionIdsFromRefs(refs: ReadonlyArray<string | null | undefined>): string[] {
+  const sessionIds = new Set<string>();
+  for (const raw of refs) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith("source:session:")) {
+      const sid = trimmed.slice("source:session:".length).trim();
+      if (sid) sessionIds.add(sid);
+    } else if (trimmed.startsWith("session:")) {
+      const sid = trimmed.slice("session:".length).trim();
+      if (sid) sessionIds.add(sid);
+    }
+  }
+  return Array.from(sessionIds);
+}
+
 function invalidateSegmentedContextForRefs(
   deps: ApiRouterDeps,
   refs: ReadonlyArray<string | null | undefined>,
@@ -261,9 +278,40 @@ function invalidateSegmentedContextForRefs(
   options: { sessionId?: string | null; expandSessionRefs?: boolean } = {},
 ): number {
   if (!deps.segmentedContext) return 0;
+  let total = 0;
+  if (options.expandSessionRefs === true) {
+    for (const sid of collectSessionIdsFromRefs(refs)) {
+      const cleared = deps.segmentedContext.clearSessionState(sid, reason);
+      total += cleared.removedBlocks + (cleared.clearedWorkingState ? 1 : 0);
+    }
+  }
   const messageIds = collectMessageIdsFromRefs(deps.db, refs, { expandSessionRefs: options.expandSessionRefs });
-  if (messageIds.length === 0) return 0;
-  return deps.segmentedContext.invalidateBlocksForMessages(options.sessionId ?? null, messageIds, reason);
+  if (messageIds.length > 0) {
+    total += deps.segmentedContext.invalidateBlocksForMessages(options.sessionId ?? null, messageIds, reason);
+    total += deps.segmentedContext.invalidateWorkingStateForMessages(options.sessionId ?? null, messageIds, reason);
+  }
+  return total;
+}
+
+function scrubWorkingStateForMatchTokens(
+  deps: ApiRouterDeps,
+  rawTokens: ReadonlyArray<string | null | undefined>,
+  reason: string,
+): number {
+  if (!deps.segmentedContext) return 0;
+  const tokens: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of rawTokens) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (trimmed.length < 3) continue;
+    if (trimmed.startsWith("session:") || trimmed.startsWith("source:session:")) continue;
+    if (seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    tokens.push(trimmed);
+  }
+  if (tokens.length === 0) return 0;
+  return deps.segmentedContext.scrubWorkingStateByMatchText(null, tokens, reason);
 }
 
 function resolveSelfEvolutionProposalId(
@@ -565,11 +613,9 @@ async function reviseMessage(req: Request, url: URL, deps: ApiRouterDeps, sessio
     ? supersededIds
     : Array.from(new Set([...supersededIds, messages[trigger]!.id]));
   if (invalidationIds.length) {
-    deps.segmentedContext?.invalidateBlocksForMessages(
-      sessionId,
-      invalidationIds,
-      edit ? "messages_superseded" : "message_retried_latest_turn",
-    );
+    const invalidationReason = edit ? "messages_superseded" : "message_retried_latest_turn";
+    deps.segmentedContext?.invalidateBlocksForMessages(sessionId, invalidationIds, invalidationReason);
+    deps.segmentedContext?.invalidateWorkingStateForMessages(sessionId, invalidationIds, invalidationReason);
   }
   runtime.emit({ type: "messages.superseded", sessionId, messageIds: supersededIds });
   const prevTraceId = typeof messages[trigger]?.metadata?.traceId === "string" ? messages[trigger]!.metadata.traceId : undefined;
@@ -1004,9 +1050,14 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
         if (typeof b.goal === "string") patch.goal = b.goal;
         if (Array.isArray(b.notes)) patch.notes = b.notes as string[];
         if (parsedTodos !== undefined) patch.todos = parsedTodos;
+        const activeTurn = deps.runtime.getActiveTurnSnapshot(sessionId);
+        const latestUserId = activeTurn?.messageId ? deps.segmentedContext.getLatestUserMessageId(sessionId) : null;
         const workingState = deps.segmentedContext.updateWorkingState(sessionId, patch, {
           allowRestricted: allowCheck.allowRestricted,
           dataClass: session.dataClass === "restricted" ? "restricted" : requestedDataClass,
+          ...(activeTurn?.messageId
+            ? { sourceMessageIds: [...(latestUserId ? [latestUserId] : []), activeTurn.messageId] }
+            : {}),
         });
         return json({ workingState });
       }
@@ -1142,11 +1193,13 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       // R02: Enforce T5 revocations, rebuild derived cognitive_index, and reload in-memory caches after SQLite restore!
       const reconciled = deps.forgetAndBackup
         ? deps.forgetAndBackup.reconcileAfterSqliteRestore()
-        : (deps.cognitiveIndex ? (() => {
-            const s = deps.cognitiveIndex!.vault.enforceRevocationsOnDisk();
-            const r = deps.cognitiveIndex!.rebuildFromScratch();
+        : (() => {
+            deps.segmentedContext?.clearAllStateForSqliteOnlyRestore("sqlite_only_restore_reset");
+            if (!deps.cognitiveIndex) return null;
+            const s = deps.cognitiveIndex.vault.enforceRevocationsOnDisk();
+            const r = deps.cognitiveIndex.rebuildFromScratch();
             return { scrubbedFiles: s.scrubbedFiles, scrubbedSnapshots: s.scrubbedSnapshots, rebuiltIndexCount: r.synced };
-          })() : null);
+          })();
       deps.runtime.emit({ type: "system.status", status: { restorePaused: true, restoredFrom: b.filename } });
       return json({ result, reconciled, backups: deps.backupService.listBackups() });
     } finally { deps.runtime.resumeAccepting(); }
@@ -1669,10 +1722,12 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
         if (deps.forgetAndBackup) {
           const report = deps.forgetAndBackup.forget({ itemId: id, reason: "user_ui_removed" });
           invalidateSegmentedContextForRefs(deps, [...rule.sourceRefs, id], "user_ui_removed");
+          scrubWorkingStateForMatchTokens(deps, [id, rule.title, rule.body], "user_ui_removed");
           return json({ corrected: { id, status: "retired" }, replacement: null, revoked: report.deletedCognitiveIds.includes(id), report });
         }
         const res = deps.cognitiveIndex.revokeAndForget(id, "user_ui_removed");
         invalidateSegmentedContextForRefs(deps, [...rule.sourceRefs, id], "user_ui_removed");
+        scrubWorkingStateForMatchTokens(deps, [id, rule.title, rule.body], "user_ui_removed");
         return json({ corrected: { id, status: "retired" }, replacement: null, revoked: res.revoked });
       }
       const updated = deps.cognitiveIndex.upsertRuleAndSync({
@@ -1692,6 +1747,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
     if (!b.correctedTruth?.trim() && deps.forgetAndBackup && rule) {
       deps.forgetAndBackup.forget({ itemId: id, extraMatchTokens: rule.sourceRefs, reason: "memory_corrected" });
       invalidateSegmentedContextForRefs(deps, [...rule.sourceRefs, id], "memory_corrected");
+      scrubWorkingStateForMatchTokens(deps, [id, rule.title, rule.body], "memory_corrected");
     }
     return json(res);
   }
@@ -1699,17 +1755,21 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   if (m === "DELETE" && memPurge) {
     const id = decodeURIComponent(memPurge[1]!);
     const cogItem = deps.cognitiveIndex?.getItem(id);
-    const vaultDocRefs = deps.cognitiveIndex?.vault.readDocumentById(id)?.sourceRefs ?? [];
+    const vaultDoc = deps.cognitiveIndex?.vault.readDocumentById(id) ?? null;
+    const vaultDocRefs = vaultDoc?.sourceRefs ?? [];
     const purgeRefs = [...(cogItem?.sourceRefs ?? []), ...vaultDocRefs, id];
+    const purgeMatchTokens = [id, cogItem?.title, cogItem?.body, vaultDoc?.title, vaultDoc?.body];
     const isVaultMemoryNote = cogItem?.kind === "note" && Boolean(cogItem.scope.domain?.startsWith("memory:"));
     if (cogItem && !isVaultMemoryNote && deps.cognitiveIndex) {
       if (deps.forgetAndBackup) {
         const report = deps.forgetAndBackup.forget({ itemId: id, reason: "user_privacy_purge" });
         invalidateSegmentedContextForRefs(deps, purgeRefs, "user_privacy_purge");
+        scrubWorkingStateForMatchTokens(deps, purgeMatchTokens, "user_privacy_purge");
         return json({ purged: report.deletedCognitiveIds.includes(id), report });
       }
       const res = deps.cognitiveIndex.revokeAndForget(id, "user_privacy_purge");
       invalidateSegmentedContextForRefs(deps, purgeRefs, "user_privacy_purge");
+      scrubWorkingStateForMatchTokens(deps, purgeMatchTokens, "user_privacy_purge");
       return json({ purged: res.revoked });
     }
     const vaultRes = deps.memoryStore.purge(id);
@@ -1721,9 +1781,13 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
         reason: "user_privacy_purge",
       });
       invalidateSegmentedContextForRefs(deps, purgeRefs, "user_privacy_purge");
+      scrubWorkingStateForMatchTokens(deps, purgeMatchTokens, "user_privacy_purge");
       return json({ purged: vaultRes.purged || report.deletedCognitiveIds.includes(id), report });
     }
-    if (vaultRes.purged) invalidateSegmentedContextForRefs(deps, purgeRefs, "user_privacy_purge");
+    if (vaultRes.purged) {
+      invalidateSegmentedContextForRefs(deps, purgeRefs, "user_privacy_purge");
+      scrubWorkingStateForMatchTokens(deps, purgeMatchTokens, "user_privacy_purge");
+    }
     return json(vaultRes);
   }
 
@@ -1758,19 +1822,24 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   const ruleDel = /^\/api\/rules\/([^/]+)$/.exec(p);
   if (deps.cognitiveIndex && m === "DELETE" && ruleDel) {
     const itemId = decodeURIComponent(ruleDel[1]!);
+    const existingRule = deps.cognitiveIndex.getItem(itemId);
+    const existingDoc = deps.cognitiveIndex.vault.readDocumentById(itemId);
     const ruleRefs = [
-      ...(deps.cognitiveIndex.getItem(itemId)?.sourceRefs ?? []),
-      ...(deps.cognitiveIndex.vault.readDocumentById(itemId)?.sourceRefs ?? []),
+      ...(existingRule?.sourceRefs ?? []),
+      ...(existingDoc?.sourceRefs ?? []),
       itemId,
     ];
+    const ruleMatchTokens = [itemId, existingRule?.title, existingRule?.body, existingDoc?.title, existingDoc?.body];
     if (deps.forgetAndBackup) {
       // R12: Delegate rule deletion to full T5 forget pipeline (scrubs compaction_json, work_attempts briefs, outbox & spills).
       const report = deps.forgetAndBackup.forget({ itemId, reason: "user_api_revoke" });
       invalidateSegmentedContextForRefs(deps, ruleRefs, "user_api_revoke");
+      scrubWorkingStateForMatchTokens(deps, ruleMatchTokens, "user_api_revoke");
       return json({ revoked: report.deletedCognitiveIds.includes(itemId), report });
     }
     const res = deps.cognitiveIndex.revokeAndForget(itemId, "user_api_revoke");
     invalidateSegmentedContextForRefs(deps, ruleRefs, "user_api_revoke");
+    scrubWorkingStateForMatchTokens(deps, ruleMatchTokens, "user_api_revoke");
     return json(res);
   }
   if (deps.feedbackLedger && m === "POST" && p === "/api/feedback/artifacts") {
@@ -1796,11 +1865,23 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   }
   if (deps.forgetAndBackup && p === "/api/forget" && m === "POST") {
     const b = await readJson<{ itemId?: string; sourceRef?: string; matchText?: string; reason?: string }>(req);
-    if (!b.itemId && !b.sourceRef) return err("`itemId` or `sourceRef` is required.");
+    if (!b.itemId && !b.sourceRef && !b.matchText?.trim()) {
+      return err("`itemId`, `sourceRef`, or `matchText` is required.");
+    }
+    const existingItem = b.itemId ? deps.cognitiveIndex?.getItem(b.itemId) : null;
+    const existingDoc = b.itemId ? deps.cognitiveIndex?.vault.readDocumentById(b.itemId) : null;
     const itemRefs = [
       b.itemId,
-      ...(b.itemId ? (deps.cognitiveIndex?.getItem(b.itemId)?.sourceRefs ?? []) : []),
-      ...(b.itemId ? (deps.cognitiveIndex?.vault.readDocumentById(b.itemId)?.sourceRefs ?? []) : []),
+      ...(existingItem?.sourceRefs ?? []),
+      ...(existingDoc?.sourceRefs ?? []),
+    ];
+    const matchTokens = [
+      b.matchText,
+      b.itemId,
+      existingItem?.title,
+      existingItem?.body,
+      existingDoc?.title,
+      existingDoc?.body,
     ];
     const report = deps.forgetAndBackup.forget(b);
     const reason = b.reason ?? "user_forgotten";
@@ -1809,6 +1890,7 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
       invalidateSegmentedContextForRefs(deps, [b.sourceRef], reason, { expandSessionRefs: true });
     }
     invalidateSegmentedContextForRefs(deps, itemRefs, reason, { expandSessionRefs: false });
+    scrubWorkingStateForMatchTokens(deps, matchTokens, reason);
     return json({ report });
   }
   if (deps.forgetAndBackup && p === "/api/backups/manifest" && m === "GET") {

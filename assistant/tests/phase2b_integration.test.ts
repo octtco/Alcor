@@ -918,6 +918,10 @@ describe("Phase 2B — REST Endpoints, Validation, V05 Restricted & A06 Side-Cha
 
     const m1 = app.db.insertMessage({ sessionId: session.id, role: "user", content: "First question", dataClass: "personal" });
     app.db.insertMessage({ sessionId: session.id, role: "assistant", content: "First reply", dataClass: "personal" });
+    // Set working state during Turn 1 (predating m2/a2/m3) so [TURN CONTEXT] MUST remain on the regenerated turn.
+    app.segmentedContext.updateWorkingState(session.id, {
+      goal: "MUST_KEEP_TURN_CONTEXT_ON_REGEN",
+    });
     const m2 = app.db.insertMessage({ sessionId: session.id, role: "user", content: "RETRY_TARGET_PROMPT_2", dataClass: "personal" });
     const a2 = app.db.insertMessage({ sessionId: session.id, role: "assistant", content: "Old reply 2", dataClass: "personal" });
     app.db.insertMessage({ sessionId: session.id, role: "user", content: "Later turn 3", dataClass: "personal" });
@@ -927,10 +931,6 @@ describe("Phase 2B — REST Endpoints, Validation, V05 Restricted & A06 Side-Cha
     app.segmentedContext.compressRanges(session.id, [
       { startRef: m1.id, endRef: m2.id, topic: "Prefix ending on m2", state: ["BLOCK_ENDING_ON_M2_CANARY"] },
     ]);
-    // Set working state so [TURN CONTEXT] MUST appear on the regenerated turn.
-    app.segmentedContext.updateWorkingState(session.id, {
-      goal: "MUST_KEEP_TURN_CONTEXT_ON_REGEN",
-    });
 
     // Regenerate a2: supersedes [a2, m3, a3], making m2 the latest user turn!
     const regenRes = await apiJson<any>(
@@ -1130,5 +1130,315 @@ describe("Phase 2B — REST Endpoints, Validation, V05 Restricted & A06 Side-Cha
     });
     expect(purgeSession.status).toBe(200);
     expect(app.segmentedContext.listBlocks(session.id, { includeInactive: true })).toHaveLength(0);
+  });
+
+  test("Finding #1 (P1): T5 POST /api/forget (session:<sid>, message:<id>, matchText) scrubs working_state with zero resurrection and preserves item-level session provenance isolation", async () => {
+    const requests: ModelProviderRequest[] = [];
+    let toolWritten = false;
+    const app = createBootstrappedApp({
+      provider: makeCaptureProvider(requests, (req) => {
+        const lastUser = req.messages.at(-1)?.content ?? "";
+        if (lastUser.includes("SAVE_PRIVATE_WS_MSG") && !toolWritten) {
+          toolWritten = true;
+          return {
+            text: "",
+            toolCalls: [
+              {
+                callId: "call_ws_t5_msg",
+                name: "working_state_update",
+                argumentsJson: JSON.stringify({
+                  goal: "PRIVATE_MSG_DERIVED_GOAL_CANARY",
+                  notes: ["Derived from user turn"],
+                }),
+              },
+            ],
+          };
+        }
+        return { text: "ok" };
+      }),
+      withHttpServer: true,
+    });
+    const baseUrl = app.server.url;
+    const main = app.db.getOrCreatePrimaryBotSession();
+    const side = app.sideChats.createSideChat({ parentSessionId: main.id, topic: "Side Isolation" });
+
+    // Keep an independent working state in side chat to verify A06 isolation during main purges.
+    app.segmentedContext.updateWorkingState(side.sessionId, {
+      goal: "SIDE_CHAT_UNRELATED_SURVIVOR_GOAL",
+    });
+
+    // 1. Tool-authored working_state in Turn 1 -> T5 forget by sourceRef="message:<userMessage.id>" MUST scrub it.
+    const turn1 = app.runtime.sendMessage({
+      sessionId: main.id,
+      content: "SAVE_PRIVATE_WS_MSG please track this",
+      userAuthored: true,
+    });
+    await turn1.completion;
+    expect(app.segmentedContext.getWorkingState(main.id).goal).toBe("PRIVATE_MSG_DERIVED_GOAL_CANARY");
+
+    const forgetMsgRes = await apiJson(baseUrl, "POST", "/api/forget", {
+      sourceRef: `message:${turn1.userMessage.id}`,
+      reason: "t5_forget_message_ws",
+    });
+    expect(forgetMsgRes.status).toBe(200);
+    expect(app.segmentedContext.getWorkingState(main.id).goal).toBe("");
+    expect(fs.readFileSync(app.db.statePath, "utf8")).not.toContain("PRIVATE_MSG_DERIVED_GOAL_CANARY");
+    expect(app.segmentedContext.getWorkingState(side.sessionId).goal).toBe("SIDE_CHAT_UNRELATED_SURVIVOR_GOAL");
+
+    // Next turn MUST NOT resurrect forgotten working state.
+    await app.runtime.sendMessage({ sessionId: main.id, content: "After message forget", userAuthored: true }).completion;
+    expect(requests.at(-1)!.messages.map((m) => m.content).join("\n")).not.toContain("PRIVATE_MSG_DERIVED_GOAL_CANARY");
+
+    // 2. matchText scrubbing: removes matching note while preserving unrelated goal/notes, then wipes goal when goal matches.
+    await apiJson(baseUrl, "PUT", `/api/sessions/${main.id}/context/working-state`, {
+      goal: "Main active workspace goal",
+      notes: ["Keep safe note", "Contain FORGET_MATCH_NOTE_CANARY detail"],
+      todos: [
+        { id: "t_safe", text: "Keep safe todo", status: "pending" },
+        { id: "t_drop", text: "Drop FORGET_MATCH_NOTE_CANARY todo", status: "pending" },
+      ],
+    });
+    const forgetMatchNote = await apiJson(baseUrl, "POST", "/api/forget", {
+      matchText: "forget_match_note_canary",
+      reason: "t5_match_text_scrub",
+    });
+    expect(forgetMatchNote.status).toBe(200);
+    const wsAfterNoteScrub = app.segmentedContext.getWorkingState(main.id);
+    expect(wsAfterNoteScrub.goal).toBe("Main active workspace goal");
+    expect(wsAfterNoteScrub.notes).toEqual(["Keep safe note"]);
+    expect(wsAfterNoteScrub.todos.map((t) => t.id)).toEqual(["t_safe"]);
+    expect(fs.readFileSync(app.db.statePath, "utf8")).not.toContain("FORGET_MATCH_NOTE_CANARY");
+
+    // Item-level forget carrying `session:<main.id>` provenance MUST NOT wipe unrelated working_state (regression #3 invariant!).
+    const sessionProvRule = app.cognitiveIndex.upsertRuleAndSync({
+      key: "item_with_session_prov_ws",
+      body: "Legacy unrelated rule text",
+      scope: {},
+      visibility: { kind: "global" },
+      authority: "user_explicit",
+      sourceRefs: [`session:${main.id}`],
+    });
+    expect(sessionProvRule.ok).toBe(true);
+    const forgetItemRes = await apiJson(baseUrl, "POST", "/api/forget", {
+      itemId: sessionProvRule.ok ? sessionProvRule.document.id : "",
+      reason: "item_level_only",
+    });
+    expect(forgetItemRes.status).toBe(200);
+    expect(app.segmentedContext.getWorkingState(main.id).goal).toBe("Main active workspace goal");
+
+    // 3. Explicit source-level session purge POST /api/forget { sourceRef: "session:<main.id>" } scrubs working_state AND blocks!
+    const forgetSessionRes = await apiJson(baseUrl, "POST", "/api/forget", {
+      sourceRef: `session:${main.id}`,
+      reason: "t5_explicit_session_purge",
+    });
+    expect(forgetSessionRes.status).toBe(200);
+    expect(app.segmentedContext.getWorkingState(main.id).goal).toBe("");
+    expect(fs.readFileSync(app.db.statePath, "utf8")).not.toContain("Main active workspace goal");
+    // Side chat remains completely unaffected.
+    expect(app.segmentedContext.getWorkingState(side.sessionId).goal).toBe("SIDE_CHAT_UNRELATED_SURVIVOR_GOAL");
+
+    await app.runtime.sendMessage({ sessionId: main.id, content: "After session purge", userAuthored: true }).completion;
+    const afterPurgePrompt = requests.at(-1)!.messages.map((m) => m.content).join("\n");
+    expect(afterPurgePrompt).not.toContain("Main active workspace goal");
+    expect(afterPurgePrompt).not.toContain("FORGET_MATCH_NOTE_CANARY");
+  });
+
+  test("Finding #1 (P1): A09 reviseMessage edit/regenerate invalidates working_state derived from superseded turns", async () => {
+    const requests: ModelProviderRequest[] = [];
+    let turn2WroteWs = false;
+    const app = createBootstrappedApp({
+      provider: makeCaptureProvider(requests, (req) => {
+        const lastUser = req.messages.at(-1)?.content ?? "";
+        if (lastUser.includes("TURN2_WRONG_PLAN") && !turn2WroteWs) {
+          turn2WroteWs = true;
+          return {
+            text: "",
+            toolCalls: [
+              {
+                callId: "call_ws_wrong_plan",
+                name: "working_state_update",
+                argumentsJson: JSON.stringify({
+                  goal: "SUPERSEDED_WRONG_PLAN_WS_CANARY",
+                  notes: ["Derived from wrong turn 2"],
+                }),
+              },
+            ],
+          };
+        }
+        return { text: "ok" };
+      }),
+      withHttpServer: true,
+    });
+    const baseUrl = app.server.url;
+    const session = app.db.getOrCreatePrimaryBotSession();
+
+    await app.runtime.sendMessage({ sessionId: session.id, content: "Turn 1 baseline", userAuthored: true }).completion;
+    const turn2 = app.runtime.sendMessage({
+      sessionId: session.id,
+      content: "TURN2_WRONG_PLAN set working state",
+      userAuthored: true,
+    });
+    await turn2.completion;
+    expect(app.segmentedContext.getWorkingState(session.id).goal).toBe("SUPERSEDED_WRONG_PLAN_WS_CANARY");
+
+    // Edit Turn 2 via A09 reviseMessage -> supersedes turn2.userMessage + assistant reply and invalidates working_state!
+    const editRes = await apiJson<any>(
+      baseUrl,
+      "POST",
+      `/api/sessions/${encodeURIComponent(session.id)}/messages/${encodeURIComponent(turn2.userMessage.id)}/revise?sync=true`,
+      { action: "edit", content: "TURN2_CORRECTED_PLAN" },
+    );
+    expect(editRes.status).toBe(200);
+    expect(app.segmentedContext.getWorkingState(session.id).goal).toBe("");
+    expect(fs.readFileSync(app.db.statePath, "utf8")).not.toContain("SUPERSEDED_WRONG_PLAN_WS_CANARY");
+    const revisedPrompt = requests.at(-1)!.messages.map((m) => m.content).join("\n");
+    expect(revisedPrompt).toContain("TURN2_CORRECTED_PLAN");
+    expect(revisedPrompt).not.toContain("SUPERSEDED_WRONG_PLAN_WS_CANARY");
+  });
+
+  test("Finding #1 (P1): T6 manifest restore enforces source:session:<sid> tombstones across BOTH compression blocks and working_state", async () => {
+    const requests: ModelProviderRequest[] = [];
+    const app = createBootstrappedApp({ provider: makeCaptureProvider(requests), withHttpServer: true });
+    const baseUrl = app.server.url;
+    const main = app.db.getOrCreatePrimaryBotSession();
+    const side = app.sideChats.createSideChat({ parentSessionId: main.id, topic: "Surviving Side Chat" });
+
+    // Seed blocks + working states in both main and side chat BEFORE manifest backup.
+    const m1 = app.db.insertMessage({ sessionId: main.id, role: "user", content: "Main early prompt", dataClass: "personal" });
+    const a1 = app.db.insertMessage({ sessionId: main.id, role: "assistant", content: "Main early reply", dataClass: "personal" });
+    app.db.insertMessage({ sessionId: main.id, role: "user", content: "Main tail", dataClass: "personal" });
+    app.segmentedContext.compressRanges(main.id, [
+      { startRef: m1.id, endRef: a1.id, topic: "Main pre-backup block", state: ["MAIN_TOMBSTONED_BLOCK_CANARY"] },
+    ]);
+    app.segmentedContext.updateWorkingState(main.id, {
+      goal: "MAIN_TOMBSTONED_WS_CANARY",
+      notes: ["Should never resurrect after T6 restore"],
+    });
+
+    const s1 = app.db.insertMessage({ sessionId: side.sessionId, role: "user", content: "Side early prompt", dataClass: "personal" });
+    const sa1 = app.db.insertMessage({ sessionId: side.sessionId, role: "assistant", content: "Side early reply", dataClass: "personal" });
+    app.db.insertMessage({ sessionId: side.sessionId, role: "user", content: "Side tail", dataClass: "personal" });
+    app.segmentedContext.compressRanges(side.sessionId, [
+      { startRef: s1.id, endRef: sa1.id, topic: "Side matched block", state: ["SIDE_SURVIVING_BLOCK_CANARY"] },
+    ]);
+    app.segmentedContext.updateWorkingState(side.sessionId, {
+      goal: "SIDE_SURVIVING_WS_CANARY",
+    });
+
+    // Also add an item-level rule with `session:<side.sessionId>` provenance so we prove item-level tombstones don't wipe side on restore.
+    const sideItem = app.cognitiveIndex.upsertRuleAndSync({
+      key: "side_item_session_prov",
+      body: "Side item to revoke without wiping side session",
+      scope: {},
+      visibility: { kind: "global" },
+      authority: "user_explicit",
+      sourceRefs: [`session:${side.sessionId}`],
+    });
+    expect(sideItem.ok).toBe(true);
+
+    // 1. Create consistent T6 manifest backup (captures state.json with both sessions' blocks & working states).
+    const backupRes = await apiJson<any>(baseUrl, "POST", "/api/backups/manifest", { reason: "before_session_forget" });
+    expect(backupRes.status).toBe(201);
+    const snapshotDir = backupRes.data.snapshot.snapshotDir as string;
+
+    // 2. Forget main via explicit `sourceRef: "session:<main.id>"` (writes `source:session:<main.id>` to external revocations.jsonl)
+    //    and revoke `sideItem` at item-level only.
+    expect((await apiJson(baseUrl, "POST", "/api/forget", { sourceRef: `session:${main.id}`, reason: "t5_session_purge" })).status).toBe(200);
+    expect((await apiJson(baseUrl, "POST", "/api/forget", { itemId: sideItem.ok ? sideItem.document.id : "", reason: "item_revoke" })).status).toBe(200);
+
+    // 3. Restore T6 manifest backup -> MUST scrub main's blocks + working_state via `source:session:<main.id>` tombstone,
+    //    while preserving side's matched backup block + working_state!
+    const restoreRes = await apiJson<any>(baseUrl, "POST", "/api/backups/manifest/restore", { snapshotDir });
+    expect(restoreRes.status).toBe(200);
+    expect(restoreRes.data.result.ok).toBe(true);
+
+    expect(app.segmentedContext.listBlocks(main.id, { includeInactive: true })).toHaveLength(0);
+    expect(app.segmentedContext.getWorkingState(main.id).goal).toBe("");
+    const diskState = fs.readFileSync(app.db.statePath, "utf8");
+    expect(diskState).not.toContain("MAIN_TOMBSTONED_BLOCK_CANARY");
+    expect(diskState).not.toContain("MAIN_TOMBSTONED_WS_CANARY");
+
+    // Side chat's matched manifest state survived intact!
+    expect(app.segmentedContext.listBlocks(side.sessionId)).toHaveLength(1);
+    expect(app.segmentedContext.listBlocks(side.sessionId)[0]!.state).toEqual(["SIDE_SURVIVING_BLOCK_CANARY"]);
+    expect(app.segmentedContext.getWorkingState(side.sessionId).goal).toBe("SIDE_SURVIVING_WS_CANARY");
+
+    // Clear restore pause and verify next turn in main receives zero resurrected content.
+    expect((await apiJson(baseUrl, "POST", "/api/system/clear-restore-pause")).status).toBe(200);
+    await app.runtime.sendMessage({ sessionId: main.id, content: "Post-restore check", userAuthored: true }).completion;
+    const wire = requests.at(-1)!.messages.map((m) => m.content).join("\n");
+    expect(wire).not.toContain("MAIN_TOMBSTONED_BLOCK_CANARY");
+    expect(wire).not.toContain("MAIN_TOMBSTONED_WS_CANARY");
+  });
+
+  test("Finding #2 (P1): Legacy POST /api/backups/restore (SQLite-only) clears post-backup context_segments_v1 & context_working_state_v1 from state.json", async () => {
+    const requests: ModelProviderRequest[] = [];
+    const app = createBootstrappedApp({ provider: makeCaptureProvider(requests), withHttpServer: true });
+    const baseUrl = app.server.url;
+    const main = app.db.getOrCreatePrimaryBotSession();
+
+    // T=1: Initial state before legacy SQLite-only backup.
+    const m1 = app.db.insertMessage({ sessionId: main.id, role: "user", content: "T1_BASELINE_USER_MSG", dataClass: "personal" });
+    const a1 = app.db.insertMessage({ sessionId: main.id, role: "assistant", content: "T1_BASELINE_ASSISTANT_MSG", dataClass: "personal" });
+
+    const sqlBackupRes = await apiJson<any>(baseUrl, "POST", "/api/backups", { reason: "t1_sqlite_only" });
+    expect(sqlBackupRes.status).toBe(201);
+    const backupFilename = path.basename(sqlBackupRes.data.backup.path as string);
+
+    // T=2 (post-backup): Add future messages, compression blocks, and working states in BOTH main AND a new post-backup session!
+    const m2 = app.db.insertMessage({ sessionId: main.id, role: "user", content: "T2_FUTURE_MSG", dataClass: "personal" });
+    const a2 = app.db.insertMessage({ sessionId: main.id, role: "assistant", content: "T2_FUTURE_REPLY", dataClass: "personal" });
+    app.db.insertMessage({ sessionId: main.id, role: "user", content: "T2_LATEST_USER", dataClass: "personal" });
+    app.segmentedContext.compressRanges(main.id, [
+      { startRef: m1.id, endRef: a1.id, topic: "Post-backup compression block", state: ["POST_BACKUP_SEG_LEAK_CANARY"] },
+    ]);
+    app.segmentedContext.updateWorkingState(main.id, {
+      goal: "POST_BACKUP_WS_LEAK_CANARY",
+      notes: ["Future note created after SQLite backup"],
+    });
+
+    const futureSide = app.sideChats.createSideChat({ parentSessionId: main.id, topic: "Post-backup session" });
+    const fm1 = app.db.insertMessage({ sessionId: futureSide.sessionId, role: "user", content: "Future side 1", dataClass: "personal" });
+    const fa1 = app.db.insertMessage({ sessionId: futureSide.sessionId, role: "assistant", content: "Future side reply", dataClass: "personal" });
+    app.db.insertMessage({ sessionId: futureSide.sessionId, role: "user", content: "Future side latest", dataClass: "personal" });
+    app.segmentedContext.compressRanges(futureSide.sessionId, [
+      { startRef: fm1.id, endRef: fa1.id, topic: "Future session block", state: ["FUTURE_ORPHAN_SEG_CANARY"] },
+    ]);
+    app.segmentedContext.updateWorkingState(futureSide.sessionId, {
+      goal: "FUTURE_ORPHAN_WS_CANARY",
+    });
+    expect(m2.id && a2.id).toBeTruthy();
+
+    // T=3: Legacy SQLite-only restore -> MUST wipe all post-backup context_segments_v1:* and context_working_state_v1:*!
+    const restoreRes = await apiJson<any>(baseUrl, "POST", "/api/backups/restore", { filename: backupFilename });
+    expect(restoreRes.status).toBe(200);
+
+    // Raw SQLite messages from T=1 remain 100% intact (and T=2 messages are rolled back).
+    const restoredMsgs = app.db.listMessages(main.id);
+    expect(restoredMsgs.map((m) => m.content)).toEqual(["T1_BASELINE_USER_MSG", "T1_BASELINE_ASSISTANT_MSG"]);
+
+    // ZERO post-backup segments or working states survive in memory OR state.json on disk!
+    expect(app.segmentedContext.listBlocks(main.id, { includeInactive: true })).toHaveLength(0);
+    expect(app.segmentedContext.getWorkingState(main.id).goal).toBe("");
+    expect(app.segmentedContext.listBlocks(futureSide.sessionId, { includeInactive: true })).toHaveLength(0);
+    expect(app.segmentedContext.getWorkingState(futureSide.sessionId).goal).toBe("");
+
+    const diskState = fs.readFileSync(app.db.statePath, "utf8");
+    expect(diskState).not.toContain("POST_BACKUP_SEG_LEAK_CANARY");
+    expect(diskState).not.toContain("POST_BACKUP_WS_LEAK_CANARY");
+    expect(diskState).not.toContain("FUTURE_ORPHAN_SEG_CANARY");
+    expect(diskState).not.toContain("FUTURE_ORPHAN_WS_CANARY");
+    expect(diskState).not.toContain("context_segments_v1:");
+    expect(diskState).not.toContain("context_working_state_v1:");
+
+    // Clear restore pause and run a turn on restored DB -> ZERO post-backup working_state or <compressed_segment> leaks!
+    expect((await apiJson(baseUrl, "POST", "/api/system/clear-restore-pause")).status).toBe(200);
+    await app.runtime.sendMessage({ sessionId: main.id, content: "Fresh turn on restored DB", userAuthored: true }).completion;
+    const wire = requests.at(-1)!.messages.map((m) => m.content).join("\n");
+    expect(wire).toContain("T1_BASELINE_USER_MSG");
+    expect(wire).not.toContain("POST_BACKUP_SEG_LEAK_CANARY");
+    expect(wire).not.toContain("POST_BACKUP_WS_LEAK_CANARY");
+    expect(wire).not.toContain("<compressed_segment");
+    expect(wire).not.toContain("[WORKING STATE");
   });
 });

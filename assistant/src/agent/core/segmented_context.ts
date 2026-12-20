@@ -22,6 +22,7 @@ const MAX_WORKING_NOTE_CHARS = 400;
 const MAX_WORKING_TODOS = 30;
 const MAX_WORKING_TODO_TEXT_CHARS = 240;
 const MAX_WORKING_TODO_ID_CHARS = 64;
+const MAX_WORKING_SOURCE_MESSAGE_IDS = 64;
 const MAX_WORKING_STATE_BYTES = 12 * 1024;
 const MAX_WORKING_STATE_TOKENS = 2048;
 
@@ -83,6 +84,7 @@ export interface ContextWorkingState {
   notes: string[];
   todos: ContextWorkingTodo[];
   dataClass?: StoredDataClass;
+  sourceMessageIds?: string[];
   updatedAt: string;
 }
 
@@ -353,8 +355,48 @@ function cloneWorkingState(state: ContextWorkingState): ContextWorkingState {
     notes: [...state.notes],
     todos: state.todos.map((t) => ({ ...t })),
     ...(state.dataClass ? { dataClass: state.dataClass } : {}),
+    ...(state.sourceMessageIds && state.sourceMessageIds.length > 0
+      ? { sourceMessageIds: [...state.sourceMessageIds] }
+      : {}),
     updatedAt: state.updatedAt,
   };
+}
+
+function stripMessageRefPrefix(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("source:message:")) {
+    return trimmed.slice("source:message:".length).trim();
+  }
+  if (trimmed.startsWith("message:")) {
+    return trimmed.slice("message:".length).trim();
+  }
+  return trimmed;
+}
+
+function normalizeSourceMessageIds(ids: readonly string[] | undefined): string[] {
+  if (!ids || ids.length === 0) return [];
+  const ordered = new Set<string>();
+  for (const raw of ids) {
+    if (typeof raw !== "string") continue;
+    const stripped = stripMessageRefPrefix(raw);
+    if (!stripped) continue;
+    if (ordered.has(stripped)) ordered.delete(stripped);
+    ordered.add(stripped);
+  }
+  const out = Array.from(ordered);
+  return out.length > MAX_WORKING_SOURCE_MESSAGE_IDS
+    ? out.slice(-MAX_WORKING_SOURCE_MESSAGE_IDS)
+    : out;
+}
+
+function normalizeTargetMessageIds(messageIds: readonly string[]): Set<string> {
+  const targetIds = new Set<string>();
+  for (const raw of messageIds) {
+    if (typeof raw !== "string") continue;
+    const stripped = stripMessageRefPrefix(raw);
+    if (stripped) targetIds.add(stripped);
+  }
+  return targetIds;
 }
 
 function normalizeStringList(
@@ -505,6 +547,17 @@ export class SegmentedContextStore {
 
   public formatWorkingStateBlock(state: ContextWorkingState | null | undefined): string | null {
     return formatWorkingStateBlock(state);
+  }
+
+  public getLatestUserMessageId(sessionId: string): string | null {
+    const messages = this.db.listMessages(sessionId);
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const msg = messages[i]!;
+      if (msg.role === "user" && (msg.status === "committed" || msg.status === "streaming")) {
+        return msg.id;
+      }
+    }
+    return null;
   }
 
   public resolveRefs(sessionId: string): IndexedSessionTimeline {
@@ -1016,14 +1069,7 @@ export class SegmentedContextStore {
     messageIds: readonly string[],
     reason = "message_invalidated",
   ): number {
-    const targetIds = new Set<string>();
-    for (const raw of messageIds) {
-      if (typeof raw !== "string") continue;
-      const trimmed = raw.trim();
-      if (!trimmed) continue;
-      const stripped = trimmed.startsWith("message:") ? trimmed.slice("message:".length).trim() : trimmed;
-      if (stripped) targetIds.add(stripped);
-    }
+    const targetIds = normalizeTargetMessageIds(messageIds);
     if (targetIds.size === 0) return 0;
 
     const targetSessions = sessionId
@@ -1093,6 +1139,238 @@ export class SegmentedContextStore {
     }
 
     return totalRemoved;
+  }
+
+  public clearWorkingState(sessionId: string, reason = "working_state_cleared"): boolean {
+    const key = workingStateKey(sessionId);
+    if (this.db.getState(key) === null) return false;
+    this.db.deleteState(key);
+    this.db.appendAuditEvent({
+      eventType: "context.working_state_invalidated",
+      sessionId,
+      actor: "system",
+      dataClass: "public",
+      payload: {
+        reason,
+      },
+    });
+    return true;
+  }
+
+  public clearSessionState(
+    sessionId: string,
+    reason = "session_purged",
+  ): { removedBlocks: number; clearedWorkingState: boolean } {
+    const segKey = segmentsStateKey(sessionId);
+    const rawSeg = this.db.getState(segKey);
+    let removedBlocks = 0;
+    if (rawSeg !== null) {
+      const envelope = this.parseSegmentsEnvelope(rawSeg);
+      removedBlocks = envelope.blocks.length;
+      const blockIds = envelope.blocks.map((b) => b.blockId);
+      this.db.deleteState(segKey);
+      if (removedBlocks > 0) {
+        this.db.appendAuditEvent({
+          eventType: "context.segments_invalidated",
+          sessionId,
+          actor: "system",
+          dataClass: "public",
+          payload: {
+            removedCount: removedBlocks,
+            blockIds,
+            reason,
+          },
+        });
+      }
+    }
+    const clearedWorkingState = this.clearWorkingState(sessionId, reason);
+    return { removedBlocks, clearedWorkingState };
+  }
+
+  public invalidateWorkingStateForMessages(
+    sessionId: string | null,
+    messageIds: readonly string[],
+    reason = "message_invalidated",
+  ): number {
+    const targetIds = normalizeTargetMessageIds(messageIds);
+    if (targetIds.size === 0) return 0;
+
+    const targetSessions = sessionId
+      ? [sessionId]
+      : this.collectAllWorkingStateSessionIds();
+
+    const targetIdPatterns = Array.from(targetIds).map(
+      (id) => new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(id)}(?![A-Za-z0-9_])`),
+    );
+
+    let totalRemoved = 0;
+
+    for (const sid of targetSessions) {
+      const raw = this.db.getState(workingStateKey(sid));
+      if (!raw) continue;
+      const state = this.parsePersistedWorkingState(sid, raw);
+      if (!state) continue;
+
+      let matched = Boolean(state.sourceMessageIds?.some((id) => targetIds.has(id)));
+
+      if (!matched) {
+        // Compute short refs ONLY for messages that actually belong to this session `sid` (A06 isolation).
+        const timeline = this.resolveRefs(sid);
+        const localShortRefPatterns: RegExp[] = [];
+        for (const mid of targetIds) {
+          const shortRef = timeline.refByMessageId.get(mid);
+          if (shortRef) {
+            localShortRefPatterns.push(new RegExp(`\\b${escapeRegExp(shortRef)}\\b`, "i"));
+          }
+        }
+        const searchableTexts = [
+          state.goal,
+          ...state.notes,
+          ...state.todos.flatMap((t) => [t.id, t.text]),
+        ];
+        for (const text of searchableTexts) {
+          if (!text) continue;
+          if (
+            targetIdPatterns.some((re) => re.test(text))
+            || localShortRefPatterns.some((re) => re.test(text))
+          ) {
+            matched = true;
+            break;
+          }
+        }
+      }
+
+      if (matched && this.clearWorkingState(sid, reason)) {
+        totalRemoved += 1;
+      }
+    }
+
+    return totalRemoved;
+  }
+
+  public scrubWorkingStateByMatchText(
+    sessionId: string | null,
+    matchTokens: readonly string[],
+    reason = "working_state_scrubbed",
+  ): number {
+    const loweredSet = new Set<string>();
+    for (const raw of matchTokens) {
+      if (typeof raw !== "string") continue;
+      const trimmed = raw.trim();
+      if (trimmed.length < 3) continue;
+      if (trimmed.startsWith("session:") || trimmed.startsWith("source:session:")) continue;
+      loweredSet.add(trimmed.toLowerCase());
+    }
+    const loweredTokens = Array.from(loweredSet);
+    if (loweredTokens.length === 0) return 0;
+
+    const matchesToken = (text: string): boolean => {
+      if (!text) return false;
+      const lower = text.toLowerCase();
+      return loweredTokens.some((tok) => lower.includes(tok));
+    };
+
+    const targetSessions = sessionId
+      ? [sessionId]
+      : this.collectAllWorkingStateSessionIds();
+
+    let scrubbedSessions = 0;
+
+    for (const sid of targetSessions) {
+      const raw = this.db.getState(workingStateKey(sid));
+      if (!raw) continue;
+      const state = this.parsePersistedWorkingState(sid, raw);
+      if (!state) continue;
+
+      if (state.goal && matchesToken(state.goal)) {
+        if (this.clearWorkingState(sid, reason)) {
+          scrubbedSessions += 1;
+        }
+        continue;
+      }
+
+      const nextNotes = state.notes.filter((note) => !matchesToken(note));
+      const nextTodos = state.todos.filter((todo) => !matchesToken(todo.text) && !matchesToken(todo.id));
+      const removedNotes = state.notes.length - nextNotes.length;
+      const removedTodos = state.todos.length - nextTodos.length;
+      if (removedNotes === 0 && removedTodos === 0) continue;
+
+      const isEmpty = !state.goal && nextNotes.length === 0 && nextTodos.length === 0;
+      if (isEmpty) {
+        if (this.clearWorkingState(sid, reason)) {
+          scrubbedSessions += 1;
+        }
+        continue;
+      }
+
+      const nextState: ContextWorkingState = {
+        sessionId: sid,
+        goal: state.goal,
+        notes: nextNotes,
+        todos: nextTodos,
+        ...(state.dataClass ? { dataClass: state.dataClass } : {}),
+        ...(state.sourceMessageIds && state.sourceMessageIds.length > 0
+          ? { sourceMessageIds: [...state.sourceMessageIds] }
+          : {}),
+        updatedAt: this.now().toISOString(),
+      };
+      this.touchedSessionIds.add(sid);
+      this.db.setState(workingStateKey(sid), JSON.stringify(nextState));
+      this.db.appendAuditEvent({
+        eventType: "context.working_state_scrubbed",
+        sessionId: sid,
+        actor: "system",
+        dataClass: "public",
+        payload: {
+          removedNotes,
+          removedTodos,
+          reason,
+        },
+      });
+      scrubbedSessions += 1;
+    }
+
+    return scrubbedSessions;
+  }
+
+  public clearAllStateForSqliteOnlyRestore(
+    reason = "sqlite_only_restore_reset",
+  ): { removedSegmentKeys: number; removedWorkingStateKeys: number } {
+    const segmentSessionIds = this.collectAllSegmentSessionIds();
+    const workingStateSessionIds = this.collectAllWorkingStateSessionIds();
+    let removedSegmentKeys = 0;
+    let removedWorkingStateKeys = 0;
+
+    for (const sid of segmentSessionIds) {
+      const key = segmentsStateKey(sid);
+      if (this.db.getState(key) !== null) {
+        this.db.deleteState(key);
+        removedSegmentKeys += 1;
+      }
+    }
+    for (const sid of workingStateSessionIds) {
+      const key = workingStateKey(sid);
+      if (this.db.getState(key) !== null) {
+        this.db.deleteState(key);
+        removedWorkingStateKeys += 1;
+      }
+    }
+    this.touchedSessionIds.clear();
+
+    if (removedSegmentKeys > 0 || removedWorkingStateKeys > 0) {
+      this.db.appendAuditEvent({
+        eventType: "context.state_cleared_for_restore",
+        actor: "system",
+        dataClass: "public",
+        payload: {
+          removedSegmentKeys,
+          removedWorkingStateKeys,
+          reason,
+        },
+      });
+    }
+
+    return { removedSegmentKeys, removedWorkingStateKeys };
   }
 
   public getOutline(
@@ -1346,51 +1624,37 @@ export class SegmentedContextStore {
     if (!raw) {
       return { sessionId, goal: "", notes: [], todos: [], updatedAt: "" };
     }
-    try {
-      const parsed = JSON.parse(raw) as Partial<ContextWorkingState>;
-      const goal = typeof parsed.goal === "string" ? parsed.goal : "";
-      const notes = Array.isArray(parsed.notes)
-        ? parsed.notes.filter((n): n is string => typeof n === "string")
-        : [];
-      const todos: ContextWorkingTodo[] = Array.isArray(parsed.todos)
-        ? parsed.todos
-            .filter((t): t is ContextWorkingTodo =>
-              Boolean(t)
-              && typeof t === "object"
-              && typeof t.id === "string"
-              && typeof t.text === "string"
-              && VALID_TODO_STATUSES.has(t.status as ContextWorkingTodo["status"]),
-            )
-            .map((t) => ({ id: t.id, text: t.text, status: t.status }))
-        : [];
-      const storedDataClass: StoredDataClass | undefined =
-        parsed.dataClass === "public" || parsed.dataClass === "personal" || parsed.dataClass === "restricted"
-          ? parsed.dataClass
-          : undefined;
-      const session = this.db.getSession(sessionId);
-      const hasContent = Boolean(goal || notes.length > 0 || todos.length > 0);
-      const effectiveDataClass: StoredDataClass | undefined = session?.dataClass === "restricted" && (hasContent || storedDataClass)
-        ? "restricted"
-        : storedDataClass;
-      const updatedAt = typeof parsed.updatedAt === "string" ? parsed.updatedAt : "";
-      return {
-        sessionId,
-        goal,
-        notes,
-        todos,
-        ...(effectiveDataClass ? { dataClass: effectiveDataClass } : {}),
-        updatedAt,
-      };
-    } catch {
+    const parsed = this.parsePersistedWorkingState(sessionId, raw);
+    if (!parsed) {
       // Corrupt working state falls back cleanly to empty state.
       return { sessionId, goal: "", notes: [], todos: [], updatedAt: "" };
     }
+    // Defense-in-depth: never expose a working state linked to a revoked message.
+    if (parsed.sourceMessageIds?.some((id) => this.isMessageRevoked?.(id))) {
+      return { sessionId, goal: "", notes: [], todos: [], updatedAt: "" };
+    }
+    const session = this.db.getSession(sessionId);
+    const hasContent = Boolean(parsed.goal || parsed.notes.length > 0 || parsed.todos.length > 0);
+    const effectiveDataClass: StoredDataClass | undefined = session?.dataClass === "restricted" && (hasContent || parsed.dataClass)
+      ? "restricted"
+      : parsed.dataClass;
+    return {
+      sessionId,
+      goal: parsed.goal,
+      notes: parsed.notes,
+      todos: parsed.todos,
+      ...(effectiveDataClass ? { dataClass: effectiveDataClass } : {}),
+      ...(parsed.sourceMessageIds && parsed.sourceMessageIds.length > 0
+        ? { sourceMessageIds: parsed.sourceMessageIds }
+        : {}),
+      updatedAt: parsed.updatedAt,
+    };
   }
 
   public updateWorkingState(
     sessionId: string,
     patch: ContextWorkingStatePatch,
-    options?: { allowRestricted?: boolean; dataClass?: StoredDataClass },
+    options?: { allowRestricted?: boolean; dataClass?: StoredDataClass; sourceMessageIds?: readonly string[] },
   ): ContextWorkingState {
     const session = this.db.getSession(sessionId);
     if (!session) {
@@ -1522,20 +1786,43 @@ export class SegmentedContextStore {
         );
 
     const updatedAt = this.now().toISOString();
+    const isEmpty = !nextGoal && nextNotes.length === 0 && nextTodos.length === 0;
+    if (isEmpty) {
+      this.db.deleteState(workingStateKey(sessionId));
+      return cloneWorkingState({
+        sessionId,
+        goal: nextGoal,
+        notes: nextNotes,
+        todos: nextTodos,
+        dataClass: nextDataClass,
+        updatedAt,
+      });
+    }
+
+    const explicitSourceIds = options?.sourceMessageIds;
+    const inferredLatestUserId = explicitSourceIds === undefined ? this.getLatestUserMessageId(sessionId) : null;
+    const mergedSourceIds = normalizeSourceMessageIds(
+      patch.clear === true
+        ? (explicitSourceIds !== undefined
+            ? explicitSourceIds
+            : (inferredLatestUserId ? [inferredLatestUserId] : []))
+        : [
+            ...(existing.sourceMessageIds ?? []),
+            ...(explicitSourceIds !== undefined
+              ? explicitSourceIds
+              : (inferredLatestUserId ? [inferredLatestUserId] : [])),
+          ],
+    );
+
     const nextState: ContextWorkingState = {
       sessionId,
       goal: nextGoal,
       notes: nextNotes,
       todos: nextTodos,
       dataClass: nextDataClass,
+      ...(mergedSourceIds.length > 0 ? { sourceMessageIds: mergedSourceIds } : {}),
       updatedAt,
     };
-
-    const isEmpty = !nextState.goal && nextState.notes.length === 0 && nextState.todos.length === 0;
-    if (isEmpty) {
-      this.db.deleteState(workingStateKey(sessionId));
-      return cloneWorkingState(nextState);
-    }
 
     const serialized = JSON.stringify(nextState);
     const sizeBytes = Buffer.byteLength(serialized, "utf8");
@@ -1548,6 +1835,7 @@ export class SegmentedContextStore {
       );
     }
 
+    this.touchedSessionIds.add(sessionId);
     this.db.setState(workingStateKey(sessionId), serialized);
     return cloneWorkingState(nextState);
   }
@@ -1678,7 +1966,51 @@ export class SegmentedContextStore {
     return false;
   }
 
-  private collectAllSegmentSessionIds(): string[] {
+  private parsePersistedWorkingState(sessionId: string, raw: string): ContextWorkingState | null {
+    try {
+      const parsed = JSON.parse(raw) as Partial<ContextWorkingState>;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+      const goal = typeof parsed.goal === "string" ? parsed.goal : "";
+      const notes = Array.isArray(parsed.notes)
+        ? parsed.notes.filter((n): n is string => typeof n === "string")
+        : [];
+      const todos: ContextWorkingTodo[] = Array.isArray(parsed.todos)
+        ? parsed.todos
+            .filter((t): t is ContextWorkingTodo =>
+              Boolean(t)
+              && typeof t === "object"
+              && typeof t.id === "string"
+              && typeof t.text === "string"
+              && VALID_TODO_STATUSES.has(t.status as ContextWorkingTodo["status"]),
+            )
+            .map((t) => ({ id: t.id, text: t.text, status: t.status }))
+        : [];
+      const storedDataClass: StoredDataClass | undefined =
+        parsed.dataClass === "public" || parsed.dataClass === "personal" || parsed.dataClass === "restricted"
+          ? parsed.dataClass
+          : undefined;
+      const sourceMessageIds = Array.isArray(parsed.sourceMessageIds)
+        ? normalizeSourceMessageIds(
+            parsed.sourceMessageIds.filter((id): id is string => typeof id === "string"),
+          )
+        : [];
+      const updatedAt = typeof parsed.updatedAt === "string" ? parsed.updatedAt : "";
+      return {
+        sessionId,
+        goal,
+        notes,
+        todos,
+        ...(storedDataClass ? { dataClass: storedDataClass } : {}),
+        ...(sourceMessageIds.length > 0 ? { sourceMessageIds } : {}),
+        updatedAt,
+      };
+    } catch {
+      // Corrupt persisted JSON falls back cleanly to null.
+      return null;
+    }
+  }
+
+  private collectSessionIdsWithPrefix(prefix: string): string[] {
     const sessionIds = new Set<string>(this.touchedSessionIds);
     for (const s of this.db.listSessions(undefined, { includeSideChats: true })) {
       sessionIds.add(s.id);
@@ -1688,8 +2020,8 @@ export class SegmentedContextStore {
         const parsed = JSON.parse(fs.readFileSync(this.db.statePath, "utf8")) as { kv?: Record<string, unknown> };
         if (parsed.kv && typeof parsed.kv === "object") {
           for (const key of Object.keys(parsed.kv)) {
-            if (key.startsWith(CONTEXT_SEGMENTS_STATE_PREFIX)) {
-              const sid = key.slice(CONTEXT_SEGMENTS_STATE_PREFIX.length);
+            if (key.startsWith(prefix)) {
+              const sid = key.slice(prefix.length);
               if (sid) sessionIds.add(sid);
             }
           }
@@ -1699,6 +2031,14 @@ export class SegmentedContextStore {
       // Fall back to known sessions + DB session list if state.json cannot be inspected directly.
     }
     return Array.from(sessionIds);
+  }
+
+  private collectAllSegmentSessionIds(): string[] {
+    return this.collectSessionIdsWithPrefix(CONTEXT_SEGMENTS_STATE_PREFIX);
+  }
+
+  private collectAllWorkingStateSessionIds(): string[] {
+    return this.collectSessionIdsWithPrefix(CONTEXT_WORKING_STATE_PREFIX);
   }
 
   private loadSegmentsEnvelope(sessionId: string): PersistedSegmentsEnvelope {
