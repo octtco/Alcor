@@ -94,7 +94,12 @@ export class RecoveryWatchdog {
     if (!this.cognitiveIndex.isMessageIndexComplete()) {
       this.cognitiveIndex.backfillMessages({ batchSize: 500 });
     }
-    const expiredLeasesRecovered = this.db.recoverExpiredLearningLeases(nowDate);
+    const hasExpiredLease = Boolean(
+      this.db.raw.query<{ ok: number }, [string]>(
+        "SELECT 1 AS ok FROM learning_outbox WHERE status = 'leased' AND lease_until IS NOT NULL AND lease_until <= ? LIMIT 1",
+      ).get(nowDate.toISOString()),
+    );
+    const expiredLeasesRecovered = hasExpiredLease ? this.db.recoverExpiredLearningLeases(nowDate) : 0;
     const orphanedAcpPermissionsCleaned = this.expireOrphanedAcpPermissions ? this.expireOrphanedAcpPermissions() : 0;
 
     // Expire stale waiting approvals past expires_at (C02)

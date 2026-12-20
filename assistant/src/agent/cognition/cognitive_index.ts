@@ -34,6 +34,44 @@ function visibilityRank(kind: CognitiveVisibility["kind"]): number {
   return kind === "global" ? 2 : kind === "project" ? 1 : 0;
 }
 
+function isDocumentUnchangedInIndex(
+  prev: CognitiveIndexRecord,
+  doc: VaultDocument,
+  effectiveState: CognitiveState,
+  diagnostic: string | null,
+  scope: CognitiveScope,
+  vis: CognitiveVisibility,
+): boolean {
+  // Malformed documents synthesize `createdAt`/`updatedAt` as `now` on every parse (`parseVaultMarkdown`),
+  // while `contentHash` already covers the exact raw bytes on disk.
+  const timestampsUnchanged = effectiveState === "malformed"
+    ? true
+    : prev.createdAt === doc.createdAt && prev.updatedAt === doc.updatedAt;
+  return prev.itemId === doc.id
+    && prev.contentHash === doc.contentHash
+    && prev.version === doc.version
+    && prev.kind === doc.kind
+    && prev.ruleKey === doc.key
+    && prev.entityKey === doc.entityKey
+    && prev.filePath === doc.filePath
+    && prev.authority === doc.authority
+    && prev.state === effectiveState
+    && prev.currentStatus === doc.currentStatus
+    && prev.classification === doc.classification
+    && prev.validFrom === doc.validFrom
+    && prev.validTo === doc.validTo
+    && prev.title === doc.title
+    && prev.body === doc.body
+    && prev.supersedes === doc.supersedes
+    && prev.promotedTo === doc.promotedTo
+    && prev.diagnostic === diagnostic
+    && timestampsUnchanged
+    && JSON.stringify(prev.scope) === JSON.stringify(scope)
+    && prev.visibility.kind === vis.kind
+    && (prev.visibility.id ?? "") === (vis.id ?? "")
+    && JSON.stringify(prev.sourceRefs) === JSON.stringify(doc.sourceRefs);
+}
+
 /**
  * One-way rebuildable derived index (SQLite `cognitive_index` + `lexical_terms` + `cognitive_fts`).
  * Strictly synchronized FROM `MarkdownVault` (sole writable SoT) — NEVER writes back to `.md`.
@@ -189,20 +227,24 @@ export class CognitiveIndex {
     return res;
   }
 
-  public upsertDocument(doc: VaultDocument, opts: { internalWrite?: boolean } = {}): CognitiveIndexRecord {
-    if (this.failNextUpsertError) {
-      const msg = this.failNextUpsertError;
-      this.failNextUpsertError = null;
-      throw new Error(msg);
-    }
-
-    const prev = this.getItem(doc.id);
+  private resolveIndexState(
+    doc: VaultDocument,
+    prev: CognitiveIndexRecord | null,
+    internalWrite: boolean,
+  ): { effectiveState: CognitiveState; diagnostic: string | null; scope: CognitiveScope; vis: CognitiveVisibility } {
     let effectiveState: CognitiveState = doc.state;
     let diagnostic = doc.diagnostic;
 
+    // Preserve `paused_external_edit` tamper lock across subsequent `syncFromVault()` scans while
+    // disk bytes remain unchanged (prevents silent unpausing AND guarantees 0 SQLite writes on idle sweeps).
+    if (!internalWrite && prev && prev.state === "paused_external_edit" && prev.contentHash === doc.contentHash && effectiveState !== "malformed") {
+      effectiveState = "paused_external_edit";
+      diagnostic = prev.diagnostic;
+    }
+
     // External tamper / privilege-escalation guard (§6.1): external edits cannot silently escalate
     // authority to user_explicit or broaden visibility (e.g. side_chat -> global/project).
-    if (!opts.internalWrite && prev && prev.contentHash !== doc.contentHash && effectiveState !== "malformed") {
+    if (!internalWrite && prev && prev.contentHash !== doc.contentHash && effectiveState !== "malformed") {
       const escalatedAuthority = prev.authority !== "user_explicit" && doc.authority === "user_explicit";
       const broadenedVisibility = visibilityRank(doc.visibility.kind) > visibilityRank(prev.visibility.kind)
         || (doc.visibility.kind === prev.visibility.kind && (doc.visibility.id ?? "") !== (prev.visibility.id ?? ""));
@@ -216,6 +258,26 @@ export class CognitiveIndex {
 
     const scope = normalizeScope(doc.scope);
     const vis = normalizeVisibility(doc.visibility);
+    return { effectiveState, diagnostic, scope, vis };
+  }
+
+  public upsertDocument(
+    doc: VaultDocument,
+    opts: { internalWrite?: boolean; force?: boolean; existingItem?: CognitiveIndexRecord | null; inTransaction?: boolean } = {},
+  ): CognitiveIndexRecord {
+    if (this.failNextUpsertError) {
+      const msg = this.failNextUpsertError;
+      this.failNextUpsertError = null;
+      throw new Error(msg);
+    }
+
+    const prev = opts.existingItem !== undefined ? opts.existingItem : this.getItem(doc.id);
+    const { effectiveState, diagnostic, scope, vis } = this.resolveIndexState(doc, prev, Boolean(opts.internalWrite));
+
+    if (!opts.force && prev && isDocumentUnchangedInIndex(prev, doc, effectiveState, diagnostic, scope, vis)) {
+      return prev;
+    }
+
     const scopeText = Object.entries(scope).map(([k, v]) => `${k}:${v}`).join(" ");
     // A10: Do NOT pollute candidate lexical_terms with internal English scope slugs (e.g. `domain:hardware/keyboard`)
     // so unrelated English technical queries ("keyboard event 监听函数") never falsely match Chinese preference candidates!
@@ -226,7 +288,7 @@ export class CognitiveIndex {
       ? extractLexicalTerms(lexicalSource)
       : [];
 
-    this.db.raw.transaction(() => {
+    const writeStatements = () => {
       this.db.raw.query(
         `INSERT INTO cognitive_index (
           item_id, version, kind, rule_key, entity_key, scope_json, visibility_kind, visibility_id,
@@ -240,7 +302,7 @@ export class CognitiveIndex {
           classification=excluded.classification, valid_from=excluded.valid_from, valid_to=excluded.valid_to,
           title=excluded.title, body=excluded.body, file_path=excluded.file_path, content_hash=excluded.content_hash,
           source_refs_json=excluded.source_refs_json, supersedes=excluded.supersedes, promoted_to=excluded.promoted_to,
-          diagnostic=excluded.diagnostic, updated_at=excluded.updated_at`
+          diagnostic=excluded.diagnostic, created_at=excluded.created_at, updated_at=excluded.updated_at`
       ).run(
         doc.id, doc.version, doc.kind, doc.key, doc.entityKey, JSON.stringify(scope), vis.kind, vis.id ?? "",
         doc.authority, effectiveState, doc.currentStatus, doc.classification, doc.validFrom, doc.validTo,
@@ -259,16 +321,26 @@ export class CognitiveIndex {
         this.db.raw.query("INSERT INTO cognitive_fts (item_id, title, body, scope_text) VALUES (?, ?, ?, ?)")
           .run(doc.id, doc.title || doc.key || "", doc.body, scopeText);
       }
-    })();
+    };
+
+    if (opts.inTransaction) {
+      writeStatements();
+    } else {
+      this.db.raw.transaction(writeStatements)();
+    }
 
     return this.getItem(doc.id)!;
   }
 
+  private deleteItemRows(itemId: string): void {
+    this.db.raw.query("DELETE FROM cognitive_index WHERE item_id = ?").run(itemId);
+    this.db.raw.query("DELETE FROM lexical_terms WHERE source_kind = 'cognitive' AND source_id = ?").run(itemId);
+    this.db.raw.query("DELETE FROM cognitive_fts WHERE item_id = ?").run(itemId);
+  }
+
   public removeItem(itemId: string): void {
     this.db.raw.transaction(() => {
-      this.db.raw.query("DELETE FROM cognitive_index WHERE item_id = ?").run(itemId);
-      this.db.raw.query("DELETE FROM lexical_terms WHERE source_kind = 'cognitive' AND source_id = ?").run(itemId);
-      this.db.raw.query("DELETE FROM cognitive_fts WHERE item_id = ?").run(itemId);
+      this.deleteItemRows(itemId);
     })();
   }
 
@@ -277,46 +349,78 @@ export class CognitiveIndex {
    * - Heals any prior index write failure on restart without creating duplicates (R08).
    * - Detects external file deletion and pauses delivery WITHOUT writing permanent revocations (§6.1).
    * - Detects malformed external edits and pauses delivery with diagnostics (R07).
+   * - Performs ZERO SQLite write transactions when all vault documents already match the derived index.
    */
-  public syncFromVault(): { synced: number; pausedDeleted: number; malformed: number } {
+  public syncFromVault(): { synced: number; pausedDeleted: number; malformed: number; written: number } {
     const docs = this.vault.scanAll();
+    const existingById = new Map(this.listItems().map((item) => [item.itemId, item]));
     const seenIds = new Set<string>();
-    let synced = 0, malformed = 0;
+    const toRemoveIds = new Set<string>();
+    const docsToWrite: Array<{ doc: VaultDocument; prev: CognitiveIndexRecord | null }> = [];
+    const toPauseDeletedIds: string[] = [];
+    let synced = 0;
+    let malformed = 0;
 
     for (const doc of docs) {
       // Never index an item whose id/source is explicitly revoked in revocations.jsonl.
       if (this.vault.isRevoked({ itemId: doc.id, sourceRefs: doc.sourceRefs, contentHash: doc.contentHash })) {
-        this.removeItem(doc.id);
+        if (existingById.has(doc.id) && !seenIds.has(doc.id)) {
+          toRemoveIds.add(doc.id);
+        }
         continue;
       }
       seenIds.add(doc.id);
-      const saved = this.upsertDocument(doc, { internalWrite: false });
+      toRemoveIds.delete(doc.id);
+      const prev = existingById.get(doc.id) ?? null;
+      const { effectiveState, diagnostic, scope, vis } = this.resolveIndexState(doc, prev, false);
       synced += 1;
-      if (saved.state === "malformed") malformed += 1;
+      if (effectiveState === "malformed") malformed += 1;
+      if (prev && isDocumentUnchangedInIndex(prev, doc, effectiveState, diagnostic, scope, vis)) {
+        continue;
+      }
+      docsToWrite.push({ doc, prev });
     }
 
     // External deletion != permanent forget (§6.1): pause delivery and clear search terms, NEVER write revocations.jsonl.
-    let pausedDeleted = 0;
-    const now = new Date().toISOString();
-    for (const existing of this.listItems()) {
+    for (const existing of existingById.values()) {
       if (seenIds.has(existing.itemId)) continue;
       if (this.vault.isRevoked({ itemId: existing.itemId })) {
-        this.removeItem(existing.itemId);
+        toRemoveIds.add(existing.itemId);
         continue;
       }
       if (existing.state !== "paused_external_delete") {
-        this.db.raw.transaction(() => {
-          this.db.raw.query(
-            "UPDATE cognitive_index SET state = 'paused_external_delete', diagnostic = 'Source Markdown file deleted externally; paused without permanent revocation.', updated_at = ? WHERE item_id = ?"
-          ).run(now, existing.itemId);
-          this.db.raw.query("DELETE FROM lexical_terms WHERE source_kind = 'cognitive' AND source_id = ?").run(existing.itemId);
-          this.db.raw.query("DELETE FROM cognitive_fts WHERE item_id = ?").run(existing.itemId);
-        })();
-        pausedDeleted += 1;
+        toPauseDeletedIds.push(existing.itemId);
       }
     }
 
-    return { synced, pausedDeleted, malformed };
+    const written = toRemoveIds.size + docsToWrite.length + toPauseDeletedIds.length;
+    if (written === 0) {
+      return { synced, pausedDeleted: 0, malformed, written: 0 };
+    }
+
+    const now = new Date().toISOString();
+    this.db.raw.transaction(() => {
+      for (const itemId of toRemoveIds) {
+        this.deleteItemRows(itemId);
+      }
+      for (const { doc, prev } of docsToWrite) {
+        this.upsertDocument(doc, { internalWrite: false, existingItem: prev, inTransaction: true });
+      }
+      if (toPauseDeletedIds.length > 0) {
+        const pauseStmt = this.db.raw.query(
+          "UPDATE cognitive_index SET state = 'paused_external_delete', diagnostic = 'Source Markdown file deleted externally; paused without permanent revocation.', updated_at = ? WHERE item_id = ?"
+        );
+        const delTermsStmt = this.db.raw.query("DELETE FROM lexical_terms WHERE source_kind = 'cognitive' AND source_id = ?");
+        const delFtsStmt = this.db.raw.query("DELETE FROM cognitive_fts WHERE item_id = ?");
+        for (const itemId of toPauseDeletedIds) {
+          pauseStmt.run(now, itemId);
+          delTermsStmt.run(itemId);
+          delFtsStmt.run(itemId);
+        }
+      }
+    })();
+
+    return { synced, pausedDeleted: toPauseDeletedIds.length, malformed, written };
   }
 
   /** Drops and rebuilds all derived cognitive index rows solely from disk Markdown files. */
@@ -421,7 +525,9 @@ export class CognitiveIndex {
     ).all(cursor, batchSize);
 
     if (rows.length === 0) {
-      this.db.setState("message_lexical_backfill_complete", "true");
+      if (this.db.getState("message_lexical_backfill_complete") !== "true") {
+        this.db.setState("message_lexical_backfill_complete", "true");
+      }
       return { indexed: 0, done: true, cursorRowId: cursor };
     }
 

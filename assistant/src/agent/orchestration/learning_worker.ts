@@ -405,6 +405,14 @@ export class LearningWorker {
     }
 
     const nowDate = options.now ?? new Date();
+    const nowIso = nowDate.toISOString();
+    const hasDue = Boolean(
+      this.db.raw.query<{ ok: number }, [string, string]>(
+        "SELECT 1 AS ok FROM learning_outbox WHERE (status IN ('pending', 'failed') AND next_run_at <= ?) OR (status = 'leased' AND lease_until IS NOT NULL AND lease_until <= ?) LIMIT 1",
+      ).get(nowIso, nowIso),
+    );
+    if (!hasDue) return report;
+
     const maxRetries = options.maxRetries ?? 5;
     const due = this.db.leaseDueLearningEvents(options.limit ?? 20, 60_000, nowDate);
 
