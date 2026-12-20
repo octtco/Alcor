@@ -996,4 +996,495 @@ describe("Phase 3 — Outbound Device Nodes, Offline Queue & 7x24 Linux Hub Inte
       fs.rmSync(dataDir, { recursive: true, force: true });
     }
   });
+
+  test("8. review P1-1 & P1-2: /ws/node rejects ?token= query param (400) and blocks proxied/non-local open_local (401)", async () => {
+    const dataDir = makeTempDir("alcor-p3-int-ws-auth-");
+    const config = loadConfig(["--data-dir", dataDir, "--port", "0", "--provider", "mock"], {});
+    const app = bootstrapAssistant(config, {
+      secretStore: new LocalFileSecretStore(dataDir),
+      env: { PATH: "/usr/bin:/bin", ASSISTANT_DISABLE_KEYCHAIN: "1", ASSISTANT_PIM_BACKEND: "memory" },
+      disableBackgroundTimers: true,
+      disableHttpServer: false,
+    });
+
+    let daemon: AlcorNodeDaemon | null = null;
+    try {
+      const base = app.server.url.replace(/\/$/, "");
+
+      // Fresh hub with NO ASSISTANT_API_TOKEN and NO paired nodes MUST reject proxied requests with 401!
+      const proxiedXff = await fetch(`${base}/ws/node`, {
+        headers: { "X-Forwarded-For": "203.0.113.10" },
+      });
+      expect(proxiedXff.status).toBe(401);
+
+      const proxiedForwarded = await fetch(`${base}/ws/node`, {
+        headers: { Forwarded: "for=203.0.113.10;proto=https" },
+      });
+      expect(proxiedForwarded.status).toBe(401);
+
+      const proxiedRealIp = await fetch(`${base}/ws/node`, {
+        headers: { "X-Real-IP": "192.168.1.50" },
+      });
+      expect(proxiedRealIp.status).toBe(401);
+
+      // Pair a node and get a real valid token.
+      const pairRes = await fetch(`${base}/api/nodes/pair`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ nodeId: "mac-hdr-only", label: "Header Auth Mac" }),
+      });
+      expect(pairRes.status).toBe(201);
+      const { token } = (await pairRes.json()) as { token: string };
+
+      // ?token=<valid> MUST be rejected with 400 (even when Authorization header is also set, or empty ?token=).
+      const queryOnly = await fetch(`${base}/ws/node?token=${encodeURIComponent(token)}`);
+      expect(queryOnly.status).toBe(400);
+      const queryOnlyBody = (await queryOnly.json()) as { error: string };
+      expect(queryOnlyBody.error).toContain("Authorization: Bearer");
+
+      const queryWithHeader = await fetch(`${base}/ws/node?token=${encodeURIComponent(token)}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(queryWithHeader.status).toBe(400);
+
+      const queryEmpty = await fetch(`${base}/ws/node?token=`);
+      expect(queryEmpty.status).toBe(400);
+
+      // Authorization: Bearer header without ?token= connects cleanly via real AlcorNodeDaemon!
+      daemon = new AlcorNodeDaemon({
+        hubUrl: base,
+        nodeId: "mac-hdr-only",
+        token,
+        platform: "macos",
+        enablePim: false,
+        probeAcpCapabilities: () => [],
+        heartbeatIntervalMs: 60_000,
+      });
+      daemon.start();
+      await daemon.waitUntilConnected(5000);
+      expect(app.deviceNodeHub.isNodeOnline("mac-hdr-only")).toBe(true);
+    } finally {
+      daemon?.stop();
+      await app.shutdownGracefully(1000);
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("9. review P1-3: Linux Hub HubPimBackend tools block restricted context, public_only scope, and inline secrets via ToolGateway while allowing personal turns", async () => {
+    const dataDir = makeTempDir("alcor-p3-int-pim-v05-");
+    const config = loadConfig(["--data-dir", dataDir, "--port", "0", "--provider", "mock"], {});
+    const app = bootstrapAssistant(config, {
+      secretStore: new LocalFileSecretStore(dataDir),
+      env: { PATH: "/usr/bin:/bin", ASSISTANT_DISABLE_KEYCHAIN: "1", ASSISTANT_PIM_BACKEND: "hub" },
+      disableBackgroundTimers: true,
+      disableHttpServer: false,
+    });
+
+    let macDaemon: AlcorNodeDaemon | null = null;
+    try {
+      expect(app.pimBackend.isRemote).toBe(true);
+      const base = app.server.url.replace(/\/$/, "");
+      const mainSession = app.db.getOrCreatePrimaryBotSession();
+      const paired = app.deviceNodeHub.issueNodeToken({ nodeId: "mac-pim-guard", label: "Mac PIM Guard" });
+      const macPim = new InMemoryPimBackend();
+
+      macDaemon = new AlcorNodeDaemon({
+        hubUrl: base,
+        nodeId: "mac-pim-guard",
+        token: paired.token,
+        platform: "macos",
+        enablePim: true,
+        pimBackend: macPim,
+        probeAcpCapabilities: () => [],
+        heartbeatIntervalMs: 60_000,
+      });
+      macDaemon.start();
+      await macDaemon.waitUntilConnected(5000);
+
+      const startIso = new Date(Date.now() + 60 * 60_000).toISOString();
+      const endIso = new Date(Date.now() + 2 * 60 * 60_000).toISOString();
+      const fakeKey = `sk-proj-${"Q".repeat(28)}`;
+
+      // Restricted context blocked on read & write tools.
+      const restrictedList = await app.toolGateway.invoke(
+        "calendar_list_events",
+        { daysAhead: 7 },
+        { sessionId: mainSession.id, channel: "web", contextDataClasses: ["restricted"], channelDataScope: "full_trust" },
+      );
+      expect(restrictedList.execution.status).toBe("failed");
+      expect(restrictedList.execution.errorText).toMatch(/V05|restricted/);
+
+      const restrictedCreate = await app.toolGateway.invoke(
+        "calendar_create_event",
+        { title: "Tax Audit", startIso, endIso },
+        { sessionId: mainSession.id, channel: "web", contextDataClasses: ["restricted"], channelDataScope: "full_trust" },
+      );
+      expect(restrictedCreate.execution.status).toBe("failed");
+      expect(restrictedCreate.execution.errorText).toMatch(/V05|restricted/);
+
+      // public_only scope blocked on reminder tool.
+      const publicOnlyRem = await app.toolGateway.invoke(
+        "reminder_agent_inbox",
+        { action: "list" },
+        { sessionId: mainSession.id, channel: "web", contextDataClasses: ["public"], channelDataScope: "public_only" },
+      );
+      expect(publicOnlyRem.execution.status).toBe("failed");
+      expect(publicOnlyRem.execution.errorText).toContain("public_only");
+
+      // Inline secret blocked on mutating call even in personal context.
+      const secretCreate = await app.toolGateway.invoke(
+        "calendar_create_event",
+        { title: "Rotate Token", notes: `key=${fakeKey}`, startIso, endIso },
+        { sessionId: mainSession.id, channel: "web", contextDataClasses: ["personal"], channelDataScope: "full_trust" },
+      );
+      expect(secretCreate.execution.status).toBe("failed");
+      expect(macPim.events).toHaveLength(0);
+
+      // Normal personal turn succeeds cleanly!
+      const personalCreate = await app.toolGateway.invoke(
+        "calendar_create_event",
+        { title: "Design Review", notes: "Phase 3 follow-up", startIso, endIso },
+        { sessionId: mainSession.id, channel: "web", contextDataClasses: ["personal"], channelDataScope: "full_trust" },
+      );
+      expect(personalCreate.execution.status).toBe("completed");
+      expect(macPim.events).toHaveLength(1);
+      expect(macPim.events[0]?.title).toBe("Design Review");
+    } finally {
+      macDaemon?.stop();
+      await app.shutdownGracefully(1000);
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("10. review P1-4: Hub restart reconciles in-flight remote task into waiting_for_device, cancels orphaned activeTaskId on reconnect, auto-drains to completion, and watchdog reconciles stalled remote active tasks", async () => {
+    const dataDir = makeTempDir("alcor-p3-int-restart-");
+    const env = { PATH: "/usr/bin:/bin", HOME: dataDir, ASSISTANT_DISABLE_KEYCHAIN: "1", ASSISTANT_PIM_BACKEND: "memory" };
+    const config1 = loadConfig(["--data-dir", dataDir, "--port", "0", "--provider", "mock"], {});
+    const app1 = bootstrapAssistant(config1, {
+      secretStore: new LocalFileSecretStore(dataDir),
+      provider: makeCaptureProvider([], "重启恢复后已完成。"),
+      env,
+      disableBackgroundTimers: true,
+      disableHttpServer: false,
+    });
+
+    let daemon1: AlcorNodeDaemon | null = null;
+    let app2: ReturnType<typeof bootstrapAssistant> | null = null;
+    let rawWs: WebSocket | null = null;
+    let app1Closed = false;
+    try {
+      const base1 = app1.server.url.replace(/\/$/, "");
+      const mainSession = app1.db.getOrCreatePrimaryBotSession();
+      const paired = app1.deviceNodeHub.issueNodeToken({ nodeId: "mac-restart", label: "Mac Restart" });
+
+      // Create a user-paused remote session that MUST NOT be overwritten by restart reconciliation.
+      const userPaused = app1.workSessions.spawnWorkSession({
+        parentSessionId: mainSession.id,
+        title: "User Paused Remote",
+        goal: "Stay manually paused",
+        profile: "coding",
+        executor: "codex",
+        acpAgentId: "codex",
+        nodeId: "mac-restart",
+        nodePolicy: "pinned_node",
+      });
+      await userPaused.completion;
+      app1.workSessions.controlWorkSession(userPaused.workSession.id, "pause", "用户手动暂停");
+      expect(app1.workSessions.getWorkSessionDetail(userPaused.workSession.id).spec.waitingForNodeId).toBeNull();
+
+      let task1Started = false;
+      let capturedOldTaskId = "";
+      daemon1 = new AlcorNodeDaemon({
+        hubUrl: base1,
+        nodeId: "mac-restart",
+        label: "Mac Restart",
+        token: paired.token,
+        platform: "macos",
+        enablePim: false,
+        probeAcpCapabilities: () => [{ agentId: "codex", available: true, authenticated: true, version: "2.4.0" }],
+        taskRunner: async (dispatch, runCtx) => {
+          capturedOldTaskId = dispatch.taskId;
+          task1Started = true;
+          await new Promise<void>((resolve) => {
+            if (runCtx.signal.aborted) {
+              resolve();
+              return;
+            }
+            runCtx.signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+          return { ok: false, outputText: "", aborted: true };
+        },
+        heartbeatIntervalMs: 60_000,
+      });
+      daemon1.start();
+      await daemon1.waitUntilConnected(5000);
+
+      const inFlight = app1.workSessions.spawnWorkSession({
+        parentSessionId: mainSession.id,
+        title: "Hub Restart Job",
+        goal: "Survive Hub restart cleanly",
+        profile: "coding",
+        executor: "codex",
+        acpAgentId: "codex",
+        nodeId: "mac-restart",
+        nodePolicy: "pinned_node",
+      });
+      inFlight.completion.catch(() => undefined);
+
+      await waitFor(() => task1Started && app1.db.listWorkAttempts(inFlight.workSession.id, 1)[0]?.status === "running", 5000);
+      expect(capturedOldTaskId).toBeTruthy();
+
+      // Simulate abrupt Hub crash/restart: stop raw Bun server + close DB without quiesce/detach so SQLite
+      // keeps sessions.status='active' and work_attempts.status='running'.
+      app1.server.server.stop(true);
+      app1.traceStore.close();
+      app1.db.close();
+      app1Closed = true;
+      daemon1.stop();
+      daemon1 = null;
+
+      // Boot brand-new Hub on the SAME dataDir!
+      const config2 = loadConfig(["--data-dir", dataDir, "--port", "0", "--provider", "mock"], {});
+      app2 = bootstrapAssistant(config2, {
+        secretStore: new LocalFileSecretStore(dataDir),
+        provider: makeCaptureProvider([], "重启后自动续跑完成。"),
+        env,
+        disableBackgroundTimers: true,
+        disableHttpServer: false,
+      });
+
+      expect(app2.recoveryReport.pausedWorkSessions).toBeGreaterThanOrEqual(1);
+      const reconciledDetail = app2.workSessions.getWorkSessionDetail(inFlight.workSession.id);
+      expect(reconciledDetail.session.status).toBe("paused");
+      expect(reconciledDetail.spec.waitingForNodeId).toBe("mac-restart");
+      expect(reconciledDetail.spec.waitingForDeviceSince).toBeTruthy();
+      expect(reconciledDetail.spec.waitingForDeviceReason).toContain("Hub 重启");
+
+      const staleAttempt = app2.db.listWorkAttempts(inFlight.workSession.id, 1)[0];
+      expect(staleAttempt?.status).toBe("paused");
+      expect(staleAttempt?.finishedAt).toBeTruthy();
+      expect(staleAttempt?.errorText).toContain("Hub 重启");
+
+      expect(
+        app2.db.listAuditEvents(50).some(
+          (e) =>
+            e.eventType === "work.waiting_for_device"
+            && e.sessionId === inFlight.workSession.id
+            && (e.payload as { reconciledAfterRestart?: boolean }).reconciledAfterRestart === true,
+        ),
+      ).toBe(true);
+
+      // User-paused remote session was NOT overwritten!
+      const userPausedAfter = app2.workSessions.getWorkSessionDetail(userPaused.workSession.id);
+      expect(userPausedAfter.session.status).toBe("paused");
+      expect(userPausedAfter.spec.waitingForNodeId).toBeNull();
+      expect(userPausedAfter.spec.pauseReason).toBe("用户手动暂停");
+
+      // Reconnect mac-restart over real WebSocket reporting the old orphaned activeTaskId!
+      const base2 = app2.server.url.replace(/\/$/, "");
+      const wsUrl = `${base2.replace(/^http/, "ws")}/ws/node?nodeId=mac-restart`;
+      const receivedFrames: Array<Record<string, unknown>> = [];
+      let redispatchedTaskId: string | null = null;
+
+      type BunWsCtor = new (url: string, opts?: { headers?: Record<string, string> }) => WebSocket;
+      const WsCtor = globalThis.WebSocket as unknown as BunWsCtor;
+      rawWs = new WsCtor(wsUrl, { headers: { Authorization: `Bearer ${paired.token}` } });
+
+      rawWs.addEventListener("open", () => {
+        rawWs?.send(JSON.stringify({
+          type: "node.hello",
+          protocolVersion: 1,
+          nodeId: "mac-restart",
+          label: "Mac Restart",
+          platform: "macos",
+          capabilities: {
+            acpAgents: [{ agentId: "codex", available: true, authenticated: true, version: "2.4.0" }],
+            pim: false,
+            worktree: true,
+          },
+          activeTaskIds: [capturedOldTaskId],
+        }));
+      });
+
+      rawWs.addEventListener("message", (ev) => {
+        const frame = JSON.parse(String(ev.data)) as Record<string, unknown>;
+        receivedFrames.push(frame);
+        if (frame.type === "hub.task_dispatch" && frame.workSessionId === inFlight.workSession.id) {
+          redispatchedTaskId = String(frame.taskId);
+          rawWs?.send(JSON.stringify({
+            type: "node.task_result",
+            taskId: redispatchedTaskId,
+            attemptId: frame.attemptId,
+            nodeId: "mac-restart",
+            ok: true,
+            outputText: "Resumed and completed after Hub restart!",
+            aborted: false,
+            agentId: "codex",
+          }));
+        }
+      });
+
+      await waitFor(() => app2!.db.getSession(inFlight.workSession.id)?.status === "completed", 8000);
+      expect(receivedFrames).toContainEqual({
+        type: "hub.task_cancel",
+        taskId: capturedOldTaskId,
+        reason: "Orphaned task after Hub restart or disconnect",
+      });
+      expect(redispatchedTaskId).toBeTruthy();
+      expect(redispatchedTaskId).not.toBe(capturedOldTaskId);
+      const completedDetail = app2.workSessions.getWorkSessionDetail(inFlight.workSession.id);
+      expect(completedDetail.artifacts.some((a) => a.content.includes("Resumed and completed after Hub restart!"))).toBe(true);
+      expect(app2.deviceNodeHub.getNode("mac-restart")?.activeTaskCount).toBe(0);
+
+      // Watchdog sweep also reconciles stalled `active` remote work sessions into waiting_for_device!
+      rawWs.close(1000, "Done");
+      rawWs = null;
+      await waitFor(() => !app2!.deviceNodeHub.isNodeOnline("mac-restart"), 3000);
+
+      const stalledRemote = app2.db.createSession({
+        kind: "work",
+        title: "Stalled Active Remote",
+        channel: "work",
+        dataClass: "personal",
+        parentSessionId: mainSession.id,
+        taskSpecJson: JSON.stringify({
+          goal: "Stalled active remote work",
+          parentSessionId: mainSession.id,
+          pendingUpdates: [],
+          profile: "coding",
+          executor: "codex",
+          acpAgentId: "codex",
+          nodeId: "mac-restart",
+          nodePolicy: "pinned_node",
+        }),
+      });
+      expect(stalledRemote.status).toBe("active");
+      const sweepReport = await app2.recoveryWatchdog.runSweep();
+      expect(sweepReport.stalledActiveWorkPaused).toBeGreaterThanOrEqual(1);
+      const sweptDetail = app2.workSessions.getWorkSessionDetail(stalledRemote.id);
+      expect(sweptDetail.session.status).toBe("paused");
+      expect(sweptDetail.spec.waitingForNodeId).toBe("mac-restart");
+    } finally {
+      try { rawWs?.close(); } catch { /* ignore */ }
+      daemon1?.stop();
+      if (!app1Closed) {
+        try { app1.shutdown(); } catch { /* ignore */ }
+      }
+      if (app2) {
+        await app2.shutdownGracefully(1000);
+      }
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("11. review P2-5: GET /api/nodes enforces A06 session/side-chat isolation and V05 restricted reason redaction", async () => {
+    const dataDir = makeTempDir("alcor-p3-int-nodes-a06-");
+    const config = loadConfig(["--data-dir", dataDir, "--port", "0", "--provider", "mock"], {});
+    const app = bootstrapAssistant(config, {
+      secretStore: new LocalFileSecretStore(dataDir),
+      env: { PATH: "/usr/bin:/bin", ASSISTANT_DISABLE_KEYCHAIN: "1", ASSISTANT_PIM_BACKEND: "memory" },
+      disableBackgroundTimers: true,
+      disableHttpServer: false,
+    });
+
+    try {
+      const base = app.server.url.replace(/\/$/, "");
+      const mainSession = app.db.getOrCreatePrimaryBotSession();
+      const sideSession = app.db.createSession({
+        kind: "bot",
+        title: "Private Side Chat",
+        channel: "web_sidechat",
+        parentSessionId: mainSession.id,
+      });
+
+      app.deviceNodeHub.issueNodeToken({ nodeId: "mac-off-a06", label: "Offline Mac" });
+
+      // Main waiting task
+      const mainWait = app.workSessions.spawnWorkSession({
+        parentSessionId: mainSession.id,
+        title: "Main Queued Task",
+        goal: "Run on offline mac",
+        profile: "coding",
+        executor: "codex",
+        acpAgentId: "codex",
+        nodeId: "mac-off-a06",
+        nodePolicy: "pinned_node",
+      });
+      await mainWait.completion;
+
+      // Side-chat waiting task
+      const sideWait = app.workSessions.spawnWorkSession({
+        parentSessionId: sideSession.id,
+        title: "Side Secret Draft",
+        goal: "Private side chat queued work",
+        profile: "coding",
+        executor: "codex",
+        acpAgentId: "codex",
+        nodeId: "mac-off-a06",
+        nodePolicy: "pinned_node",
+      });
+      await sideWait.completion;
+
+      // Restricted waiting task under main session (authorized with allowRestrictedModelEgress so it queues)
+      const restrictedWait = app.workSessions.spawnWorkSession({
+        parentSessionId: mainSession.id,
+        title: "Private Medical Tax Report",
+        goal: "Restricted remote task",
+        dataClass: "restricted",
+        allowRestrictedModelEgress: true,
+        profile: "coding",
+        executor: "codex",
+        acpAgentId: "codex",
+        nodeId: "mac-off-a06",
+        nodePolicy: "pinned_node",
+      });
+      await restrictedWait.completion;
+
+      type WaitingItem = { workSessionId: string; title: string; reason: string | null; dataClass: string };
+
+      // 1. Global GET /api/nodes excludes side-chat tasks AND redacts restricted reason by default!
+      const globalRes = await fetch(`${base}/api/nodes`);
+      expect(globalRes.status).toBe(200);
+      const globalBody = (await globalRes.json()) as { waitingWorkSessions: WaitingItem[] };
+      expect(globalBody.waitingWorkSessions.some((w) => w.workSessionId === mainWait.workSession.id)).toBe(true);
+      expect(globalBody.waitingWorkSessions.some((w) => w.workSessionId === sideWait.workSession.id)).toBe(false);
+      const redactedItem = globalBody.waitingWorkSessions.find((w) => w.workSessionId === restrictedWait.workSession.id);
+      expect(redactedItem).toBeDefined();
+      expect(redactedItem?.title).toMatch(/^受限事务 #/);
+      expect(redactedItem?.reason).toBe("受限任务等待设备上线");
+
+      // 2. GET /api/nodes?sessionId=<mainId> returns main's waiting tasks and EXCLUDES side-chat tasks!
+      const mainRes = await fetch(`${base}/api/nodes?sessionId=${encodeURIComponent(mainSession.id)}`);
+      expect(mainRes.status).toBe(200);
+      const mainBody = (await mainRes.json()) as { waitingWorkSessions: WaitingItem[] };
+      expect(mainBody.waitingWorkSessions.some((w) => w.workSessionId === mainWait.workSession.id)).toBe(true);
+      expect(mainBody.waitingWorkSessions.some((w) => w.workSessionId === sideWait.workSession.id)).toBe(false);
+
+      // 3. GET /api/nodes?sessionId=<sideChatId> returns side-chat task and EXCLUDES main tasks!
+      const sideRes = await fetch(`${base}/api/nodes?sessionId=${encodeURIComponent(sideSession.id)}`);
+      expect(sideRes.status).toBe(200);
+      const sideBody = (await sideRes.json()) as { waitingWorkSessions: WaitingItem[] };
+      expect(sideBody.waitingWorkSessions.map((w) => w.workSessionId)).toEqual([sideWait.workSession.id]);
+
+      // 4. allowRestricted=true under full_trust reveals unredacted reason; invalid value returns 400.
+      const unredactedRes = await fetch(`${base}/api/nodes?sessionId=${encodeURIComponent(mainSession.id)}&allowRestricted=true`);
+      expect(unredactedRes.status).toBe(200);
+      const unredactedBody = (await unredactedRes.json()) as { waitingWorkSessions: WaitingItem[] };
+      const unredactedItem = unredactedBody.waitingWorkSessions.find((w) => w.workSessionId === restrictedWait.workSession.id);
+      expect(unredactedItem?.reason).toContain("mac-off-a06");
+
+      const badFlagRes = await fetch(`${base}/api/nodes?allowRestricted=maybe`);
+      expect(badFlagRes.status).toBe(400);
+
+      // 5. allowRestricted=true under public_only scope returns 403 RESTRICTED_DENIED!
+      app.gateway.setSlotScope("companion", "public_only");
+      const deniedRes = await fetch(`${base}/api/nodes?allowRestricted=true`);
+      expect(deniedRes.status).toBe(403);
+      const deniedBody = (await deniedRes.json()) as { code?: string };
+      expect(deniedBody.code).toBe("RESTRICTED_DENIED");
+    } finally {
+      await app.shutdownGracefully(1000);
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
 });

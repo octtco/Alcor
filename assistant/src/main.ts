@@ -660,6 +660,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       },
     },
   );
+  workSessions.reconcileInterruptedRemoteWorkSessions("Hub 重启导致远程任务中断，等待设备重新上线后自动续跑。");
   const repoRoot = overrides.repoRoot ? path.resolve(overrides.repoRoot) : path.resolve(import.meta.dir, "../..");
   const dreamingService = new DreamingService({
     dataDir: config.dataDir,
@@ -1097,6 +1098,11 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
       ]),
       new Promise<void>((resolve) => setTimeout(resolve, waitMs + 250)),
     ]);
+    try {
+      workSessions.reconcileInterruptedRemoteWorkSessions("Hub 重启导致远程任务中断，等待设备重新上线后自动续跑。");
+    } catch {
+      // Ignore reconciliation failure if database already closed during shutdown.
+    }
     shutdown();
   };
 

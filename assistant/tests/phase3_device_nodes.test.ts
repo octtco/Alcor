@@ -7,6 +7,7 @@ import { IndeterminateSideEffectError } from "../src/kernel/tool_gateway.ts";
 import { DEFAULT_BOT_ID, type SessionRecord } from "../src/types.ts";
 import {
   DeviceNodeHub,
+  isLoopbackAddress,
   RemotePimError,
   type NodeSocketLike,
 } from "../src/agent/orchestration/device_node_hub.ts";
@@ -20,7 +21,7 @@ import {
 } from "../src/agent/orchestration/device_node_protocol.ts";
 import { RemoteNodeExecutor } from "../src/agent/orchestration/executors/remote_node_executor.ts";
 import { HubPimBackend } from "../src/agent/orchestration/remote_pim_backend.ts";
-import { InMemoryPimBackend } from "../src/agent/tools/macos_pim.ts";
+import { createPimTools, InMemoryPimBackend, MacOSPimBackend, type PimBackend } from "../src/agent/tools/macos_pim.ts";
 import { AlcorNodeDaemon, buildNodeWebSocketUrl } from "../src/node/alcor_node_daemon.ts";
 import { formatAlcorNodeCliHelp, parseAlcorNodeCliArgs } from "../src/node/alcor_node_cli.ts";
 
@@ -116,16 +117,29 @@ function startHubWsServer(
     fetch(req, srv) {
       const url = new URL(req.url);
       if (url.pathname !== "/ws/node") return new Response("Not Found", { status: 404 });
+      if (url.searchParams.has("token")) {
+        return Response.json(
+          { error: "Node bearer token must be sent in the Authorization: Bearer header, not URL query string." },
+          { status: 400 },
+        );
+      }
       const authHeader = req.headers.get("Authorization");
       observedUpgradeRequests.push({ url: req.url, authHeader });
       const bearerToken = authHeader?.startsWith("Bearer ")
-        ? authHeader.slice(7).trim()
-        : (url.searchParams.get("token")?.trim() ?? null);
+        ? authHeader.slice(7).trim() || null
+        : null;
       const nodeIdHint = url.searchParams.get("nodeId");
+      const remoteAddress = srv.requestIP(req)?.address ?? null;
+      const isProxied =
+        req.headers.has("x-forwarded-for")
+        || req.headers.has("forwarded")
+        || req.headers.has("x-real-ip");
       const auth = hub.authenticateConnection({
         bearerToken,
         nodeIdHint,
         hubApiToken: opts.hubApiToken ?? null,
+        remoteAddress,
+        isProxied,
       });
       if (!auth.ok) {
         return Response.json({ error: auth.error }, { status: auth.status });
@@ -289,8 +303,28 @@ describe("Phase 3 DeviceNodeHub Auth, Lifecycle, Reaper & Routing", () => {
   test("per-node token issuance hashes salted tokens, never persists plaintext, and blocks spoofing & revocation", async () => {
     const { tmpDir, db, hub } = createTestHub();
 
-    // Fresh hub with no hubApiToken and no paired nodes allows open_local.
-    expect(hub.authenticateConnection({})).toEqual({ ok: true, authKind: "open_local", boundNodeId: null });
+    // isLoopbackAddress accepts ONLY canonical loopback addresses.
+    expect(isLoopbackAddress("127.0.0.1")).toBe(true);
+    expect(isLoopbackAddress("::1")).toBe(true);
+    expect(isLoopbackAddress("::ffff:127.0.0.1")).toBe(true);
+    expect(isLoopbackAddress(" LOCALHOST ")).toBe(true);
+    expect(isLoopbackAddress("192.168.1.50")).toBe(false);
+    expect(isLoopbackAddress("203.0.113.10")).toBe(false);
+    expect(isLoopbackAddress("127.0.0.2")).toBe(false);
+    expect(isLoopbackAddress(null)).toBe(false);
+    expect(isLoopbackAddress(undefined)).toBe(false);
+
+    // Fresh hub with no hubApiToken and no paired nodes allows open_local ONLY for non-proxied loopback.
+    expect(hub.authenticateConnection({ remoteAddress: "127.0.0.1" })).toEqual({ ok: true, authKind: "open_local", boundNodeId: null });
+    expect(hub.authenticateConnection({ remoteAddress: "::1" })).toEqual({ ok: true, authKind: "open_local", boundNodeId: null });
+    expect(hub.authenticateConnection({ remoteAddress: "::ffff:127.0.0.1" })).toEqual({ ok: true, authKind: "open_local", boundNodeId: null });
+    expect(hub.authenticateConnection({ remoteAddress: "localhost" })).toEqual({ ok: true, authKind: "open_local", boundNodeId: null });
+    // Missing, non-loopback, or proxied clients MUST fail closed with 401.
+    expect(hub.authenticateConnection({})).toMatchObject({ ok: false, status: 401 });
+    expect(hub.authenticateConnection({ remoteAddress: null })).toMatchObject({ ok: false, status: 401 });
+    expect(hub.authenticateConnection({ remoteAddress: "192.168.1.50" })).toMatchObject({ ok: false, status: 401 });
+    expect(hub.authenticateConnection({ remoteAddress: "203.0.113.10" })).toMatchObject({ ok: false, status: 401 });
+    expect(hub.authenticateConnection({ remoteAddress: "127.0.0.1", isProxied: true })).toMatchObject({ ok: false, status: 401 });
 
     // Cannot issue or revoke reserved 'local'.
     expect(() => hub.issueNodeToken({ nodeId: "local" })).toThrow();
@@ -307,12 +341,12 @@ describe("Phase 3 DeviceNodeHub Auth, Lifecycle, Reaper & Routing", () => {
     expect(stateRaw).not.toContain(issuedA.token);
     expect(auditRaw).not.toContain(issuedA.token);
 
-    // Unauthenticated connection now rejected with 401.
-    expect(hub.authenticateConnection({})).toMatchObject({ ok: false, status: 401 });
-    expect(hub.authenticateConnection({ bearerToken: "wrong-token" })).toMatchObject({ ok: false, status: 401 });
+    // Unauthenticated connection now rejected with 401 even from loopback.
+    expect(hub.authenticateConnection({ remoteAddress: "127.0.0.1" })).toMatchObject({ ok: false, status: 401 });
+    expect(hub.authenticateConnection({ bearerToken: "wrong-token", remoteAddress: "127.0.0.1" })).toMatchObject({ ok: false, status: 401 });
 
-    // Valid node token passes, mismatched nodeIdHint fails 403.
-    expect(hub.authenticateConnection({ bearerToken: issuedA.token, nodeIdHint: "mac-a" })).toEqual({
+    // Valid node token passes (including over non-loopback / reverse proxy), mismatched nodeIdHint fails 403.
+    expect(hub.authenticateConnection({ bearerToken: issuedA.token, nodeIdHint: "mac-a", remoteAddress: "203.0.113.10", isProxied: true })).toEqual({
       ok: true,
       authKind: "node_token",
       boundNodeId: "mac-a",
@@ -488,7 +522,7 @@ describe("Phase 3 DeviceNodeHub Auth, Lifecycle, Reaper & Routing", () => {
     expect(events).toContain("offline:mac-studio");
   });
 
-  test("resolveTargetNode handles local, pinned_node, and any_online policies accurately", () => {
+  test("resolveTargetNode handles local, pinned_node, and any_online policies accurately", async () => {
     const { hub } = createTestHub();
 
     // local policy always routes locally.
@@ -533,8 +567,16 @@ describe("Phase 3 DeviceNodeHub Auth, Lifecycle, Reaper & Routing", () => {
         pim: true,
         worktree: true,
       },
-      activeTaskIds: ["busy_task_1"],
     }));
+
+    // Dispatch a genuine in-flight task to mac-a so its activeTaskCount === 1.
+    const busyTask = hub.dispatchTask("mac-a", {
+      taskId: "busy_task_1",
+      workSessionId: "sess_busy_1",
+      prompt: "Keep mac-a busy",
+      dataClass: "personal",
+      agentId: "agy",
+    });
 
     const sockB = new MockNodeSocket();
     hub.attachSocket("c_b", sockB, { authKind: "node_token", boundNodeId: "mac-b" });
@@ -586,6 +628,9 @@ describe("Phase 3 DeviceNodeHub Auth, Lifecycle, Reaper & Routing", () => {
       targetNodeId: "local",
       isLocal: true,
     });
+
+    hub.cancelTask("busy_task_1", "Test cleanup");
+    await busyTask;
   });
 });
 
@@ -1123,7 +1168,8 @@ describe("Phase 3 Live AlcorNodeDaemon <-> Bun.serve + RemoteNodeExecutor + HubP
     expect(maxConcurrent).toBe(1);
     expect(hub.getNode("mac-flappy")?.activeTaskCount).toBe(0);
 
-    // Also verify Hub clears orphaned activeTaskIds when an unrecognized node.task_result arrives.
+    // Also verify Hub IMMEDIATELY cancels orphaned activeTaskIds on node.hello and node.heartbeat
+    // while preserving genuinely tracked pending tasks.
     const orphanSock = new MockNodeSocket();
     hub.attachSocket("conn_orphan", orphanSock, { authKind: "hub_token", boundNodeId: null });
     hub.handleMessage("conn_orphan", JSON.stringify({
@@ -1134,15 +1180,136 @@ describe("Phase 3 Live AlcorNodeDaemon <-> Bun.serve + RemoteNodeExecutor + HubP
       capabilities: { acpAgents: [], pim: false, worktree: true },
       activeTaskIds: ["orphan_task_1"],
     }));
+    expect(hub.getNode("mac-orphan-check")?.activeTaskCount).toBe(0);
+    expect(orphanSock.parsedFrames()).toContainEqual({
+      type: "hub.task_cancel",
+      taskId: "orphan_task_1",
+      reason: "Orphaned task after Hub restart or disconnect",
+    });
+
+    // Dispatch a legitimate tracked task, then report both the tracked task and a new orphan in node.heartbeat.
+    const trackedTask = hub.dispatchTask("mac-orphan-check", {
+      taskId: "tracked_task_1",
+      workSessionId: "sess_tracked_1",
+      prompt: "legit work",
+      dataClass: "personal",
+    });
     expect(hub.getNode("mac-orphan-check")?.activeTaskCount).toBe(1);
     hub.handleMessage("conn_orphan", JSON.stringify({
-      type: "node.task_result",
-      taskId: "orphan_task_1",
-      ok: true,
-      outputText: "late orphan finish",
-      aborted: false,
+      type: "node.heartbeat",
+      ts: new Date(nowMs).toISOString(),
+      activeTaskIds: ["tracked_task_1", "orphan_hb_task_2"],
     }));
+    expect(hub.getNode("mac-orphan-check")?.activeTaskCount).toBe(1);
+    expect(orphanSock.parsedFrames()).toContainEqual({
+      type: "hub.task_cancel",
+      taskId: "orphan_hb_task_2",
+      reason: "Orphaned task after Hub restart or disconnect",
+    });
+    expect(
+      orphanSock.parsedFrames().some((f) => f.type === "hub.task_cancel" && f.taskId === "tracked_task_1"),
+    ).toBe(false);
+    hub.cancelTask("tracked_task_1", "Test cleanup");
+    await trackedTask;
     expect(hub.getNode("mac-orphan-check")?.activeTaskCount).toBe(0);
+  });
+
+  test("regression (V05): createPimTools with HubPimBackend blocks restricted, public_only, and inline secrets while allowing personal turns and preserving local behavior", async () => {
+    const ctx = createTestHub();
+    const { hub } = ctx;
+    const hubPim = new HubPimBackend(hub);
+    expect(hubPim.isRemote).toBe(true);
+    const localMemPim = new InMemoryPimBackend();
+    expect((localMemPim as PimBackend).isRemote).toBeUndefined();
+    const localMacPim: PimBackend = new MacOSPimBackend({ disableEventKit: true });
+    expect(localMacPim.isRemote).toBeUndefined();
+
+    const issued = hub.issueNodeToken({ nodeId: "mac-pim-v05", label: "Mac V05" });
+    const srv = startHubWsServer(hub);
+    ctx.cleanup.push(() => srv.stop());
+
+    const remoteMemPim = new InMemoryPimBackend();
+    const daemon = new AlcorNodeDaemon({
+      hubUrl: srv.url,
+      nodeId: "mac-pim-v05",
+      token: issued.token,
+      platform: "macos",
+      pimBackend: remoteMemPim,
+      probeAcpCapabilities: () => [],
+    });
+    ctx.cleanup.push(() => daemon.stop());
+    daemon.start();
+    await daemon.waitUntilConnected(5_000);
+
+    const remoteTools = createPimTools(hubPim);
+    const calList = remoteTools.find((t) => t.descriptor.name === "calendar_list_events")!;
+    const calCreate = remoteTools.find((t) => t.descriptor.name === "calendar_create_event")!;
+    const remInbox = remoteTools.find((t) => t.descriptor.name === "reminder_agent_inbox")!;
+
+    const startIso = new Date(Date.now() + 3600_000).toISOString();
+    const endIso = new Date(Date.now() + 7200_000).toISOString();
+    const fakeSecretKey = `sk-proj-${"Z".repeat(28)}`;
+
+    // 1. public_only blocks all 3 remote PIM tools before hitting Mac node.
+    await expect(
+      calList.execute({ daysAhead: 7 }, { sessionId: "s1", idempotencyKey: "k1", channelDataScope: "public_only", contextDataClass: "public" }),
+    ).rejects.toThrow(/public_only/);
+    await expect(
+      calCreate.execute({ title: "Public Only Event", startIso, endIso }, { sessionId: "s1", idempotencyKey: "k2", channelDataScope: "public_only", contextDataClass: "public" }),
+    ).rejects.toThrow(/public_only/);
+    await expect(
+      remInbox.execute({ action: "list" }, { sessionId: "s1", idempotencyKey: "k3", channelDataScope: "public_only", contextDataClass: "public" }),
+    ).rejects.toThrow(/public_only/);
+
+    // 2. restricted context blocks all 3 remote PIM tools (V05) before hitting Mac node.
+    await expect(
+      calList.execute({ daysAhead: 7 }, { sessionId: "s1", idempotencyKey: "k4", channelDataScope: "full_trust", contextDataClass: "restricted" }),
+    ).rejects.toThrow(/V05|restricted/);
+    await expect(
+      calCreate.execute({ title: "Restricted Event", startIso, endIso }, { sessionId: "s1", idempotencyKey: "k5", channelDataScope: "full_trust", contextDataClass: "restricted" }),
+    ).rejects.toThrow(/V05|restricted/);
+    await expect(
+      remInbox.execute({ action: "add", title: "Restricted Reminder" }, { sessionId: "s1", idempotencyKey: "k6", channelDataScope: "full_trust", contextDataClass: "restricted" }),
+    ).rejects.toThrow(/V05|restricted/);
+
+    // 3. Inline secrets in mutating fields are rejected before WebSocket dispatch.
+    await expect(
+      calCreate.execute({ title: "Sync", notes: `Use key ${fakeSecretKey}`, startIso, endIso }, { sessionId: "s1", idempotencyKey: "k7", channelDataScope: "full_trust", contextDataClass: "personal" }),
+    ).rejects.toThrow(/V05|密钥|凭证/);
+    await expect(
+      calCreate.execute({ title: "Sync", calendarName: `cal ${fakeSecretKey}`, startIso, endIso }, { sessionId: "s1", idempotencyKey: "k8", channelDataScope: "full_trust", contextDataClass: "personal" }),
+    ).rejects.toThrow(/V05|密钥|凭证/);
+    await expect(
+      remInbox.execute({ action: "add", title: `Rotate ${fakeSecretKey}` }, { sessionId: "s1", idempotencyKey: "k9", channelDataScope: "full_trust", contextDataClass: "personal" }),
+    ).rejects.toThrow(/V05|密钥|凭证/);
+
+    // Zero remote writes occurred from any blocked attempt.
+    expect(remoteMemPim.events).toHaveLength(0);
+    expect(remoteMemPim.reminders).toHaveLength(0);
+
+    // 4. Normal personal context succeeds cleanly.
+    const okEvt = await calCreate.execute(
+      { title: "Team Planning", notes: "Roadmap discussion", startIso, endIso },
+      { sessionId: "s1", idempotencyKey: "k10", channelDataScope: "full_trust", contextDataClass: "personal" },
+    );
+    expect((okEvt.output as { title: string }).title).toBe("Team Planning");
+    const okRem = await remInbox.execute(
+      { action: "add", title: "Send meeting notes" },
+      { sessionId: "s1", idempotencyKey: "k11", channelDataScope: "full_trust", contextDataClass: "personal" },
+    );
+    expect((okRem.output as { item: { title: string } }).item.title).toBe("Send meeting notes");
+    expect(remoteMemPim.events).toHaveLength(1);
+    expect(remoteMemPim.reminders).toHaveLength(1);
+
+    // 5. Local backend (isRemote unset) keeps 100% identical local behavior even with restricted context.
+    const localTools = createPimTools(localMemPim);
+    const localCalCreate = localTools.find((t) => t.descriptor.name === "calendar_create_event")!;
+    const localRes = await localCalCreate.execute(
+      { title: "Local Restricted Appointment", startIso, endIso },
+      { sessionId: "s1", idempotencyKey: "k12", channelDataScope: "full_trust", contextDataClass: "restricted" },
+    );
+    expect((localRes.output as { title: string }).title).toBe("Local Restricted Appointment");
+    expect(localMemPim.events).toHaveLength(1);
   });
 
   test("regression: issueNodeToken disconnects existing unauthenticated open_local socket immediately", () => {

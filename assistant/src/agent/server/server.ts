@@ -69,20 +69,30 @@ export function createAssistantServer(options: AssistantServerOptions): RunningA
         if (!options.deps.deviceNodeHub) {
           return Response.json({ error: "Device node hub unavailable." }, { status: 503 });
         }
+        if (url.searchParams.has("token")) {
+          return Response.json(
+            { error: "Node bearer token must be sent in the Authorization: Bearer header, not URL query string." },
+            { status: 400 },
+          );
+        }
         const authHeader = req.headers.get("Authorization")?.trim() ?? "";
-        const headerToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-        const queryToken = url.searchParams.get("token")?.trim() ?? "";
-        const bearerToken = headerToken || queryToken || null;
+        const bearerToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() || null : null;
         const nodeIdHint = url.searchParams.get("nodeId")?.trim() || null;
+        const remoteAddress = bunServer.requestIP(req)?.address ?? null;
+        const isProxied =
+          req.headers.has("x-forwarded-for")
+          || req.headers.has("forwarded")
+          || req.headers.has("x-real-ip");
         const authResult = options.deps.deviceNodeHub.authenticateConnection({
           bearerToken,
           nodeIdHint,
           hubApiToken: options.apiToken ?? null,
+          remoteAddress,
+          isProxied,
         });
         if (!authResult.ok) {
           return Response.json({ error: authResult.error }, { status: authResult.status });
         }
-        const remoteAddress = bunServer.requestIP(req)?.address ?? null;
         const data: WsDeviceNodeData = {
           kind: "node",
           connectionId: `nodews_${randomUUID().replace(/-/g, "").slice(0, 12)}`,

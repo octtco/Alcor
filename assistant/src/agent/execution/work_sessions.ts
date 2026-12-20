@@ -850,7 +850,11 @@ export class WorkSessionManager {
     });
   }
 
-  public listWaitingForDeviceWorkSessions(): Array<{
+  public listWaitingForDeviceWorkSessions(options: {
+    parentSessionId?: string | null;
+    includeSideChats?: boolean;
+    allowRestricted?: boolean;
+  } = {}): Array<{
     workSessionId: string;
     title: string;
     waitingForNodeId: string;
@@ -860,22 +864,149 @@ export class WorkSessionManager {
     agentId: string | null;
     dataClass: StoredDataClass;
   }> {
+    const requestedParentId = options.parentSessionId?.trim() || null;
+    const includeSideChats = options.includeSideChats === true;
+    const allowRestricted = options.allowRestricted === true;
+    const parentChannelCache = new Map<string, string | null>();
+    const getParentChannel = (pid: string): string | null => {
+      if (parentChannelCache.has(pid)) return parentChannelCache.get(pid) ?? null;
+      const ch = this.db.getSession(pid)?.channel ?? null;
+      parentChannelCache.set(pid, ch);
+      return ch;
+    };
+
     return this.db.listSessions("work").filter((w) => w.status === "paused").flatMap((w) => {
       const spec = parseTaskSpec(w.taskSpecJson);
       if (!spec.waitingForNodeId) return [];
+      const ownerId = w.parentSessionId ?? spec.parentSessionId ?? null;
+
+      if (requestedParentId) {
+        // Strict A06 isolation: only return waiting work sessions owned by the requested parentSessionId.
+        if (ownerId !== requestedParentId) return [];
+      } else if (!includeSideChats && ownerId) {
+        // Global/main overview excludes private web_sidechat tasks by default.
+        if (getParentChannel(ownerId) === "web_sidechat") return [];
+      }
+
+      const isRestricted = w.dataClass === "restricted";
+      const safeTitle = isRestricted && !allowRestricted
+        ? (w.title.startsWith("受限事务") ? w.title : `受限事务 #${w.id.slice(-4)}`)
+        : w.title;
+      const rawReason = spec.waitingForDeviceReason ?? spec.pauseReason ?? null;
+      const safeReason = isRestricted && !allowRestricted
+        ? "受限任务等待设备上线"
+        : rawReason;
       const agentId = spec.acpAgentId
         ?? (spec.executor && ACP_AGENT_EXECUTOR_CHOICES.has(spec.executor) ? spec.executor : null);
       return [{
         workSessionId: w.id,
-        title: w.title,
+        title: safeTitle,
         waitingForNodeId: spec.waitingForNodeId,
         nodePolicy: spec.nodePolicy ?? "local",
         since: spec.waitingForDeviceSince ?? null,
-        reason: spec.waitingForDeviceReason ?? spec.pauseReason ?? null,
+        reason: safeReason,
         agentId,
         dataClass: w.dataClass,
       }];
     });
+  }
+
+  /**
+   * Reconciles interrupted remote-targeted work sessions into `waiting_for_device` so they
+   * automatically re-dispatch when their target node reconnects (handles both Hub restarts after
+   * `runStartupRecovery` and stalled `active` remote sessions detected by `RecoveryWatchdog`).
+   * Performs zero writes on no-op and never overwrites user/clarification/error pauses.
+   */
+  public reconcileInterruptedRemoteWorkSessions(
+    reason = "Hub 重启导致远程任务中断，等待设备重新上线后自动续跑。",
+  ): string[] {
+    const cleanReason = reason.trim().slice(0, 400) || "Hub 重启导致远程任务中断，等待设备重新上线后自动续跑。";
+    const reconciled: string[] = [];
+    const now = new Date().toISOString();
+
+    for (const w of this.db.listSessions("work")) {
+      if (w.status !== "active" && w.status !== "paused") continue;
+      if (this.isRunning(w.id) || this.activeAttempts.has(w.id)) continue;
+
+      const spec = parseTaskSpec(w.taskSpecJson);
+      const isRemoteTarget =
+        (Boolean(spec.nodeId) && spec.nodeId !== "local")
+        || spec.nodePolicy === "pinned_node"
+        || spec.nodePolicy === "any_online";
+      if (!isRemoteTarget) continue;
+
+      const isStalledActive = w.status === "active";
+      let isRestartInterrupted = false;
+      if (w.status === "paused" && !spec.waitingForNodeId && !spec.pendingClarification && !spec.pauseReason) {
+        const latestAttempt = this.db.listWorkAttempts(w.id, 1)[0] ?? null;
+        isRestartInterrupted = latestAttempt?.status === "running";
+      }
+      if (!isStalledActive && !isRestartInterrupted) continue;
+
+      const targetNodeId = spec.nodePolicy === "any_online"
+        ? "any_online"
+        : (spec.nodeId && spec.nodeId !== "local" ? spec.nodeId : "any_online");
+      const agentId = spec.acpAgentId
+        ?? (spec.executor && ACP_AGENT_EXECUTOR_CHOICES.has(spec.executor) ? spec.executor : null);
+
+      const updated = this.db.raw.transaction(() => {
+        const fresh = this.db.getSession(w.id);
+        if (!fresh || fresh.kind !== "work") return false;
+        if (fresh.status !== "active" && fresh.status !== "paused") return false;
+        if (this.isRunning(w.id) || this.activeAttempts.has(w.id)) return false;
+
+        const freshSpec = parseTaskSpec(fresh.taskSpecJson);
+        if (
+          fresh.status === "paused"
+          && (freshSpec.waitingForNodeId || freshSpec.pendingClarification || freshSpec.pauseReason)
+        ) {
+          return false;
+        }
+        const attempts = this.db.listWorkAttempts(w.id, 10);
+        const latestFreshAttempt = attempts[0] ?? null;
+        if (fresh.status === "paused" && latestFreshAttempt?.status !== "running") {
+          return false;
+        }
+        for (const att of attempts) {
+          if (att.status === "running") {
+            this.db.updateWorkAttempt(att.id, {
+              status: "paused",
+              errorText: cleanReason,
+              finishedAt: now,
+            });
+          }
+        }
+        freshSpec.waitingForNodeId = targetNodeId;
+        freshSpec.waitingForDeviceSince = now;
+        freshSpec.waitingForDeviceReason = cleanReason;
+        freshSpec.pauseReason = `等待设备节点「${targetNodeId}」重新上线后自动继续（${cleanReason}）`;
+        this.db.updateSessionTaskSpec(w.id, JSON.stringify(freshSpec));
+        if (fresh.status !== "paused") {
+          this.db.updateSessionStatus(w.id, "paused");
+        }
+        this.db.appendAuditEvent({
+          eventType: "work.waiting_for_device",
+          sessionId: w.id,
+          actor: "system",
+          dataClass: fresh.dataClass,
+          payload: {
+            workSessionId: w.id,
+            waitingForNodeId: targetNodeId,
+            nodePolicy: freshSpec.nodePolicy ?? "local",
+            reason: cleanReason,
+            agentId,
+            reconciledAfterRestart: true,
+          },
+        });
+        return true;
+      }).immediate();
+
+      if (!updated) continue;
+      this.runtime.emit({ type: "work.updated", sessionId: w.id, status: "paused" });
+      reconciled.push(w.id);
+    }
+
+    return reconciled;
   }
 
   public drainWaitingForDevice(onlineNodeId: string): string[] {

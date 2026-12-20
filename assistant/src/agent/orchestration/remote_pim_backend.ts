@@ -1,4 +1,5 @@
-import { IndeterminateSideEffectError } from "../../kernel/tool_gateway.ts";
+import { detectInlineSecretPattern } from "../../kernel/gateway.ts";
+import { classifyLocalSensitivity, IndeterminateSideEffectError } from "../../kernel/tool_gateway.ts";
 import type { AgentReminderItem, CalendarEventItem, PimBackend } from "../tools/macos_pim.ts";
 import { RemotePimError, type DeviceNodeHub } from "./device_node_hub.ts";
 import type { DeviceNodePimMethod } from "./device_node_protocol.ts";
@@ -18,11 +19,19 @@ const MAC_OFFLINE_ERROR_MESSAGE = "Mac 设备当前离线，日历与提醒事�
  */
 export class HubPimBackend implements PimBackend {
   public readonly backendName = "remote_mac_node_pim";
+  public readonly isRemote = true;
 
   constructor(
     private readonly hub: DeviceNodeHub,
     private readonly options: HubPimBackendOptions = {},
   ) {}
+
+  private assertNoInlineSecrets(texts: ReadonlyArray<string | null | undefined>): void {
+    const clean = texts.filter((t): t is string => typeof t === "string" && t.length > 0);
+    if (clean.length > 0 && (detectInlineSecretPattern(clean) || classifyLocalSensitivity(clean.join("\n")).level === "secret")) {
+      throw new Error("检测到疑似密钥或凭证，禁止通过远程 Mac PIM 跨设备发送（V05）。");
+    }
+  }
 
   private async invoke<T>(
     method: DeviceNodePimMethod,
@@ -71,6 +80,7 @@ export class HubPimBackend implements PimBackend {
     endIso: string;
     notes?: string;
   }): Promise<CalendarEventItem> {
+    this.assertNoInlineSecrets([input.title, input.notes, input.calendarName]);
     return this.invoke<CalendarEventItem>("createCalendarEvent", { ...input }, true);
   }
 
@@ -84,6 +94,7 @@ export class HubPimBackend implements PimBackend {
     notes?: string;
     idempotencyKey: string;
   }): Promise<{ item: AgentReminderItem; deduplicated: boolean }> {
+    this.assertNoInlineSecrets([input.title, input.notes]);
     return this.invoke<{ item: AgentReminderItem; deduplicated: boolean }>("upsertAgentInboxReminder", { ...input }, true);
   }
 

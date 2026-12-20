@@ -118,8 +118,13 @@ export class RecoveryWatchdog {
       }
     }
 
-    // Detect orphaned `active` work sessions that have no live runner (e.g. after stall/crash)
+    // Detect orphaned `active` work sessions that have no live runner (e.g. after stall/crash).
+    // Reconcile remote-targeted sessions into `waiting_for_device` first so they auto-resume on node reconnect.
     let stalledActiveWorkPaused = 0;
+    const reconciledRemote = this.workSessions.reconcileInterruptedRemoteWorkSessions(
+      "检测到远程后台任务运行异常中断，等待目标设备重新上线后自动续跑。",
+    );
+    stalledActiveWorkPaused += reconciledRemote.length;
     for (const w of this.db.listSessions("work")) {
       if (w.status !== "active" || this.workSessions.isRunning(w.id)) continue;
       this.db.updateSessionStatus(w.id, "paused");

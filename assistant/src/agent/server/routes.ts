@@ -2229,6 +2229,9 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
   // --- Phase 3: Outbound Device Nodes Control Plane ---
   if (p === "/api/nodes" && m === "GET") {
     if (!deps.deviceNodeHub) return err("Device node hub unavailable.", 503);
+    const parsedRestricted = parseAllowRestrictedFlag(url.searchParams.get("allowRestricted"), deps, true);
+    if (!parsedRestricted.ok) return parsedRestricted.response;
+    const sessionId = url.searchParams.get("sessionId")?.trim() || null;
     const localDevice = deps.db.getLocalDeviceIdentity();
     let localCapabilities: DeviceNodeCapabilities | undefined;
     if (deps.acpCapabilityStore) {
@@ -2257,7 +2260,10 @@ async function handleCoreAndCapabilityRoutes(req: Request, url: URL, deps: ApiRo
         mode: process.platform === "darwin" ? "macos_hub" : "linux_hub",
       },
       nodes: deps.deviceNodeHub.listNodes({ localCapabilities }),
-      waitingWorkSessions: deps.workSessions.listWaitingForDeviceWorkSessions(),
+      waitingWorkSessions: deps.workSessions.listWaitingForDeviceWorkSessions({
+        parentSessionId: sessionId,
+        allowRestricted: parsedRestricted.allowRestricted,
+      }),
     });
   }
   if (p === "/api/nodes/pair" && m === "POST") {

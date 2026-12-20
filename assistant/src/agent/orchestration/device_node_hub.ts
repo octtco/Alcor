@@ -187,6 +187,11 @@ interface PendingRemotePim {
   reject: (err: RemotePimError) => void;
 }
 
+export function isLoopbackAddress(addr?: string | null): boolean {
+  const normalized = addr?.trim().toLowerCase() ?? "";
+  return normalized === "127.0.0.1" || normalized === "::1" || normalized === "::ffff:127.0.0.1" || normalized === "localhost";
+}
+
 function timingSafeSha256Equal(a: string, b: string): boolean {
   const bufA = crypto.createHash("sha256").update(a, "utf8").digest();
   const bufB = crypto.createHash("sha256").update(b, "utf8").digest();
@@ -438,6 +443,8 @@ export class DeviceNodeHub {
     bearerToken?: string | null;
     nodeIdHint?: string | null;
     hubApiToken?: string | null;
+    remoteAddress?: string | null;
+    isProxied?: boolean;
   }): DeviceNodeAuthResult {
     const token = params.bearerToken?.trim() ?? "";
     const hubToken = params.hubApiToken?.trim() ?? "";
@@ -489,7 +496,10 @@ export class DeviceNodeHub {
     }
 
     if (!hubToken && !hasPairedOrRevokedNodes) {
-      return { ok: true, authKind: "open_local", boundNodeId: null };
+      if (!params.isProxied && isLoopbackAddress(params.remoteAddress)) {
+        return { ok: true, authKind: "open_local", boundNodeId: null };
+      }
+      return { ok: false, status: 401, error: "Authentication required for non-local /ws/node connection." };
     }
 
     return { ok: false, status: 401, error: "Authentication required for /ws/node." };
@@ -717,6 +727,8 @@ export class DeviceNodeHub {
         serverTime: nowIso,
       });
 
+      this.cancelOrphanedReportedTasks(conn, frame.nodeId, Array.from(reportedActiveIds));
+
       this.db.appendAuditEvent({
         eventType: "node.online",
         actor: "system",
@@ -750,6 +762,7 @@ export class DeviceNodeHub {
       case "node.heartbeat": {
         if (frame.activeTaskIds !== undefined) {
           conn.activeTaskIds = new Set(frame.activeTaskIds);
+          this.cancelOrphanedReportedTasks(conn, conn.nodeId, frame.activeTaskIds);
         }
         if (frame.capabilities !== undefined) {
           const registry = this.loadRegistry();
@@ -881,6 +894,24 @@ export class DeviceNodeHub {
       // Socket already closed.
     }
     this.detachSocket(conn.connectionId, reason);
+  }
+
+  private cancelOrphanedReportedTasks(
+    conn: LiveConnection,
+    nodeId: string,
+    reportedTaskIds: Iterable<string>,
+  ): void {
+    for (const reportedTaskId of reportedTaskIds) {
+      const pending = this.pendingTasks.get(reportedTaskId);
+      if (!pending || pending.nodeId !== nodeId) {
+        conn.activeTaskIds.delete(reportedTaskId);
+        this.sendFrame(conn.socket, {
+          type: "hub.task_cancel",
+          taskId: reportedTaskId,
+          reason: "Orphaned task after Hub restart or disconnect",
+        });
+      }
+    }
   }
 
   private reconcileSupersededConnection(

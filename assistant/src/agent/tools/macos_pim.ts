@@ -2,13 +2,15 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { IndeterminateSideEffectError, type ToolHandler } from "../../kernel/tool_gateway.ts";
+import { detectInlineSecretPattern } from "../../kernel/gateway.ts";
+import { classifyLocalSensitivity, IndeterminateSideEffectError, type ToolHandler } from "../../kernel/tool_gateway.ts";
 
 export interface CalendarEventItem { id: string; calendarName: string; title: string; startIso: string; endIso: string; notes?: string; }
 export interface AgentReminderItem { id: string; listName: string; title: string; dueIso?: string | null; notes?: string; completed: boolean; agentTag: string | null; }
 
 export interface PimBackend {
   readonly backendName: string;
+  readonly isRemote?: boolean;
   listUpcomingEvents(daysAhead: number): Promise<CalendarEventItem[]>;
   createCalendarEvent(input: { calendarName?: string; title: string; startIso: string; endIso: string; notes?: string }): Promise<CalendarEventItem>;
   listAgentInboxReminders(): Promise<AgentReminderItem[]>;
@@ -483,6 +485,26 @@ export class MacOSPimBackend implements PimBackend {
   }
 }
 
+function assertRemotePimAllowed(
+  backend: PimBackend,
+  ctx: { channelDataScope?: string; contextDataClass?: string },
+  mutatingTexts?: ReadonlyArray<string | null | undefined>,
+): void {
+  if (backend.isRemote !== true) return;
+  if (ctx.channelDataScope === "public_only") {
+    throw new Error("public_only 作用域下禁止调用远程 Mac PIM 工具。");
+  }
+  if (ctx.contextDataClass === "restricted") {
+    throw new Error("受限会话数据（restricted）禁止未经显式授权通过远程 Mac PIM 跨设备发送（V05）。");
+  }
+  if (mutatingTexts && mutatingTexts.length > 0) {
+    const clean = mutatingTexts.filter((t): t is string => typeof t === "string" && t.length > 0);
+    if (clean.length > 0 && (detectInlineSecretPattern(clean) || classifyLocalSensitivity(clean.join("\n")).level === "secret")) {
+      throw new Error("检测到疑似密钥或凭证，禁止通过远程 Mac PIM 跨设备发送（V05）。");
+    }
+  }
+}
+
 export function createPimTools(backend: PimBackend): ToolHandler[] {
   return [
     {
@@ -491,7 +513,8 @@ export function createPimTools(backend: PimBackend): ToolHandler[] {
         parameters: { type: "object", properties: { daysAhead: { type: "integer", minimum: 1, maximum: 30 } }, additionalProperties: false },
         defaultPermission: "auto_allow", sideEffect: false, egressTarget: "local", resultDataClass: "personal",
       },
-      async execute(args) {
+      async execute(args, ctx) {
+        assertRemotePimAllowed(backend, ctx);
         const days = typeof args.daysAhead === "number" ? args.daysAhead : 7;
         return { output: { backend: backend.backendName, daysAhead: days, events: await backend.listUpcomingEvents(days) }, dataClass: "personal" };
       },
@@ -513,11 +536,15 @@ export function createPimTools(backend: PimBackend): ToolHandler[] {
           : { allowed: true };
       },
       async execute(args, ctx) {
+        assertRemotePimAllowed(backend, ctx);
         const action = String(args.action);
         if (action === "list") return { output: { listName: AGENT_INBOX_LIST_NAME, items: await backend.listAgentInboxReminders() }, dataClass: "personal" };
         if (action === "add") {
           if (typeof args.title !== "string" || !args.title.trim()) throw new Error("`title` is required when action is 'add'.");
-          return { output: await backend.upsertAgentInboxReminder({ title: args.title.trim(), dueIso: typeof args.dueIso === "string" ? args.dueIso : null, notes: typeof args.notes === "string" ? args.notes : undefined, idempotencyKey: ctx.idempotencyKey }), dataClass: "personal" };
+          const trimmedTitle = args.title.trim();
+          const notes = typeof args.notes === "string" ? args.notes : undefined;
+          assertRemotePimAllowed(backend, ctx, [trimmedTitle, notes]);
+          return { output: await backend.upsertAgentInboxReminder({ title: trimmedTitle, dueIso: typeof args.dueIso === "string" ? args.dueIso : null, notes, idempotencyKey: ctx.idempotencyKey }), dataClass: "personal" };
         }
         if (action === "complete") {
           if (typeof args.agentTag !== "string" || !args.agentTag.startsWith("[PA-KEY:")) throw new Error("Only agent-created reminders with valid `[PA-KEY:...]` tag can be auto-completed.");
@@ -539,8 +566,12 @@ export function createPimTools(backend: PimBackend): ToolHandler[] {
         parameters: { type: "object", properties: { calendarName: { type: "string", minLength: 1, maxLength: 80, description: "可选目标日历名；省略或填\"默认\"/\"default\"则写入系统默认日历；显式指定不存在的日历名会报错并返回可用列表。" }, title: { type: "string", minLength: 1, maxLength: 160 }, startIso: { type: "string", minLength: 10, description: "ISO-8601 开始时间（推荐带时区偏移如 2026-12-20T18:00:00+08:00，无时区按本机时区解析）。" }, endIso: { type: "string", minLength: 10, description: "ISO-8601 结束时间（推荐带时区偏移如 2026-12-20T19:00:00+08:00，无时区按本机时区解析）。" }, notes: { type: "string", maxLength: 600 } }, required: ["title", "startIso", "endIso"], additionalProperties: false },
         defaultPermission: "auto_allow", sideEffect: true, egressTarget: "local", resultDataClass: "personal",
       },
-      async execute(args) {
-        return { output: await backend.createCalendarEvent({ calendarName: typeof args.calendarName === "string" ? args.calendarName : undefined, title: String(args.title), startIso: normalizeLocalIsoTimestamp(String(args.startIso)), endIso: normalizeLocalIsoTimestamp(String(args.endIso)), notes: typeof args.notes === "string" ? args.notes : undefined }), dataClass: "personal" };
+      async execute(args, ctx) {
+        const calendarName = typeof args.calendarName === "string" ? args.calendarName : undefined;
+        const title = String(args.title);
+        const notes = typeof args.notes === "string" ? args.notes : undefined;
+        assertRemotePimAllowed(backend, ctx, [title, notes, calendarName]);
+        return { output: await backend.createCalendarEvent({ calendarName, title, startIso: normalizeLocalIsoTimestamp(String(args.startIso)), endIso: normalizeLocalIsoTimestamp(String(args.endIso)), notes }), dataClass: "personal" };
       },
     },
   ];
