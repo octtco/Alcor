@@ -1,103 +1,50 @@
-# Mori（Personal Agent）— 最小黄金核功能地图
+# Mori Apple Clients (`personal-agent-apps`)
 
-> 本地优先、单用户常驻、零第三方 npm 运行时依赖的个人伴侣与后台事务助理：Bun 后端（~8.5k 行、6 张 SQLite 核心表、4 文件不可自改 Kernel）+ 原生 Apple SwiftUI 客户端（`CompanionKit` + `MacApp`，Mac 59 + 61 版星轨拨盘设计语言）。
+原生 Apple SwiftUI 客户端独立仓库（macOS + iOS + watchOS），通过 HTTP REST 与 WebSocket 连接独立后端仓库 `personal-agent`（默认 `http://127.0.0.1:3789` 或自托管中继地址）。
 
-## 文档导航
-
-| 文档 | 用途 |
-| :--- | :--- |
-| [docs/PROGRESS.md](docs/PROGRESS.md) | **项目进度总览**（当前阶段、已完成里程碑、验证基线与下一步计划） |
-| [docs/MORI_DESIGN_SYSTEM.md](docs/MORI_DESIGN_SYSTEM.md) | **Mori 双端设计规范**（Mac 59 + 61 拨盘 / iPhone 05 视觉、交互与动效标准） |
-| [docs/DISCUSSION_BACKLOG.md](docs/DISCUSSION_BACKLOG.md) | **架构待办与讨论清单**（最小黄金核暂退模块与未拍板演进方向） |
-| [docs/ENGINEERING_RETROSPECTIVE.md](docs/ENGINEERING_RETROSPECTIVE.md) | **全仓工程复盘与 10 条铁律**（防再犯底线） |
-| [docs/WORKER_ORCHESTRATION_PROPOSAL.md](docs/WORKER_ORCHESTRATION_PROPOSAL.md) | **外部 Coding Agent 编排方案**（Backlog #14 专项草案） |
-| [DESIGN.md](DESIGN.md) | **物理冻结采集管线说明**（`pipeline/`、Watch 与 HealthKit 脱敏链路） |
-| [docs/archive/README.md](docs/archive/README.md) | **历史文档归档**（早期 v0.2 / v5.4 架构、圆桌纪要与旧版 UI 规范） |
-
----
-
-## 1. 快速启动与一键验证
-
-```bash
-# 启动本地后端（默认监听 http://127.0.0.1:3789；支持 --port / --data-dir / --provider=auto|openai|mock）
-cd assistant && bun run start
-
-# 开发热重载 / 手动一致性热备
-cd assistant && bun run dev
-cd assistant && bun run backup
-
-# 一键全量确定性门禁（tsc + 轻量 lint + 199 项 bun test 含 arch_guard 契约守卫 + macOS Swift 编译）
-cd assistant && bun run verify
-
-# 冻结区 Python 音频/脱敏管线回归测试
-.venv/bin/pytest -q
-```
-
-- **原生客户端**：打开 [apps/PersonalAgentCapture.xcodeproj](apps/PersonalAgentCapture.xcodeproj)，选择 `PersonalAgentMac` scheme 运行（如需重生成工程：`cd apps && xcodegen generate`）。
-- **常用环境变量**：`ASSISTANT_DATA_DIR`（默认 `data/assistant`）、`ASSISTANT_HOST`（默认 `127.0.0.1`）、`ASSISTANT_PORT`（默认 `3789`）、`ASSISTANT_PROVIDER`（`auto` / `openai` / `mock`）、`ASSISTANT_API_TOKEN`（可选 Bearer 鉴权）、`ASSISTANT_DAILY_BUDGET_USD`（默认 `5.0`）、`ASSISTANT_RESEARCH_BUDGET_USD`（默认 `0.20`）。模型 API Key 存放在 macOS Keychain（`CredentialBroker`），不在日志或状态接口中回传明文。
-
----
-
-## 2. 目录与核心入口
+## 目录结构
 
 ```text
-assistant/src/
-├── main.ts                 # 极薄装配入口与 CLI 启动
-├── types.ts                # 核心线协议契约（由 tests/arch_guard.test.ts 与 Swift BackendModels 双向守卫）
-├── kernel/                 # 【不可自改底座 · 严格 4 文件，单向依赖 kernel ← agent】
-│   ├── db.ts               # 6 表 bun:sqlite（001_core.sql）+ VACUUM INTO 热备/安全恢复 + 旧库冷备迁移
-│   ├── gateway.ts          # 多协议模型网关 + Prompt Cache 分车道 + 原子预算账本 + 出站密级矩阵
-│   ├── tool_gateway.ts     # 工具注册表 + 权限策略 + 副作用状态机（含 unknown 核实）+ 密钥/SSRF 硬拦
-│   └── cred_broker.ts      # macOS Keychain 凭证代理（security -i stdin 写入，不进 argv）
-└── agent/                  # 【白盒可演化主体】
-    ├── core/               # turn_loop / context_builder / tool_executor / rolling_context
-    ├── identity/           # SOUL.md / STYLE.md / USER.md / AGENTS.md 磁盘真源、快照与审批提案
-    ├── memory/             # FileMemory V1（本地 Markdown + corrections.md + Git 自动快照）
-    ├── execution/          # Side Chats（支线旁聊与自动沉淀）+ Work Sessions（后台事务）
-    ├── providers/          # 纯手搓 4 协议（openai / anthropic / chat_completions / mock）+ model_settings
-    ├── tools/              # workspace（可逆沙箱工作区）/ web_tools / macos_pim（日历与提醒事项）
-    ├── extensions/         # 4 个极薄扩展插槽定义（零空壳实现）
-    └── server/             # 极简 HTTP + WebSocket 服务（仅服务唯一主力原生端）
-
-apps/
-├── CompanionKit/           # 唯一主力端共享包：主对话、旁聊、Hub（待处理与事务 / 认知与记忆 / 设置）
-└── MacApp/                 # macOS 原生应用入口（PersonalAgentMac）
+.
+├── CompanionKit/                 # macOS & iOS 共享层：API/DTO、状态容器、Mori 设计系统、核心视图
+├── MacApp/                       # macOS 原生应用入口（PersonalAgentMac）
+├── CompanionApp/                 # iOS 应用入口与采集模块（PersonalAgentCompanion）
+├── WatchApp/                     # watchOS 采集端（PersonalAgentWatch）
+├── Shared/                       # iOS / watchOS 共享模型
+├── project.yml                   # XcodeGen 工程声明
+├── PersonalAgentCapture.xcodeproj/
+├── Signing.xcconfig              # 共享签名默认配置（引用本地 gitignored LocalSigning.xcconfig）
+├── LocalSigning.xcconfig.example # 本机签名配置模板
+├── scripts/verify.sh             # 一键双端编译验证脚本
+└── docs/                         # 前端设计规范与原型资产
+    ├── MORI_DESIGN_SYSTEM.md
+    ├── assets/
+    └── prototypes/
 ```
 
-### 4 个极薄扩展插槽（`assistant/src/agent/extensions/types.ts`）
-1. **`MemoryModule`**：独立可替换的认知记忆层（V1 默认实现 `FileMemory`，便于后续记忆研究与消融替换）。
-2. **`ContextContributor`**：静态前缀之后的动态上下文追加点（预留接 `skills/` 等）。
-3. **`LifecycleHooks`**：`onTurnCompleted` / `onIdle` 生命周期钩子（预留接唤醒、动态、反馈归因等）。
-4. **`TaskExecutor`**：后台 `WorkSession` 执行后端插槽（内置 `RuntimeTaskExecutor`，预留接入外部 Coding Agent 如 `codex app-server`）。
+## 快速开始
 
----
+1. **配置本机签名**（首次）：
+   ```bash
+   cp LocalSigning.xcconfig.example LocalSigning.xcconfig
+   # 填入自己的 DEVELOPMENT_TEAM 与 BUNDLE_ID_PREFIX（此文件已被 .gitignore 忽略）
+   ```
+2. **增删 Swift 文件后重生成 Xcode 工程**：
+   ```bash
+   xcodegen generate
+   ```
+3. **打开工程或命令行构建验证**：
+   ```bash
+   open PersonalAgentCapture.xcodeproj
 
-## 3. 本地数据位置（默认 `data/assistant/`）
+   # 一键验证 macOS Release + iOS Simulator Debug
+   ./scripts/verify.sh
 
-| 路径 | 职责与说明 |
-| :--- | :--- |
-| `assistant.sqlite` | 极薄 6 表运行态库：`sessions`、`messages`、`side_chats`、`approvals_executions`、`budget_ledger`、`turn_traces` |
-| `state.json` | 轻量系统键值状态、工具权限规则与迁移记录（损坏时自动备份保留，不静默放宽权限） |
-| `identity/*.md` | `SOUL.md`、`STYLE.md`、`USER.md`、`AGENTS.md` 及历史快照真源 |
-| `memory/` | `FileMemory` 独立仓库：`memories.md`、`corrections.md` 与本地 Git 快照历史（隐私清除同步清理 Git 历史） |
-| `work_artifacts/index.json` | 后台 `WorkSession` 版本化文本产出索引 |
-| `workspace/` & `workspace_snapshots/` | 助理受限工作区及写前可逆快照 |
-| `backups/` & `migration_archive/` | 轮转热备（`VACUUM INTO`）；旧多表库迁移冷备单独永久保留在 `migration_archive/`，不参与轮转淘汰 |
-| `day0_baseline/` | 评测基线数据保留目录 |
+   # 含 iOS Simulator Release 完整验证
+   ./scripts/verify.sh --all
+   ```
 
-> 恢复旧 SQLite 备份时会自动停止在途任务、先备份当前库再切换，并进入 `restore_paused` 安全暂停态，核实外部副作用与文件状态后在 Hub 解除暂停。
+## 与后端仓库的契约对齐
 
----
-
-## 4. 物理冻结区（原地保留，不随主线重构改动）
-
-- `pipeline/` & `tests/`：Python 音频/转写/生理对齐与脱敏管线（详见 [DESIGN.md](DESIGN.md)，回归命令 `.venv/bin/pytest -q`）。
-- `apps/WatchApp/`：Apple Watch 分段录音与打点采集端。
-- `apps/CompanionApp/`：iOS 采集与 HealthKit 同步端（与 `CompanionKit` 保持编译兼容，不改源码）。
-
----
-
-## 5. 架构守卫与演进待办
-
-- **永久工程门禁**：依赖方向（`kernel ← agent`）、0 第三方 npm 运行时依赖、6 表上限、TS↔Swift DTO 与 WebSocket 事件契约全部固化在 [assistant/tests/arch_guard.test.ts](assistant/tests/arch_guard.test.ts) 与 `bun run verify`。
-- **暂退待办与后续演进**：本轮从主干撤出的进阶模块（`MCP`、`Skills`、`Spaces`、`Moments`、唤醒、`Fast Path`、`Telegram`、`Multi-Bot`、`Telemetry`、`life_log_query`、外部 Coding Agent 编排）均登记在 [docs/DISCUSSION_BACKLOG.md](docs/DISCUSSION_BACKLOG.md)，完整历史代码可通过 Git 标签 `pre-refactor-baseline` 随时查阅。
+- 后端仓库默认位于兄弟目录 `../personal-agent`（或通过环境变量 `MORI_BACKEND_DIR` 指定）。
+- 在后端仓库运行 `cd ../personal-agent/assistant && bun run verify` 时，会自动探测本仓库并校验 `CompanionKit/Core/BackendModels.swift` 和 `CompanionKit/Core/AssistantAPI.swift` 与后端 `src/types.ts` 线协议字段及 WebSocket 事件一致性。

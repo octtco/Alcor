@@ -1,24 +1,4 @@
-# Private local data (managed in its own standalone Git repo)
-data/
-
-# TypeScript / Bun assistant
-node_modules/
-assistant/node_modules/
-*.db-wal
-*.db-shm
-
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-.venv/
-venv/
-*.egg-info/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-
-# macOS / Xcode / Editor swap
+# macOS / Xcode / Editor
 .DS_Store
 **/xcuserdata/
 *.xcuserdata/
@@ -30,11 +10,12 @@ build/
 *.swp
 .*.swp
 
-# Secrets & local configs
+# Signing & local secrets (NEVER commit)
+LocalSigning.xcconfig
+**/LocalSigning.xcconfig
 .env
 .env.local
-apps/LocalSigning.xcconfig
-pipeline/config/local.yaml
-pipeline/config/*.local.yaml
 *.key
 *.pem
+*.p12
+*.mobileprovision

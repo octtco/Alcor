@@ -181,11 +181,11 @@
 		62088154A592E2B0033B83AA /* CompanionStoreActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanionStoreActions.swift; sourceTree = "<group>"; };
 		6571D955B026A79EBEE07395 /* InlineApprovalCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InlineApprovalCard.swift; sourceTree = "<group>"; };
 		6590AD031896B7FEB851BEAF /* WatchConnectivityManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchConnectivityManager.swift; sourceTree = "<group>"; };
-		67826D3DF54C5F8592F57312 /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
 		692CFD11EA4D5E2D24C82554 /* MessageImageStrip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageImageStrip.swift; sourceTree = "<group>"; };
 		6AA6BF9CA6D94A5A22BF93D6 /* MoriIOSComposer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoriIOSComposer.swift; sourceTree = "<group>"; };
 		6B8D418548A332919FBDA4C7 /* OutboxStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutboxStore.swift; sourceTree = "<group>"; };
 		6E05E06143C53736AE5E1DE4 /* MoriReminder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoriReminder.swift; sourceTree = "<group>"; };
+		7488FEB68B6E4F4DFF6F72FC /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
 		7805DD8ED9C7ECE674A1DB6D /* DialogueStreamView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DialogueStreamView.swift; sourceTree = "<group>"; };
 		88CE48D12FC117E9059D4E75 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		89307EC0C70130C62F9F1D1F /* MoriDeviceNodesSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoriDeviceNodesSection.swift; sourceTree = "<group>"; };
@@ -257,6 +257,15 @@
 			name = Products;
 			sourceTree = "<group>";
 		};
+		1D66D9A022E33A23BA8F3594 /* personal-agent-apps-standalone */ = {
+			isa = PBXGroup;
+			children = (
+				7488FEB68B6E4F4DFF6F72FC /* Signing.xcconfig */,
+			);
+			name = "personal-agent-apps-standalone";
+			path = .;
+			sourceTree = "<group>";
+		};
 		21AADEE26A86A88D59780350 /* CompanionKit */ = {
 			isa = PBXGroup;
 			children = (
@@ -309,22 +318,13 @@
 			path = MacApp;
 			sourceTree = "<group>";
 		};
-		56835A1B3F04233BBB124B2E /* apps */ = {
-			isa = PBXGroup;
-			children = (
-				67826D3DF54C5F8592F57312 /* Signing.xcconfig */,
-			);
-			name = apps;
-			path = .;
-			sourceTree = "<group>";
-		};
 		58F04C19B1869D89F98C1171 = {
 			isa = PBXGroup;
 			children = (
-				56835A1B3F04233BBB124B2E /* apps */,
 				C7AC73382B10DE6CE0C678B9 /* CompanionApp */,
 				21AADEE26A86A88D59780350 /* CompanionKit */,
 				45FD589E643499C172EB922F /* MacApp */,
+				1D66D9A022E33A23BA8F3594 /* personal-agent-apps-standalone */,
 				9E6D1D90DDE01477128EE45E /* Shared */,
 				A66BFDBA79E99B72BC2CA109 /* WatchApp */,
 				0FB729A4E35298D65E9AE059 /* Products */,
@@ -693,7 +693,7 @@
 /* Begin XCBuildConfiguration section */
 		3647989F50967147DC33FC17 /* Debug */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = 67826D3DF54C5F8592F57312 /* Signing.xcconfig */;
+			baseConfigurationReference = 7488FEB68B6E4F4DFF6F72FC /* Signing.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;
@@ -760,7 +760,7 @@
 		};
 		3F78066002A52C90A5DD2D8A /* Release */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = 67826D3DF54C5F8592F57312 /* Signing.xcconfig */;
+			baseConfigurationReference = 7488FEB68B6E4F4DFF6F72FC /* Signing.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;
