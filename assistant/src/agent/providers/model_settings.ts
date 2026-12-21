@@ -5,6 +5,11 @@ import type { ChannelDataScope, ModelProvider, ModelRoleSlot, ReasoningCapabilit
 import { AnthropicMessagesProvider } from "./anthropic.ts";
 import { OpenAIChatCompletionsProvider } from "./chat_completions.ts";
 import { MockModelProvider } from "./mock.ts";
+import {
+  discoverModelsFromEndpoint,
+  type DiscoverModelsInput,
+  type DiscoverModelsResult,
+} from "./model_discovery.ts";
 import { OpenAIResponsesProvider } from "./openai.ts";
 import {
   clampReasoningEffort,
@@ -35,10 +40,22 @@ const VALID_SCOPES = ["full_trust", "work_only", "public_only"];
 export const defaultChannelScope = (slot: ModelRoleSlot): ChannelDataScope =>
   slot === "companion" ? "full_trust" : slot === "worker" ? "work_only" : "public_only";
 
+const OFFICIAL_ORIGINS_BY_SECRET: Partial<Record<ProviderSecretName, readonly string[]>> = {
+  OPENAI_API_KEY: ["https://api.openai.com"],
+  ANTHROPIC_API_KEY: ["https://api.anthropic.com"],
+  GEMINI_API_KEY: ["https://generativelanguage.googleapis.com"],
+};
+
+export interface ModelSettingsManagerOptions {
+  fetchImpl?: typeof fetch;
+  discoveryTimeoutMs?: number;
+}
+
 export class ModelSettingsManager {
   constructor(
     private readonly db: KernelDatabase, private readonly gateway: KernelGateway,
-    private readonly broker: CredentialBroker, private readonly budget: BudgetLedger
+    private readonly broker: CredentialBroker, private readonly budget: BudgetLedger,
+    private readonly options: ModelSettingsManagerOptions = {},
   ) {}
 
   private createProvider(s: ModelSlotSetting): ModelProvider {
@@ -257,5 +274,43 @@ export class ModelSettingsManager {
     this.broker.deleteManagedSecret(name);
     this.reload();
     return { name, present: false };
+  }
+
+  public async discoverModels(input: DiscoverModelsInput): Promise<DiscoverModelsResult> {
+    const raw = this.db.getState("model_slots_v02");
+    const saved = raw ? (JSON.parse(raw) as ModelSettings) : {};
+    const legacyOpenAiBase = this.db.getState("openai_base_url")?.trim();
+
+    const isOriginTrustedForSecret = (secretName: ProviderSecretName, origin: string): boolean => {
+      if (OFFICIAL_ORIGINS_BY_SECRET[secretName]?.includes(origin)) return true;
+      if (secretName === "OPENAI_API_KEY" && legacyOpenAiBase) {
+        try {
+          if (new URL(legacyOpenAiBase).origin === origin) return true;
+        } catch {
+          // ignore invalid legacy URL
+        }
+      }
+      for (const slot of SLOTS) {
+        const cfg = saved[slot];
+        if (!cfg?.baseUrl) continue;
+        const cfgSecret = cfg.secretName ?? (cfg.protocol === "anthropic" ? "ANTHROPIC_API_KEY"
+          : cfg.vendor === "gemini" ? "GEMINI_API_KEY"
+          : ["deepseek", "openrouter", "custom_relay"].includes(cfg.vendor ?? "") ? "CUSTOM_RELAY_API_KEY" : "OPENAI_API_KEY");
+        if (cfgSecret !== secretName) continue;
+        try {
+          if (new URL(cfg.baseUrl).origin === origin) return true;
+        } catch {
+          // ignore invalid stored URL
+        }
+      }
+      return false;
+    };
+
+    return discoverModelsFromEndpoint(input, {
+      resolveSavedSecret: (name) => this.broker.getProviderApiKey(name),
+      isOriginTrustedForSecret,
+      fetchImpl: this.options.fetchImpl,
+      timeoutMs: this.options.discoveryTimeoutMs,
+    });
   }
 }

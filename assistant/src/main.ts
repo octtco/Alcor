@@ -269,7 +269,7 @@ export function bootstrapAssistant(config: AssistantConfig = loadConfig(), overr
     maxOutputTokensCap: config.maxOutputTokens, traceSink: traceStore.createKernelTraceSink(),
   });
   gatewayRef = gateway;
-  const modelSettings = new ModelSettingsManager(db, gateway, credBroker, budgetLedger);
+  const modelSettings = new ModelSettingsManager(db, gateway, credBroker, budgetLedger, { fetchImpl: overrides.fetchImpl });
   if (!overrides.provider) modelSettings.reload();
 
   const sideEffectLedger = new SideEffectLedger(db);
