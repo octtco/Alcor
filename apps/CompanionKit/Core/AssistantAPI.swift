@@ -275,6 +275,8 @@ public final class AssistantAPIClient: @unchecked Sendable {
             req.timeoutInterval = 150
         } else if path.hasPrefix("/api/executors/capabilities/refresh") {
             req.timeoutInterval = 45
+        } else if path == "/api/settings/models/discover" {
+            req.timeoutInterval = 35
         }
         let clientRequestId = extraHeaders["X-Client-Request-Id"]
             ?? ("req_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased())
@@ -682,6 +684,34 @@ public final class AssistantAPIClient: @unchecked Sendable {
 
     public func deleteModelSecret(baseURL: String, key: String) async throws {
         let _: JSONValue = try await request(baseURL: baseURL, path: "/api/settings/secrets/\(encodePath(key))", method: "DELETE")
+    }
+
+    public func discoverModels(
+        baseURL: String,
+        protocolName: String,
+        vendor: String? = nil,
+        endpointBaseUrl: String? = nil,
+        secretName: String? = nil,
+        apiKey: String? = nil,
+        slot: String? = nil
+    ) async throws -> DiscoverModelsResponseDTO {
+        var body: [String: Any] = ["protocol": protocolName]
+        if let vendor = vendor?.trimmingCharacters(in: .whitespacesAndNewlines), !vendor.isEmpty {
+            body["vendor"] = vendor
+        }
+        if let endpointBaseUrl = endpointBaseUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !endpointBaseUrl.isEmpty {
+            body["baseUrl"] = endpointBaseUrl
+        }
+        if let secretName = secretName?.trimmingCharacters(in: .whitespacesAndNewlines), !secretName.isEmpty {
+            body["secretName"] = secretName
+        }
+        if let apiKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !apiKey.isEmpty {
+            body["apiKey"] = apiKey
+        }
+        if let slot = slot?.trimmingCharacters(in: .whitespacesAndNewlines), !slot.isEmpty {
+            body["slot"] = slot
+        }
+        return try await request(baseURL: baseURL, path: "/api/settings/models/discover", method: "POST", body: body)
     }
 
     public func setBackgroundPause(baseURL: String, paused: Bool) async throws {

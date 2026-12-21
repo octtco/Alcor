@@ -29,6 +29,7 @@
 		29AF0F4704838CFCF6BD7765 /* OutboxStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B8D418548A332919FBDA4C7 /* OutboxStore.swift */; };
 		2B3C761282E91E40635C7217 /* MessageImageStrip.swift in Sources */ = {isa = PBXBuildFile; fileRef = 692CFD11EA4D5E2D24C82554 /* MessageImageStrip.swift */; };
 		2C5085D122CEC271AB6E77C0 /* MoriMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1FA05F98E3F222FA21F02B86 /* MoriMenu.swift */; };
+		2CABE9CDB0AA8BA04DC5CF93 /* MoriModelDiscoveryViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2B9AB5C994B0F032790F01C /* MoriModelDiscoveryViews.swift */; };
 		2D036DEFEBF7EF1848902AAC /* ThinkingSummaryPill.swift in Sources */ = {isa = PBXBuildFile; fileRef = 96BC3C786E015A824C9252A8 /* ThinkingSummaryPill.swift */; };
 		2D88E549C065F720C6C61784 /* MoriRecents.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC5791374276FBB7F1D02F0B /* MoriRecents.swift */; };
 		2DC87E877E9CDAFDEF6BDE17 /* FamilyTraceCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD9FC9596A4EBB2FDA50D74A /* FamilyTraceCard.swift */; };
@@ -91,6 +92,7 @@
 		B98C6744235C4966DEFB68C0 /* MoriStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE0D5C992A0CA48ACEC36132 /* MoriStyle.swift */; };
 		BC516832CBEBE99181308F6C /* CompanionHubView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 46E9450C247213184B1809BF /* CompanionHubView.swift */; };
 		C04A96AF1ECB9CF47E62C734 /* MoriConversation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B9E55683996C38F4E2977E6 /* MoriConversation.swift */; };
+		C210C959988D8D58B5E401E6 /* MoriModelDiscoveryViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2B9AB5C994B0F032790F01C /* MoriModelDiscoveryViews.swift */; };
 		C5E35EB2E25DE7DDA40DCCC4 /* CompanionStoreActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 62088154A592E2B0033B83AA /* CompanionStoreActions.swift */; };
 		C72291A8FD6D37B091FA9832 /* CryptoEnvelope.swift in Sources */ = {isa = PBXBuildFile; fileRef = 31866F50F4B94AFA63BB6DCD /* CryptoEnvelope.swift */; };
 		C7BA0243720A4662CBCDB0C0 /* DialogueStreamView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7805DD8ED9C7ECE674A1DB6D /* DialogueStreamView.swift */; };
@@ -218,6 +220,7 @@
 		E6340A63C313D875B6CD4769 /* MoriIOSModelsSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoriIOSModelsSettings.swift; sourceTree = "<group>"; };
 		EC5791374276FBB7F1D02F0B /* MoriRecents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoriRecents.swift; sourceTree = "<group>"; };
 		F073EADBAAF1E5A22DC373E4 /* CompanionStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanionStore.swift; sourceTree = "<group>"; };
+		F2B9AB5C994B0F032790F01C /* MoriModelDiscoveryViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoriModelDiscoveryViews.swift; sourceTree = "<group>"; };
 		FBAF1F54D3B20DDA0BBA3C15 /* MoriIOSSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoriIOSSettings.swift; sourceTree = "<group>"; };
 		FE0D5C992A0CA48ACEC36132 /* MoriStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoriStyle.swift; sourceTree = "<group>"; };
 		FF28116FA28B8501E76EA87B /* MoriIOSPages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoriIOSPages.swift; sourceTree = "<group>"; };
@@ -277,6 +280,7 @@
 				5AF683983513864F143AABDB /* MoriAcpPoolSection.swift */,
 				606B7920E095BFECC93F500B /* MoriContextWorkspaceView.swift */,
 				89307EC0C70130C62F9F1D1F /* MoriDeviceNodesSection.swift */,
+				F2B9AB5C994B0F032790F01C /* MoriModelDiscoveryViews.swift */,
 				4F0FA2B34231714CA862C74A /* SideChatSheetView.swift */,
 			);
 			path = Views;
@@ -586,6 +590,7 @@
 				E7852D0995B5281C050A4168 /* MoriIOSShell.swift in Sources */,
 				44FD545F144069A2A73B27C6 /* MoriIOSWorkspace.swift in Sources */,
 				E58499582824E4FCE036B63A /* MoriMark.swift in Sources */,
+				C210C959988D8D58B5E401E6 /* MoriModelDiscoveryViews.swift in Sources */,
 				0DD586866095B5EC37C2B684 /* MoriMotion.swift in Sources */,
 				F1499A5B66D7E743E2873434 /* MoriReminder.swift in Sources */,
 				148BAC3743C786221CF345FA /* MoriShared.swift in Sources */,
@@ -655,6 +660,7 @@
 				218A8C6764FD7349F512B6B7 /* MoriMacShell.swift in Sources */,
 				88BC662E917C2655AFF0B9C6 /* MoriMark.swift in Sources */,
 				2C5085D122CEC271AB6E77C0 /* MoriMenu.swift in Sources */,
+				2CABE9CDB0AA8BA04DC5CF93 /* MoriModelDiscoveryViews.swift in Sources */,
 				2ED577888E8AEB462AF569A8 /* MoriMotion.swift in Sources */,
 				017E546570ECB422F2649BBF /* MoriReader.swift in Sources */,
 				2D88E549C065F720C6C61784 /* MoriRecents.swift in Sources */,

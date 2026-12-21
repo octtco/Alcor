@@ -870,9 +870,10 @@ private struct MoriIOSModelSlotSheet: View {
     @State private var confirmClear = false
     @State private var failure: String?
     @State private var activePicker: SlotPicker?
+    @StateObject private var discovery = MoriModelDiscoveryState()
 
     private enum SlotPicker: String, Identifiable {
-        case provider, dialect, compatVendor, scope
+        case provider, dialect, compatVendor, scope, discoveredModels
         var id: String { rawValue }
     }
 
@@ -896,6 +897,14 @@ private struct MoriIOSModelSlotSheet: View {
     private var hasSavedKey: Bool {
         store.providerSecrets[secretName]?.present == true
             || (info?.secretPresent == true && info?.secretName == secretName)
+    }
+
+    private var canFetchModels: Bool {
+        MoriModelDiscoveryState.canFetch(
+            connected: store.connectionState.isConnected,
+            requiresCustomURL: custom,
+            baseUrl: custom ? endpoint : ""
+        )
     }
 
     private var valid: Bool {
@@ -979,15 +988,6 @@ private struct MoriIOSModelSlotSheet: View {
                             }
                         }
 
-                        MoriSettingsField(label: zh ? "模型 ID" : "Model ID") {
-                            TextField("gpt-5 / claude-sonnet-4-6", text: $model)
-                                .textFieldStyle(.plain)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                        }
-
-                        reasoningLevelsSection
-
                         MoriSettingsField(
                             label: secretName == "CUSTOM_RELAY_API_KEY"
                                 ? (zh ? "第三方共用 API Key" : "Shared custom API key")
@@ -1024,6 +1024,101 @@ private struct MoriIOSModelSlotSheet: View {
                                 }
                             }
                         }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            MoriSettingsField(label: zh ? "模型 ID" : "Model ID") {
+                                HStack(spacing: 8) {
+                                    TextField("gpt-5 / claude-sonnet-4-6", text: $model)
+                                        .textFieldStyle(.plain)
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled()
+
+                                    if discovery.isLoading {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                            .frame(minWidth: 34, minHeight: 34)
+                                    } else if !discovery.models.isEmpty {
+                                        Button {
+                                            ChromaticHaptics.soft()
+                                            NativeKeyboard.dismiss()
+                                            activePicker = .discoveredModels
+                                        } label: {
+                                            HStack(spacing: 3) {
+                                                Text("\(discovery.models.count)")
+                                                    .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                                                Image(systemName: "chevron.down")
+                                                    .font(.system(size: 10, weight: .semibold))
+                                            }
+                                            .foregroundStyle(store.accent.textColor)
+                                            .padding(.horizontal, 10)
+                                            .frame(height: 30)
+                                            .background(store.accent.soft, in: Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+
+                                        Button {
+                                            ChromaticHaptics.soft()
+                                            fetchAvailableModels()
+                                        } label: {
+                                            Image(systemName: "arrow.clockwise")
+                                                .font(.system(size: 13, weight: .medium))
+                                                .foregroundStyle(MoriStyle.quiet)
+                                                .frame(width: 30, height: 30)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(!canFetchModels)
+                                    } else {
+                                        Button {
+                                            ChromaticHaptics.soft()
+                                            fetchAvailableModels()
+                                        } label: {
+                                            HStack(spacing: 4) {
+                                                Image(systemName: "arrow.clockwise")
+                                                    .font(.system(size: 11.5, weight: .medium))
+                                                Text(zh ? "拉取" : "Fetch")
+                                                    .font(.system(size: 12.5, weight: .medium))
+                                            }
+                                            .foregroundStyle(canFetchModels ? store.accent.textColor : MoriStyle.quiet)
+                                            .padding(.horizontal, 10)
+                                            .frame(height: 30)
+                                            .background(canFetchModels ? store.accent.soft : MoriStyle.bubble, in: Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(!canFetchModels)
+                                    }
+                                }
+                            }
+
+                            if let err = discovery.errorMessage {
+                                Text(err)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(MoriStyle.danger)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            } else if !discovery.models.isEmpty {
+                                Button {
+                                    ChromaticHaptics.soft()
+                                    NativeKeyboard.dismiss()
+                                    activePicker = .discoveredModels
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "list.bullet")
+                                            .font(.system(size: 11.5, weight: .medium))
+                                        Text(zh ? "已从 URL 拉取 \(discovery.models.count) 个可用模型 · 点此选择" : "Fetched \(discovery.models.count) models · Tap to choose")
+                                            .font(.system(size: 12.5, weight: .medium))
+                                        Spacer()
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 11, weight: .medium))
+                                    }
+                                    .foregroundStyle(store.accent.textColor)
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: 36)
+                                    .background(store.accent.soft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                }
+                                .buttonStyle(MoriSettingsPressStyle())
+                            }
+                        }
+
+                        reasoningLevelsSection
 
                         MoriSettingsNavRow(
                             title: zh ? "数据范围" : "Data scope",
@@ -1071,9 +1166,14 @@ private struct MoriIOSModelSlotSheet: View {
         .preferredColorScheme(preferredScheme)
         .interactiveDismissDisabled(saving)
         .onAppear(perform: load)
+        .onChange(of: address) { _, _ in discovery.reset() }
+        .onChange(of: dialect) { _, _ in discovery.reset() }
+        .onChange(of: vendor) { _, _ in discovery.reset() }
+        .onChange(of: custom) { _, _ in discovery.reset() }
+        .onDisappear { discovery.cancel() }
         .sheet(item: $activePicker) { kind in
             slotPickerSheet(kind)
-                .presentationDetents([.height(340)])
+                .presentationDetents(kind == .discoveredModels ? [.medium, .large] : [.height(340)])
                 .presentationDragIndicator(.hidden)
                 .presentationCornerRadius(28)
                 .presentationBackground(MoriStyle.canvas)
@@ -1149,6 +1249,18 @@ private struct MoriIOSModelSlotSheet: View {
                 accent: store.accent,
                 zh: zh
             ) { dataScope = $0 }
+
+        case .discoveredModels:
+            MoriIOSDiscoveredModelsSheet(
+                discovery: discovery,
+                selectedModel: model,
+                accent: store.accent,
+                zh: zh,
+                onRefresh: { fetchAvailableModels() },
+                onSelect: { picked in
+                    model = picked.id
+                }
+            )
         }
     }
 
@@ -1179,6 +1291,22 @@ private struct MoriIOSModelSlotSheet: View {
         model = ""
         failure = nil
         dialect = id == "anthropic" ? "anthropic" : id == "openai" ? "openai_responses" : "chat_completions"
+    }
+
+    private func fetchAvailableModels() {
+        NativeKeyboard.dismiss()
+        discovery.fetch(
+            store: store,
+            protocolName: dialect,
+            vendor: custom ? (dialect == "chat_completions" ? vendor : "custom_relay") : vendor,
+            baseUrl: custom ? endpoint : "",
+            secretName: secretName,
+            apiKey: apiKey,
+            slot: role.id,
+            zh: zh
+        ) {
+            activePicker = .discoveredModels
+        }
     }
 
     private var reasoningLevelsSection: some View {
@@ -1368,9 +1496,10 @@ private struct MoriIOSProviderDetailSheet: View {
     @State private var feedback: String?
     @State private var isError = false
     @State private var activePicker: ProviderPicker?
+    @StateObject private var discovery = MoriModelDiscoveryState()
 
     private enum ProviderPicker: String, Identifiable {
-        case dialect, vendor
+        case dialect, vendor, discoveredModels
         var id: String { rawValue }
     }
 
@@ -1393,6 +1522,14 @@ private struct MoriIOSProviderDetailSheet: View {
     }
     private var canSaveKeyOnly: Bool {
         !cleanKey.isEmpty && store.connectionState.isConnected
+    }
+    private var canFetchModels: Bool {
+        let requiresURL = entry == .custom && (dialect != "chat_completions" || vendor == "custom_relay")
+        return MoriModelDiscoveryState.canFetch(
+            connected: store.connectionState.isConnected,
+            requiresCustomURL: requiresURL,
+            baseUrl: entry == .custom ? cleanURL : ""
+        )
     }
     private var canApplyModel: Bool {
         !cleanModel.isEmpty && cleanModel.count <= 120 && urlValid && (hasSavedKey || !cleanKey.isEmpty) && store.connectionState.isConnected
@@ -1528,11 +1665,97 @@ private struct MoriIOSProviderDetailSheet: View {
                             }
                         }
 
-                        MoriSettingsField(label: zh ? "模型 ID" : "Model ID") {
-                            TextField(entry.modelPlaceholder, text: $model)
-                                .textFieldStyle(.plain)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
+                        VStack(alignment: .leading, spacing: 6) {
+                            MoriSettingsField(label: zh ? "模型 ID" : "Model ID") {
+                                HStack(spacing: 8) {
+                                    TextField(entry.modelPlaceholder, text: $model)
+                                        .textFieldStyle(.plain)
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled()
+
+                                    if discovery.isLoading {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                            .frame(minWidth: 34, minHeight: 34)
+                                    } else if !discovery.models.isEmpty {
+                                        Button {
+                                            ChromaticHaptics.soft()
+                                            NativeKeyboard.dismiss()
+                                            activePicker = .discoveredModels
+                                        } label: {
+                                            HStack(spacing: 3) {
+                                                Text("\(discovery.models.count)")
+                                                    .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                                                Image(systemName: "chevron.down")
+                                                    .font(.system(size: 10, weight: .semibold))
+                                            }
+                                            .foregroundStyle(store.accent.textColor)
+                                            .padding(.horizontal, 10)
+                                            .frame(height: 30)
+                                            .background(store.accent.soft, in: Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+
+                                        Button {
+                                            ChromaticHaptics.soft()
+                                            fetchAvailableModels()
+                                        } label: {
+                                            Image(systemName: "arrow.clockwise")
+                                                .font(.system(size: 13, weight: .medium))
+                                                .foregroundStyle(MoriStyle.quiet)
+                                                .frame(width: 30, height: 30)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(!canFetchModels)
+                                    } else {
+                                        Button {
+                                            ChromaticHaptics.soft()
+                                            fetchAvailableModels()
+                                        } label: {
+                                            HStack(spacing: 4) {
+                                                Image(systemName: "arrow.clockwise")
+                                                    .font(.system(size: 11.5, weight: .medium))
+                                                Text(zh ? "拉取" : "Fetch")
+                                                    .font(.system(size: 12.5, weight: .medium))
+                                            }
+                                            .foregroundStyle(canFetchModels ? store.accent.textColor : MoriStyle.quiet)
+                                            .padding(.horizontal, 10)
+                                            .frame(height: 30)
+                                            .background(canFetchModels ? store.accent.soft : MoriStyle.bubble, in: Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(!canFetchModels)
+                                    }
+                                }
+                            }
+
+                            if let err = discovery.errorMessage {
+                                Text(err)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(MoriStyle.danger)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            } else if !discovery.models.isEmpty {
+                                Button {
+                                    ChromaticHaptics.soft()
+                                    NativeKeyboard.dismiss()
+                                    activePicker = .discoveredModels
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "list.bullet")
+                                            .font(.system(size: 11.5, weight: .medium))
+                                        Text(zh ? "已从 URL 拉取 \(discovery.models.count) 个可用模型 · 点此选择" : "Fetched \(discovery.models.count) models · Tap to choose")
+                                            .font(.system(size: 12.5, weight: .medium))
+                                        Spacer()
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 11, weight: .medium))
+                                    }
+                                    .foregroundStyle(store.accent.textColor)
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: 36)
+                                    .background(store.accent.soft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                }
+                                .buttonStyle(MoriSettingsPressStyle())
+                            }
                         }
                     }
 
@@ -1576,9 +1799,13 @@ private struct MoriIOSProviderDetailSheet: View {
             vendor = entry.defaultVendor
             loadMatchingSlot(targetRole)
         }
+        .onChange(of: baseUrl) { _, _ in discovery.reset() }
+        .onChange(of: dialect) { _, _ in discovery.reset() }
+        .onChange(of: vendor) { _, _ in discovery.reset() }
+        .onDisappear { discovery.cancel() }
         .sheet(item: $activePicker) { kind in
             providerPickerSheet(kind)
-                .presentationDetents([.height(310)])
+                .presentationDetents(kind == .discoveredModels ? [.medium, .large] : [.height(310)])
                 .presentationDragIndicator(.hidden)
                 .presentationCornerRadius(28)
                 .presentationBackground(MoriStyle.canvas)
@@ -1631,6 +1858,18 @@ private struct MoriIOSProviderDetailSheet: View {
                 accent: store.accent,
                 zh: zh
             ) { vendor = $0 }
+
+        case .discoveredModels:
+            MoriIOSDiscoveredModelsSheet(
+                discovery: discovery,
+                selectedModel: model,
+                accent: store.accent,
+                zh: zh,
+                onRefresh: { fetchAvailableModels() },
+                onSelect: { picked in
+                    model = picked.id
+                }
+            )
         }
     }
 
@@ -1662,6 +1901,25 @@ private struct MoriIOSProviderDetailSheet: View {
         if let v = info.vendor, !v.isEmpty { vendor = v }
         if let u = info.baseUrl { baseUrl = u }
         if let m = info.model { model = m }
+    }
+
+    private func fetchAvailableModels() {
+        NativeKeyboard.dismiss()
+        let effectiveVendor: String? = entry == .custom
+            ? (dialect == "chat_completions" ? vendor : "custom_relay")
+            : entry.defaultVendor
+        discovery.fetch(
+            store: store,
+            protocolName: dialect,
+            vendor: effectiveVendor,
+            baseUrl: entry == .custom ? cleanURL : "",
+            secretName: entry.secretName,
+            apiKey: cleanKey,
+            slot: targetRole.id,
+            zh: zh
+        ) {
+            activePicker = .discoveredModels
+        }
     }
 
     private func saveKeyOnly() {

@@ -1497,6 +1497,26 @@ public struct ModelSettingsInnerDTO: Codable, Equatable, Sendable {
 }
 public struct ModelSettingsEnvelopeDTO: Codable, Sendable { public let settings: ModelSettingsInnerDTO? }
 
+public struct DiscoveredModelDTO: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let displayName: String?
+    public let ownedBy: String?
+    public let createdAt: Int?
+    public let reasoningCapability: ReasoningCapabilityDTO?
+}
+
+public struct DiscoverModelsResponseDTO: Codable, Equatable, Sendable {
+    public let endpoint: String
+    public let protocolName: String?
+    public let models: [DiscoveredModelDTO]
+
+    enum CodingKeys: String, CodingKey {
+        case endpoint
+        case protocolName = "protocol"
+        case models
+    }
+}
+
 public struct BackupInfoDTO: Codable, Identifiable, Equatable, Sendable {
     public var id: String { filename }
     public let filename: String

@@ -2062,6 +2062,8 @@ private struct MoriProviderEditor: View {
     @State private var saving = false
     @State private var confirmClear = false
     @State private var failure: String?
+    @StateObject private var discovery = MoriModelDiscoveryState()
+    @State private var showModelsPopover = false
     private var zh: Bool { store.language == .zh }
     private var info: ModelSlotInfoDTO? { store.modelSlots[role.id] }
     private var endpoint: String { address.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -2082,6 +2084,13 @@ private struct MoriProviderEditor: View {
     }
     private var saved: Bool {
         store.providerSecrets[secret]?.present == true || (info?.secretPresent == true && info?.secretName == secret)
+    }
+    private var canFetchModels: Bool {
+        MoriModelDiscoveryState.canFetch(
+            connected: store.connectionState.isConnected,
+            requiresCustomURL: custom,
+            baseUrl: custom ? endpoint : ""
+        )
     }
     private var valid: Bool {
         if inherit { return true }
@@ -2127,7 +2136,6 @@ private struct MoriProviderEditor: View {
                         picker(zh ? "兼容格式" : "Compatibility", [("custom_relay", zh ? "通用" : "Generic")] + providers.filter { $0.0 != "anthropic" }, vendor) { vendor = $0 }
                     }
                     if custom { field("Base URL") { TextField("https://…", text: $address) } }
-                    field(zh ? "模型 ID" : "Model ID") { TextField(zh ? "输入模型名称" : "Enter model name", text: $model) }
                     field("API Key") {
                         HStack(spacing: 6) {
                             Group {
@@ -2143,6 +2151,93 @@ private struct MoriProviderEditor: View {
                             if saved {
                                 Button(zh ? "清除" : "Clear") { confirmClear = true }
                                     .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(MoriStyle.quiet)
+                            }
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 5) {
+                        field(zh ? "模型 ID" : "Model ID") {
+                            HStack(spacing: 6) {
+                                TextField(zh ? "输入或从 URL 拉取模型" : "Enter or fetch model ID", text: $model)
+                                if discovery.isLoading {
+                                    ProgressView().controlSize(.mini)
+                                } else if !discovery.models.isEmpty {
+                                    Button {
+                                        showModelsPopover.toggle()
+                                    } label: {
+                                        HStack(spacing: 3) {
+                                            Text("\(discovery.models.count)")
+                                                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                            Image(systemName: "chevron.down")
+                                                .font(.system(size: 9.5, weight: .semibold))
+                                        }
+                                        .foregroundStyle(store.accent.textColor)
+                                        .padding(.horizontal, 7)
+                                        .frame(height: 24)
+                                        .background(store.accent.soft, in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help(zh ? "选择已拉取的模型" : "Pick from fetched models")
+                                    Button {
+                                        fetchAvailableModels()
+                                    } label: {
+                                        Image(systemName: "arrow.clockwise")
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(MoriStyle.quiet)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(!canFetchModels)
+                                    .help(zh ? "重新从 URL 拉取模型" : "Re-fetch models from URL")
+                                } else {
+                                    Button {
+                                        fetchAvailableModels()
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "arrow.clockwise")
+                                                .font(.system(size: 10.5, weight: .medium))
+                                            Text(zh ? "拉取" : "Fetch")
+                                                .font(.system(size: 11.5, weight: .medium))
+                                        }
+                                        .foregroundStyle(canFetchModels ? store.accent.textColor : MoriStyle.quiet)
+                                        .padding(.horizontal, 8)
+                                        .frame(height: 24)
+                                        .background(canFetchModels ? store.accent.soft : MoriStyle.bubble, in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(!canFetchModels)
+                                    .help(zh ? "从当前地址拉取可用模型列表" : "Fetch available models from URL")
+                                }
+                            }
+                            .popover(isPresented: $showModelsPopover, arrowEdge: .bottom) {
+                                MoriMacDiscoveredModelsPopover(
+                                    discovery: discovery,
+                                    selectedModel: model,
+                                    accent: store.accent,
+                                    zh: zh,
+                                    onRefresh: { fetchAvailableModels() },
+                                    onSelect: { picked in
+                                        model = picked.id
+                                        showModelsPopover = false
+                                    }
+                                )
+                            }
+                        }
+                        if let err = discovery.errorMessage {
+                            HStack(spacing: 12) {
+                                Spacer().frame(width: 84)
+                                Text(err)
+                                    .font(.caption)
+                                    .foregroundStyle(MoriStyle.danger)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        } else if !discovery.models.isEmpty {
+                            HStack(spacing: 12) {
+                                Spacer().frame(width: 84)
+                                Button { showModelsPopover = true } label: {
+                                    Text(zh ? "已拉取 \(discovery.models.count) 个可用模型 · 点击选择" : "Fetched \(discovery.models.count) models · Click to choose")
+                                        .font(.caption)
+                                        .foregroundStyle(store.accent.textColor)
+                                }
+                                .buttonStyle(.plain)
                             }
                         }
                     }
@@ -2183,6 +2278,11 @@ private struct MoriProviderEditor: View {
         .padding(26).frame(width: 468).background(MoriStyle.canvas).foregroundStyle(MoriStyle.ink).tint(store.accent.color)
         .moriMenus(store: store, selection: $editorMenu)
         .interactiveDismissDisabled(saving).disabled(saving).onAppear(perform: load)
+        .onChange(of: address) { _, _ in discovery.reset(); showModelsPopover = false }
+        .onChange(of: dialect) { _, _ in discovery.reset(); showModelsPopover = false }
+        .onChange(of: vendor) { _, _ in discovery.reset(); showModelsPopover = false }
+        .onChange(of: custom) { _, _ in discovery.reset(); showModelsPopover = false }
+        .onDisappear { discovery.cancel() }
         .alert(zh ? "清除所有共用此密钥的模型凭证？" : "Clear this key for all models using it?", isPresented: $confirmClear) {
             Button(zh ? "取消" : "Cancel", role: .cancel) {}
             Button(zh ? "清除" : "Clear", role: .destructive) { Task { await store.clearModelSecret(key: secret) } }
@@ -2285,6 +2385,21 @@ private struct MoriProviderEditor: View {
         dialect = id == "anthropic" ? "anthropic" : id == "openai" ? "openai_responses" : "chat_completions"
     }
 
+    private func fetchAvailableModels() {
+        discovery.fetch(
+            store: store,
+            protocolName: dialect,
+            vendor: custom ? (dialect == "chat_completions" ? vendor : "custom_relay") : vendor,
+            baseUrl: custom ? endpoint : "",
+            secretName: secret,
+            apiKey: key,
+            slot: role.id,
+            zh: zh
+        ) {
+            showModelsPopover = true
+        }
+    }
+
     private func load() {
         inherit = role != .companion && (info?.inherited ?? true)
         scope = info?.channelDataScope ?? (role == .companion ? "full_trust" : role == .worker ? "work_only" : "public_only")
@@ -2342,6 +2457,8 @@ private struct MoriProviderDetailSheet: View {
     @State private var confirmClear = false
     @State private var feedback: String?
     @State private var isError = false
+    @StateObject private var discovery = MoriModelDiscoveryState()
+    @State private var showModelsPopover = false
 
     private var zh: Bool { store.language == .zh }
     private var secretStatus: ProviderSecretStatusDTO? { store.providerSecrets[entry.secretName] }
@@ -2363,6 +2480,14 @@ private struct MoriProviderDetailSheet: View {
     }
     private var canSaveKeyOnly: Bool {
         !cleanKey.isEmpty && store.connectionState.isConnected
+    }
+    private var canFetchModels: Bool {
+        let requiresURL = entry == .custom && (dialect != "chat_completions" || vendor == "custom_relay")
+        return MoriModelDiscoveryState.canFetch(
+            connected: store.connectionState.isConnected,
+            requiresCustomURL: requiresURL,
+            baseUrl: entry == .custom ? cleanURL : ""
+        )
     }
 
     var body: some View {
@@ -2441,8 +2566,92 @@ private struct MoriProviderDetailSheet: View {
                 if entry == .custom {
                     inputRow("Base URL") { TextField("https://api.example.com/v1", text: $baseUrl) }
                 }
-                inputRow(zh ? "模型 ID" : "Model ID") {
-                    TextField(modelPlaceholder, text: $model)
+                VStack(alignment: .leading, spacing: 5) {
+                    inputRow(zh ? "模型 ID" : "Model ID") {
+                        HStack(spacing: 6) {
+                            TextField(modelPlaceholder, text: $model)
+                            if discovery.isLoading {
+                                ProgressView().controlSize(.mini)
+                            } else if !discovery.models.isEmpty {
+                                Button {
+                                    showModelsPopover.toggle()
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Text("\(discovery.models.count)")
+                                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                        Image(systemName: "chevron.down")
+                                            .font(.system(size: 9.5, weight: .semibold))
+                                    }
+                                    .foregroundStyle(store.accent.textColor)
+                                    .padding(.horizontal, 7)
+                                    .frame(height: 24)
+                                    .background(store.accent.soft, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .help(zh ? "选择已拉取的模型" : "Pick from fetched models")
+                                Button {
+                                    fetchAvailableModels()
+                                } label: {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(MoriStyle.quiet)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(!canFetchModels)
+                                .help(zh ? "重新从 URL 拉取模型" : "Re-fetch models from URL")
+                            } else {
+                                Button {
+                                    fetchAvailableModels()
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "arrow.clockwise")
+                                            .font(.system(size: 10.5, weight: .medium))
+                                        Text(zh ? "拉取" : "Fetch")
+                                            .font(.system(size: 11.5, weight: .medium))
+                                    }
+                                    .foregroundStyle(canFetchModels ? store.accent.textColor : MoriStyle.quiet)
+                                    .padding(.horizontal, 8)
+                                    .frame(height: 24)
+                                    .background(canFetchModels ? store.accent.soft : MoriStyle.bubble, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(!canFetchModels)
+                                .help(zh ? "从当前地址拉取可用模型列表" : "Fetch available models from URL")
+                            }
+                        }
+                        .popover(isPresented: $showModelsPopover, arrowEdge: .bottom) {
+                            MoriMacDiscoveredModelsPopover(
+                                discovery: discovery,
+                                selectedModel: model,
+                                accent: store.accent,
+                                zh: zh,
+                                onRefresh: { fetchAvailableModels() },
+                                onSelect: { picked in
+                                    model = picked.id
+                                    showModelsPopover = false
+                                }
+                            )
+                        }
+                    }
+                    if let err = discovery.errorMessage {
+                        HStack(spacing: 12) {
+                            Spacer().frame(width: 80)
+                            Text(err)
+                                .font(.caption)
+                                .foregroundStyle(MoriStyle.danger)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    } else if !discovery.models.isEmpty {
+                        HStack(spacing: 12) {
+                            Spacer().frame(width: 80)
+                            Button { showModelsPopover = true } label: {
+                                Text(zh ? "已拉取 \(discovery.models.count) 个可用模型 · 点击选择" : "Fetched \(discovery.models.count) models · Click to choose")
+                                    .font(.caption)
+                                    .foregroundStyle(store.accent.textColor)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
                 }
             }
 
@@ -2481,6 +2690,10 @@ private struct MoriProviderDetailSheet: View {
             vendor = entry.defaultVendor
             loadMatchingSlot(targetRole)
         }
+        .onChange(of: baseUrl) { _, _ in discovery.reset(); showModelsPopover = false }
+        .onChange(of: dialect) { _, _ in discovery.reset(); showModelsPopover = false }
+        .onChange(of: vendor) { _, _ in discovery.reset(); showModelsPopover = false }
+        .onDisappear { discovery.cancel() }
         .alert(zh ? "清除此服务商在钥匙串中保存的密钥？" : "Clear this provider's saved key?", isPresented: $confirmClear) {
             Button(zh ? "取消" : "Cancel", role: .cancel) {}
             Button(zh ? "清除" : "Clear", role: .destructive) {
@@ -2537,6 +2750,24 @@ private struct MoriProviderDetailSheet: View {
         if let v = info.vendor, !v.isEmpty { vendor = v }
         if let u = info.baseUrl { baseUrl = u }
         if let m = info.model { model = m }
+    }
+
+    private func fetchAvailableModels() {
+        let effectiveVendor: String? = entry == .custom
+            ? (dialect == "chat_completions" ? vendor : "custom_relay")
+            : entry.defaultVendor
+        discovery.fetch(
+            store: store,
+            protocolName: dialect,
+            vendor: effectiveVendor,
+            baseUrl: entry == .custom ? cleanURL : "",
+            secretName: entry.secretName,
+            apiKey: cleanKey,
+            slot: targetRole.id,
+            zh: zh
+        ) {
+            showModelsPopover = true
+        }
     }
 
     private func saveKeyOnly() {

@@ -971,6 +971,25 @@ public extension CompanionStore {
         } catch { showToast(error.localizedDescription) }
     }
 
+    func discoverModels(
+        protocolName: String,
+        vendor: String?,
+        baseUrl: String,
+        secretName: String,
+        apiKey: String,
+        slot: String? = nil
+    ) async throws -> DiscoverModelsResponseDTO {
+        try await api.discoverModels(
+            baseURL: serverURL,
+            protocolName: protocolName,
+            vendor: vendor,
+            endpointBaseUrl: baseUrl,
+            secretName: secretName,
+            apiKey: apiKey,
+            slot: slot
+        )
+    }
+
     @discardableResult
     func saveModelSecretOnly(key: String, value: String) async -> Bool {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
