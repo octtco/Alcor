@@ -188,6 +188,26 @@ private struct SiuExpandedSheetPayload: Identifiable {
     let text: String
 }
 
+private enum SiuCardHeightCache {
+    private static let cache: NSCache<NSString, NSNumber> = {
+        let c = NSCache<NSString, NSNumber>()
+        c.countLimit = 256
+        return c
+    }()
+
+    static func key(source: String, isMermaid: Bool, fontSize: CGFloat) -> NSString {
+        "\(source.hashValue)_\(isMermaid ? 1 : 0)_\(Int(fontSize.rounded()))" as NSString
+    }
+
+    static func height(source: String, isMermaid: Bool, fontSize: CGFloat) -> CGFloat? {
+        cache.object(forKey: key(source: source, isMermaid: isMermaid, fontSize: fontSize)).map { CGFloat($0.doubleValue) }
+    }
+
+    static func store(_ height: CGFloat, source: String, isMermaid: Bool, fontSize: CGFloat) {
+        cache.setObject(NSNumber(value: Double(height)), forKey: key(source: source, isMermaid: isMermaid, fontSize: fontSize))
+    }
+}
+
 // MARK: - Inline Semantic Card & Mermaid Block View
 
 public struct IntelligentCardBlockView: View {
@@ -201,6 +221,7 @@ public struct IntelligentCardBlockView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var measuredHeight: CGFloat
+    @State private var didMeasureOnce: Bool
     @State private var hasOverlay = false
     @State private var expandedSheet: SiuExpandedSheetPayload?
     @State private var imageLightbox: SiuImageLightboxPayload?
@@ -221,7 +242,9 @@ public struct IntelligentCardBlockView: View {
         self.isZh = isZh
         self.fontSize = fontSize
         self.cardContext = cardContext
-        _measuredHeight = State(initialValue: isMermaid ? 220 : 120)
+        let cached = SiuCardHeightCache.height(source: source, isMermaid: isMermaid, fontSize: fontSize)
+        _measuredHeight = State(initialValue: cached ?? (isMermaid ? 220 : 120))
+        _didMeasureOnce = State(initialValue: cached != nil)
     }
 
     private var accentHexString: String {
@@ -248,7 +271,7 @@ public struct IntelligentCardBlockView: View {
         } else {
             dict["records"] = [String: Any]()
         }
-        guard let data = try? JSONSerialization.data(withJSONObject: dict, options: []),
+        guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]),
               let str = String(data: data, encoding: .utf8) else {
             return "{}"
         }
@@ -262,8 +285,18 @@ public struct IntelligentCardBlockView: View {
             onHeightChange: { height, overlay in
                 let maxH: CGFloat = overlay ? 1400 : 1200
                 let clamped = max(56, min(maxH, height))
+                if !isStreaming && !overlay {
+                    SiuCardHeightCache.store(clamped, source: source, isMermaid: isMermaid, fontSize: fontSize)
+                }
                 if abs(clamped - measuredHeight) > 2 || overlay != hasOverlay {
-                    withAnimation(.easeOut(duration: 0.14)) {
+                    let shouldAnimate = didMeasureOnce && !isStreaming
+                    didMeasureOnce = true
+                    if shouldAnimate {
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            measuredHeight = clamped
+                            hasOverlay = overlay
+                        }
+                    } else {
                         measuredHeight = clamped
                         hasOverlay = overlay
                     }
@@ -357,7 +390,7 @@ private struct SiuExpandedViewerSheet: View {
         } else {
             dict["records"] = [String: Any]()
         }
-        guard let data = try? JSONSerialization.data(withJSONObject: dict, options: []),
+        guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]),
               let str = String(data: data, encoding: .utf8) else {
             return "{}"
         }
@@ -663,7 +696,7 @@ private final class MoriSiuWebViewCoordinator: NSObject, WKNavigationDelegate, W
     }
 }
 
-private func makeConfiguredSiuWebView(coordinator: MoriSiuWebViewCoordinator) -> WKWebView {
+private func makeConfiguredSiuWebView(coordinator: MoriSiuWebViewCoordinator, passthroughVerticalScroll: Bool = false) -> WKWebView {
     let config = WKWebViewConfiguration()
     config.setURLSchemeHandler(MoriSiuSchemeHandler(), forURLScheme: MoriSiuSchemeHandler.scheme)
     let proxy = WeakSiuMessageHandler(coordinator)
@@ -671,7 +704,12 @@ private func makeConfiguredSiuWebView(coordinator: MoriSiuWebViewCoordinator) ->
         config.userContentController.add(proxy, name: name)
     }
     config.preferences.setValue(false, forKey: "allowFileAccessFromFileURLs")
+    #if os(macOS)
+    let webView = PassthroughScrollWKWebView(frame: .zero, configuration: config)
+    webView.passthroughVerticalScroll = passthroughVerticalScroll
+    #else
     let webView = WKWebView(frame: .zero, configuration: config)
+    #endif
     webView.navigationDelegate = coordinator
     coordinator.webView = webView
     webView.load(URLRequest(url: MoriSiuSchemeHandler.entryURL))
@@ -702,7 +740,7 @@ private struct MoriSiuWebView: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> WKWebView {
-        let webView = makeConfiguredSiuWebView(coordinator: context.coordinator)
+        let webView = makeConfiguredSiuWebView(coordinator: context.coordinator, passthroughVerticalScroll: mode == "inline")
         webView.setValue(false, forKey: "drawsBackground")
         return webView
     }
@@ -714,6 +752,9 @@ private struct MoriSiuWebView: NSViewRepresentable {
         context.coordinator.onOpenUrl = onOpenUrl
         context.coordinator.onOpenImage = onOpenImage
         context.coordinator.onExpand = onExpand
+        if let passthrough = webView as? PassthroughScrollWKWebView {
+            passthrough.passthroughVerticalScroll = (mode == "inline")
+        }
         context.coordinator.pushPayloadIfNeeded(payloadJSON)
     }
 

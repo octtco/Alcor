@@ -210,9 +210,7 @@ enum MoriMoodResolver {
         if store.pendingApprovalsCount > 0 || hasPendingClarification(in: store) {
             return (.waiting, label(for: .waiting, zh: zh))
         }
-        let hasLiveTool = store.liveActivitiesByMessage.values.contains { items in
-            items.contains { $0.stepStatus == .running }
-        }
+        let hasLiveTool = store.streamingTurn.hasRunningLiveTool
         let activeWorkStatuses: Set<String> = ["active", "running", "queued", "pending", "in_progress"]
         let hasActiveWork = store.workSessions.contains { activeWorkStatuses.contains($0.status) }
         if hasLiveTool || hasActiveWork {
@@ -416,23 +414,29 @@ struct MoriReplyHeader: View {
 
     static func fileActivity(from activities: [LiveToolActivityItem]?, isZh: Bool) -> String? {
         guard let running = activities?.last(where: { $0.stepStatus == .running }) else { return nil }
-        guard Self.fileTools.contains(running.toolName) || running.toolName.hasPrefix("workspace_") else { return nil }
-        let raw = running.summary
-        if let sep = raw.firstIndex(of: "：") ?? raw.firstIndex(of: ":") {
-            let tail = raw[raw.index(after: sep)...].trimmingCharacters(in: .whitespacesAndNewlines)
-            let name = (tail as NSString).lastPathComponent
-            if !name.isEmpty { return (isZh ? "正在处理 " : "Working on ") + name }
+        let raw = running.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if Self.fileTools.contains(running.toolName) || running.toolName.hasPrefix("workspace_") {
+            if let sep = raw.firstIndex(of: "：") ?? raw.firstIndex(of: ":") {
+                let tail = raw[raw.index(after: sep)...].trimmingCharacters(in: .whitespacesAndNewlines)
+                let name = (tail as NSString).lastPathComponent
+                if !name.isEmpty { return (isZh ? "正在处理 " : "Working on ") + name }
+            }
         }
-        return nil
+        if !raw.isEmpty {
+            return raw.count > 44 ? String(raw.prefix(43)) + "…" : raw
+        }
+        let friendly = ToolDisplayHelper.friendlyTitle(for: running.toolName)
+        return isZh ? "正在\(friendly)…" : "\(friendly)…"
     }
 
     var body: some View {
-        let isThinking = message.status == "streaming" && message.content.isEmpty && store.inlineApprovals(for: message).isEmpty
+        let liveContent = store.streamingTurn.effectiveContent(for: message)
+        let isThinking = message.status == "streaming" && liveContent.isEmpty && store.inlineApprovals(for: message).isEmpty
         MoriReplyHeaderContent(
             isThinkingPlaceholder: isThinking,
             thinkingStyle: isThinking ? store.inkStyle(for: message.id) : 0,
             accent: store.accent.color,
-            fileActivity: isThinking ? Self.fileActivity(from: store.liveActivitiesByMessage[message.id], isZh: store.language == .zh) : nil,
+            fileActivity: isThinking ? Self.fileActivity(from: store.streamingTurn.liveActivitiesByMessage[message.id], isZh: store.language == .zh) : nil,
             compact: compact,
             tilt: tilt,
             messageId: message.id

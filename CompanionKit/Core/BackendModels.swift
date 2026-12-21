@@ -666,8 +666,10 @@ public struct MessageDTO: Codable, Identifiable, Equatable, Sendable {
 
     /// Serialized JSON dictionary of `metadata["cardRecords"]` keyed by card digest for offline `simple-intelligent-ui` host.
     public var cardRecordsJSONString: String? {
-        guard let val = metadata?["cardRecords"],
-              let data = try? JSONEncoder().encode(val),
+        guard let val = metadata?["cardRecords"] else { return nil }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(val),
               let str = String(data: data, encoding: .utf8) else {
             return nil
         }
@@ -1065,6 +1067,7 @@ public struct MainChatResponseDTO: Codable, Sendable {
     public let totalCount: Int?
     public let active: Bool?
     public let activeTurn: ActiveTurnSnapshotDTO?
+    public let latestEventSeq: Int?
 }
 
 public struct MessageSearchResponseDTO: Codable, Sendable {
@@ -1843,4 +1846,117 @@ public enum RuntimeStreamEvent: Sendable {
     case deviceUpdated(nodeId: String, online: Bool, label: String?, platform: String?, reason: String?)
     case syncResyncRequired(reason: String, oldestEventSeq: Int, latestEventSeq: Int)
     case systemStatus
+}
+
+// MARK: - Permission Policy v2 (Additive DTOs)
+
+public struct PermissionPolicyRuleDTO: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let decision: String
+    public let pattern: String
+    public let note: String?
+    public let source: String
+    public let createdAt: String
+}
+
+public struct PermissionPolicySnapshotDTO: Codable, Equatable, Sendable {
+    public let schemaVersion: Int
+    public let profile: String
+    public let rules: [PermissionPolicyRuleDTO]
+    public let updatedAt: String?
+    public let hardRedLines: [String]
+}
+
+public struct PermissionPolicyResponseDTO: Codable, Sendable {
+    public let policy: PermissionPolicySnapshotDTO
+    public let tools: [ToolDescriptorSummaryDTO]?
+}
+
+public struct PermissionRuleCreateResponseDTO: Codable, Sendable {
+    public let rule: PermissionPolicyRuleDTO
+    public let policy: PermissionPolicySnapshotDTO
+}
+
+public struct PermissionRuleDeleteResponseDTO: Codable, Sendable {
+    public let deleted: Bool
+    public let policy: PermissionPolicySnapshotDTO
+}
+
+// MARK: - Full-Chain Traceability & Diagnostics (Additive DTOs)
+
+public struct TraceRunRowDTO: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { traceId }
+    public let traceId: String
+    public let fingerprintId: String?
+    public let rootKind: String
+    public let rootAt: String
+    public let lastAt: String
+    public let status: String
+    public let clientRequestId: String?
+    public let sessionId: String?
+    public let messageId: String?
+    public let taskId: String?
+    public let spanCount: Int?
+    public let errorCount: Int?
+    public let lastErrorCode: String?
+}
+
+public struct TraceSpanRowDTO: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { spanId }
+    public let spanId: String
+    public let traceId: String
+    public let parentSpanId: String?
+    public let eventSeq: Int?
+    public let kind: String
+    public let name: String
+    public let status: String
+    public let startedAt: String
+    public let endedAt: String?
+    public let durationMs: Double?
+    public let sessionId: String?
+    public let messageId: String?
+    public let taskId: String?
+    public let approvalId: String?
+    public let errorCode: String?
+    public let errorClass: String?
+    public let summary: [String: JSONValue]?
+    public let rootKind: String?
+    public let fingerprintId: String?
+}
+
+public struct TraceTimelineResponseDTO: Codable, Equatable, Sendable {
+    public let run: TraceRunRowDTO
+    public let spans: [TraceSpanRowDTO]
+    public let truncatedSpans: Bool?
+}
+
+public struct TraceByMessageResponseDTO: Codable, Sendable {
+    public let messageId: String
+    public let traces: [TraceRunRowDTO]
+}
+
+public struct TraceErrorsResponseDTO: Codable, Sendable {
+    public let errors: [TraceSpanRowDTO]
+}
+
+public struct TraceSettingsResponseDTO: Codable, Equatable, Sendable {
+    public let debugWireCapture: String
+    public let debugWireCaptureExpiresAt: String?
+    public let health: TraceHealthSnapshotDTO?
+}
+
+public struct TraceGcReportDTO: Codable, Equatable, Sendable {
+    public let dryRun: Bool?
+    public let deletedRuns: Int?
+    public let deletedSpans: Int?
+    public let deletedBlobs: Int?
+    public let reclaimedBytes: Int?
+}
+
+public struct TraceGcResponseDTO: Codable, Sendable {
+    public let report: TraceGcReportDTO?
+}
+
+public struct BudgetEnvelopeDTO: Codable, Sendable {
+    public let budget: BudgetSummaryDTO
 }

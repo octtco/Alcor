@@ -11,7 +11,7 @@ public struct SideChatSheetView: View {
 
     @State private var editingMessage: MessageDTO?
     @State private var expandedContinuationIds: Set<String> = []
-    @State private var scrollTracker = DialogueScrollTracker()
+    @StateObject private var scrollTracker = DialogueScrollTracker()
     @AppStorage("mori.fontSize") private var moriFontSize: Double = Double(MoriStyle.replySize)
     @AppStorage("mori.fontFamily") private var moriFontFamily: String = "system"
     #if os(iOS)
@@ -199,11 +199,11 @@ public struct SideChatSheetView: View {
         let messages = store.activeSideMessages
         let narrowStream = iosStreamWidth < 375
         let horizontalPad: CGFloat = iosStreamWidth < 357 ? 16 : 20
-        let hasLiveApprovals = !store.liveApprovalsByMessage.isEmpty
+        let hasLiveApprovals = store.streamingTurn.hasLiveApprovals
 
         return ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 0) {
+                LazyVStack(alignment: .leading, spacing: 0) {
                     if store.activeSideChat == nil {
                         VStack(spacing: 10) {
                             Spacer().frame(height: 96)
@@ -320,14 +320,12 @@ public struct SideChatSheetView: View {
                     followSideBottomIfNeeded(proxy: proxy)
                 }
             }
-            .onChange(of: store.activeSideMessages.last?.content.count) { _, _ in
-                if store.activeSideMessages.last?.status == "streaming" { followSideBottomIfNeeded(proxy: proxy) }
-            }
-            .onChange(of: store.liveActivitiesByMessage) { _, _ in
-                if store.isSendingSide { followSideBottomIfNeeded(proxy: proxy) }
-            }
-            .onChange(of: store.liveReasoningByMessage) { _, _ in
-                if store.isSendingSide { followSideBottomIfNeeded(proxy: proxy) }
+            .background {
+                SideStreamFollowBridge(streamingTurn: store.streamingTurn, sessionId: store.activeSideChat?.sessionId ?? "") {
+                    if store.isSendingSide || store.activeSideMessages.last?.status == "streaming" {
+                        followSideBottomIfNeeded(proxy: proxy)
+                    }
+                }
             }
         }
         .background(MoriStyle.canvas)
@@ -544,9 +542,13 @@ public struct SideChatSheetView: View {
                         followSideBottomIfNeeded(proxy: proxy)
                     }
                 }
-                .onChange(of: store.activeSideMessages.last?.content.count) { _, _ in if store.activeSideMessages.last?.status == "streaming" { followSideBottomIfNeeded(proxy: proxy) } }
-                .onChange(of: store.liveActivitiesByMessage) { _, _ in if store.isSendingSide { followSideBottomIfNeeded(proxy: proxy) } }
-                .onChange(of: store.liveReasoningByMessage) { _, _ in if store.isSendingSide { followSideBottomIfNeeded(proxy: proxy) } }
+                .background {
+                    SideStreamFollowBridge(streamingTurn: store.streamingTurn, sessionId: store.activeSideChat?.sessionId ?? "") {
+                        if store.isSendingSide || store.activeSideMessages.last?.status == "streaming" {
+                            followSideBottomIfNeeded(proxy: proxy)
+                        }
+                    }
+                }
             }
             .id(store.activeSideChat?.sessionId ?? "side-none")
         }
@@ -666,47 +668,15 @@ public struct SideChatSheetView: View {
             }
         } else {
             let msgApprovals = store.inlineApprovals(for: msg)
-            let isThinking = msg.status == "streaming" && msg.content.isEmpty && msgApprovals.isEmpty
             VStack(alignment: .leading, spacing: 8) {
-                #if os(macOS)
-                MoriReplyHeaderContent(
-                    isThinkingPlaceholder: isThinking,
-                    thinkingStyle: isThinking ? store.inkStyle(for: msg.id) : 0,
-                    accent: store.accent.color,
-                    fileActivity: isThinking ? MoriReplyHeader.fileActivity(from: store.liveActivitiesByMessage[msg.id], isZh: isZh) : nil,
-                    compact: true,
-                    tilt: 10,
-                    messageId: msg.id
+                SideLiveAssistantBody(
+                    store: store,
+                    message: msg,
+                    hasApprovals: !msgApprovals.isEmpty,
+                    isZh: isZh,
+                    fontSize: CGFloat(moriFontSize),
+                    fontFamily: moriFontFamily
                 )
-                .equatable()
-                #else
-                MoriReplyHeaderContent(
-                    isThinkingPlaceholder: isThinking,
-                    thinkingStyle: isThinking ? store.inkStyle(for: msg.id) : 0,
-                    accent: store.accent.color,
-                    fileActivity: isThinking ? MoriReplyHeader.fileActivity(from: store.liveActivitiesByMessage[msg.id], isZh: isZh) : nil,
-                    compact: true,
-                    tilt: -10,
-                    messageId: msg.id
-                )
-                .equatable()
-                #endif
-                if !msg.content.isEmpty {
-                    let streaming = msg.status == "streaming"
-                    let md = RichMarkdownContentView(
-                        content: msg.content,
-                        accent: store.accent,
-                        isZh: isZh,
-                        isStreaming: streaming,
-                        compact: true,
-                        fontSize: CGFloat(moriFontSize),
-                        fontFamily: moriFontFamily,
-                        cardContext: inlineCardContext(for: msg, store: store)
-                    )
-                        .equatable()
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    if streaming { md } else { md.textSelection(.enabled) }
-                }
                 #if os(macOS)
                 ForEach(msg.resultPaths, id: \.self) { MoriFileResult(store: store, path: $0, snippet: msg.fileSnippet($0)) }
                 #else
@@ -1011,67 +981,24 @@ private struct SideChatMessageRowView: View, Equatable {
         } else {
             let tilt: Double = rowIndex.isMultiple(of: 2) ? -9 : 9
             VStack(alignment: .leading, spacing: 11) {
-                HStack(alignment: .center, spacing: 8) {
-                    Button {
-                        ChromaticHaptics.soft()
-                        iosRouter?.presentSheet(.thinkingPreview)
-                    } label: {
-                        MoriReplyHeaderContent(
-                            isThinkingPlaceholder: isThinkingPlaceholder,
-                            thinkingStyle: thinkingStyle,
-                            accent: accent.color,
-                            fileActivity: liveFileActivity,
-                            compact: false,
-                            tilt: tilt,
-                            messageId: message.id
-                        )
-                        .equatable()
-                        .opacity(isHeld ? 0.5 : 1)
-                        .frame(minHeight: 26, alignment: .leading)
-                    }
-                    .buttonStyle(.plain)
-                    if showHeaderTimestamp && !message.displayTime.isEmpty {
-                        Spacer(minLength: 8)
-                        Text(message.displayTime)
-                            .font(.system(size: 11.5))
-                            .monospacedDigit()
-                            .foregroundStyle(MoriStyle.quiet)
-                    }
-                }
-                .padding(.bottom, -5)
-
-                if !message.content.isEmpty {
-                    let streaming = message.status == "streaming"
-                    RichMarkdownContentView(
-                        content: message.content,
-                        accent: accent,
-                        isZh: isZh,
-                        isStreaming: streaming,
-                        compact: false,
-                        fontSize: fontSize,
-                        fontFamily: fontFamily,
-                        cardContext: inlineCardContext(for: message, store: store)
-                    )
-                    .equatable()
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(isHeld ? 6 : 0)
-                    .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(isHeld ? accent.color.opacity(0.10) : Color.clear)
-                    )
-                    .moriIOSMessageHold(
-                        message: message,
-                        copyableText: copyableText,
-                        isUser: false,
-                        canEdit: false,
-                        canRetry: message.canRegenerate,
-                        allowBranch: false,
-                        isZh: isZh,
-                        isBusy: isSending,
-                        heldMessage: heldMessageBinding,
-                        callbacks: holdCallbacks
-                    )
-                }
+                SideIOSLiveAssistantContent(
+                    store: store,
+                    message: message,
+                    hasApprovals: !inlineApprovals.isEmpty,
+                    thinkingStyle: thinkingStyle,
+                    accent: accent,
+                    isZh: isZh,
+                    isSending: isSending,
+                    isHeld: isHeld,
+                    showHeaderTimestamp: showHeaderTimestamp,
+                    tilt: tilt,
+                    fontSize: fontSize,
+                    fontFamily: fontFamily,
+                    copyableText: copyableText,
+                    iosRouter: iosRouter,
+                    heldMessageBinding: heldMessageBinding,
+                    holdCallbacks: holdCallbacks
+                )
 
                 ForEach(message.resultPaths, id: \.self) { path in
                     let snippet = message.fileSnippet(path)
@@ -1366,64 +1293,128 @@ private struct SideChatComposerDock: View {
 private struct SideChatMacComposerDock: View {
     @ObservedObject var store: CompanionStore
 
+    @AppStorage("mori.sendMode") private var sendMode: String = "enter"
     @State private var localDraftText: String = ""
     @State private var loadedSessionId: String = ""
     @State private var importSessionId: String?
     @State private var isFileImporterPresented = false
-    @FocusState private var composerFocused: Bool
+    @State private var macComposerFocused = false
+    @State private var focusNonce: Int = 0
 
     private var isZh: Bool { store.language == .zh }
     private var activeSessionId: String { store.activeSideChat?.sessionId ?? "" }
+    private var queuedFollowUps: [QueuedFollowUpItem] {
+        guard !activeSessionId.isEmpty else { return [] }
+        return store.queuedFollowUpsBySession[activeSessionId] ?? []
+    }
 
     var body: some View {
         let sid = store.activeSideChat?.sessionId
         let canSend = (!localDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.pendingSideAttachments.isEmpty || !store.pendingSideImages.isEmpty) && store.activeSideChat != nil
-        HStack(spacing: 6) {
-            MoriAddMenu(store: store, side: true) {
-                importSessionId = sid
-                isFileImporterPresented = true
+        VStack(spacing: 6) {
+            if !queuedFollowUps.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(queuedFollowUps) { item in
+                        HStack(spacing: 6) {
+                            Image(systemName: "text.append").font(.system(size: 10, weight: .medium)).foregroundStyle(store.accent.textColor)
+                            Text(item.content).font(.system(size: 11.5)).foregroundStyle(MoriStyle.secondary).lineLimit(1)
+                            Spacer(minLength: 4)
+                            Button {
+                                Task { await store.promoteFollowUpToSteer(id: item.id, sessionId: sid) }
+                            } label: {
+                                Image(systemName: "arrow.turn.down.right").font(.system(size: 10, weight: .medium)).foregroundStyle(store.accent.textColor)
+                            }
+                            .buttonStyle(.plain).help(isZh ? "立即插话" : "Steer now")
+                            Button {
+                                if let pulled = store.pullQueuedFollowUpForEdit(id: item.id, sessionId: sid) {
+                                    localDraftText = localDraftText.isEmpty ? pulled : localDraftText + "\n" + pulled
+                                    focusNonce &+= 1
+                                }
+                            } label: {
+                                Image(systemName: "arrow.uturn.backward").font(.system(size: 10, weight: .medium)).foregroundStyle(MoriStyle.quiet)
+                            }
+                            .buttonStyle(.plain).help(isZh ? "撤回编辑" : "Edit")
+                            Button {
+                                store.removeQueuedFollowUp(id: item.id, sessionId: sid)
+                            } label: {
+                                Image(systemName: "xmark").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(MoriStyle.quiet)
+                            }
+                            .buttonStyle(.plain).help(isZh ? "移出队列" : "Remove")
+                        }
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(MoriStyle.surface, in: Capsule())
+                        .overlay(Capsule().strokeBorder(MoriStyle.line, lineWidth: 0.6))
+                    }
+                }
+                .padding(.horizontal, 14)
             }
 
-            let prompt = isZh ? "继续旁聊…" : "Continue side chat…"
-            TextField(store.isSendingSide ? (isZh ? "回复中，输入可直接插话…" : "Replying — type to steer…") : prompt, text: $localDraftText, axis: .vertical)
-                .lineLimit(1...5).textFieldStyle(.plain)
-                .font(.system(size: 13.5)).foregroundStyle(MoriStyle.ink)
-                .focused($composerFocused).padding(.vertical, 6)
-                .onKeyPress(keys: [.return]) { key in
-                    if let editor = NSApp.keyWindow?.firstResponder as? NSTextView {
-                        if editor.hasMarkedText() { return .ignored }
-                        if key.modifiers.contains(.shift) { editor.insertNewlineIgnoringFieldEditor(nil); return .handled }
-                    }
-                    return .ignored
+            HStack(alignment: .bottom, spacing: 6) {
+                MoriAddMenu(store: store, side: true) {
+                    importSessionId = sid
+                    isFileImporterPresented = true
                 }
-                .onSubmit { sendSide() }
 
-            if store.isSendingSide {
-                if canSend {
+                let prompt = store.isSendingSide
+                    ? (isZh ? "输入即纠偏 · ⌥↩ 排队…" : "Type to steer · ⌥↩ queue…")
+                    : (isZh ? "继续旁聊…" : "Continue side chat…")
+                MoriMacComposerTextView(
+                    text: $localDraftText,
+                    placeholder: prompt,
+                    fontSize: 13.5,
+                    minHeight: 24,
+                    maxHeight: 160,
+                    sendMode: sendMode,
+                    isSending: store.isSendingSide,
+                    focusNonce: focusNonce,
+                    onFocusChange: { macComposerFocused = $0 },
+                    onSubmit: sendSide,
+                    onQueueFollowUp: { if store.isSendingSide && canSend { queueSideFollowUp() } },
+                    onPasteImage: { Task { _ = await store.pasteClipboardImage(forSideChat: true) } },
+                    onPasteFileURLs: { urls in
+                        guard let targetSid = sid else { return }
+                        Task {
+                            for url in urls {
+                                await store.importFileURL(url, forSideChat: true, sessionId: targetSid)
+                            }
+                        }
+                    }
+                )
+                .padding(.vertical, 4)
+
+                if store.isSendingSide {
+                    if canSend {
+                        Button { queueSideFollowUp() } label: {
+                            Image(systemName: "text.append").font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(MoriStyle.secondary)
+                                .frame(width: 30, height: 30).background(MoriStyle.bubble, in: Circle())
+                        }
+                        .buttonStyle(.plain).help(isZh ? "加入排队 (⌥↩)" : "Queue follow-up (⌥↩)")
+                        Button { sendSide() } label: {
+                            Image(systemName: "arrow.turn.down.right").font(.system(size: 11.5, weight: .bold)).foregroundStyle(MoriStyle.canvas)
+                                .frame(width: 32, height: 32).background(Circle().fill(store.accent.color))
+                        }
+                        .buttonStyle(.plain).help(isZh ? "立即插话转向" : "Steer mid-turn")
+                    }
+                    Button { Task { await store.abortSideStream() } } label: {
+                        Image(systemName: "stop.fill").font(.system(size: 10.5, weight: .bold))
+                            .foregroundStyle(canSend ? MoriStyle.secondary : MoriStyle.canvas)
+                            .frame(width: 32, height: 32).background(Circle().fill(canSend ? MoriStyle.mixed(0.08) : MoriStyle.ink))
+                    }
+                    .buttonStyle(.plain).help(isZh ? "停止旁聊回复" : "Stop generation")
+                } else {
                     Button { sendSide() } label: {
-                        Image(systemName: "arrow.turn.down.right").font(.system(size: 11.5, weight: .bold)).foregroundStyle(MoriStyle.canvas)
-                            .frame(width: 34, height: 34).background(Circle().fill(store.accent.color))
+                        Image(systemName: "arrow.up").font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(canSend ? MoriStyle.canvas : MoriStyle.quiet)
+                            .frame(width: 30, height: 30).background(canSend ? store.accent.color : MoriStyle.bubble, in: Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.plain).disabled(!canSend)
                 }
-                Button { Task { await store.abortSideStream() } } label: {
-                    Image(systemName: "stop.fill").font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(canSend ? MoriStyle.secondary : MoriStyle.canvas)
-                        .frame(width: 34, height: 34).background(Circle().fill(canSend ? MoriStyle.mixed(0.08) : MoriStyle.ink))
-                }
-                .buttonStyle(.plain)
-            } else {
-                Button { sendSide() } label: {
-                    Image(systemName: "arrow.up").font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(canSend ? MoriStyle.canvas : MoriStyle.quiet)
-                        .frame(width: 30, height: 30).background(canSend ? store.accent.color : MoriStyle.bubble, in: Circle())
-                }
-                .buttonStyle(.plain).disabled(!canSend)
             }
+            .padding(.leading, 8).padding(.trailing, 5).padding(.vertical, 4).frame(minHeight: 40)
+            .moriComposer(active: macComposerFocused, radius: 15)
+            .padding(.horizontal, 14).padding(.bottom, 14).padding(.top, 4)
         }
-        .padding(.leading, 8).padding(.trailing, 5).padding(.vertical, 4).frame(minHeight: 40)
-        .moriComposer(active: composerFocused, radius: 15)
-        .padding(.horizontal, 14).padding(.bottom, 14).padding(.top, 4)
         .onAppear {
             loadDraft(for: activeSessionId)
         }
@@ -1431,7 +1422,7 @@ private struct SideChatMacComposerDock: View {
             flushDraft(for: loadedSessionId)
             loadDraft(for: nextSid)
             if store.activeSideMessages.isEmpty {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { composerFocused = true }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { focusNonce &+= 1 }
             }
         }
         .onDisappear {
@@ -1442,6 +1433,16 @@ private struct SideChatMacComposerDock: View {
                 Task { await store.importFileURL(url, forSideChat: true, sessionId: targetSid) }
             }
         }
+    }
+
+    private func queueSideFollowUp() {
+        guard let sid = store.activeSideChat?.sessionId else { return }
+        let content = localDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !content.isEmpty else { return }
+        localDraftText = ""
+        if store.sideDraftTextBySession[sid] != nil { store.sideDraftTextBySession[sid] = nil }
+        ChromaticHaptics.light()
+        store.enqueueFollowUp(content, sessionId: sid)
     }
 
     private func loadDraft(for sessionId: String) {
@@ -1475,6 +1476,168 @@ private struct SideChatMacComposerDock: View {
                     store.sideDraftTextBySession[sid] = content
                 }
             }
+        }
+    }
+}
+#endif
+
+// MARK: - Isolated Side Chat Streaming Bridges & Assistant Content
+
+private struct SideStreamFollowBridge: View {
+    let streamingTurn: StreamingTurnStore
+    let sessionId: String
+    let onTick: () -> Void
+
+    var body: some View {
+        let tick = streamingTurn.sideStreamTickBySession[sessionId] ?? 0
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onChange(of: tick) { _, _ in onTick() }
+    }
+}
+
+private struct SideLiveAssistantBody: View {
+    let store: CompanionStore
+    let message: MessageDTO
+    let hasApprovals: Bool
+    let isZh: Bool
+    let fontSize: CGFloat
+    let fontFamily: String
+
+    var body: some View {
+        let streaming = message.status == "streaming"
+        let liveContent = streaming ? store.streamingTurn.effectiveContent(for: message) : message.content
+        let liveActivities = streaming ? store.streamingTurn.liveActivitiesByMessage[message.id] : nil
+        let isThinking = streaming && liveContent.isEmpty && !hasApprovals
+        let fileActivity = isThinking ? MoriReplyHeader.fileActivity(from: liveActivities, isZh: isZh) : nil
+
+        #if os(macOS)
+        MoriReplyHeaderContent(
+            isThinkingPlaceholder: isThinking,
+            thinkingStyle: isThinking ? store.inkStyle(for: message.id) : 0,
+            accent: store.accent.color,
+            fileActivity: fileActivity,
+            compact: true,
+            tilt: 10,
+            messageId: message.id
+        )
+        .equatable()
+        #else
+        MoriReplyHeaderContent(
+            isThinkingPlaceholder: isThinking,
+            thinkingStyle: isThinking ? store.inkStyle(for: message.id) : 0,
+            accent: store.accent.color,
+            fileActivity: fileActivity,
+            compact: true,
+            tilt: -10,
+            messageId: message.id
+        )
+        .equatable()
+        #endif
+
+        if !liveContent.isEmpty {
+            let md = RichMarkdownContentView(
+                content: liveContent,
+                accent: store.accent,
+                isZh: isZh,
+                isStreaming: streaming,
+                compact: true,
+                fontSize: fontSize,
+                fontFamily: fontFamily,
+                cardContext: inlineCardContext(for: message, store: store)
+            )
+            .equatable()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if streaming { md } else { md.textSelection(.enabled) }
+        }
+    }
+}
+
+#if os(iOS)
+private struct SideIOSLiveAssistantContent: View {
+    let store: CompanionStore
+    let message: MessageDTO
+    let hasApprovals: Bool
+    let thinkingStyle: Int
+    let accent: ChromaticAccent
+    let isZh: Bool
+    let isSending: Bool
+    let isHeld: Bool
+    let showHeaderTimestamp: Bool
+    let tilt: Double
+    let fontSize: CGFloat
+    let fontFamily: String
+    let copyableText: String
+    let iosRouter: MoriIOSRouter?
+    let heldMessageBinding: Binding<MoriIOSHeldMessage?>
+    let holdCallbacks: MoriIOSMessageActionCallbacks
+
+    var body: some View {
+        let streaming = message.status == "streaming"
+        let liveContent = streaming ? store.streamingTurn.effectiveContent(for: message) : message.content
+        let liveActivities = streaming ? store.streamingTurn.liveActivitiesByMessage[message.id] : nil
+        let isThinking = streaming && liveContent.isEmpty && !hasApprovals
+        let fileActivity = isThinking ? MoriReplyHeader.fileActivity(from: liveActivities, isZh: isZh) : nil
+
+        HStack(alignment: .center, spacing: 8) {
+            Button {
+                ChromaticHaptics.soft()
+                iosRouter?.presentSheet(.thinkingPreview)
+            } label: {
+                MoriReplyHeaderContent(
+                    isThinkingPlaceholder: isThinking,
+                    thinkingStyle: isThinking ? (thinkingStyle == 0 ? store.inkStyle(for: message.id) : thinkingStyle) : 0,
+                    accent: accent.color,
+                    fileActivity: fileActivity,
+                    compact: false,
+                    tilt: tilt,
+                    messageId: message.id
+                )
+                .equatable()
+                .opacity(isHeld ? 0.5 : 1)
+                .frame(minHeight: 26, alignment: .leading)
+            }
+            .buttonStyle(.plain)
+            if showHeaderTimestamp && !message.displayTime.isEmpty {
+                Spacer(minLength: 8)
+                Text(message.displayTime)
+                    .font(.system(size: 11.5))
+                    .monospacedDigit()
+                    .foregroundStyle(MoriStyle.quiet)
+            }
+        }
+        .padding(.bottom, -5)
+
+        if !liveContent.isEmpty {
+            RichMarkdownContentView(
+                content: liveContent,
+                accent: accent,
+                isZh: isZh,
+                isStreaming: streaming,
+                compact: false,
+                fontSize: fontSize,
+                fontFamily: fontFamily,
+                cardContext: inlineCardContext(for: message, store: store)
+            )
+            .equatable()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(isHeld ? 6 : 0)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(isHeld ? accent.color.opacity(0.10) : Color.clear)
+            )
+            .moriIOSMessageHold(
+                message: message,
+                copyableText: streaming ? liveContent : copyableText,
+                isUser: false,
+                canEdit: false,
+                canRetry: message.canRegenerate,
+                allowBranch: false,
+                isZh: isZh,
+                isBusy: isSending,
+                heldMessage: heldMessageBinding,
+                callbacks: holdCallbacks
+            )
         }
     }
 }

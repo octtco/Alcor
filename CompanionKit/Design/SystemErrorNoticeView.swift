@@ -69,6 +69,8 @@ public struct SystemErrorNoticeView: View {
     public let onRetry: (() -> Void)?
     public let onRestoreToComposer: (() -> Void)?
     public let onOpenSettings: (() -> Void)?
+    public let onInspectTrace: (() -> Void)?
+    public let onAskAlcorDiagnose: (() -> Void)?
     public let accent: ChromaticAccent?
 
     @State private var expanded = false
@@ -77,11 +79,13 @@ public struct SystemErrorNoticeView: View {
     public init(
         code: String?, detail: String, providerModel: String? = nil, timestamp: String? = nil,
         isZh: Bool = true, compact: Bool = false, accent: ChromaticAccent? = nil,
-        onOpenSettings: (() -> Void)? = nil, onRetry: (() -> Void)? = nil, onRestoreToComposer: (() -> Void)? = nil
+        onOpenSettings: (() -> Void)? = nil, onRetry: (() -> Void)? = nil, onRestoreToComposer: (() -> Void)? = nil,
+        onInspectTrace: (() -> Void)? = nil, onAskAlcorDiagnose: (() -> Void)? = nil
     ) {
         self.code = code; self.detail = detail; self.providerModel = providerModel
         self.timestamp = timestamp; self.isZh = isZh; self.compact = compact; self.accent = accent
         self.onOpenSettings = onOpenSettings; self.onRetry = onRetry; self.onRestoreToComposer = onRestoreToComposer
+        self.onInspectTrace = onInspectTrace; self.onAskAlcorDiagnose = onAskAlcorDiagnose
     }
 
     public var body: some View {
@@ -123,6 +127,34 @@ public struct SystemErrorNoticeView: View {
                         Text(isZh ? "放回输入框" : "Put back in input")
                             .font(.system(size: 13))
                             .foregroundStyle(MoriStyle.quiet)
+                            .frame(minHeight: actionHeight)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                if let onInspectTrace {
+                    Button {
+                        ChromaticHaptics.light()
+                        onInspectTrace()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "waveform.path.ecg").font(.system(size: 11, weight: .medium))
+                            Text(isZh ? "查看卡在哪一步" : "Inspect trace").font(.system(size: 12.5))
+                        }
+                        .foregroundStyle(MoriStyle.secondary)
+                        .frame(minHeight: actionHeight)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                if let onAskAlcorDiagnose {
+                    Button {
+                        ChromaticHaptics.light()
+                        onAskAlcorDiagnose()
+                    } label: {
+                        Text(isZh ? "让 Alcor 自检原因" : "Ask Alcor to diagnose")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(MoriStyle.secondary)
                             .frame(minHeight: actionHeight)
                             .contentShape(Rectangle())
                     }

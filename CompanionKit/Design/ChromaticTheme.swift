@@ -371,9 +371,17 @@ private enum ScrollBottomZone: Equatable {
     case away
 }
 
+private struct ScrollGeometryTrackerSnapshot: Equatable {
+    let zone: ScrollBottomZone
+    let distanceFromBottom: Int
+    let offsetY: Int
+    let contentHeight: Int
+}
+
 public extension View {
     /// Tracks bottom proximity and user scroll interaction via an isolated tracker so streaming
-    /// never fights manual scrolling and crossing the bottom threshold never re-evaluates the stream.
+    /// never fights manual scrolling (including discrete macOS scroll wheels, scrollbar drags,
+    /// and keyboard PageUp) and crossing the bottom threshold never re-evaluates the stream.
     @ViewBuilder
     func streamingScrollTracking(tracker: DialogueScrollTracker) -> some View {
         if #available(iOS 18.0, macOS 15.0, *) {
@@ -393,18 +401,29 @@ public extension View {
                         }
                     }
                 }
-                .onScrollGeometryChange(for: ScrollBottomZone.self, of: { geo in
+                .onScrollGeometryChange(for: ScrollGeometryTrackerSnapshot.self, of: { geo in
                     let distance = max(0, geo.contentSize.height - geo.visibleRect.maxY)
-                    if distance <= 32 { return .nearBottom }
-                    if distance > 40 { return .away }
-                    return .buffer
-                }, action: { _, newZone in
-                    tracker.isAwayFromBottom = (newZone == .away)
-                    switch newZone {
+                    let zone: ScrollBottomZone
+                    if distance <= 32 { zone = .nearBottom }
+                    else if distance > 40 { zone = .away }
+                    else { zone = .buffer }
+                    // Quantize to 4pt buckets to avoid sub-pixel churn while still detecting upward scroll immediately.
+                    return ScrollGeometryTrackerSnapshot(
+                        zone: zone,
+                        distanceFromBottom: Int((distance / 4).rounded()),
+                        offsetY: Int((geo.visibleRect.minY / 4).rounded()),
+                        contentHeight: Int((geo.contentSize.height / 4).rounded())
+                    )
+                }, action: { oldSnap, newSnap in
+                    tracker.isAwayFromBottom = (newSnap.zone == .away)
+                    switch newSnap.zone {
                     case .nearBottom:
                         if !tracker.autoFollowBottom { tracker.autoFollowBottom = true }
                     case .away:
-                        if tracker.isUserScrolling && tracker.autoFollowBottom {
+                        let scrolledUp = newSnap.offsetY < oldSnap.offsetY
+                        let contentUnchanged = abs(newSnap.contentHeight - oldSnap.contentHeight) <= 1
+                        let grewAway = newSnap.distanceFromBottom > oldSnap.distanceFromBottom
+                        if tracker.autoFollowBottom && (tracker.isUserScrolling || scrolledUp || (contentUnchanged && grewAway)) {
                             tracker.autoFollowBottom = false
                         }
                     case .buffer:

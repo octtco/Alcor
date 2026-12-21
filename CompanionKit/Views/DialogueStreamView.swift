@@ -4,6 +4,25 @@ import UniformTypeIdentifiers
 import PhotosUI
 #endif
 
+private struct TraceInspectTarget: Identifiable {
+    let id: String
+}
+
+/// Zero-layout bridge observing `StreamingTurnStore`'s tick so `DialogueStreamView.body`
+/// does not re-evaluate 30 times/sec while streaming, yet bottom auto-follow stays smooth.
+private struct StreamingBottomFollowBridge: View {
+    let streamingTurn: StreamingTurnStore
+    let sideSessionId: String?
+    let onTick: () -> Void
+
+    var body: some View {
+        let tick = sideSessionId.map { streamingTurn.sideStreamTickBySession[$0] ?? 0 } ?? streamingTurn.mainStreamTick
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onChange(of: tick) { _, _ in onTick() }
+    }
+}
+
 public struct DialogueStreamView: View {
     @ObservedObject public var store: CompanionStore
     public let topPadding: CGFloat
@@ -13,6 +32,7 @@ public struct DialogueStreamView: View {
     @AppStorage("mori.showTimestamps") private var showTimestamps = true
     @AppStorage("mori.fontSize") private var moriFontSize: Double = Double(MoriStyle.replySize)
     @AppStorage("mori.fontFamily") private var moriFontFamily: String = "system"
+    @AppStorage("mori.hideStarterChips") private var hideStarterChips = false
     #if os(iOS)
     @AppStorage("mori.reduceMotion") private var appReduceMotion = false
     private let iosRouter: MoriIOSRouter?
@@ -22,7 +42,8 @@ public struct DialogueStreamView: View {
     @State private var heldMessage: MoriIOSHeldMessage?
     #endif
     @State private var editingMessage: MessageDTO?
-    @State private var scrollTracker = DialogueScrollTracker()
+    @State private var traceInspectTarget: TraceInspectTarget?
+    @StateObject private var scrollTracker = DialogueScrollTracker()
     @State private var scrollToBottomTrigger: Int = 0
     @State private var focusComposerNonce: Int = 0
     @State private var dismissFocusNonce: Int = 0
@@ -110,13 +131,25 @@ public struct DialogueStreamView: View {
             .sheet(item: $store.presentedArtifact) { artifact in
                 WorkArtifactSheet(artifact: artifact, accent: store.accent, isZh: isZh)
             }
+            .sheet(item: $traceInspectTarget) { target in
+                MessageTraceDrawerSheet(store: store, messageId: target.id)
+            }
         #else
         macOSBody
+            .onAppear {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { focusComposerNonce &+= 1 }
+            }
+            .onChange(of: store.focusComposerNonce) { _, _ in
+                focusComposerNonce &+= 1
+            }
             .sheet(item: $editingMessage) { message in
                 MessageEditSheet(store: store, message: message, isSide: false)
             }
             .sheet(item: $store.presentedArtifact) { artifact in
                 WorkArtifactSheet(artifact: artifact, accent: store.accent, isZh: isZh)
+            }
+            .sheet(item: $traceInspectTarget) { target in
+                MessageTraceDrawerSheet(store: store, messageId: target.id)
             }
         #endif
     }
@@ -204,9 +237,9 @@ public struct DialogueStreamView: View {
                 .onChange(of: store.scrollToMessageRequest?.nonce) { _, _ in
                     guard let target = store.scrollToMessageRequest?.id else { return }
                     scrollTracker.autoFollowBottom = false
-                    proxy.scrollTo(target, anchor: .center)
                     DispatchQueue.main.async {
-                        withAnimation(.easeOut(duration: 0.22)) { proxy.scrollTo(target, anchor: .center) }
+                        if still || appReduceMotion { proxy.scrollTo(target, anchor: .center) }
+                        else { withAnimation(.easeOut(duration: 0.22)) { proxy.scrollTo(target, anchor: .center) } }
                     }
                 }
                 .onChange(of: scrollToBottomTrigger) { _, _ in
@@ -227,12 +260,13 @@ public struct DialogueStreamView: View {
                         followBottomIfNeeded(proxy: proxy)
                     }
                 }
-                .onChange(of: store.mainMessages.last?.content.count) { _, _ in
-                    if store.mainMessages.last?.status == "streaming" { followBottomIfNeeded(proxy: proxy) }
+                .background {
+                    StreamingBottomFollowBridge(streamingTurn: store.streamingTurn, sideSessionId: nil) {
+                        if store.isSendingMain || store.mainMessages.last?.status == "streaming" {
+                            followBottomIfNeeded(proxy: proxy)
+                        }
+                    }
                 }
-                .onChange(of: store.liveActivitiesByMessage) { _, _ in if store.isSendingMain { followBottomIfNeeded(proxy: proxy) } }
-                .onChange(of: store.liveReasoningByMessage) { _, _ in if store.isSendingMain { followBottomIfNeeded(proxy: proxy) } }
-                .onChange(of: store.liveApprovalsByMessage) { _, _ in followBottomIfNeeded(proxy: proxy) }
                 .onChange(of: store.approvals.count) { _, _ in if !scrollTracker.didInitialScroll { snapToBottom(proxy: proxy, animated: false) } }
                 .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
                     guard scrollTracker.autoFollowBottom && !store.mainMessages.isEmpty else { return }
@@ -248,10 +282,10 @@ public struct DialogueStreamView: View {
         let messages = store.mainMessages
         let sideChatsByAnchorId = Self.groupSideChatsByAnchor(store.sideChats)
         let sideChatTopicById = Self.sideChatTopicMap(store.sideChats)
-        let hasLiveApprovals = !store.liveApprovalsByMessage.isEmpty
+        let hasLiveApprovals = store.streamingTurn.hasLiveApprovals
 
         return ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: messageSpacing) {
+            LazyVStack(alignment: .leading, spacing: messageSpacing) {
                 if store.mainHasMoreMessages { olderMessagesButton(proxy: proxy) }
                 if messages.isEmpty && store.connectionState.isConnected {
                     calmEmptyDialogue
@@ -395,7 +429,7 @@ public struct DialogueStreamView: View {
         let messages = store.mainMessages
         let sideChatsByAnchorId = Self.groupSideChatsByAnchor(store.sideChats)
         let sideChatTopicById = Self.sideChatTopicMap(store.sideChats)
-        let hasLiveApprovals = !store.liveApprovalsByMessage.isEmpty
+        let hasLiveApprovals = store.streamingTurn.hasLiveApprovals
 
         return streamLayout {
             GeometryReader { viewport in
@@ -407,6 +441,7 @@ public struct DialogueStreamView: View {
                                     .padding(.bottom, 10)
                             }
                             if case .offline(let detail) = store.connectionState { offlineBanner(detail: detail) }
+                            else if store.connectionState == .connecting && !messages.isEmpty { reconnectingBanner }
 
                             if store.mainHasMoreMessages { olderMessagesButton(proxy: proxy) }
                             if messages.isEmpty && store.connectionState.isConnected {
@@ -449,9 +484,9 @@ public struct DialogueStreamView: View {
                     .onChange(of: store.scrollToMessageRequest?.nonce) { _, _ in
                         guard let target = store.scrollToMessageRequest?.id else { return }
                         scrollTracker.autoFollowBottom = false
-                        proxy.scrollTo(target, anchor: .center)
                         DispatchQueue.main.async {
-                            withAnimation(.easeOut(duration: 0.22)) { proxy.scrollTo(target, anchor: .center) }
+                            if still { proxy.scrollTo(target, anchor: .center) }
+                            else { withAnimation(.easeOut(duration: 0.22)) { proxy.scrollTo(target, anchor: .center) } }
                         }
                     }
                     .onChange(of: scrollToBottomTrigger) { _, _ in
@@ -468,35 +503,37 @@ public struct DialogueStreamView: View {
                             followBottomIfNeeded(proxy: proxy)
                         }
                     }
-                    .onChange(of: store.mainMessages.last?.content.count) { _, _ in
-                        if store.mainMessages.last?.status == "streaming" { followBottomIfNeeded(proxy: proxy) }
+                    .background {
+                        StreamingBottomFollowBridge(streamingTurn: store.streamingTurn, sideSessionId: nil) {
+                            if store.isSendingMain || store.mainMessages.last?.status == "streaming" {
+                                followBottomIfNeeded(proxy: proxy)
+                            }
+                        }
                     }
-                    .onChange(of: store.liveActivitiesByMessage) { _, _ in if store.isSendingMain { followBottomIfNeeded(proxy: proxy) } }
-                    .onChange(of: store.liveReasoningByMessage) { _, _ in if store.isSendingMain { followBottomIfNeeded(proxy: proxy) } }
-                    .onChange(of: store.liveApprovalsByMessage) { _, _ in followBottomIfNeeded(proxy: proxy) }
                     .onChange(of: store.approvals.count) { _, _ in if !scrollTracker.didInitialScroll { snapToBottom(proxy: proxy, animated: false) } }
                 }
                 .id(store.mainSession?.id ?? "main-loading")
             }
             .background(ChromaticPalette.bgDialogue)
-
-            VStack(spacing: 8) {
+            .overlay(alignment: .bottom) {
                 DialogueMacScrollBottomButton(
                     tracker: scrollTracker,
                     hasMessages: !store.mainMessages.isEmpty,
                     reduceMotion: still,
                     onScrollToBottom: { scrollToBottomTrigger &+= 1 }
                 )
-                DialogueComposerDock(
-                    store: store,
-                    columnWidth: columnWidth,
-                    horizontalInset: horizontalInset,
-                    focusComposerNonce: focusComposerNonce,
-                    dismissFocusNonce: dismissFocusNonce,
-                    clearDraftNonce: clearDraftNonce,
-                    clearDraftMatchingPrompt: clearDraftMatchingPrompt
-                )
+                .padding(.bottom, 10)
             }
+
+            DialogueComposerDock(
+                store: store,
+                columnWidth: columnWidth,
+                horizontalInset: horizontalInset,
+                focusComposerNonce: focusComposerNonce,
+                dismissFocusNonce: dismissFocusNonce,
+                clearDraftNonce: clearDraftNonce,
+                clearDraftMatchingPrompt: clearDraftMatchingPrompt
+            )
         }
     }
     #endif
@@ -512,15 +549,13 @@ public struct DialogueStreamView: View {
         hasLiveApprovals: Bool,
         pinnedApprovalIds: Set<String> = []
     ) -> some View {
-        let hasInline = msg.metadata?["inlineApprovals"] != nil || (hasLiveApprovals && store.liveApprovalsByMessage[msg.id] != nil)
+        let hasInline = msg.metadata?["inlineApprovals"] != nil || (hasLiveApprovals && store.streamingTurn.liveApprovalsByMessage[msg.id] != nil)
         let approvals = hasInline ? store.inlineApprovals(for: msg) : []
         let anchored = sideChatsByAnchorId[msg.id] ?? []
         let isThinkingPlaceholder = !msg.isUser && !msg.isSystemError && !msg.isDistilled && !msg.isSystemContinuation
             && msg.status == "streaming" && msg.content.isEmpty && approvals.isEmpty
         let thinkingStyle = isThinkingPlaceholder ? store.inkStyle(for: msg.id) : 0
-        let liveFileActivity: String? = isThinkingPlaceholder
-            ? MoriReplyHeader.fileActivity(from: store.liveActivitiesByMessage[msg.id], isZh: isZh)
-            : nil
+        let liveFileActivity: String? = nil
         let distilledTopic: String? = msg.isDistilled ? msg.distilledSessionId.flatMap { sideChatTopicById[$0] } : nil
         let restorePrompt: String? = msg.isSystemError ? (prevMessage?.isUser == true ? prevMessage?.parsedUserAttachments.prompt : nil) : nil
         let hasTimestamp = shouldShowTimestamp(at: idx)
@@ -605,6 +640,7 @@ public struct DialogueStreamView: View {
                 onApproveSimilar: { app in
                     Task { await store.resolveApproval(app, approve: true, continueInChat: false, allowSimilar: true) }
                 },
+                onInspectTrace: { mid in traceInspectTarget = TraceInspectTarget(id: mid) },
                 streamWidth: viewportWidth,
                 showHeaderTimestamp: showHeaderTimestamp,
                 rowTopGap: rowTopGap,
@@ -665,7 +701,11 @@ public struct DialogueStreamView: View {
             onBranch: {
                 let quote = String(msg.content.prefix(36)) + (msg.content.count > 36 ? "…" : "")
                 store.presentNewSideChat(anchorMessageId: msg.id, anchorQuote: quote)
-            }
+            },
+            onApproveSimilar: { app in
+                Task { await store.resolveApproval(app, approve: true, continueInChat: false, allowSimilar: true) }
+            },
+            onInspectTrace: { mid in traceInspectTarget = TraceInspectTarget(id: mid) }
         )
         .equatable()
         .id(msg.id)
@@ -735,21 +775,100 @@ public struct DialogueStreamView: View {
         return prev.displayTime != msg.displayTime && msg.isUser
     }
 
+    private var starterPrompts: [(icon: String, label: String, prompt: String)] {
+        if isZh {
+            return [
+                ("cpu", "检查电脑卡顿或磁盘占用", "帮我看看我这台电脑现在是不是有进程在疯狂占 CPU 或写盘"),
+                ("checklist", "整理今天的待办与提醒", "帮我整理一下今天要做的事和最近的提醒"),
+                ("sparkles", "回顾你记住我的习惯", "你现在记住了我哪些偏好和习惯？有没有需要调整的？"),
+                ("doc.text.magnifyingglass", "梳理最近项目进展", "帮我快速回顾一下最近关注的工作和项目进度"),
+            ]
+        }
+        return [
+            ("cpu", "Check Mac CPU & disk", "Check if anything on my Mac is heavily using CPU or writing to disk right now"),
+            ("checklist", "Organize today's tasks", "Help me organize my tasks and upcoming reminders for today"),
+            ("sparkles", "Review remembered preferences", "What habits and preferences do you currently remember about me?"),
+            ("doc.text.magnifyingglass", "Recap recent projects", "Give me a quick recap of the projects I worked on recently"),
+        ]
+    }
+
     private var calmEmptyDialogue: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 16) {
             #if os(macOS)
-            Spacer().frame(height: 148)
+            Spacer().frame(height: 112)
             Text(isZh ? "今天想聊点什么？" : "What’s on your mind?")
                 .font(.system(size: 16)).foregroundStyle(MoriStyle.secondary)
             #else
-            Spacer().frame(height: 120)
+            Spacer().frame(height: 92)
             MoriMark(mood: .idle, accent: store.accent.color, orbital: true)
                 .frame(width: 96)
             Text(isZh ? "今天想聊点什么？" : "What’s on your mind?")
                 .font(.system(size: 16)).foregroundStyle(MoriStyle.secondary)
             #endif
+
+            if !hideStarterChips {
+                VStack(spacing: 8) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 196), spacing: 8)], spacing: 8) {
+                        ForEach(starterPrompts, id: \.label) { item in
+                            Button {
+                                ChromaticHaptics.light()
+                                Task { _ = await store.sendMainMessage(item.prompt) }
+                            } label: {
+                                HStack(spacing: 7) {
+                                    Image(systemName: item.icon)
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(store.accent.textColor)
+                                    Text(item.label)
+                                        .font(.system(size: 12.5))
+                                        .foregroundStyle(MoriStyle.secondary)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(MoriStyle.line, lineWidth: 0.6))
+                                .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .frame(maxWidth: 460)
+
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) { hideStarterChips = true }
+                    } label: {
+                        Text(isZh ? "隐藏快捷入口" : "Hide suggestions")
+                            .font(.system(size: 11))
+                            .foregroundStyle(MoriStyle.quiet)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 2)
+                }
+                .padding(.top, 4)
+            }
         }
         .frame(maxWidth: .infinity)
+    }
+
+    private var reconnectingBanner: some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.mini)
+            Text(isZh ? "正在重连本地 Alcor 服务…" : "Reconnecting to local Alcor backend…")
+                .font(.system(size: 12))
+                .foregroundStyle(MoriStyle.secondary)
+            Spacer(minLength: 6)
+            Button(isZh ? "立即重连" : "Reconnect") {
+                Task { await store.bootstrapAndConnect() }
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(store.accent.textColor)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(MoriStyle.line, lineWidth: 0.6))
+        .padding(.bottom, 8)
     }
 
     private func offlineBanner(detail: String) -> some View {
@@ -911,10 +1030,16 @@ private struct DialogueComposerDock: View {
     #endif
 
     @Environment(\.accessibilityReduceMotion) private var still
+    @AppStorage("mori.sendMode") private var sendMode: String = "enter"
     @State private var draftText: String = ""
     @State private var isDropTargeted = false
     @State private var isFileImporterPresented = false
     @FocusState private var composerFocused: Bool
+    #if os(macOS)
+    @State private var macComposerFocused = false
+    @State private var localFocusNonce: Int = 0
+    @State private var localDismissNonce: Int = 0
+    #endif
     #if os(iOS)
     @State private var iosComposerFocused = false
     @State private var isPhotoPickerPresented = false
@@ -962,7 +1087,7 @@ private struct DialogueComposerDock: View {
                                     #if os(iOS)
                                     iosComposerFocused = true
                                     #else
-                                    composerFocused = true
+                                    localFocusNonce &+= 1
                                     #endif
                                 }
                             } label: {
@@ -1046,7 +1171,7 @@ private struct DialogueComposerDock: View {
                 #if os(iOS)
                 iosComposerFocused = true
                 #else
-                composerFocused = true
+                localFocusNonce &+= 1
                 #endif
             }
         }
@@ -1054,12 +1179,14 @@ private struct DialogueComposerDock: View {
             #if os(iOS)
             iosComposerFocused = true
             #else
-            composerFocused = true
+            localFocusNonce &+= 1
             #endif
         }
         .onChange(of: dismissFocusNonce) { _, _ in
             #if os(iOS)
             iosComposerFocused = false
+            #else
+            localDismissNonce &+= 1
             #endif
             composerFocused = false
         }
@@ -1122,8 +1249,8 @@ private struct DialogueComposerDock: View {
 
     private var composer: some View {
         #if os(macOS)
-        let active = composerFocused || isDropTargeted
-        return VStack(spacing: 9) {
+        let active = macComposerFocused || isDropTargeted
+        return VStack(spacing: 8) {
             if let quote = store.quotedText {
                 HStack(spacing: 8) {
                     Image(systemName: "quote.opening").foregroundStyle(store.accent.color)
@@ -1132,34 +1259,50 @@ private struct DialogueComposerDock: View {
                     MoriIconButton(symbol: "xmark", label: isZh ? "移除引用" : "Remove quote") { store.quotedText = nil }
                 }.padding(.leading, 7)
             }
-            let prompt = store.isSendingMain ? (isZh ? "继续补充…" : "Add a thought…") : (isZh ? "和 Alcor 说点什么…" : "Message Alcor…")
-            TextField(prompt, text: $draftText, prompt: Text(prompt).foregroundColor(MoriStyle.quiet), axis: .vertical)
-                .lineLimit(1...4).textFieldStyle(.plain).font(.system(size: MoriStyle.messageSize))
-                .focused($composerFocused).frame(minHeight: 24).padding(.horizontal, 7)
-                .onKeyPress(keys: [.return]) { key in
-                    if let editor = NSApp.keyWindow?.firstResponder as? NSTextView {
-                        if editor.hasMarkedText() { return .ignored }
-                        if key.modifiers.contains(.shift) { editor.insertNewlineIgnoringFieldEditor(nil); return .handled }
+            let prompt = store.isSendingMain
+                ? (isZh ? "继续补充或纠偏…" : "Steer or add a thought…")
+                : (isZh ? "和 Alcor 说点什么…（支持 ⌘V 粘贴截图/文件）" : "Message Alcor… (⌘V pastes screenshots/files)")
+            MoriMacComposerTextView(
+                text: $draftText,
+                placeholder: prompt,
+                fontSize: MoriStyle.messageSize,
+                minHeight: 24,
+                maxHeight: 200,
+                sendMode: sendMode,
+                isSending: store.isSendingMain,
+                focusNonce: localFocusNonce,
+                dismissFocusNonce: localDismissNonce,
+                onFocusChange: { macComposerFocused = $0 },
+                onSubmit: submitMainMessage,
+                onQueueFollowUp: { if store.isSendingMain && canSubmit { queueMainFollowUp() } },
+                onPasteImage: { Task { _ = await store.pasteClipboardImage(forSideChat: false) } },
+                onPasteFileURLs: { urls in
+                    Task {
+                        for url in urls {
+                            await store.importFileURL(url, forSideChat: false)
+                        }
                     }
-                    if key.modifiers.contains(.option), store.isSendingMain, canSubmit {
-                        queueMainFollowUp()
-                        return .handled
-                    }
-                    return .ignored
                 }
-                .onSubmit { submitMainMessage() }
-            HStack(spacing: 12) {
+            )
+            .padding(.horizontal, 4)
+            HStack(spacing: 10) {
                 attachmentMenu
+                if store.isSendingMain {
+                    Text(isZh ? "输入即纠偏 · ⌥↩ 排队 · Esc 停止" : "Type to steer · ⌥↩ queue · Esc stop")
+                        .font(.system(size: 11))
+                        .foregroundStyle(MoriStyle.quiet)
+                        .lineLimit(1)
+                }
                 Spacer(minLength: 0)
                 MoriModelControls(store: store, sessionID: store.mainSession?.id ?? "")
                 sendControls
             }
         }
-        .padding(.horizontal, 11).padding(.top, 13).padding(.bottom, 10)
+        .padding(.horizontal, 11).padding(.top, 12).padding(.bottom, 10)
         .frame(maxWidth: columnWidth, minHeight: 89)
         .moriComposer(active: active, radius: MoriStyle.composerRadius)
         .animation(still ? nil : .easeOut(duration: 0.24), value: active)
-        .onChange(of: store.quotedText) { if store.quotedText != nil { composerFocused = true } }
+        .onChange(of: store.quotedText) { if store.quotedText != nil { localFocusNonce &+= 1 } }
         #else
         MoriIOSComposer(
             store: store,
@@ -1276,8 +1419,9 @@ private struct MessageRowView: View, Equatable {
     let onEdit: () -> Void
     let onRetry: () -> Void
     let onBranch: () -> Void
-    #if os(iOS)
     let onApproveSimilar: (ApprovalDTO) -> Void
+    let onInspectTrace: (String) -> Void
+    #if os(iOS)
     let streamWidth: CGFloat
     let showHeaderTimestamp: Bool
     let rowTopGap: CGFloat
@@ -1571,7 +1715,14 @@ private struct MessageRowView: View, Equatable {
                 timestamp: message.displayTime, isZh: isZh, compact: false, accent: accent,
                 onOpenSettings: onOpenSettings,
                 onRetry: isSending ? nil : onRetry,
-                onRestoreToComposer: restorePrompt.map { prompt in { store.pendingComposerRestore = prompt } }
+                onRestoreToComposer: restorePrompt.map { prompt in { store.pendingComposerRestore = prompt } },
+                onInspectTrace: { onInspectTrace(message.id) },
+                onAskAlcorDiagnose: isSending ? nil : {
+                    let diagPrompt = isZh
+                        ? "请帮我自检一下刚才那条回复（ID: \(message.id)）为什么卡住或失败了，用通俗的话说明原因和怎么解决。"
+                        : "Please inspect why the previous reply (ID: \(message.id)) failed or stalled, and explain in plain language."
+                    Task { _ = await store.sendMainMessage(diagPrompt) }
+                }
             )
             #if os(iOS)
             .moriIOSMessageHold(
@@ -1671,48 +1822,19 @@ private struct MessageRowView: View, Equatable {
     private var assistantBlock: some View {
         VStack(alignment: .leading, spacing: 11) {
             #if os(macOS)
-            if !isStandaloneReminder {
-                MoriReplyHeaderContent(
-                    isThinkingPlaceholder: isThinkingPlaceholder,
-                    thinkingStyle: thinkingStyle,
-                    accent: accent.color,
-                    fileActivity: liveFileActivity,
-                    compact: false,
-                    tilt: 10,
-                    messageId: message.id
-                )
-                .equatable()
-                .padding(.bottom, -3)
-            }
-            if message.workClarificationQuestion != nil {
-                HStack(spacing: 6) {
-                    Image(systemName: "questionmark.circle.fill").font(.system(size: 11, weight: .semibold))
-                    Text(isZh ? "后台任务等待你确认" : "Background task awaiting reply").font(.system(size: 11, weight: .semibold))
-                }
-                .foregroundStyle(MoriStyle.secondary).padding(.vertical, 4)
-            } else if message.isWorkerDigest {
-                HStack(spacing: 5) {
-                    Image(systemName: message.workerDigestStatus == "completed" ? "checkmark.seal" : "exclamationmark.circle").font(.system(size: 10.5, weight: .semibold))
-                    Text(digestTitle).font(.system(size: 11, weight: .medium))
-                }
-                .foregroundStyle(MoriStyle.quiet)
-            }
-            if !message.content.isEmpty && message.metadata?["manualReminder"] == nil && !isStandaloneReminder {
-                let streaming = message.status == "streaming"
-                let md = RichMarkdownContentView(
-                    content: message.content,
-                    accent: accent,
-                    isZh: isZh,
-                    isStreaming: streaming,
-                    compact: false,
-                    fontSize: fontSize,
-                    fontFamily: fontFamily,
-                    cardContext: inlineCardContext(for: message, store: store)
-                )
-                    .equatable()
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if streaming { md } else { md.textSelection(.enabled) }
-            }
+            StreamingAssistantLiveSection(
+                store: store,
+                message: message,
+                hasInlineApprovals: !inlineApprovals.isEmpty,
+                isStandaloneReminder: isStandaloneReminder,
+                thinkingStyle: thinkingStyle,
+                accent: accent,
+                isZh: isZh,
+                fontSize: fontSize,
+                fontFamily: fontFamily,
+                digestTitle: digestTitle,
+                onInspectTrace: onInspectTrace
+            )
             if message.isTruncated && message.status != "streaming" {
                 HStack(spacing: 8) {
                     Label(isZh ? "内容因长度上限未完整生成" : "Reply truncated at length limit", systemImage: "text.badge.minus")
@@ -1742,88 +1864,27 @@ private struct MessageRowView: View, Equatable {
                 }.buttonStyle(.plain)
             }
             #else
-            if !isStandaloneReminder {
-                let tilt: Double = rowIndex.isMultiple(of: 2) ? -9 : 9
-                HStack(alignment: .center, spacing: 8) {
-                    Button {
-                        ChromaticHaptics.soft()
-                        iosRouter?.presentSheet(.thinkingPreview)
-                    } label: {
-                        MoriReplyHeaderContent(
-                            isThinkingPlaceholder: isThinkingPlaceholder,
-                            thinkingStyle: thinkingStyle,
-                            accent: accent.color,
-                            fileActivity: liveFileActivity,
-                            compact: false,
-                            tilt: tilt,
-                            messageId: message.id
-                        )
-                        .equatable()
-                        .opacity(isHeld ? 0.5 : 1)
-                        .frame(minHeight: 25, alignment: .leading)
-                    }
-                    .buttonStyle(.plain)
-                    if showHeaderTimestamp && !message.displayTime.isEmpty {
-                        Spacer(minLength: 8)
-                        Text(message.displayTime)
-                            .font(.system(size: 11.5))
-                            .monospacedDigit()
-                            .foregroundStyle(MoriStyle.quiet)
-                    }
-                }
-                .padding(.bottom, -5)
-            }
-            if message.workClarificationQuestion != nil {
-                HStack(spacing: 6) {
-                    Image(systemName: "questionmark.circle")
-                        .font(.system(size: 12, weight: .medium))
-                    Text(isZh ? "后台任务等待你确认" : "Background task awaiting reply")
-                        .font(.system(size: 12, weight: .medium))
-                }
-                .foregroundStyle(accent.textColor)
-                .padding(.top, 1)
-            } else if message.isWorkerDigest {
-                let isCompleted = message.workerDigestStatus == "completed"
-                HStack(spacing: 5) {
-                    Image(systemName: isCompleted ? "checkmark.seal" : "exclamationmark.circle")
-                        .font(.system(size: 12, weight: .medium))
-                    Text(digestTitle)
-                        .font(.system(size: 12, weight: .medium))
-                }
-                .foregroundStyle(isCompleted ? accent.textColor : MoriStyle.secondary)
-                .padding(.top, 1)
-            }
-            if !message.content.isEmpty && message.metadata?["manualReminder"] == nil && !isStandaloneReminder {
-                let streaming = message.status == "streaming"
-                RichMarkdownContentView(
-                    content: message.content,
-                    accent: accent,
-                    isZh: isZh,
-                    isStreaming: streaming,
-                    compact: false,
-                    fontSize: fontSize,
-                    fontFamily: fontFamily,
-                    cardContext: inlineCardContext(for: message, store: store)
-                )
-                    .equatable()
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(isHeld ? 6 : 0)
-                    .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(isHeld ? accent.color.opacity(0.10) : Color.clear)
-                    )
-                    .moriIOSMessageHold(
-                        message: message,
-                        copyableText: copyableText,
-                        isUser: false,
-                        canEdit: false,
-                        canRetry: message.canRegenerate,
-                        isZh: isZh,
-                        isBusy: isSending,
-                        heldMessage: heldMessageBinding,
-                        callbacks: holdCallbacks
-                    )
-            }
+            StreamingIOSAssistantLiveSection(
+                store: store,
+                message: message,
+                hasInlineApprovals: !inlineApprovals.isEmpty,
+                isStandaloneReminder: isStandaloneReminder,
+                thinkingStyle: thinkingStyle,
+                accent: accent,
+                isZh: isZh,
+                isSending: isSending,
+                fontSize: fontSize,
+                fontFamily: fontFamily,
+                rowIndex: rowIndex,
+                showHeaderTimestamp: showHeaderTimestamp,
+                isHeld: isHeld,
+                copyableText: copyableText,
+                digestTitle: digestTitle,
+                iosRouter: iosRouter,
+                heldMessageBinding: heldMessageBinding,
+                holdCallbacks: holdCallbacks,
+                onInspectTrace: onInspectTrace
+            )
             if message.isTruncated && message.status != "streaming" {
                 HStack(spacing: 8) {
                     Label(isZh ? "内容因长度上限未完整生成" : "Reply truncated at length limit", systemImage: "text.badge.minus")
@@ -1896,11 +1957,7 @@ private struct MessageRowView: View, Equatable {
             if !inlineApprovals.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(inlineApprovals) { app in
-                        #if os(iOS)
                         let approveSimilarHandler: (() -> Void)? = app.isAcpPermission ? { onApproveSimilar(app) } : nil
-                        #else
-                        let approveSimilarHandler: (() -> Void)? = nil
-                        #endif
                         InlineApprovalCard(
                             store: store, approval: app, layer: approvalLayers[app.id] ?? .summary, accent: accent, isZh: isZh, isBusy: busyApprovalIds.contains(app.id),
                             onSelectLayer: { onSelectApprovalLayer(app.id, $0) }, onApprove: { onApprove(app) },
@@ -2084,3 +2141,199 @@ private struct WorkClarificationReply: View {
         }
     }
 }
+
+// MARK: - Isolated Streaming Assistant Cells (Fine-Grained @Observable Subscription)
+
+#if os(macOS)
+private struct StreamingAssistantLiveSection: View {
+    let store: CompanionStore
+    let message: MessageDTO
+    let hasInlineApprovals: Bool
+    let isStandaloneReminder: Bool
+    let thinkingStyle: Int
+    let accent: ChromaticAccent
+    let isZh: Bool
+    let fontSize: CGFloat
+    let fontFamily: String
+    let digestTitle: String
+    let onInspectTrace: (String) -> Void
+
+    var body: some View {
+        let streaming = message.status == "streaming"
+        let liveContent = streaming ? store.streamingTurn.effectiveContent(for: message) : message.content
+        let liveActivities = streaming ? store.streamingTurn.liveActivitiesByMessage[message.id] : nil
+        let isThinkingNow = streaming && liveContent.isEmpty && !hasInlineApprovals
+        let fileActivity = isThinkingNow ? MoriReplyHeader.fileActivity(from: liveActivities, isZh: isZh) : nil
+
+        if !isStandaloneReminder {
+            MoriReplyHeaderContent(
+                isThinkingPlaceholder: isThinkingNow,
+                thinkingStyle: isThinkingNow ? (thinkingStyle == 0 ? store.inkStyle(for: message.id) : thinkingStyle) : 0,
+                accent: accent.color,
+                fileActivity: fileActivity,
+                compact: false,
+                tilt: 10,
+                messageId: message.id
+            )
+            .equatable()
+            .padding(.bottom, -3)
+        }
+        if !isStandaloneReminder {
+            MessageExecutionStrip(
+                store: store,
+                message: message,
+                accent: accent,
+                isZh: isZh,
+                onInspectTrace: onInspectTrace
+            )
+        }
+        if message.workClarificationQuestion != nil {
+            HStack(spacing: 6) {
+                Image(systemName: "questionmark.circle.fill").font(.system(size: 11, weight: .semibold))
+                Text(isZh ? "后台任务等待你确认" : "Background task awaiting reply").font(.system(size: 11, weight: .semibold))
+            }
+            .foregroundStyle(MoriStyle.secondary).padding(.vertical, 4)
+        } else if message.isWorkerDigest {
+            HStack(spacing: 5) {
+                Image(systemName: message.workerDigestStatus == "completed" ? "checkmark.seal" : "exclamationmark.circle").font(.system(size: 10.5, weight: .semibold))
+                Text(digestTitle).font(.system(size: 11, weight: .medium))
+            }
+            .foregroundStyle(MoriStyle.quiet)
+        }
+        if !liveContent.isEmpty && message.metadata?["manualReminder"] == nil && !isStandaloneReminder {
+            let md = RichMarkdownContentView(
+                content: liveContent,
+                accent: accent,
+                isZh: isZh,
+                isStreaming: streaming,
+                compact: false,
+                fontSize: fontSize,
+                fontFamily: fontFamily,
+                cardContext: inlineCardContext(for: message, store: store)
+            )
+                .equatable()
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if streaming { md } else { md.textSelection(.enabled) }
+        }
+    }
+}
+#else
+private struct StreamingIOSAssistantLiveSection: View {
+    let store: CompanionStore
+    let message: MessageDTO
+    let hasInlineApprovals: Bool
+    let isStandaloneReminder: Bool
+    let thinkingStyle: Int
+    let accent: ChromaticAccent
+    let isZh: Bool
+    let isSending: Bool
+    let fontSize: CGFloat
+    let fontFamily: String
+    let rowIndex: Int
+    let showHeaderTimestamp: Bool
+    let isHeld: Bool
+    let copyableText: String
+    let digestTitle: String
+    let iosRouter: MoriIOSRouter?
+    let heldMessageBinding: Binding<MoriIOSHeldMessage?>
+    let holdCallbacks: MoriIOSMessageActionCallbacks
+    let onInspectTrace: (String) -> Void
+
+    var body: some View {
+        let streaming = message.status == "streaming"
+        let liveContent = streaming ? store.streamingTurn.effectiveContent(for: message) : message.content
+        let liveActivities = streaming ? store.streamingTurn.liveActivitiesByMessage[message.id] : nil
+        let isThinkingNow = streaming && liveContent.isEmpty && !hasInlineApprovals
+        let fileActivity = isThinkingNow ? MoriReplyHeader.fileActivity(from: liveActivities, isZh: isZh) : nil
+
+        if !isStandaloneReminder {
+            let tilt: Double = rowIndex.isMultiple(of: 2) ? -9 : 9
+            HStack(alignment: .center, spacing: 8) {
+                Button {
+                    ChromaticHaptics.soft()
+                    iosRouter?.presentSheet(.thinkingPreview)
+                } label: {
+                    MoriReplyHeaderContent(
+                        isThinkingPlaceholder: isThinkingNow,
+                        thinkingStyle: isThinkingNow ? (thinkingStyle == 0 ? store.inkStyle(for: message.id) : thinkingStyle) : 0,
+                        accent: accent.color,
+                        fileActivity: fileActivity,
+                        compact: false,
+                        tilt: tilt,
+                        messageId: message.id
+                    )
+                    .equatable()
+                    .opacity(isHeld ? 0.5 : 1)
+                    .frame(minHeight: 25, alignment: .leading)
+                }
+                .buttonStyle(.plain)
+                if showHeaderTimestamp && !message.displayTime.isEmpty {
+                    Spacer(minLength: 8)
+                    Text(message.displayTime)
+                        .font(.system(size: 11.5))
+                        .monospacedDigit()
+                        .foregroundStyle(MoriStyle.quiet)
+                }
+            }
+            .padding(.bottom, -5)
+            MessageExecutionStrip(
+                store: store,
+                message: message,
+                accent: accent,
+                isZh: isZh,
+                onInspectTrace: onInspectTrace
+            )
+        }
+        if message.workClarificationQuestion != nil {
+            HStack(spacing: 6) {
+                Image(systemName: "questionmark.circle")
+                    .font(.system(size: 12, weight: .medium))
+                Text(isZh ? "后台任务等待你确认" : "Background task awaiting reply")
+                    .font(.system(size: 12, weight: .medium))
+            }
+            .foregroundStyle(accent.textColor)
+            .padding(.top, 1)
+        } else if message.isWorkerDigest {
+            let isCompleted = message.workerDigestStatus == "completed"
+            HStack(spacing: 5) {
+                Image(systemName: isCompleted ? "checkmark.seal" : "exclamationmark.circle")
+                    .font(.system(size: 12, weight: .medium))
+                Text(digestTitle)
+                    .font(.system(size: 12, weight: .medium))
+            }
+            .foregroundStyle(isCompleted ? accent.textColor : MoriStyle.secondary)
+            .padding(.top, 1)
+        }
+        if !liveContent.isEmpty && message.metadata?["manualReminder"] == nil && !isStandaloneReminder {
+            RichMarkdownContentView(
+                content: liveContent,
+                accent: accent,
+                isZh: isZh,
+                isStreaming: streaming,
+                compact: false,
+                fontSize: fontSize,
+                fontFamily: fontFamily,
+                cardContext: inlineCardContext(for: message, store: store)
+            )
+                .equatable()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(isHeld ? 6 : 0)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(isHeld ? accent.color.opacity(0.10) : Color.clear)
+                )
+                .moriIOSMessageHold(
+                    message: message,
+                    copyableText: streaming ? liveContent : copyableText,
+                    isUser: false,
+                    canEdit: false,
+                    canRetry: message.canRegenerate,
+                    isZh: isZh,
+                    isBusy: isSending,
+                    heldMessage: heldMessageBinding,
+                    callbacks: holdCallbacks
+                )
+        }
+    }
+}
+#endif

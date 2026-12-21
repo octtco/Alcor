@@ -431,7 +431,7 @@ private struct MoriAcpProfileEditorSheet: View {
                         .toggleStyle(MoriIOSToggleStyle(accent: store.accent.color))
                         #endif
 
-                    labeledField(zh ? "角色标签 (roleTag)" : "Role tag", placeholder: "general_coding / code_review / frontend", text: $roleTag, monospaced: true)
+                    labeledField(zh ? "擅长分工" : "Specialty role", placeholder: "general_coding / code_review / frontend", text: $roleTag, monospaced: true)
                     labeledField(zh ? "覆盖模型 (可选)" : "Model override (optional)", placeholder: zh ? "留空跟随代理默认" : "Blank = agent default", text: $model, monospaced: true)
 
                     HStack(spacing: 12) {

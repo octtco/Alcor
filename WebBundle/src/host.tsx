@@ -54,8 +54,9 @@ function hexToRgba(hex: string, alpha: number): string {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
-const pendingActions = new Map<string, (outcome: NativeActionOutcome) => void>();
+const pendingActions = new Map<string, { resolve: (outcome: NativeActionOutcome) => void; timer: number }>();
 let actionCounter = 0;
+const ACTION_TIMEOUT_MS = 15_000;
 
 function applyThemeToDocument(theme: "light" | "dark", accentHex?: string, fontSize?: number, mode?: "inline" | "expanded") {
   const html = document.documentElement;
@@ -113,14 +114,16 @@ function HostApp() {
   });
   const rootRef = useRef<HTMLDivElement | null>(null);
   const lastReportedHeight = useRef<number>(0);
+  const lastReportedOverlay = useRef<boolean>(false);
   const propsRef = useRef(props);
   propsRef.current = props;
 
   const reportHeight = useCallback(() => {
     if (propsRef.current.mode === "expanded") return;
     const { height, hasOverlay } = measureContentHeight(rootRef.current);
-    if (Math.abs(height - lastReportedHeight.current) > 1 || hasOverlay) {
+    if (Math.abs(height - lastReportedHeight.current) > 1 || hasOverlay !== lastReportedOverlay.current) {
       lastReportedHeight.current = height;
+      lastReportedOverlay.current = hasOverlay;
       webkitHandlers()?.siuHeight?.postMessage({ height, hasOverlay });
     }
   }, []);
@@ -147,10 +150,11 @@ function HostApp() {
         }));
       },
       resolveAction(requestId: string, outcome: NativeActionOutcome) {
-        const resolver = pendingActions.get(requestId);
-        if (!resolver) return;
+        const entry = pendingActions.get(requestId);
+        if (!entry) return;
+        window.clearTimeout(entry.timer);
         pendingActions.delete(requestId);
-        resolver(outcome);
+        entry.resolve(outcome);
       },
       measure() {
         reportHeight();
@@ -159,8 +163,9 @@ function HostApp() {
     (window as unknown as { __moriSiuHost?: typeof hostApi }).__moriSiuHost = hostApi;
     webkitHandlers()?.siuReady?.postMessage({ ready: true });
     return () => {
-      for (const [, resolve] of pendingActions) {
-        resolve({ ok: false, message: "Cancelled" });
+      for (const [, entry] of pendingActions) {
+        window.clearTimeout(entry.timer);
+        entry.resolve({ ok: false, message: "Cancelled" });
       }
       pendingActions.clear();
     };
@@ -170,15 +175,23 @@ function HostApp() {
     const rootEl = rootRef.current;
     if (!rootEl) return;
 
-    const ro = new ResizeObserver(() => reportHeight());
+    let pendingRaf: number | null = null;
+    const scheduleMeasure = () => {
+      if (pendingRaf !== null) return;
+      pendingRaf = requestAnimationFrame(() => {
+        pendingRaf = null;
+        reportHeight();
+      });
+    };
+
+    const ro = new ResizeObserver(scheduleMeasure);
     ro.observe(rootEl);
 
-    const mo = new MutationObserver(() => {
-      requestAnimationFrame(reportHeight);
-    });
+    const mo = new MutationObserver(scheduleMeasure);
     mo.observe(document.body, { childList: true, subtree: true, attributes: true });
 
     return () => {
+      if (pendingRaf !== null) cancelAnimationFrame(pendingRaf);
       ro.disconnect();
       mo.disconnect();
     };
@@ -247,7 +260,16 @@ function HostApp() {
       const existing = propsRef.current.records?.[digest];
       const requestId = `act_${++actionCounter}_${Date.now()}`;
       return new Promise<NativeActionOutcome>((resolve) => {
-        pendingActions.set(requestId, resolve);
+        const timer = window.setTimeout(() => {
+          const entry = pendingActions.get(requestId);
+          if (!entry) return;
+          pendingActions.delete(requestId);
+          entry.resolve({
+            ok: false,
+            message: propsRef.current.locale === "zh" ? "操作响应超时，请稍后重试" : "Action timed out, please try again",
+          });
+        }, ACTION_TIMEOUT_MS);
+        pendingActions.set(requestId, { resolve, timer });
         webkitHandlers()?.siuAction?.postMessage({
           requestId,
           digest,

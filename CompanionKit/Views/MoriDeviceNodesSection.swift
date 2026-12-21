@@ -590,7 +590,7 @@ public struct MoriPairNodeSheet: View {
                             .foregroundStyle(MoriStyle.danger)
                     }
 
-                    Text(zh ? "配对后会签发一次性出站连接 Token，用于在远端 Mac 或机器上运行 alcor-node 守护进程。" : "Issues a one-time outbound token for running alcor-node on a remote Mac or workstation.")
+                    Text(zh ? "配对后会生成一次性连接令牌，可在另一台电脑上运行连接服务加入协作。" : "Issues a one-time pairing token to connect another Mac or workstation.")
                         .font(.system(size: 12))
                         .lineSpacing(3.5)
                         .foregroundStyle(MoriStyle.quiet)
@@ -691,7 +691,7 @@ public struct MoriManifestBackupsSection: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(zh ? "一致性清单备份（T6 · 推荐）" : "Manifest snapshots (T6 · Recommended)")
+                    Text(zh ? "完整快照备份（推荐）" : "Full snapshots (Recommended)")
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(MoriStyle.ink)
                     Text(
@@ -746,7 +746,7 @@ public struct MoriManifestBackupsSection: View {
             if store.manifestBackups.isEmpty {
                 Text(
                     store.connectionState.isConnected
-                        ? (zh ? "暂无 T6 清单快照，点击上方「创建快照」生成完整一致性备份。" : "No manifest snapshots yet.")
+                        ? (zh ? "暂无完整快照，点击上方「创建快照」即可一键备份当前所有记忆与设置。" : "No snapshots yet. Click Create Snapshot above.")
                         : (zh ? "连接服务端后可查看与恢复清单快照。" : "Connect to manage manifest snapshots.")
                 )
                 .font(.system(size: 12))
@@ -813,8 +813,8 @@ public struct MoriManifestBackupsSection: View {
                 if showLegacySQLite {
                     Text(
                         zh
-                            ? "注意：旧版纯 SQLite 恢复不会还原 Markdown 记忆与 state.json，且会清空 Phase 2B 分段压缩块与工作区状态。日常请优先使用上方 T6 清单备份。"
-                            : "Warning: Legacy SQLite restore clears Phase 2B segmented context blocks and working state. Prefer T6 Manifest snapshots above."
+                            ? "注意：旧版数据库恢复不会还原 Markdown 记忆与偏好配置，且会清空上下文整理记录。日常请优先使用上方完整快照。"
+                            : "Warning: Legacy database restore skips Markdown memories and resets context summaries. Prefer full snapshots above."
                     )
                     .font(.system(size: 11.5))
                     .lineSpacing(3)
@@ -930,7 +930,7 @@ public struct MoriManifestBackupsSection: View {
                 }
             }
         } message: { _ in
-            Text(zh ? "旧版恢复会重置 Phase 2B 分段上下文与工作区状态，并默认暂停后台任务。" : "Legacy restore resets Phase 2B context blocks and working state, and pauses background work.")
+            Text(zh ? "旧版恢复会清空上下文整理与工作状态，并默认暂停后台任务。" : "Legacy restore resets context summaries and working state, and pauses background work.")
         }
     }
 }

@@ -293,28 +293,111 @@ public extension CompanionStore {
     }
 
     func updateInlineCardValues(sessionId: String, messageId: String, digest: String, values: [String: Any], version: Int?) async {
+        let key = "\(sessionId)|\(messageId)|\(digest)"
         let expectedServer = serverURL
-        do {
-            let (status, res) = try await api.updateCardValues(
-                baseURL: expectedServer,
-                sessionId: sessionId,
-                messageId: messageId,
-                digest: digest,
-                values: values,
-                version: version
-            )
-            guard serverURL == expectedServer else { return }
-            if status == 200, let updated = res.message {
-                upsertMessage(sessionId: sessionId, message: updated)
-            } else if status == 400, let err = res.error {
-                showToast(err)
+        cardValueSaveSeq[key, default: 0] &+= 1
+        let mySeq = cardValueSaveSeq[key] ?? 0
+        cardValueSaveTasks[key]?.cancel()
+        cardValueSaveTasks[key] = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard let self, !Task.isCancelled, self.serverURL == expectedServer, self.cardValueSaveSeq[key] == mySeq else { return }
+            self.cardValueSaveTasks[key] = nil
+            // Prefer the freshest known local card version so rapid debounced saves never reuse a stale version.
+            let localMessage = (sessionId == self.mainSession?.id)
+                ? self.mainMessages.first(where: { $0.id == messageId })
+                : self.sideMessagesBySession[sessionId]?.first(where: { $0.id == messageId })
+            let localVersion = localMessage?.metadata?["cardRecords"]?
+                .objectValue?[digest]?
+                .objectValue?["version"]?
+                .numberValue
+                .map { Int($0) }
+            let trackedVersion = self.latestCardVersionByKey[key]
+            let effectiveVersion = [localVersion, trackedVersion, version].compactMap { $0 }.max()
+            do {
+                let (status, res) = try await self.api.updateCardValues(
+                    baseURL: expectedServer,
+                    sessionId: sessionId,
+                    messageId: messageId,
+                    digest: digest,
+                    values: values,
+                    version: effectiveVersion
+                )
+                guard self.serverURL == expectedServer else { return }
+                let isLatestRequest = (self.cardValueSaveSeq[key] == mySeq)
+                if status == 200 {
+                    let serverRecord = res.message?.metadata?["cardRecords"]?.objectValue?[digest] ?? res.record
+                    if let nextVer = serverRecord?.objectValue?["version"]?.numberValue.map({ Int($0) }) {
+                        self.latestCardVersionByKey[key] = max(self.latestCardVersionByKey[key] ?? 0, nextVer)
+                    }
+                    if isLatestRequest {
+                        if let updated = res.message {
+                            // Always upsert on 200 when no newer edit is pending so `metadata.cardRecords[digest].version`
+                            // stays in sync even if the WebSocket `message.updated` frame was dropped.
+                            self.upsertMessage(sessionId: sessionId, message: updated)
+                        } else if let serverRecord {
+                            self.patchLocalCardRecord(sessionId: sessionId, messageId: messageId, digest: digest, record: serverRecord)
+                        }
+                    }
+                } else if status == 409 {
+                    // Recover cleanly from optimistic concurrency conflict by syncing server state.
+                    let conflictRec = res.message?.metadata?["cardRecords"]?.objectValue?[digest] ?? res.conflictRecord
+                    if let nextVer = conflictRec?.objectValue?["version"]?.numberValue.map({ Int($0) }) {
+                        self.latestCardVersionByKey[key] = max(self.latestCardVersionByKey[key] ?? 0, nextVer)
+                    }
+                    if let updated = res.message {
+                        self.upsertMessage(sessionId: sessionId, message: updated)
+                    } else if let conflictRecord = res.conflictRecord {
+                        self.patchLocalCardRecord(sessionId: sessionId, messageId: messageId, digest: digest, record: conflictRecord)
+                    } else if sessionId == self.mainSession?.id,
+                              let page = try? await self.api.getMainChat(baseURL: expectedServer, limit: 50),
+                              self.serverURL == expectedServer,
+                              let fresh = page.messages.first(where: { $0.id == messageId }) {
+                        self.upsertMessage(sessionId: sessionId, message: fresh)
+                    }
+                    self.showToast(res.error ?? (self.language == .zh ? "卡片已在别处更新，已同步最新状态" : "Card updated elsewhere; synced latest state"))
+                } else if status == 400, let err = res.error {
+                    self.showToast(err)
+                }
+            } catch {
+                // Silent draft save failure should never interrupt reading.
             }
-        } catch {
-            // Silent draft save failure should never interrupt reading.
         }
     }
 
+    private func patchLocalCardRecord(sessionId: String, messageId: String, digest: String, record: JSONValue) {
+        let existing = (sessionId == mainSession?.id)
+            ? mainMessages.first(where: { $0.id == messageId })
+            : sideMessagesBySession[sessionId]?.first(where: { $0.id == messageId })
+        guard let existing else { return }
+        var meta = existing.metadata ?? [:]
+        var records = meta["cardRecords"]?.objectValue ?? [:]
+        records[digest] = record
+        meta["cardRecords"] = .object(records)
+        let patched = MessageDTO(
+            id: existing.id,
+            sessionId: existing.sessionId,
+            role: existing.role,
+            content: existing.content,
+            status: existing.status,
+            dataClass: existing.dataClass,
+            metadata: meta,
+            createdAt: existing.createdAt,
+            updatedAt: existing.updatedAt
+        )
+        upsertMessage(sessionId: sessionId, message: patched)
+    }
+
     func submitInlineCardAction(sessionId: String, messageId: String, digest: String, req: [String: Any]) async -> IntelligentCardActionOutcome {
+        let key = "\(sessionId)|\(messageId)|\(digest)"
+        // Cancel any pending debounced draft PATCH so it never races with the explicit action submit.
+        cardValueSaveTasks[key]?.cancel()
+        cardValueSaveTasks[key] = nil
+        cardValueSaveSeq[key, default: 0] &+= 1
+        var payload = req
+        if let tracked = latestCardVersionByKey[key] {
+            let reqVer = (payload["version"] as? Int) ?? (payload["version"] as? NSNumber)?.intValue
+            payload["version"] = max(tracked, reqVer ?? 0)
+        }
         let expectedServer = serverURL
         let locale = language == .zh ? "zh" : "en"
         do {
@@ -323,14 +406,20 @@ public extension CompanionStore {
                 sessionId: sessionId,
                 messageId: messageId,
                 digest: digest,
-                actionPayload: req,
+                actionPayload: payload,
                 locale: locale
             )
             guard serverURL == expectedServer else {
                 return IntelligentCardActionOutcome(ok: false, message: language == .zh ? "服务地址已切换" : "Server changed")
             }
+            let syncedRec = res.message?.metadata?["cardRecords"]?.objectValue?[digest] ?? res.conflictRecord ?? res.record
+            if let nextVer = syncedRec?.objectValue?["version"]?.numberValue.map({ Int($0) }) {
+                latestCardVersionByKey[key] = max(latestCardVersionByKey[key] ?? 0, nextVer)
+            }
             if let updated = res.message {
                 upsertMessage(sessionId: sessionId, message: updated)
+            } else if status == 409, let conflictRecord = res.conflictRecord {
+                patchLocalCardRecord(sessionId: sessionId, messageId: messageId, digest: digest, record: conflictRecord)
             }
             if status == 200 || status == 202 {
                 if let userMsg = res.userMessage {
@@ -612,6 +701,7 @@ public extension CompanionStore {
         continueInChat: Bool = false,
         surface: String = "dialogue",
         allowSimilar: Bool = false,
+        remember: Bool = false,
         optionId: String? = nil,
         applyNow: Bool = false,
         note: String? = nil
@@ -629,11 +719,15 @@ public extension CompanionStore {
                 continueInChat: continueInChat,
                 due: reminderDates[approval.id],
                 allowSimilar: allowSimilar,
+                remember: remember,
                 optionId: optionId,
                 applyNow: applyNow,
                 note: note
             )
             guard source == serverURL else { return false }
+            if remember {
+                Task { await self.refreshPermissionPolicy() }
+            }
             if approval.isSelfEvolutionMerge {
                 var resolvedProposal = res?.proposal
                 if let prop = resolvedProposal {
@@ -1083,15 +1177,20 @@ public extension CompanionStore {
     }
 
     func refreshBrowserSettings() async {
-        guard !isUpdatingBrowserPolicy else { return }
         browserSettingsSeq &+= 1
         let seq = browserSettingsSeq, base = serverURL
         async let status = try? api.fetchBrowserStatus(baseURL: base)
         async let tools = try? api.fetchTools(baseURL: base)
-        let (current, policies) = await (status, tools)
+        async let policyResp = try? api.fetchPermissionPolicy(baseURL: base)
+        let (current, policies, perm) = await (status, tools, policyResp)
         guard seq == browserSettingsSeq, base == serverURL else { return }
         setIfChanged(\.browserStatus, current)
-        applyBrowserPolicies(policies ?? [])
+        if let perm {
+            setIfChanged(\.permissionPolicy, perm.policy)
+            applyBrowserPolicies(perm.tools ?? policies ?? [])
+        } else {
+            applyBrowserPolicies(policies ?? [])
+        }
     }
 
     func updateBrowserToolPolicy(toolName: String, mode: String) async {
@@ -1099,21 +1198,140 @@ public extension CompanionStore {
     }
 
     func updateToolPolicy(toolName: String, mode: String) async {
-        guard !isUpdatingBrowserPolicy,
+        guard !busyToolPolicyNames.contains(toolName),
               ["auto_allow", "scoped", "single_approval", "deny"].contains(mode) else { return }
-        isUpdatingBrowserPolicy = true
-        browserSettingsSeq &+= 1
-        let seq = browserSettingsSeq, base = serverURL
-        defer { if seq == browserSettingsSeq { isUpdatingBrowserPolicy = false } }
+        busyToolPolicyNames.insert(toolName)
+        let base = serverURL
+        defer { busyToolPolicyNames.remove(toolName) }
         do {
             let tools = try await api.updateToolPolicy(baseURL: base, name: toolName, mode: mode, enabled: mode != "deny")
-            guard seq == browserSettingsSeq, base == serverURL else { return }
+            guard base == serverURL else { return }
             applyBrowserPolicies(tools)
             #if os(iOS)
             showToast(language == .zh ? "权限已更新" : "Permissions updated")
             #endif
         } catch {
-            if seq == browserSettingsSeq { showToast(error.localizedDescription) }
+            showToast(error.localizedDescription)
+        }
+    }
+
+    // MARK: - Permission Policy v2
+
+    func refreshPermissionPolicy() async {
+        let base = serverURL
+        guard let res = try? await api.fetchPermissionPolicy(baseURL: base), base == serverURL else { return }
+        setIfChanged(\.permissionPolicy, res.policy)
+        if let tools = res.tools { applyBrowserPolicies(tools) }
+    }
+
+    func updatePermissionProfile(_ profile: String) async {
+        guard !isUpdatingPermissionProfile else { return }
+        isUpdatingPermissionProfile = true
+        let base = serverURL
+        defer { isUpdatingPermissionProfile = false }
+        do {
+            let res = try await api.updatePermissionPolicyProfile(baseURL: base, profile: profile)
+            guard base == serverURL else { return }
+            setIfChanged(\.permissionPolicy, res.policy)
+            if let tools = res.tools { applyBrowserPolicies(tools) }
+            showToast(language == .zh ? "授权模式已切换" : "Permission mode updated")
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    @discardableResult
+    func addPermissionRule(decision: String, pattern: String, note: String? = nil) async -> Bool {
+        let clean = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return false }
+        let base = serverURL
+        do {
+            let res = try await api.createPermissionRule(baseURL: base, decision: decision, pattern: clean, note: note)
+            guard base == serverURL else { return false }
+            setIfChanged(\.permissionPolicy, res.policy)
+            showToast(language == .zh ? "已添加权限规则" : "Permission rule saved")
+            return true
+        } catch {
+            showToast(error.localizedDescription)
+            return false
+        }
+    }
+
+    func deletePermissionRule(id: String) async {
+        guard !busyPermissionRuleIds.contains(id) else { return }
+        busyPermissionRuleIds.insert(id)
+        let base = serverURL
+        defer { busyPermissionRuleIds.remove(id) }
+        do {
+            let res = try await api.deletePermissionRule(baseURL: base, id: id)
+            guard base == serverURL else { return }
+            setIfChanged(\.permissionPolicy, res.policy)
+            showToast(language == .zh ? "已撤销该条记忆规则" : "Rule removed")
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    // MARK: - Diagnostics & Full-Chain Traceability
+
+    func refreshDiagnostics() async {
+        guard !isRefreshingDiagnostics else { return }
+        isRefreshingDiagnostics = true
+        let base = serverURL
+        defer { isRefreshingDiagnostics = false }
+        async let budgetReq = try? api.fetchBudget(baseURL: base)
+        async let settingsReq = try? api.fetchTraceSettings(baseURL: base)
+        async let errorsReq = try? api.listRecentTraceErrors(baseURL: base, limit: 20)
+        let (budget, settings, errors) = await (budgetReq, settingsReq, errorsReq)
+        guard base == serverURL else { return }
+        if let budget { setIfChanged(\.latestBudget, budget) }
+        if let settings {
+            setIfChanged(\.traceSettings, settings)
+            if let h = settings.health { setIfChanged(\.traceHealth, h) }
+        }
+        if let errors { setIfChanged(\.recentTraceErrors, errors) }
+    }
+
+    func updateDebugWireCapture(_ mode: String) async {
+        let base = serverURL
+        do {
+            let updated = try await api.updateTraceSettings(baseURL: base, debugWireCapture: mode)
+            guard base == serverURL else { return }
+            setIfChanged(\.traceSettings, updated)
+            if let h = updated.health { setIfChanged(\.traceHealth, h) }
+            showToast(language == .zh ? "抓包调试模式已更新" : "Debug capture updated")
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    func runTraceGc() async {
+        guard !isRunningTraceGc else { return }
+        isRunningTraceGc = true
+        let base = serverURL
+        defer { isRunningTraceGc = false }
+        do {
+            let report = try await api.runTraceGc(baseURL: base, dryRun: false)
+            guard base == serverURL else { return }
+            let runs = report?.deletedRuns ?? 0
+            let blobs = report?.deletedBlobs ?? 0
+            showToast(language == .zh ? "已清理 \(runs) 条旧追踪、\(blobs) 个缓存块" : "Cleaned \(runs) traces, \(blobs) blobs")
+            await refreshDiagnostics()
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    func fetchMessageTraceTimeline(messageId: String) async -> TraceTimelineResponseDTO? {
+        let base = serverURL
+        do {
+            let traces = try await api.findTracesByMessage(baseURL: base, messageId: messageId, limit: 5)
+            guard base == serverURL, let first = traces.first else { return nil }
+            let timeline = try await api.fetchTraceTimeline(baseURL: base, traceId: first.traceId)
+            guard base == serverURL else { return nil }
+            return timeline
+        } catch {
+            return nil
         }
     }
 

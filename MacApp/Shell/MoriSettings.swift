@@ -99,6 +99,12 @@ struct MoriSettings: View {
     @AppStorage("mori.showTimestamps") private var showTimestamps = true
     @AppStorage("mori.followMood") private var followMood = true
     @AppStorage("mori.fixedMood") private var fixedMood = "idle"
+    @AppStorage("mori.sendMode") private var sendMode = "enter"
+    @AppStorage("mori.hideStarterChips") private var hideStarterChips = false
+    @State private var newRuleDecision = "allow"
+    @State private var newRulePattern = ""
+    @State private var newRuleNote = ""
+    @State private var showHardRedLines = false
     private var zh: Bool { store.language == .zh }
 
     private enum Page: Int, CaseIterable {
@@ -199,6 +205,7 @@ struct MoriSettings: View {
                     await store.refreshManifestBackups()
                     await store.refreshNodes()
                     await store.refreshSyncStatus()
+                    await store.refreshDiagnostics()
                 }
             }
             if next == .privacy { Task { await store.refreshBrowserSettings() } }
@@ -477,11 +484,11 @@ struct MoriSettings: View {
             let acpStatus = store.acpExecutorStatus
             let execOptions: [(String, String)] = [
                 ("internal", zh ? "内置 Worker（硬美元预算）" : "Built-in Worker (hard cap)"),
-                ("acp", zh ? "统一 ACP 外部编码代理（observable 额度）" : "Unified ACP External Agent (observable quota)"),
+                ("acp", zh ? "外部编码助手（Claude Code / Codex 等）" : "External Coding Agents (Claude Code / Codex)"),
             ]
             row(
                 zh ? "编码任务路由" : "Coding task routing",
-                subtitle: acpStatus?.detail ?? (zh ? "通过标准 ACP v1（JSON-RPC stdio）编排本地编码代理，带 Inbox 审批桥接、Steer、进程组强杀与 Git Worktree 隔离" : "Orchestrate local coding agents via ACP v1 with Inbox approvals, live Steer & Git worktree isolation")
+                subtitle: acpStatus?.detail ?? (zh ? "调度本机已安装的编码助手协作写代码，支持审批确认、随时插话与独立工作分支隔离" : "Orchestrate local coding agents with approvals, live steering & isolated Git worktrees")
             ) {
                 choice(execSettings?.codingExecutor ?? "internal", execOptions) { val in
                     Task { await store.updateExecutorSettings(["codingExecutor": val]) }
@@ -555,7 +562,7 @@ struct MoriSettings: View {
                     ("", zh ? "跟随代理默认" : "Agent default"),
                     ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra (xhigh)"), ("max", "Max"),
                 ]
-                row(zh ? "思考深度（thought_level）" : "Thinking level") {
+                row(zh ? "思考深度" : "Thinking depth") {
                     choice(execSettings?.acpEffort ?? "", effortOptions) { val in
                         Task { await store.updateExecutorSettings(["acpEffort": val]) }
                     }
@@ -835,6 +842,18 @@ struct MoriSettings: View {
                 }
             }
 
+            heading(zh ? "输入与交互" : "Input & interaction", top: 20)
+            row(zh ? "发送快捷键" : "Send shortcut", subtitle: zh ? "使用 ⌘V 可直接粘贴截图与文件；回复中按 ⌥↩ 排队接力" : "⌘V pastes screenshots & files; ⌥↩ queues follow-ups while replying") {
+                choice(sendMode, [
+                    ("enter", zh ? "Enter 发送（⇧↩ 换行）" : "Enter sends (⇧↩ newline)"),
+                    ("cmdEnter", zh ? "⌘↩ 发送（Enter 换行）" : "⌘↩ sends (Enter newline)")
+                ]) { sendMode = $0 }
+            }
+            row(zh ? "空对话快捷建议" : "Empty chat quick starters", subtitle: zh ? "新对话空白页显示常用场景入口" : "Show everyday quick-action chips on an empty chat") {
+                Toggle("", isOn: Binding(get: { !hideStarterChips }, set: { hideStarterChips = !$0 }))
+                    .labelsHidden()
+            }
+
             heading(zh ? "后台运行" : "Background execution", top: 20)
             row(zh ? "暂停所有后台任务" : "Pause all background work", subtitle: zh ? "暂停正在运行的任务，并阻止新任务启动" : "Pauses running tasks and prevents new ones") {
                 Toggle("", isOn: Binding(get: { store.backgroundPaused }, set: { _ in Task { await store.toggleBackgroundPause() } }))
@@ -855,12 +874,14 @@ struct MoriSettings: View {
 
             heading(zh ? "键盘快捷键" : "Keyboard shortcuts", top: 22)
             VStack(spacing: 0) {
+                shortcutRow(zh ? "聚焦输入框" : "Focus composer", "⌘ L")
+                shortcutRow(zh ? "停止生成 / 关闭面板" : "Stop generation / Close panel", "⌘ . / Esc")
+                shortcutRow(zh ? "切换 主对话 / 工作区 / 文件 / 记忆" : "Switch Chat / Workspace / Files / Memory", "⌘ 1–4")
                 shortcutRow(zh ? "搜索对话" : "Search chats", "⌘ K")
                 shortcutRow(zh ? "旁聊历史" : "Side chats", "⌘ B")
                 shortcutRow(zh ? "新提醒" : "New reminder", "⇧ ⌘ R")
                 shortcutRow(zh ? "重新连接服务" : "Reconnect server", "⌘ R")
                 shortcutRow(zh ? "设置" : "Settings", "⌘ ,")
-                shortcutRow(zh ? "关闭当前面板" : "Close active panel", "Esc")
             }
         }
     }
@@ -956,11 +977,11 @@ struct MoriSettings: View {
                 }
             }
             if let sync = store.syncStatus {
-                row(zh ? "节点副本 ID" : "Node replica ID", subtitle: zh ? "用于多设备离线双向同步与冲突溯源" : "Replica identity for multi-device offline sync") {
+                row(zh ? "本机同步标识" : "Device sync ID", subtitle: zh ? "用于多设备离线同步与变更对齐" : "Identity for multi-device offline sync") {
                     Text(sync.device.deviceId).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(MoriStyle.secondary).textSelection(.enabled)
                 }
-                row(zh ? "在线客户端与事件游标" : "Connected clients & cursor") {
-                    Text(zh ? "\(sync.connectedDevices.count) 台在线 · seq #\(sync.latestEventSeq)" : "\(sync.connectedDevices.count) online · seq #\(sync.latestEventSeq)")
+                row(zh ? "在线设备与同步进度" : "Connected devices & sync") {
+                    Text(zh ? "\(sync.connectedDevices.count) 台在线 · 序号 #\(sync.latestEventSeq)" : "\(sync.connectedDevices.count) online · #\(sync.latestEventSeq)")
                         .font(.system(size: 12)).foregroundStyle(MoriStyle.secondary)
                 }
             }
@@ -999,7 +1020,10 @@ struct MoriSettings: View {
                 .buttonStyle(.plain).disabled(!canConnect)
             }.padding(.top, 8)
 
-            heading(zh ? "多设备节点（alcor-node）" : "Device Nodes (alcor-node)", top: 20)
+            heading(zh ? "运行诊断与缓存" : "Diagnostics & Traces", top: 20)
+            diagnosticsSection
+
+            heading(zh ? "协作设备" : "Connected Devices", top: 20)
             MoriDeviceNodesSection(store: store)
 
             heading(zh ? "数据备份与恢复" : "Backups & Restore", top: 20)
@@ -1010,6 +1034,7 @@ struct MoriSettings: View {
                 Task {
                     await store.refreshNodes()
                     await store.refreshManifestBackups()
+                    await store.refreshDiagnostics()
                 }
             }
         }
@@ -1021,6 +1046,128 @@ struct MoriSettings: View {
         }
     }
 
+    private var diagnosticsSection: some View {
+        let budget = store.latestBudget ?? store.status?.budget
+        let health = store.traceSettings?.health ?? store.traceHealth
+        let cacheRateText: String = {
+            guard let rate = budget?.promptCacheHitRate else { return "—" }
+            let pct = rate <= 1.0 ? rate * 100.0 : rate
+            return String(format: "%.1f%%", pct)
+        }()
+        let spendText: String = {
+            guard let settled = budget?.settledUsd else { return "—" }
+            if let limit = budget?.dailyLimitUsd, limit > 0 {
+                return String(format: "$%.3f / $%.2f", settled, limit)
+            }
+            return String(format: "$%.3f", settled)
+        }()
+        let wireMode = store.traceSettings?.debugWireCapture ?? health?.debugWireCapture ?? "off"
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                diagnosticMetricCard(
+                    title: zh ? "提示词缓存命中率" : "Prompt cache hit",
+                    value: cacheRateText
+                )
+                diagnosticMetricCard(
+                    title: zh ? "今日模型用量" : "Today's spend",
+                    value: spendText
+                )
+                diagnosticMetricCard(
+                    title: zh ? "追踪写入队列" : "Trace queue",
+                    value: health.map { "\($0.queuedOps ?? 0) / \($0.droppedOps ?? 0) " + (zh ? "丢弃" : "drop") } ?? "—"
+                )
+            }
+
+            row(zh ? "抓包排障记录" : "Debug wire capture", subtitle: zh ? "排查异常时可临时开启，记录完整脱敏请求" : "Temporarily record redacted payloads when troubleshooting") {
+                HStack(spacing: 8) {
+                    choice(wireMode, [
+                        ("off", zh ? "关闭" : "Off"),
+                        ("errors_only", zh ? "仅记录报错" : "Errors only"),
+                        ("24h", zh ? "开启 24 小时" : "24 hours")
+                    ]) { mode in
+                        Task { await store.updateDebugWireCapture(mode) }
+                    }
+                    MoriIconButton(symbol: "arrow.clockwise", label: zh ? "刷新诊断" : "Refresh diagnostics") {
+                        Task { await store.refreshDiagnostics() }
+                    }
+                }
+            }
+
+            HStack(spacing: 10) {
+                if let spools = health?.spoolFiles, spools > 0 {
+                    Text(zh ? "离线缓冲文件：\(spools) 个" : "Spool files: \(spools)")
+                        .font(.system(size: 11.5)).foregroundStyle(MoriStyle.quiet)
+                }
+                Spacer(minLength: 0)
+                Button {
+                    Task { await store.runTraceGc() }
+                } label: {
+                    HStack(spacing: 5) {
+                        if store.isRunningTraceGc { ProgressView().controlSize(.mini) }
+                        Text(zh ? "清理过期追踪缓存" : "Clean old trace data")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(store.accent.textColor)
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(store.isRunningTraceGc || !store.connectionState.isConnected)
+            }
+            .padding(.top, 2)
+
+            if !store.recentTraceErrors.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(zh ? "最近异常记录（\(store.recentTraceErrors.count)）" : "Recent errors (\(store.recentTraceErrors.count))")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(MoriStyle.quiet)
+                        .padding(.top, 4)
+                    ForEach(store.recentTraceErrors.prefix(5)) { errSpan in
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Circle().fill(MoriStyle.danger).frame(width: 5.5, height: 5.5)
+                                Text(ToolDisplayHelper.friendlyTitle(for: errSpan.name.replacingOccurrences(of: "tool:", with: "")))
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(MoriStyle.ink)
+                                    .lineLimit(1)
+                                if let code = errSpan.errorCode, !code.isEmpty {
+                                    Text(code)
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(MoriStyle.danger)
+                                        .padding(.horizontal, 5).padding(.vertical, 1)
+                                        .background(MoriStyle.danger.opacity(0.12), in: Capsule())
+                                }
+                                Spacer(minLength: 4)
+                                Text(LocalTimestampFormatter.dialogueHeader(from: errSpan.startedAt, isZh: zh))
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(MoriStyle.quiet)
+                            }
+                            if let msg = errSpan.summary?["error"]?.stringValue ?? errSpan.summary?["message"]?.stringValue, !msg.isEmpty {
+                                Text(msg)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(MoriStyle.secondary)
+                                    .lineLimit(2)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        .padding(.horizontal, 10).padding(.vertical, 7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    }
+                }
+            }
+        }
+    }
+
+    private func diagnosticMetricCard(title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.system(size: 11)).foregroundStyle(MoriStyle.quiet).lineLimit(1)
+            Text(value).font(.system(size: 13.5, weight: .semibold, design: .monospaced)).foregroundStyle(MoriStyle.ink).lineLimit(1)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
     // MARK: - 7. 隐私与权限
 
     private var privacy: some View {
@@ -1030,10 +1177,172 @@ struct MoriSettings: View {
             "web_search", "web_fetch",
             "memory_write"
         ]
-        let extraTools = managedOrder.compactMap { name in store.allToolPolicies.first(where: { $0.name == name }) }
+        let orderedManaged = managedOrder.compactMap { name in store.allToolPolicies.first(where: { $0.name == name }) }
+        let excludedNames = Set(managedOrder + ["browser_read", "browser_act"])
+        let remainingTools = store.allToolPolicies.filter { !excludedNames.contains($0.name) }
+        let extraTools = orderedManaged + remainingTools
+        let currentProfile = store.permissionPolicy?.profile ?? "balanced"
+        let rules = store.permissionPolicy?.rules ?? []
+        let redLines = store.permissionPolicy?.hardRedLines ?? []
 
         return VStack(alignment: .leading, spacing: 2) {
-            heading(zh ? "浏览器控制" : "Browser control", top: 6)
+            heading(zh ? "授权默契模式" : "Permission Trust Mode", top: 6)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    ForEach([
+                        ("strict", zh ? "谨慎" : "Strict", zh ? "多数写操作都会先问你" : "Asks before most writes"),
+                        ("balanced", zh ? "平衡（推荐）" : "Balanced", zh ? "日常可逆操作顺滑执行，高风险必问" : "Smooth local work, asks on risk"),
+                        ("autonomous", zh ? "自主" : "Autonomous", zh ? "除安全红线外尽量自动放行" : "Auto-allows except red lines")
+                    ], id: \.0) { item in
+                        let selected = currentProfile == item.0
+                        Button {
+                            Task { await store.updatePermissionProfile(item.0) }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(selected ? store.accent.color : MoriStyle.quiet.opacity(0.4))
+                                        .frame(width: 6, height: 6)
+                                    Text(item.1)
+                                        .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
+                                        .foregroundStyle(selected ? MoriStyle.ink : MoriStyle.secondary)
+                                }
+                                Text(item.2)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(MoriStyle.quiet)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                            }
+                            .padding(.horizontal, 11).padding(.vertical, 9)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(selected ? MoriStyle.elevated : MoriStyle.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .strokeBorder(selected ? store.accent.color.opacity(0.75) : MoriStyle.line, lineWidth: selected ? 1.2 : 0.6)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.isUpdatingPermissionProfile || !store.connectionState.isConnected)
+                    }
+                }
+                if store.isUpdatingPermissionProfile {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text(zh ? "正在保存授权模式…" : "Saving trust mode…").font(.system(size: 11.5)).foregroundStyle(MoriStyle.quiet)
+                    }
+                }
+            }
+            .padding(.bottom, 10)
+
+            heading(zh ? "已记住的权限规则（\(rules.count)）" : "Remembered Rules (\(rules.count))", top: 14)
+            if rules.isEmpty {
+                Text(zh ? "暂无永久规则。在审批卡片勾选「永久记住同类」或下方手动添加后，会出现在这里并可随时撤销。" : "No persistent rules yet. Check “Always remember similar” on any approval card or add one below.")
+                    .font(.system(size: 12)).foregroundStyle(MoriStyle.quiet).padding(.vertical, 6)
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(rules) { rule in
+                        let busy = store.busyPermissionRuleIds.contains(rule.id)
+                        HStack(spacing: 8) {
+                            Text(ruleDecisionLabel(rule.decision))
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(rule.decision == "deny" ? MoriStyle.danger : (rule.decision == "allow" ? store.accent.textColor : Color.orange))
+                                .padding(.horizontal, 7).padding(.vertical, 2)
+                                .background(MoriStyle.canvas, in: Capsule())
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(rule.pattern)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundStyle(MoriStyle.ink)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                if let note = rule.note, !note.isEmpty {
+                                    Text(note).font(.system(size: 11)).foregroundStyle(MoriStyle.quiet).lineLimit(1)
+                                }
+                            }
+                            Spacer(minLength: 6)
+                            if busy {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Button(zh ? "撤销" : "Revoke") {
+                                    Task { await store.deletePermissionRule(id: rule.id) }
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(MoriStyle.danger)
+                            }
+                        }
+                        .padding(.horizontal, 11).padding(.vertical, 8)
+                        .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                }
+                .padding(.bottom, 6)
+            }
+
+            HStack(spacing: 8) {
+                choice(newRuleDecision, [
+                    ("allow", zh ? "允许" : "Allow"),
+                    ("ask", zh ? "每次问" : "Ask"),
+                    ("deny", zh ? "拒绝" : "Deny")
+                ]) { newRuleDecision = $0 }
+                TextField(zh ? "匹配模式，如 acp:execute:git:status" : "Pattern, e.g. acp:execute:git:status", text: $newRulePattern)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12, design: .monospaced))
+                    .padding(.horizontal, 10).frame(height: 30)
+                    .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                Button(zh ? "添加" : "Add") {
+                    let pat = newRulePattern
+                    let dec = newRuleDecision
+                    let note = newRuleNote
+                    Task {
+                        if await store.addPermissionRule(decision: dec, pattern: pat, note: note.isEmpty ? nil : note) {
+                            newRulePattern = ""
+                            newRuleNote = ""
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(newRulePattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? MoriStyle.quiet : store.accent.textColor)
+                .disabled(newRulePattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.connectionState.isConnected)
+            }
+            .padding(.top, 4)
+
+            if !redLines.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) { showHardRedLines.toggle() }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "shield.lefthalf.filled")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(store.accent.textColor)
+                            Text(zh ? "查看始终受保护的安全红线（\(redLines.count) 条）" : "Always-protected safety red lines (\(redLines.count))")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(MoriStyle.secondary)
+                            Image(systemName: showHardRedLines ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(MoriStyle.quiet)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    if showHardRedLines {
+                        VStack(alignment: .leading, spacing: 5) {
+                            ForEach(redLines, id: \.self) { line in
+                                HStack(alignment: .top, spacing: 6) {
+                                    Text("·").foregroundStyle(MoriStyle.quiet)
+                                    Text(line).font(.system(size: 11.5)).foregroundStyle(MoriStyle.secondary).fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    }
+                }
+                .padding(.top, 10)
+            }
+
+            heading(zh ? "浏览器控制" : "Browser control", top: 20)
             row(zh ? "浏览器状态" : "Adapter") {
                 HStack(spacing: 6) {
                     Circle().fill(store.browserStatus?.available == true ? store.accent.color : MoriStyle.quiet).frame(width: 6, height: 6)
@@ -1054,8 +1363,15 @@ struct MoriSettings: View {
             Text(zh ? "登录、验证码、二次验证和支付始终由你在浏览器中亲自完成，Alcor 不会代填凭据。核心人格文件修改始终需要你手动确认。" : "You always handle sign-in, verification, and payments directly in the browser. Core identity edits always require your confirmation.")
                 .font(.system(size: 12)).lineSpacing(4).foregroundStyle(MoriStyle.quiet).padding(.top, 16)
         }
-        .disabled(store.isUpdatingBrowserPolicy)
         .onAppear { if store.connectionState.isConnected { Task { await store.refreshBrowserSettings() } } }
+    }
+
+    private func ruleDecisionLabel(_ decision: String) -> String {
+        switch decision {
+        case "allow": return zh ? "自动允许" : "Allow"
+        case "deny": return zh ? "始终拒绝" : "Deny"
+        default: return zh ? "每次询问" : "Ask"
+        }
     }
 
     private func toolLabel(_ name: String) -> String {
@@ -1073,7 +1389,8 @@ struct MoriSettings: View {
     }
 
     private func policy(_ title: String, _ item: ToolDescriptorSummaryDTO?, allowScoped: Bool = false) -> some View {
-        row(title) {
+        let isBusy = item.map { store.busyToolPolicyNames.contains($0.name) } ?? false
+        return row(title) {
             if let item {
                 var options: [(String, String)] = [
                     ("auto_allow", zh ? "自动允许" : "Automatic"),
@@ -1084,9 +1401,15 @@ struct MoriSettings: View {
                     options.insert(("scoped", zh ? "范围授权" : "Scoped"), at: 1)
                 }
                 let current = item.enabled ? item.effectiveMode : "deny"
-                return AnyView(choice(current, options) { mode in
-                    Task { await store.updateToolPolicy(toolName: item.name, mode: mode) }
-                })
+                return AnyView(
+                    HStack(spacing: 6) {
+                        if isBusy { ProgressView().controlSize(.mini) }
+                        choice(current, options) { mode in
+                            Task { await store.updateToolPolicy(toolName: item.name, mode: mode) }
+                        }
+                        .disabled(isBusy)
+                    }
+                )
             } else {
                 return AnyView(Text(zh ? "不可用" : "Unavailable").foregroundStyle(MoriStyle.quiet))
             }
@@ -1759,7 +2082,7 @@ private struct MoriModelsDialStage: View {
                     done?()
                     return
                 }
-                try? await Task.sleep(for: .milliseconds(8))
+                try? await Task.sleep(for: .milliseconds(16))
             }
         }
     }

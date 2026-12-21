@@ -83,6 +83,9 @@ struct MoriMacShell: View {
             return
         }
         previousSection = newValue
+        if newValue == nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { store.requestComposerFocus() }
+        }
         if newValue != .inbox { drawer = nil }
         if newValue == .files || newValue == .cognitive {
             openLibrarySelection(newValue)
@@ -93,45 +96,69 @@ struct MoriMacShell: View {
     }
 
     var body: some View {
+        decoratedContent
+            .onKeyPress(.escape) { handleEscapeKey() }
+            .background { sectionShortcutButtons }
+    }
+
+    private var decoratedContent: some View {
         content
-        .overlay(alignment: .top) {
-            if store.isSearchOpen {
-                ZStack(alignment: .top) {
-                    Color.black.opacity(0.035).ignoresSafeArea().onTapGesture { store.isSearchOpen = false }
-                    MoriSearch(store: store)
-                        .frame(maxWidth: 556).clipShape(RoundedRectangle(cornerRadius: 19, style: .continuous))
-                        .shadow(color: .black.opacity(0.11), radius: 24, y: 8).padding(.top, 50)
-                }.transition(.opacity)
+            .overlay(alignment: .top) { searchOverlay }
+            .animation(reduceMotion ? nil : .easeOut(duration: store.isSearchOpen ? 0.245 : 0.165), value: store.isSearchOpen)
+            .sheet(isPresented: $store.showReminderPrompt) { MoriNewReminder(store: store) }
+            .onChange(of: store.serverURL) { _, _ in
+                recentOrder = MoriRecentOrder(); board = MoriWorkBoard()
+                fileLibrary = MoriLibraryState(); memoryLibrary = MoriLibraryState()
             }
+            .onChange(of: store.mainMessages.last?.status) { previous, current in
+                celebrating = previous == "streaming" && current == "committed"
+            }
+            .task(id: celebrating) {
+                guard celebrating else { return }
+                try? await Task.sleep(for: .milliseconds(1300))
+                if !Task.isCancelled { celebrating = false }
+            }
+    }
+
+    @ViewBuilder
+    private var searchOverlay: some View {
+        if store.isSearchOpen {
+            ZStack(alignment: .top) {
+                Color.black.opacity(0.035).ignoresSafeArea().onTapGesture { store.isSearchOpen = false }
+                MoriSearch(store: store)
+                    .frame(maxWidth: 556).clipShape(RoundedRectangle(cornerRadius: 19, style: .continuous))
+                    .shadow(color: .black.opacity(0.11), radius: 24, y: 8).padding(.top, 50)
+            }.transition(.opacity)
         }
-        .animation(reduceMotion ? nil : .easeOut(duration: store.isSearchOpen ? 0.245 : 0.165), value: store.isSearchOpen)
-        .sheet(isPresented: $store.showReminderPrompt) { MoriNewReminder(store: store) }
-        .onChange(of: store.serverURL) { _, _ in
-            recentOrder = MoriRecentOrder(); board = MoriWorkBoard()
-            fileLibrary = MoriLibraryState(); memoryLibrary = MoriLibraryState()
+    }
+
+    private func handleEscapeKey() -> KeyPress.Result {
+        if menuID != nil { menuID = nil }
+        else if store.isSearchOpen { store.isSearchOpen = false }
+        else if store.activeModal != nil { store.activeModal = nil }
+        else if store.isDistillOpen { store.isDistillOpen = false }
+        else if store.inspectorPath != nil { store.inspectorPath = nil }
+        else if store.inspectorMemory != nil { store.inspectorMemory = nil }
+        else if store.isSideChatOpen && store.isSendingSide { Task { await store.abortSideStream() } }
+        else if store.isSideChatOpen || drawer != nil { dismissPanel() }
+        else if section == .files && fileLibrary.back() { return .handled }
+        else if section == .cognitive && memoryLibrary.back() { return .handled }
+        else if section != nil { navigate(nil) }
+        else if store.isSendingMain { Task { await store.abortMainStream() } }
+        else { return .ignored }
+        return .handled
+    }
+
+    private var sectionShortcutButtons: some View {
+        Group {
+            Button("") { navigate(nil) }.keyboardShortcut("1", modifiers: .command)
+            Button("") { navigate(.inbox) }.keyboardShortcut("2", modifiers: .command)
+            Button("") { navigate(.files) }.keyboardShortcut("3", modifiers: .command)
+            Button("") { navigate(.cognitive) }.keyboardShortcut("4", modifiers: .command)
         }
-        .onChange(of: store.mainMessages.last?.status) { previous, current in
-            celebrating = previous == "streaming" && current == "committed"
-        }
-        .task(id: celebrating) {
-            guard celebrating else { return }
-            try? await Task.sleep(for: .milliseconds(1300))
-            if !Task.isCancelled { celebrating = false }
-        }
-        .onKeyPress(.escape) {
-            if menuID != nil { menuID = nil }
-            else if store.isSearchOpen { store.isSearchOpen = false }
-            else if store.activeModal != nil { store.activeModal = nil }
-            else if store.isDistillOpen { store.isDistillOpen = false }
-            else if store.inspectorPath != nil { store.inspectorPath = nil }
-            else if store.inspectorMemory != nil { store.inspectorMemory = nil }
-            else if store.isSideChatOpen || drawer != nil { dismissPanel() }
-            else if section == .files && fileLibrary.back() { return .handled }
-            else if section == .cognitive && memoryLibrary.back() { return .handled }
-            else if section != nil { navigate(nil) }
-            else { return .ignored }
-            return .handled
-        }
+        .frame(width: 0, height: 0)
+        .opacity(0)
+        .accessibilityHidden(true)
     }
 
     private func layout(_ columns: MoriColumns) -> some View {
@@ -353,7 +380,7 @@ struct MoriMacShell: View {
         }
         if store.pendingApprovalsCount > 0 { return (.waiting, zh ? "等你确认" : "Needs review") }
         if store.isSendingMain || store.isSendingSide {
-            if store.liveActivitiesByMessage.values.contains(where: { $0.contains(where: { $0.stepStatus == .running }) }) {
+            if store.streamingTurn.hasRunningLiveTool {
                 return (.working, zh ? "正在处理" : "Working")
             }
             return (.thinking, zh ? "思考中" : "Thinking")

@@ -27,6 +27,26 @@ struct PersonalAgentMacApp: App {
         .defaultSize(width: 1280, height: 840)
         .commands {
             CommandGroup(replacing: .newItem) {
+                Button(store.language == .zh ? "聚焦输入框" : "Focus Composer") {
+                    store.isHubOpen = false
+                    store.requestComposerFocus()
+                }
+                .keyboardShortcut("l", modifiers: [.command])
+
+                Button(store.language == .zh ? "停止生成" : "Stop Generation") {
+                    Task {
+                        if store.isSideChatOpen && store.isSendingSide {
+                            await store.abortSideStream()
+                        } else if store.isSendingMain {
+                            await store.abortMainStream()
+                        }
+                    }
+                }
+                .keyboardShortcut(".", modifiers: [.command])
+                .disabled(!store.isSendingMain && !store.isSendingSide)
+
+                Divider()
+
                 Button(store.language == .zh ? "旁聊历史" : "Side Chats") { store.openSideChat() }
                     .keyboardShortcut("b", modifiers: [.command])
                 Button(store.language == .zh ? "搜索对话" : "Search Chats") { store.isSearchOpen = true }
@@ -36,7 +56,7 @@ struct PersonalAgentMacApp: App {
                 Button(store.language == .zh ? "新提醒" : "New Reminder") { store.showReminderPrompt = true }
                     .keyboardShortcut("r", modifiers: [.command, .shift])
                     .disabled(store.status?.chatControls != true || !store.connectionState.isConnected)
-                Button("重新连接本地服务") {
+                Button(store.language == .zh ? "重新连接本地服务" : "Reconnect Local Server") {
                     Task { await store.bootstrapAndConnect() }
                 }
                 .keyboardShortcut("r", modifiers: [.command])

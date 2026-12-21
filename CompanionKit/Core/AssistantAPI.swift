@@ -485,6 +485,7 @@ public final class AssistantAPIClient: @unchecked Sendable {
         continueInChat: Bool = false,
         due: Date? = nil,
         allowSimilar: Bool = false,
+        remember: Bool = false,
         optionId: String? = nil,
         applyNow: Bool = false,
         note: String? = nil
@@ -496,6 +497,7 @@ public final class AssistantAPIClient: @unchecked Sendable {
         }
         var body: [String: Any] = (approve && continueInChat) ? ["continueInChat": true] : [:]
         if approve && allowSimilar { body["allowSimilar"] = true }
+        if remember { body["remember"] = true }
         if approve, let optionId, !optionId.isEmpty { body["optionId"] = optionId }
         if approve && approval.isSelfEvolutionMerge { body["applyNow"] = applyNow }
         if let note = note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty { body["note"] = note }
@@ -1055,6 +1057,62 @@ public final class AssistantAPIClient: @unchecked Sendable {
             body: body
         )
     }
+    // MARK: - Permission Policy v2
+
+    public func fetchPermissionPolicy(baseURL: String = AssistantAPIClient.savedServerURL) async throws -> PermissionPolicyResponseDTO {
+        try await request(baseURL: baseURL, path: "/api/permissions/policy")
+    }
+
+    public func updatePermissionPolicyProfile(baseURL: String = AssistantAPIClient.savedServerURL, profile: String) async throws -> PermissionPolicyResponseDTO {
+        try await request(baseURL: baseURL, path: "/api/permissions/policy", method: "PUT", body: ["profile": profile])
+    }
+
+    public func createPermissionRule(
+        baseURL: String = AssistantAPIClient.savedServerURL,
+        decision: String,
+        pattern: String,
+        note: String? = nil
+    ) async throws -> PermissionRuleCreateResponseDTO {
+        var body: [String: Any] = ["decision": decision, "pattern": pattern]
+        if let note = note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+            body["note"] = note
+        }
+        return try await request(baseURL: baseURL, path: "/api/permissions/rules", method: "POST", body: body)
+    }
+
+    public func deletePermissionRule(baseURL: String = AssistantAPIClient.savedServerURL, id: String) async throws -> PermissionRuleDeleteResponseDTO {
+        try await request(baseURL: baseURL, path: "/api/permissions/rules/\(encodePath(id))", method: "DELETE")
+    }
+
+    // MARK: - Full-Chain Traceability & Budget Diagnostics
+
+    public func fetchBudget(baseURL: String = AssistantAPIClient.savedServerURL) async throws -> BudgetSummaryDTO {
+        (try await request(baseURL: baseURL, path: "/api/budget") as BudgetEnvelopeDTO).budget
+    }
+
+    public func fetchTraceSettings(baseURL: String = AssistantAPIClient.savedServerURL) async throws -> TraceSettingsResponseDTO {
+        try await request(baseURL: baseURL, path: "/api/traces/settings")
+    }
+
+    public func updateTraceSettings(baseURL: String = AssistantAPIClient.savedServerURL, debugWireCapture: String) async throws -> TraceSettingsResponseDTO {
+        try await request(baseURL: baseURL, path: "/api/traces/settings", method: "PUT", body: ["debugWireCapture": debugWireCapture])
+    }
+
+    public func runTraceGc(baseURL: String = AssistantAPIClient.savedServerURL, dryRun: Bool = false) async throws -> TraceGcReportDTO? {
+        (try await request(baseURL: baseURL, path: "/api/traces/gc", method: "POST", body: ["dryRun": dryRun]) as TraceGcResponseDTO).report
+    }
+
+    public func listRecentTraceErrors(baseURL: String = AssistantAPIClient.savedServerURL, limit: Int = 20) async throws -> [TraceSpanRowDTO] {
+        (try await request(baseURL: baseURL, path: "/api/traces/errors?limit=\(max(1, min(100, limit)))") as TraceErrorsResponseDTO).errors
+    }
+
+    public func findTracesByMessage(baseURL: String = AssistantAPIClient.savedServerURL, messageId: String, limit: Int = 10) async throws -> [TraceRunRowDTO] {
+        (try await request(baseURL: baseURL, path: "/api/traces/by-message/\(encodePath(messageId))?limit=\(max(1, min(50, limit)))") as TraceByMessageResponseDTO).traces
+    }
+
+    public func fetchTraceTimeline(baseURL: String = AssistantAPIClient.savedServerURL, traceId: String, depth: Int = 1, maxSpans: Int = 160) async throws -> TraceTimelineResponseDTO {
+        try await request(baseURL: baseURL, path: "/api/traces/\(encodePath(traceId))/timeline?depth=\(depth)&maxSpans=\(maxSpans)&includePayloads=false")
+    }
 }
 
 // MARK: - Live WebSocket Event Stream
@@ -1088,6 +1146,8 @@ public final class AssistantWebSocketClient: @unchecked Sendable {
     }
 
     public func resetCursor() { lock.lock(); lastEventSeq = 0; lock.unlock() }
+    public func setCursor(_ seq: Int) { lock.lock(); lastEventSeq = max(0, seq); lock.unlock() }
+    public var currentEventSeq: Int { lock.lock(); defer { lock.unlock() }; return lastEventSeq }
 
     public func sendPresence(focused: Bool, activeSessionId: String? = nil) {
         lock.lock()
@@ -1163,8 +1223,11 @@ public final class AssistantWebSocketClient: @unchecked Sendable {
     }
 
     private static func extractEventSeq(from root: [String: Any]) -> Int? {
+        // Never advance the replay cursor from `system.status`: the server emits `system.status`
+        // carrying `latestEventSeq` *before* replaying buffered `afterEventSeq` events, so advancing
+        // on `system.status` would skip unreceived replay events if the socket drops mid-replay.
+        if (root["type"] as? String) == "system.status" { return nil }
         if let seq = root["eventSeq"] as? Int { return seq }
-        if let status = root["status"] as? [String: Any], let seq = status["latestEventSeq"] as? Int { return seq }
         return nil
     }
 

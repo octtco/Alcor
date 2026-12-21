@@ -259,7 +259,16 @@ public final class CompanionStore: ObservableObject {
     @Published public var browserActPolicy: ToolDescriptorSummaryDTO?
     @Published public var allToolPolicies: [ToolDescriptorSummaryDTO] = []
     @Published public var isUpdatingBrowserPolicy = false
+    @Published public var busyToolPolicyNames: Set<String> = []
+    @Published public var permissionPolicy: PermissionPolicySnapshotDTO?
+    @Published public var isUpdatingPermissionProfile = false
+    @Published public var busyPermissionRuleIds: Set<String> = []
     var browserSettingsSeq = 0
+    @Published public var traceSettings: TraceSettingsResponseDTO?
+    @Published public var recentTraceErrors: [TraceSpanRowDTO] = []
+    @Published public var latestBudget: BudgetSummaryDTO?
+    @Published public var isRefreshingDiagnostics = false
+    @Published public var isRunningTraceGc = false
     @Published public var backups: [BackupInfoDTO] = []
     @Published public var isManagingBackups = false
     @Published public var barkSettings: BarkSettingsDTO?
@@ -272,9 +281,29 @@ public final class CompanionStore: ObservableObject {
     var routineRevision = 0
 
     // MARK: - Streaming, Inline Approvals & Pending Attachments
-    @Published public var liveActivitiesByMessage: [String: [LiveToolActivityItem]] = [:]
-    @Published public var liveReasoningByMessage: [String: String] = [:]
-    @Published public var liveApprovalsByMessage: [String: [ApprovalDTO]] = [:]
+    public let streamingTurn = StreamingTurnStore()
+    public var liveActivitiesByMessage: [String: [LiveToolActivityItem]] {
+        get { streamingTurn.liveActivitiesByMessage }
+        set {
+            for (k, v) in newValue { streamingTurn.setActivities(v, for: k) }
+            for k in streamingTurn.liveActivitiesByMessage.keys where newValue[k] == nil {
+                streamingTurn.setActivities([], for: k)
+            }
+        }
+    }
+    public var liveReasoningByMessage: [String: String] {
+        get { streamingTurn.liveReasoningByMessage }
+        set { streamingTurn.liveReasoningByMessage = newValue }
+    }
+    public var liveApprovalsByMessage: [String: [ApprovalDTO]] {
+        get { streamingTurn.liveApprovalsByMessage }
+        set {
+            for (k, v) in newValue { streamingTurn.setApprovals(v, for: k) }
+            for k in streamingTurn.liveApprovalsByMessage.keys where newValue[k] == nil {
+                streamingTurn.setApprovals([], for: k)
+            }
+        }
+    }
     @Published public var pendingSteerCountBySession: [String: Int] = [:]
     @Published public var resolvedApprovalStatusById: [String: String] = [:]
     @Published public var busyApprovalIds: Set<String> = []
@@ -299,6 +328,9 @@ public final class CompanionStore: ObservableObject {
     @Published public var isDistillOpen = false
     @Published public var activeModal: ActiveModal?
     @Published public var approvalLayers: [String: ApprovalLayer] = [:]
+    @Published public var focusComposerNonce: Int = 0
+
+    public func requestComposerFocus() { focusComposerNonce &+= 1 }
 
     let api = AssistantAPIClient()
     private let ws = AssistantWebSocketClient()
@@ -307,6 +339,12 @@ public final class CompanionStore: ObservableObject {
     private var deviceUpdatedDebounceTask: Task<Void, Never>?
     private var scopeGeneration: Int = 0
     private var reconnectAttempt: Int = 0
+    private var wsResumeAttempts: Int = 0
+    private var hasBootstrappedOnce: Bool = false
+    private var lastStatusFetchAt: Date = .distantPast
+    var cardValueSaveTasks: [String: Task<Void, Never>] = [:]
+    var cardValueSaveSeq: [String: Int] = [:]
+    var latestCardVersionByKey: [String: Int] = [:]
     var nodesRefreshSeq: Int = 0
     var rosterRefreshSeq: Int = 0
     private var pendingTextDeltas: [String: (sessionId: String, messageId: String, text: String)] = [:]
@@ -410,7 +448,15 @@ public final class CompanionStore: ObservableObject {
             setIfChanged(\.mainSession, main.session)
             for message in mainMessages where message.systemErrorCode == "CLIENT_ERROR" { failedSends[message.id] = nil }
             applyMainPage(main)
+            var activeStreamingIds = Set(main.messages.filter { $0.status == "streaming" }.map(\.id))
+            if let activeId = main.activeTurn?.messageId { activeStreamingIds.insert(activeId) }
+            // Wipe ALL stale live maps (content, activities, reasoning, approvals) from before
+            // reconnect before rebuilding from the authoritative snapshot.
+            streamingTurn.clearStaleMessages(keepingActiveIds: activeStreamingIds)
             applyActiveTurnSnapshot(sessionId: main.session.id, active: main.active, snapshot: main.activeTurn)
+            for m in main.messages where m.status == "streaming" {
+                streamingTurn.setContent(m.content, for: m.id, sessionId: main.session.id, isMain: true)
+            }
             if let deepLinkMessageId = pendingDeepLinkMessageId {
                 pendingDeepLinkMessageId = nil
                 Task { await jumpToMainMessage(id: deepLinkMessageId) }
@@ -434,23 +480,29 @@ public final class CompanionStore: ObservableObject {
             else { setIfChanged(\.primaryModelName, st.provider?.model ?? st.provider?.name ?? "mock") }
 
             reconnectAttempt = 0
+            wsResumeAttempts = 0
+            hasBootstrappedOnce = true
             setIfChanged(\.connectionState, .connected)
+            // Seed WS cursor from `/api/chat/main`'s `latestEventSeq` when available so events
+            // emitted between the HTTP snapshot and WS handshake replay cleanly with zero gap
+            // and zero mid-stream text duplication. Fall back to `resetCursor()` on older servers.
+            if let snapshotSeq = main.latestEventSeq, snapshotSeq > 0 {
+                ws.setCursor(snapshotSeq)
+            } else {
+                ws.resetCursor()
+            }
             startWebSocket(generation: myGen, baseURL: base, apiToken: token)
             #if os(macOS)
             ws.sendPresence(focused: NSApp?.isActive == true, activeSessionId: main.session.id)
             #endif
             Task { await refreshRoutines() }
-            Task { await refreshBrowserSettings() }
-            Task { await refreshCognitiveVault() }
-            Task { await refreshLearningSettings() }
             Task { await refreshRailPrefs() }
-            Task { await refreshSyncStatus() }
             Task { await refreshExecutorSettings() }
             Task { await refreshExecutorRoster() }
-            Task { await refreshManifestBackups() }
             Task { await refreshNodes(sessionId: main.session.id) }
             Task { await refreshEvolutionAlerts() }
             Task { await refreshSessionContext(sessionId: main.session.id) }
+            Task { await refreshPermissionPolicy() }
             Task {
                 let previous = barkSettings
                 if let settings = try? await api.getNotificationSettings(baseURL: base),
@@ -474,7 +526,9 @@ public final class CompanionStore: ObservableObject {
     }
 
     func applyStatus(_ st: StatusResponseDTO) {
+        lastStatusFetchAt = Date()
         setIfChanged(\.status, st)
+        if let budget = st.budget { setIfChanged(\.latestBudget, budget) }
         setIfChanged(\.backgroundPaused, st.pauseAllBackground ?? false)
         setIfChanged(\.restorePaused, st.restorePaused ?? false)
         setIfChanged(\.restorePausedReason, st.restorePausedReason)
@@ -553,12 +607,18 @@ public final class CompanionStore: ObservableObject {
             onEvent: { [weak self] event in
                 Task { @MainActor in
                     guard let self, self.scopeGeneration == generation else { return }
+                    if !self.connectionState.isConnected {
+                        self.reconnectAttempt = 0
+                        self.wsResumeAttempts = 0
+                        self.setIfChanged(\.connectionState, .connected)
+                    }
                     self.handleStreamEvent(event)
                 }
             },
             onDisconnect: { [weak self] in
                 Task { @MainActor in
-                    guard let self, self.scopeGeneration == generation, self.connectionState.isConnected else { return }
+                    guard let self, self.scopeGeneration == generation else { return }
+                    guard self.connectionState.isConnected || self.connectionState == .connecting else { return }
                     self.api.reportClientDiagnosticThrottled(
                         baseURL: baseURL,
                         errorKind: "ws_disconnect",
@@ -567,20 +627,35 @@ public final class CompanionStore: ObservableObject {
                         networkState: "online"
                     )
                     self.connectionState = .connecting
-                    self.scheduleReconnect()
+                    let canResumeCursor = self.hasBootstrappedOnce && self.ws.currentEventSeq > 0 && self.wsResumeAttempts < 2
+                    self.scheduleReconnect(lightweightResume: canResumeCursor)
                 }
             }
         )
     }
 
-    private func scheduleReconnect() {
+    private func scheduleReconnect(lightweightResume: Bool = false) {
         reconnectTask?.cancel()
         reconnectAttempt = min(reconnectAttempt + 1, 5)
-        let delay = min(30.0, 3.0 * pow(2.0, Double(max(0, reconnectAttempt - 1))))
+        let delay = lightweightResume
+            ? min(6.0, 1.2 * Double(max(1, wsResumeAttempts + 1)))
+            : min(30.0, 3.0 * pow(2.0, Double(max(0, reconnectAttempt - 1))))
+        let gen = scopeGeneration
+        let base = serverURL
+        let token = apiToken
         reconnectTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            guard !Task.isCancelled else { return }
-            await self?.bootstrapAndConnect()
+            guard let self, !Task.isCancelled, self.scopeGeneration == gen else { return }
+            if lightweightResume, self.hasBootstrappedOnce, self.ws.currentEventSeq > 0, self.wsResumeAttempts < 2 {
+                self.wsResumeAttempts += 1
+                self.startWebSocket(generation: gen, baseURL: base, apiToken: token)
+                #if os(macOS)
+                self.ws.sendPresence(focused: NSApp?.isActive == true, activeSessionId: self.mainSession?.id)
+                #endif
+            } else {
+                self.wsResumeAttempts = 0
+                await self.bootstrapAndConnect()
+            }
         }
     }
 
@@ -649,14 +724,14 @@ public final class CompanionStore: ObservableObject {
         case .toolStarted(let sid, let mid, let cid, let tn, let summary):
             flushPendingDeltas()
             ensureStreamingPlaceholder(sessionId: sid, messageId: mid)
-            var items = liveActivitiesByMessage[mid] ?? []
+            var items = streamingTurn.liveActivitiesByMessage[mid] ?? []
             if let i = items.firstIndex(where: { $0.callId == cid }) { items[i].summary = summary; items[i].status = "running" }
             else { items.append(LiveToolActivityItem(callId: cid, toolName: tn, summary: summary, status: "running", detail: nil, approval: nil)) }
-            liveActivitiesByMessage[mid] = items
+            streamingTurn.setActivities(items, for: mid, sessionId: sid, isMain: sid == mainSession?.id)
         case .toolCompleted(let sid, let mid, let cid, let tn, let status, let detail, let approval):
             flushPendingDeltas()
             ensureStreamingPlaceholder(sessionId: sid, messageId: mid)
-            var items = liveActivitiesByMessage[mid] ?? []
+            var items = streamingTurn.liveActivitiesByMessage[mid] ?? []
             if let i = items.firstIndex(where: { $0.callId == cid }) {
                 items[i].status = status
                 if let detail, !detail.isEmpty { items[i].detail = detail }
@@ -664,7 +739,7 @@ public final class CompanionStore: ObservableObject {
             } else {
                 items.append(LiveToolActivityItem(callId: cid, toolName: tn, summary: ToolDisplayHelper.friendlyTitle(for: tn), status: status, detail: detail, approval: approval))
             }
-            liveActivitiesByMessage[mid] = items
+            streamingTurn.setActivities(items, for: mid, sessionId: sid, isMain: sid == mainSession?.id)
             if let approval {
                 if approval.status == "pending" {
                     let restricted = approval.details?["contextDataClass"]?.stringValue == "restricted"
@@ -673,9 +748,9 @@ public final class CompanionStore: ObservableObject {
                         || (sid == mainSession?.id && mainSession?.dataClass == "restricted")
                     postMacNotificationIfNeeded(id: approval.id, title: language == .zh ? "需要你审批受控操作" : "Approval required", body: approval.title, isRestricted: restricted, kind: .approval)
                 }
-                var liveApps = liveApprovalsByMessage[mid] ?? []
+                var liveApps = streamingTurn.liveApprovalsByMessage[mid] ?? []
                 if let i = liveApps.firstIndex(where: { $0.id == approval.id }) { liveApps[i] = approval } else { liveApps.append(approval) }
-                liveApprovalsByMessage[mid] = liveApps
+                streamingTurn.setApprovals(liveApps, for: mid, sessionId: sid, isMain: sid == mainSession?.id)
                 if let i = approvals.firstIndex(where: { $0.id == approval.id }) { approvals[i] = approval } else { approvals.insert(approval, at: 0) }
             }
         case .messagesSuperseded(let sid, let ids):
@@ -765,7 +840,9 @@ public final class CompanionStore: ObservableObject {
             Task { await bootstrapAndConnect() }
         case .systemStatus:
             if isHubOpen && hubSection == .inbox { Task { await refreshRoutines() } }
-            Task { if let st = try? await api.getStatus(baseURL: serverURL) { applyStatus(st) } }
+            if Date().timeIntervalSince(lastStatusFetchAt) >= 2.5 {
+                Task { if let st = try? await api.getStatus(baseURL: serverURL) { applyStatus(st) } }
+            }
         }
     }
 
@@ -786,9 +863,7 @@ public final class CompanionStore: ObservableObject {
     private func finishTurnMessage(sessionId: String, message: MessageDTO) {
         upsertMessage(sessionId: sessionId, message: message)
         if waitingStyles[message.id] != nil { waitingStyles.removeValue(forKey: message.id) }
-        if liveActivitiesByMessage[message.id] != nil { liveActivitiesByMessage.removeValue(forKey: message.id) }
-        if liveReasoningByMessage[message.id] != nil { liveReasoningByMessage.removeValue(forKey: message.id) }
-        if liveApprovalsByMessage[message.id] != nil { liveApprovalsByMessage.removeValue(forKey: message.id) }
+        streamingTurn.clear(messageId: message.id)
         if (pendingSteerCountBySession[sessionId] ?? 0) != 0 { pendingSteerCountBySession[sessionId] = 0 }
         turnFinishSeqBySession[sessionId, default: 0] &+= 1
         if sessionId == mainSession?.id {
@@ -832,8 +907,12 @@ public final class CompanionStore: ObservableObject {
 
     // MARK: - Live Trace, Reasoning & Inline Approval View Models
 
+    public func effectiveContent(for message: MessageDTO) -> String {
+        streamingTurn.effectiveContent(for: message)
+    }
+
     public func effectiveReasoningSummary(for message: MessageDTO) -> (text: String, isLive: Bool) {
-        if let live = liveReasoningByMessage[message.id]?.trimmingCharacters(in: .whitespacesAndNewlines), !live.isEmpty {
+        if let live = streamingTurn.liveReasoningByMessage[message.id]?.trimmingCharacters(in: .whitespacesAndNewlines), !live.isEmpty {
             return (live, message.status == "streaming")
         }
         if let saved = message.reasoningSummary, !saved.isEmpty { return (saved, false) }
@@ -842,27 +921,36 @@ public final class CompanionStore: ObservableObject {
 
     func applyActiveTurnSnapshot(sessionId: String, active: Bool?, snapshot: ActiveTurnSnapshotDTO?) {
         let running = (active == true) || (snapshot != nil)
-        if sessionId == mainSession?.id { setIfChanged(\.isSendingMain, running) }
+        let isMain = sessionId == mainSession?.id
+        if isMain { setIfChanged(\.isSendingMain, running) }
         else if isTrackedSide(sessionId) { setSendingSide(running, for: sessionId) }
+        let sessionMessages = isMain ? mainMessages : (sideMessagesBySession[sessionId] ?? [])
+        let sessionMessageIds = Set(sessionMessages.map(\.id))
         guard let snapshot else {
-            if !running, (pendingSteerCountBySession[sessionId] ?? 0) != 0 { pendingSteerCountBySession[sessionId] = 0 }
+            if !running {
+                if (pendingSteerCountBySession[sessionId] ?? 0) != 0 { pendingSteerCountBySession[sessionId] = 0 }
+                let stillStreaming = Set(sessionMessages.filter { $0.status == "streaming" }.map(\.id))
+                streamingTurn.clearStaleMessages(keepingActiveIds: stillStreaming, scopedToMessageIds: sessionMessageIds)
+            }
             return
         }
+        streamingTurn.clearStaleMessages(keepingActiveIds: [snapshot.messageId], scopedToMessageIds: sessionMessageIds)
         ensureStreamingPlaceholder(sessionId: sessionId, messageId: snapshot.messageId)
         if !snapshot.tools.isEmpty {
             let nextTools = snapshot.tools.map {
                 LiveToolActivityItem(callId: $0.callId, toolName: $0.toolName, summary: $0.summary, status: $0.status, detail: $0.detail, approval: $0.approval)
             }
-            if liveActivitiesByMessage[snapshot.messageId] != nextTools {
-                liveActivitiesByMessage[snapshot.messageId] = nextTools
-            }
+            streamingTurn.setActivities(nextTools, for: snapshot.messageId, sessionId: sessionId, isMain: isMain)
             let apps = snapshot.tools.compactMap(\.approval)
-            if !apps.isEmpty, liveApprovalsByMessage[snapshot.messageId] != apps {
-                liveApprovalsByMessage[snapshot.messageId] = apps
-            }
+            streamingTurn.setApprovals(apps, for: snapshot.messageId, sessionId: sessionId, isMain: isMain)
+        } else {
+            streamingTurn.setActivities([], for: snapshot.messageId, sessionId: sessionId, isMain: isMain)
+            streamingTurn.setApprovals([], for: snapshot.messageId, sessionId: sessionId, isMain: isMain)
         }
-        if let rs = snapshot.reasoningSummary, !rs.isEmpty, liveReasoningByMessage[snapshot.messageId] != rs {
-            liveReasoningByMessage[snapshot.messageId] = rs
+        if let rs = snapshot.reasoningSummary, !rs.isEmpty {
+            streamingTurn.setReasoning(rs, for: snapshot.messageId)
+        } else {
+            streamingTurn.liveReasoningByMessage.removeValue(forKey: snapshot.messageId)
         }
         let nextSteer = snapshot.pendingSteerCount ?? 0
         if (pendingSteerCountBySession[sessionId] ?? 0) != nextSteer {
@@ -942,20 +1030,26 @@ public final class CompanionStore: ObservableObject {
         for id in removed {
             pendingTextDeltas["\(sessionId)|\(id)"] = nil
             pendingReasoningDeltas[id] = nil
-            if liveActivitiesByMessage[id] != nil { liveActivitiesByMessage[id] = nil }
-            if liveReasoningByMessage[id] != nil { liveReasoningByMessage[id] = nil }
-            if liveApprovalsByMessage[id] != nil { liveApprovalsByMessage[id] = nil }
+            streamingTurn.clear(messageId: id)
             failedSends[id] = nil
         }
     }
 
     func upsertMessage(sessionId: String, message: MessageDTO) {
-        if sessionId == mainSession?.id {
+        let isMain = sessionId == mainSession?.id
+        if isMain {
             if let i = mainMessages.firstIndex(where: { $0.id == message.id }) { mainMessages[i] = message } else { mainMessages.append(message) }
         } else if isTrackedSide(sessionId) {
             var arr = sideMessagesBySession[sessionId] ?? []
             if let i = arr.firstIndex(where: { $0.id == message.id }) { arr[i] = message } else { arr.append(message) }
             sideMessagesBySession[sessionId] = arr
+        }
+        if message.status == "streaming" {
+            if !message.content.isEmpty {
+                streamingTurn.setContent(message.content, for: message.id, sessionId: sessionId, isMain: isMain)
+            }
+        } else {
+            streamingTurn.clear(messageId: message.id)
         }
     }
 
@@ -1007,10 +1101,9 @@ public final class CompanionStore: ObservableObject {
             pendingReasoningDeltas.removeAll(keepingCapacity: true)
             for entry in batch.values {
                 ensureStreamingPlaceholder(sessionId: entry.sessionId, messageId: entry.messageId)
-                #if os(iOS)
-                liveReasoningByMessage[entry.messageId, default: ""] += entry.text
-                #endif
-                if entry.sessionId == mainSession?.id { if !isSendingMain { isSendingMain = true } }
+                let isMain = entry.sessionId == mainSession?.id
+                streamingTurn.appendReasoning(entry.text, for: entry.messageId, sessionId: entry.sessionId, isMain: isMain)
+                if isMain { if !isSendingMain { isSendingMain = true } }
                 else if isTrackedSide(entry.sessionId) { setSendingSide(true, for: entry.sessionId) }
             }
         }
@@ -1018,10 +1111,10 @@ public final class CompanionStore: ObservableObject {
 
     private func appendDelta(sessionId: String, messageId: String, delta: String) {
         ensureStreamingPlaceholder(sessionId: sessionId, messageId: messageId)
-        if sessionId == mainSession?.id, let i = mainMessages.firstIndex(where: { $0.id == messageId }) {
-            mainMessages[i].content += delta
-        } else if isTrackedSide(sessionId), var arr = sideMessagesBySession[sessionId], let i = arr.firstIndex(where: { $0.id == messageId }) {
-            arr[i].content += delta; sideMessagesBySession[sessionId] = arr
+        if sessionId == mainSession?.id, let existing = mainMessages.first(where: { $0.id == messageId }) {
+            streamingTurn.appendDelta(delta, for: messageId, baseContent: existing.content, sessionId: sessionId, isMain: true)
+        } else if isTrackedSide(sessionId), let existing = sideMessagesBySession[sessionId]?.first(where: { $0.id == messageId }) {
+            streamingTurn.appendDelta(delta, for: messageId, baseContent: existing.content, sessionId: sessionId, isMain: false)
         }
     }
 

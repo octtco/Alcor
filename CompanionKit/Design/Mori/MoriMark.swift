@@ -34,6 +34,7 @@ struct MoriMark: View {
     var mood: Mood = .idle
     var accent: Color = MoriStyle.ink
     var orbital = false
+    var animateWhenIdle = false
     var styleOverride: MoriMascotStyle? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("mori.reduceMotion") private var appReduceMotion = false
@@ -41,12 +42,28 @@ struct MoriMark: View {
     @AppStorage(MoriMascotStyle.storageKey) private var mascotStyleRaw = MoriMascotStyle.classicBean.rawValue
     @Environment(\.scenePhase) private var phase
     @Environment(\.moriSurfaceVisible) private var surfaceVisible
+    #if os(macOS)
+    @Environment(\.controlActiveState) private var controlActiveState
+    #endif
     private var still: Bool { reduceMotion || appReduceMotion }
     private var activeStyle: MoriMascotStyle { styleOverride ?? MoriMascotStyle.resolve(mascotStyleRaw) }
+    private var isWindowActive: Bool {
+        #if os(macOS)
+        return controlActiveState == .key || controlActiveState == .active
+        #else
+        return phase == .active
+        #endif
+    }
+    private var isActiveMood: Bool {
+        switch mood {
+        case .thinking, .working, .waiting, .happy: return true
+        case .idle, .resting: return animateWhenIdle
+        }
+    }
 
     var body: some View {
         Group {
-            if orbital && !still && phase == .active && surfaceVisible {
+            if orbital && !still && phase == .active && isWindowActive && surfaceVisible && isActiveMood {
                 TimelineView(.animation(minimumInterval: 1 / 30)) { tick in
                     drawing(at: tick.date.timeIntervalSinceReferenceDate)
                 }

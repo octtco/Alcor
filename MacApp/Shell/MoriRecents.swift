@@ -510,7 +510,8 @@ struct MoriRecents: View {
                     onApproveAndContinue: { Task { await store.resolveApproval(item, approve: true, continueInChat: true, surface: "hub") } },
                     onReject: { Task { await store.resolveApproval(item, approve: false, continueInChat: false, surface: "hub") } },
                     onResolveUnknown: { outcome in Task { await store.resolveUnknownApproval(item, outcome: outcome) } },
-                    inInspector: true
+                    inInspector: true,
+                    onApproveSimilar: item.isAcpPermission ? { Task { await store.resolveApproval(item, approve: true, continueInChat: false, surface: "hub", allowSimilar: true) } } : nil
                 )
             }
             Button(zh ? "在工作区打开" : "Open in Workspace") {

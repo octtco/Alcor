@@ -69,7 +69,8 @@ struct MoriWorkInspector: View {
                 onApproveAndContinue: { resolve(item, approve: true, resume: true) },
                 onReject: { resolve(item, approve: false) },
                 onResolveUnknown: { outcome in Task { await store.resolveUnknownApproval(item, outcome: outcome) } },
-                inInspector: true
+                inInspector: true,
+                onApproveSimilar: item.isAcpPermission ? { Task { await store.resolveApproval(item, approve: true, continueInChat: false, surface: "hub", allowSimilar: true) } } : nil
             )
         }
         if let id = item.sessionId {
@@ -110,8 +111,10 @@ struct MoriTaskDetail: View {
     @State private var effects: [WorkDisclosedSideEffectDTO] = []
     @State private var confirmCancel = false
     @State private var logOpen = false
+    @State private var worktreeDiffOpen = false
     @State private var artifact: WorkArtifactDTO?
-    @FocusState private var composing: Bool
+    @State private var composerFocused = false
+    @AppStorage("mori.sendMode") private var sendMode: String = "enter"
     @Environment(\.accessibilityReduceMotion) private var sysReduce
     @AppStorage("mori.reduceMotion") private var appReduce = false
     private var still: Bool { sysReduce || appReduce }
@@ -132,6 +135,7 @@ struct MoriTaskDetail: View {
                     if let detail {
                         if work.status == "completed" { results(detail) }
                         attention(detail)
+                        worktreeChangesSection(detail)
                         if work.status != "completed" { results(detail) }
                         if let entries = detail.executions, !entries.isEmpty {
                             if work.status == "active" || paused, let latest = entries.max(by: { ($0.createdAt ?? "") < ($1.createdAt ?? "") }) {
@@ -290,6 +294,113 @@ struct MoriTaskDetail: View {
         guard let raw else { return zh ? "任务操作" : "Task action" }
         return zh ? ToolDisplayHelper.friendlyTitle(for: raw) : raw.replacingOccurrences(of: "_", with: " ")
     }
+
+    @ViewBuilder private func worktreeChangesSection(_ detail: WorkSessionDetailDTO) -> some View {
+        let changedFiles = detail.spec?.changedFiles ?? detail.spec?.handoffContext?.changedFiles ?? []
+        let diffSummary = detail.spec?.diffSummary ?? detail.spec?.handoffContext?.diffSummary
+        let branch = detail.spec?.worktreeBranch ?? detail.spec?.handoffContext?.branch
+        let worktreePath = detail.spec?.worktreePath ?? detail.spec?.handoffContext?.worktreePath
+
+        if !changedFiles.isEmpty || (diffSummary?.isEmpty == false) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "doc.badge.gearshape")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(store.accent.textColor)
+                    Text(zh ? "代码改动（\(changedFiles.count) 个文件）" : "Code changes (\(changedFiles.count) files)")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(MoriStyle.ink)
+                    Spacer(minLength: 4)
+                    if let worktreePath, !worktreePath.isEmpty {
+                        Button(zh ? "在访达中打开" : "Reveal") {
+                            NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: worktreePath)
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11))
+                        .foregroundStyle(store.accent.textColor)
+                    }
+                }
+
+                if let branch, !branch.isEmpty {
+                    Text(zh ? "工作分支：\(branch)" : "Branch: \(branch)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(MoriStyle.quiet)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                if !changedFiles.isEmpty {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(changedFiles.prefix(worktreeDiffOpen ? changedFiles.count : 6), id: \.self) { file in
+                            HStack(spacing: 6) {
+                                Image(systemName: "doc.plaintext")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(MoriStyle.quiet)
+                                Text(file)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundStyle(MoriStyle.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .textSelection(.enabled)
+                                    .help(file)
+                            }
+                        }
+                        if changedFiles.count > 6 && !worktreeDiffOpen {
+                            Button(zh ? "展开其余 \(changedFiles.count - 6) 个文件" : "Show \(changedFiles.count - 6) more files") {
+                                withAnimation(.easeOut(duration: 0.16)) { worktreeDiffOpen = true }
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11))
+                            .foregroundStyle(store.accent.textColor)
+                            .padding(.top, 2)
+                        }
+                    }
+                }
+
+                if let diffSummary, !diffSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Button {
+                            withAnimation(.easeOut(duration: 0.16)) { worktreeDiffOpen.toggle() }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: worktreeDiffOpen ? "chevron.down" : "chevron.right")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                Text(zh ? (worktreeDiffOpen ? "收起改动预览" : "查看改动预览 (Diff)") : (worktreeDiffOpen ? "Hide diff" : "View diff"))
+                                    .font(.system(size: 11.5, weight: .medium))
+                            }
+                            .foregroundStyle(store.accent.textColor)
+                        }
+                        .buttonStyle(.plain)
+
+                        if worktreeDiffOpen {
+                            let lines = diffSummary.components(separatedBy: .newlines)
+                            ScrollView([.vertical, .horizontal], showsIndicators: true) {
+                                LazyVStack(alignment: .leading, spacing: 2.5) {
+                                    ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                                        let isDel = line.hasPrefix("-") && !line.hasPrefix("---")
+                                        let isAdd = line.hasPrefix("+") && !line.hasPrefix("+++")
+                                        Text(line.isEmpty ? " " : line)
+                                            .font(.system(size: 11.5, design: .monospaced))
+                                            .foregroundStyle(isDel ? MoriStyle.danger : (isAdd ? store.accent.textColor : MoriStyle.secondary))
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                }
+                                .padding(10)
+                                .textSelection(.enabled)
+                            }
+                            .scrollIndicators(.visible)
+                            .frame(maxHeight: 240)
+                            .background(MoriStyle.canvas, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        }
+                    }
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(MoriStyle.line, lineWidth: 0.6))
+        }
+    }
     private func actionName(_ entry: WorkExecutionDTO) -> String {
         if entry.toolName == "workspace_list" || (entry.toolName == "workspace_read" && entry.args?["action"]?.stringValue == "list") {
             return zh ? "读取工作区文件列表" : "Read workspace file list"
@@ -363,16 +474,28 @@ struct MoriTaskDetail: View {
             }
             if !(paused && waitingDevice) {
                 HStack(alignment: .bottom, spacing: 6) {
-                    TextField(prompt, text: $draft, prompt: Text(prompt).foregroundColor(MoriStyle.quiet), axis: .vertical)
-                        .textFieldStyle(.plain).focused($composing).lineLimit(1...5).padding(.vertical, 6)
-                        .onSubmit { if !paused && !note.isEmpty { control("update", note: draft) } }
+                    MoriMacComposerTextView(
+                        text: $draft,
+                        placeholder: prompt,
+                        fontSize: 13.5,
+                        minHeight: 24,
+                        maxHeight: 140,
+                        sendMode: sendMode,
+                        isSending: false,
+                        onFocusChange: { composerFocused = $0 },
+                        onSubmit: {
+                            let clean = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !paused && !clean.isEmpty { control("update", note: draft) }
+                        }
+                    )
+                    .padding(.vertical, 4)
                     if !note.isEmpty && !paused {
                         Button { control("update", note: draft) } label: {
                             Image(systemName: "arrow.up").font(.system(size: 13, weight: .medium))
                                 .foregroundStyle(MoriStyle.canvas).frame(width: 27, height: 27).background(store.accent.color, in: Circle())
                         }.buttonStyle(.plain).help(zh ? "提交补充" : "Send instructions")
                     }
-                }.padding(.leading, 13).padding(.trailing, 8).padding(.vertical, 6).moriComposer(active: composing, radius: 14)
+                }.padding(.leading, 10).padding(.trailing, 8).padding(.vertical, 5).moriComposer(active: composerFocused, radius: 14)
             }
             HStack(spacing: 10) {
                 Button(zh ? "取消任务" : "Cancel task") { confirmCancel = true }.foregroundStyle(MoriStyle.quiet)
@@ -425,18 +548,48 @@ struct MoriTaskDetail: View {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(entries) { entry in
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(actionName(entry)).textSelection(.enabled).help(entry.toolName ?? "")
-                            Text(workStatus(entry.status ?? "—", zh) + (entry.sideEffect == true ? (zh ? " · 外部操作" : " · External action") : ""))
-                                .foregroundStyle(MoriStyle.secondary)
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(entry.status == "failed" ? MoriStyle.danger : (entry.status == "completed" ? store.accent.color : Color.orange))
+                                    .frame(width: 5.5, height: 5.5)
+                                Text(actionName(entry)).fontWeight(.medium).textSelection(.enabled).help(entry.toolName ?? "")
+                                Spacer(minLength: 4)
+                                Text(workStatus(entry.status ?? "—", zh))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(entry.status == "failed" ? MoriStyle.danger : MoriStyle.quiet)
+                            }
+                            if let summary = executionDetailSummary(entry), !summary.isEmpty {
+                                Text(summary)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(MoriStyle.secondary)
+                                    .lineLimit(3)
+                                    .textSelection(.enabled)
+                            }
+                            if entry.sideEffect == true {
+                                Text(zh ? "外部写操作" : "External write action")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(MoriStyle.quiet)
+                            }
                             if let error = entry.errorText { Text(error).foregroundStyle(MoriStyle.danger).textSelection(.enabled) }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.vertical, 6).padding(.horizontal, 10)
+                        .padding(.vertical, 7).padding(.horizontal, 10)
                         .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .font(.system(size: 12))
                     }
                 }
             }
         }
+    }
+
+    private func executionDetailSummary(_ entry: WorkExecutionDTO) -> String? {
+        if let args = entry.args {
+            for key in ["path", "command", "cmd", "query", "url", "title", "goal"] {
+                if let val = args[key]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !val.isEmpty {
+                    return val.count > 120 ? String(val.prefix(119)) + "…" : val
+                }
+            }
+        }
+        return nil
     }
 }

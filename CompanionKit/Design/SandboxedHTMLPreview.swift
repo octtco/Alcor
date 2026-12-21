@@ -214,31 +214,56 @@ public struct HTMLArtifactCard: View {
 
 // MARK: - Cross-Platform Sandboxed WKWebView
 
+private final class WeakHTMLScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var delegate: WKScriptMessageHandler?
+    init(delegate: WKScriptMessageHandler) { self.delegate = delegate }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        delegate?.userContentController(userContentController, didReceive: message)
+    }
+}
+
 #if os(macOS)
+/// WKWebView subclass that forwards vertical scroll-wheel events to its parent SwiftUI ScrollView
+/// when inline vertical scrolling is disabled, preventing embedded previews/cards from trapping chat scroll.
+final class PassthroughScrollWKWebView: WKWebView {
+    var passthroughVerticalScroll: Bool = true
+
+    override func scrollWheel(with event: NSEvent) {
+        if passthroughVerticalScroll, abs(event.scrollingDeltaY) >= abs(event.scrollingDeltaX) {
+            nextResponder?.scrollWheel(with: event)
+            return
+        }
+        super.scrollWheel(with: event)
+    }
+}
+
 private struct SandboxedHTMLWebView: NSViewRepresentable {
     let html: String
     let allowVerticalScroll: Bool
     let onHeightChange: (CGFloat) -> Void
 
     func makeCoordinator() -> HTMLWebViewCoordinator { HTMLWebViewCoordinator(onHeightChange: onHeightChange) }
-    func makeNSView(context: Context) -> WKWebView {
+    func makeNSView(context: Context) -> PassthroughScrollWKWebView {
         let config = WKWebViewConfiguration()
-        config.userContentController.add(context.coordinator, name: "paHeight")
+        config.userContentController.add(WeakHTMLScriptMessageHandler(delegate: context.coordinator), name: "paHeight")
         // Block file:// cross-access inside arbitrary LLM-generated HTML previews.
         config.preferences.setValue(false, forKey: "allowFileAccessFromFileURLs")
-        let webView = WKWebView(frame: .zero, configuration: config)
+        let webView = PassthroughScrollWKWebView(frame: .zero, configuration: config)
+        webView.passthroughVerticalScroll = !allowVerticalScroll
         webView.navigationDelegate = context.coordinator
         webView.setValue(false, forKey: "drawsBackground")
         context.coordinator.lastLoadedHTML = html
         webView.loadHTMLString(html, baseURL: nil)
         return webView
     }
-    func updateNSView(_ webView: WKWebView, context: Context) {
+    func updateNSView(_ webView: PassthroughScrollWKWebView, context: Context) {
         context.coordinator.onHeightChange = onHeightChange
+        webView.passthroughVerticalScroll = !allowVerticalScroll
         if context.coordinator.lastLoadedHTML != html { context.coordinator.lastLoadedHTML = html; webView.loadHTMLString(html, baseURL: nil) }
     }
-    static func dismantleNSView(_ nsView: WKWebView, coordinator: HTMLWebViewCoordinator) {
+    static func dismantleNSView(_ nsView: PassthroughScrollWKWebView, coordinator: HTMLWebViewCoordinator) {
         nsView.configuration.userContentController.removeScriptMessageHandler(forName: "paHeight")
+        nsView.navigationDelegate = nil
     }
 }
 #else
@@ -250,7 +275,7 @@ private struct SandboxedHTMLWebView: UIViewRepresentable {
     func makeCoordinator() -> HTMLWebViewCoordinator { HTMLWebViewCoordinator(onHeightChange: onHeightChange) }
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
-        config.userContentController.add(context.coordinator, name: "paHeight")
+        config.userContentController.add(WeakHTMLScriptMessageHandler(delegate: context.coordinator), name: "paHeight")
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
         webView.isOpaque = false; webView.backgroundColor = .clear; webView.scrollView.backgroundColor = .clear

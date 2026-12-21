@@ -106,7 +106,7 @@ struct MoriLibraryInspector: View {
         }
         if !state.editing {
             Button { state.editing = true } label: {
-                Label(zh ? "在中间栏编辑（If-Match 保护）" : "Edit in place (If-Match)", systemImage: "square.and.pencil")
+                Label(zh ? "在中间栏编辑（自动防冲突）" : "Edit in place (conflict-safe)", systemImage: "square.and.pencil")
                     .font(.system(size: 12.5)).foregroundStyle(store.accent.textColor)
             }.buttonStyle(.plain)
         }
@@ -456,7 +456,7 @@ struct MoriInlineEditor: View {
                     }
                     HStack(spacing: 14) {
                         if saving { ProgressView().controlSize(.mini) }
-                        else if changed { Text(zh ? "未保存 · If-Match 校验已启用" : "Unsaved · If-Match enabled").font(.system(size: 12)).foregroundStyle(MoriStyle.quiet) }
+                        else if changed { Text(zh ? "未保存 · 已开启防冲突保护" : "Unsaved · conflict protection on").font(.system(size: 12)).foregroundStyle(MoriStyle.quiet) }
                         Spacer()
                         Button(zh ? "取消" : "Cancel") { state.requestExitEdit() }
                             .foregroundStyle(MoriStyle.secondary)

@@ -3092,10 +3092,76 @@ private struct MoriIOSPrivacySettingsView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     MoriSettingsChapterTitle(text: MoriIOSSettingsCategory.privacy.title(zh))
 
+                    // Group 0: Permission Policy v2 (Trust Mode & Remembered Rules)
+                    MoriSettingsGroup(
+                        title: zh ? "授权默契模式" : "Permission Trust Mode",
+                        caption: zh ? "控制日常操作自动放行程度；删除、支付、登录与密钥路径始终需要你确认。" : "Controls automatic approvals; delete, payment, login, and secrets always ask."
+                    ) {
+                        let currentProfile = store.permissionPolicy?.profile ?? "balanced"
+                        HStack(spacing: 8) {
+                            ForEach([
+                                ("strict", zh ? "谨慎" : "Strict"),
+                                ("balanced", zh ? "平衡" : "Balanced"),
+                                ("autonomous", zh ? "自主" : "Autonomous")
+                            ], id: \.0) { item in
+                                let selected = currentProfile == item.0
+                                Button {
+                                    Task { await store.updatePermissionProfile(item.0) }
+                                } label: {
+                                    Text(item.1)
+                                        .font(.system(size: 13.5, weight: selected ? .semibold : .regular))
+                                        .foregroundStyle(selected ? MoriStyle.canvas : MoriStyle.ink)
+                                        .frame(maxWidth: .infinity)
+                                        .frame(height: 36)
+                                        .background(selected ? store.accent.color : MoriStyle.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(store.isUpdatingPermissionProfile || !store.connectionState.isConnected)
+                            }
+                        }
+                        .padding(.vertical, 8)
+
+                        let rules = store.permissionPolicy?.rules ?? []
+                        if !rules.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(zh ? "已记住的规则（\(rules.count)）" : "Remembered rules (\(rules.count))")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(MoriStyle.quiet)
+                                ForEach(rules) { rule in
+                                    let busy = store.busyPermissionRuleIds.contains(rule.id)
+                                    HStack(spacing: 8) {
+                                        Text(rule.decision == "deny" ? (zh ? "拒绝" : "Deny") : (rule.decision == "allow" ? (zh ? "允许" : "Allow") : (zh ? "询问" : "Ask")))
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(rule.decision == "deny" ? MoriStyle.danger : store.accent.textColor)
+                                        Text(rule.pattern)
+                                            .font(.system(size: 12.5, design: .monospaced))
+                                            .foregroundStyle(MoriStyle.ink)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        Spacer(minLength: 4)
+                                        if busy {
+                                            ProgressView().controlSize(.mini)
+                                        } else {
+                                            Button(zh ? "撤销" : "Revoke") {
+                                                Task { await store.deletePermissionRule(id: rule.id) }
+                                            }
+                                            .buttonStyle(.plain)
+                                            .font(.system(size: 12.5, weight: .medium))
+                                            .foregroundStyle(MoriStyle.danger)
+                                        }
+                                    }
+                                    .padding(.vertical, 4)
+                                }
+                            }
+                            .padding(.top, 4)
+                        }
+                    }
+
                     // Group 1: 浏览器控制
                     MoriSettingsGroup(
                         title: zh ? "浏览器控制" : "Browser control",
-                        caption: zh ? "登录、验证码与支付始终由你在浏览器中完成。" : "Sign-in, CAPTCHA, and payments are always handled by you in the browser."
+                        caption: zh ? "登录、验证码与支付始终由你在浏览器中完成。" : "Sign-in, CAPTCHA, and payments are always handled by you in the browser.",
+                        topSpacing: 34
                     ) {
                         HStack(spacing: 10) {
                             let available = store.browserStatus?.available == true

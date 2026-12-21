@@ -81,7 +81,7 @@ final class MoriDisplayClock {
                     self?.task = nil
                     return
                 }
-                try? await Task.sleep(for: .milliseconds(8))
+                try? await Task.sleep(for: .milliseconds(16))
             }
         }
     }
@@ -1176,8 +1176,20 @@ struct MoriThinking: View {
         return p
     }()
 
+    #if os(macOS)
+    @Environment(\.controlActiveState) private var controlActiveState
+    #endif
+
+    private var isWindowActive: Bool {
+        #if os(macOS)
+        return controlActiveState == .key || controlActiveState == .active
+        #else
+        return phase == .active
+        #endif
+    }
+
     var body: some View {
-        let running = file == nil && !still && phase == .active && surfaceVisible
+        let running = file == nil && !still && phase == .active && isWindowActive && surfaceVisible
         Group {
             if running {
                 let layout = MoriThinkingGlyphCache.layout(compact: compact)
@@ -1187,12 +1199,12 @@ struct MoriThinking: View {
                 if let fixed = MoriThinkingDebugClock.fixedElapsed {
                     animatedStage(layout: layout, elapsed: fixed, tones: tones, floral: floral)
                 } else {
-                    TimelineView(.animation(minimumInterval: 1 / 60)) { tick in
+                    TimelineView(.animation(minimumInterval: 1 / 30)) { tick in
                         animatedStage(layout: layout, elapsed: max(0, tick.date.timeIntervalSince(began)), tones: tones, floral: floral)
                     }
                 }
                 #else
-                TimelineView(.animation(minimumInterval: 1 / 60)) { tick in
+                TimelineView(.animation(minimumInterval: 1 / 30)) { tick in
                     animatedStage(layout: layout, elapsed: max(0, tick.date.timeIntervalSince(began)), tones: tones, floral: floral)
                 }
                 #endif
