@@ -50,6 +50,7 @@ import {
 } from "../execution/work_sessions.ts";
 import type { BrowserAdapter, MemoryKind, MemoryModule } from "../extensions/types.ts";
 import type { DocKey, IdentityStore } from "../identity/identity_store.ts";
+import { ModelDiscoveryError, type DiscoverModelsInput } from "../providers/model_discovery.ts";
 import type { ModelSettings, ModelSettingsManager } from "../providers/model_settings.ts";
 import { redactSecretString } from "../observability/redaction.ts";
 import { isValidTraceId, newSpanId, newTraceId, parseTraceCarrier, runWithTraceContext } from "../observability/trace_context.ts";
@@ -414,6 +415,19 @@ export async function handleMuseRoutes(req: Request, url: URL, deps: ApiRouterDe
 
   if (p === "/api/settings/models" && m === "GET") return json({ settings: deps.modelSettings.getSettings() });
   if (p === "/api/settings/models" && m === "PUT") return json({ settings: deps.modelSettings.updateSettings(await readJson<ModelSettings>(req)) });
+  if (p === "/api/settings/models/discover" && m === "POST") {
+    const body = await readJson<DiscoverModelsInput>(req);
+    try {
+      const result = await deps.modelSettings.discoverModels(body ?? {});
+      return json(result);
+    } catch (error) {
+      if (error instanceof ModelDiscoveryError) {
+        const transientSecrets = typeof body?.apiKey === "string" && body.apiKey.trim() ? [body.apiKey.trim()] : undefined;
+        return err(redactSecretString(error.message, transientSecrets).value, error.status);
+      }
+      throw error;
+    }
+  }
   if (p === "/api/settings/secrets" && m === "POST") {
     const body = await readJson<{ key?: ProviderSecretName; value?: string }>(req);
     return body.key && body.value ? json({ secret: deps.modelSettings.setSecret(body.key, body.value) }) : err("key and value required.");
