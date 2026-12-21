@@ -15,6 +15,7 @@ public enum RichMarkdownBlock: Identifiable, Equatable, Sendable {
     case table(id: Int, headers: [String], alignments: [MarkdownTableAlign], rows: [[String]])
     case codeBlock(id: Int, language: String, code: String, isClosed: Bool)
     case htmlBlock(id: Int, html: String, isSVG: Bool, isClosed: Bool)
+    case intelligentCard(id: Int, source: String, isMermaid: Bool, isClosed: Bool)
     case divider(id: Int)
 
     public struct ListEntry: Identifiable, Equatable, Sendable {
@@ -35,6 +36,7 @@ public enum RichMarkdownBlock: Identifiable, Equatable, Sendable {
              .table(let id, _, _, _),
              .codeBlock(let id, _, _, _),
              .htmlBlock(let id, _, _, _),
+             .intelligentCard(let id, _, _, _),
              .divider(let id):
             return id
         }
@@ -76,8 +78,17 @@ public enum RichMarkdownParser {
         return parsed
     }
 
+    private static func isCardOpenLine(_ lowerTrimmed: String) -> Bool {
+        guard lowerTrimmed.hasPrefix("<card") else { return false }
+        if lowerTrimmed.count == 5 { return true }
+        let next = lowerTrimmed[lowerTrimmed.index(lowerTrimmed.startIndex, offsetBy: 5)]
+        return next == ">" || next == " " || next == "\t" || next == "/"
+    }
+
     private static func findLastSafeStreamingSplit(in text: String) -> String.Index? {
         var inFence = false
+        var inCard = false
+        var inCardFence = false
         var openHTMLClosingTag: String? = nil
         var prevLineNonEmpty = false
         var lastSafeSplit: String.Index? = nil
@@ -88,8 +99,15 @@ public enum RichMarkdownParser {
             let nextIdx = lineEnd < text.endIndex ? text.index(after: lineEnd) : text.endIndex
             let line = text[idx..<lineEnd]
             let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let lowerTrim = trimmed.lowercased()
 
-            if inFence {
+            if inCard {
+                if trimmed.hasPrefix("```") {
+                    inCardFence.toggle()
+                } else if !inCardFence && lowerTrim.contains("</card>") {
+                    inCard = false
+                }
+            } else if inFence {
                 if trimmed.hasPrefix("```") {
                     inFence = false
                 }
@@ -104,8 +122,12 @@ public enum RichMarkdownParser {
                     }
                 } else if trimmed.hasPrefix("```") {
                     inFence = true
+                } else if isCardOpenLine(lowerTrim) {
+                    if !lowerTrim.contains("</card>") {
+                        inCard = true
+                        inCardFence = false
+                    }
                 } else {
-                    let lowerTrim = trimmed.lowercased()
                     if lowerTrim.hasPrefix("<!doctype html") || lowerTrim.hasPrefix("<html") {
                         if !lowerTrim.contains("</html>") { openHTMLClosingTag = "</html>" }
                     } else if lowerTrim.hasPrefix("<svg") {
@@ -148,9 +170,11 @@ public enum RichMarkdownParser {
                 continue
             }
 
-            // 1. Fenced code / H5 / SVG block (```lang ... ```)
+            // 1. Fenced code / Mermaid / H5 / SVG block (```lang ... ```)
             if trimmed.hasPrefix("```") {
+                let isIndentedFence = line.first == " " || line.first == "\t"
                 let lang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces).lowercased()
+                let openLine = line
                 idx += 1
                 var codeLines: [String] = []
                 var closed = false
@@ -165,7 +189,10 @@ public enum RichMarkdownParser {
                 }
                 let code = codeLines.joined(separator: "\n")
                 let bodyTrim = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                if lang == "html" || lang == "htm" || lang == "h5" {
+                if lang == "mermaid" && !isIndentedFence {
+                    let fenceText = closed ? "\(openLine)\n\(code)\n```" : "\(openLine)\n\(code)"
+                    blocks.append(.intelligentCard(id: allocId(), source: fenceText, isMermaid: true, isClosed: closed))
+                } else if lang == "html" || lang == "htm" || lang == "h5" {
                     blocks.append(.htmlBlock(id: allocId(), html: code, isSVG: false, isClosed: closed))
                 } else if lang == "svg" || (lang == "xml" && bodyTrim.hasPrefix("<svg")) {
                     blocks.append(.htmlBlock(id: allocId(), html: code, isSVG: true, isClosed: closed))
@@ -175,8 +202,30 @@ public enum RichMarkdownParser {
                 continue
             }
 
-            // 2. Standalone raw HTML document (<!doctype html>...</html> or <html...>...</html>)
+            // 1b. Inline Semantic Card (<card ...>...</card>) rendered via offline simple-intelligent-ui
             let lowerTrim = trimmed.lowercased()
+            if isCardOpenLine(lowerTrim) {
+                var cardLines: [String] = []
+                var closed = false
+                var inInnerFence = false
+                while idx < lines.count {
+                    let cur = lines[idx]
+                    let curTrim = cur.trimmingCharacters(in: .whitespaces)
+                    cardLines.append(cur)
+                    if curTrim.hasPrefix("```") {
+                        inInnerFence.toggle()
+                    } else if !inInnerFence && cur.lowercased().contains("</card>") {
+                        closed = true
+                        idx += 1
+                        break
+                    }
+                    idx += 1
+                }
+                blocks.append(.intelligentCard(id: allocId(), source: cardLines.joined(separator: "\n"), isMermaid: false, isClosed: closed))
+                continue
+            }
+
+            // 2. Standalone raw HTML document (<!doctype html>...</html> or <html...>...</html>)
             if lowerTrim.hasPrefix("<!doctype html") || lowerTrim.hasPrefix("<html") {
                 var htmlLines: [String] = []
                 var closed = false
@@ -441,6 +490,7 @@ public struct RichMarkdownContentView: View, Equatable {
     public let compact: Bool
     public let fontSize: CGFloat
     public let fontFamily: String
+    public let cardContext: IntelligentCardInteractionContext?
 
     public init(
         content: String,
@@ -449,7 +499,8 @@ public struct RichMarkdownContentView: View, Equatable {
         isStreaming: Bool = false,
         compact: Bool = false,
         fontSize: CGFloat? = nil,
-        fontFamily: String = "system"
+        fontFamily: String = "system",
+        cardContext: IntelligentCardInteractionContext? = nil
     ) {
         self.content = content
         self.accent = accent
@@ -458,6 +509,7 @@ public struct RichMarkdownContentView: View, Equatable {
         self.compact = compact
         self.fontSize = fontSize ?? CGFloat(MoriStyle.replySize)
         self.fontFamily = fontFamily
+        self.cardContext = cardContext
     }
 
     public var body: some View {
@@ -467,6 +519,7 @@ public struct RichMarkdownContentView: View, Equatable {
             ForEach(blocks) { block in
                 let streamingBlock: Bool = {
                     if case .htmlBlock(_, _, _, let isClosed) = block { return isStreaming && !isClosed }
+                    if case .intelligentCard = block { return isStreaming }
                     return false
                 }()
                 MarkdownBlockView(
@@ -476,7 +529,8 @@ public struct RichMarkdownContentView: View, Equatable {
                     isStreamingHTML: streamingBlock,
                     compact: compact,
                     bodySize: resolvedSize,
-                    fontFamily: fontFamily
+                    fontFamily: fontFamily,
+                    cardContext: cardContext
                 )
                 .equatable()
             }
@@ -523,6 +577,7 @@ private struct MarkdownBlockView: View, Equatable {
     let compact: Bool
     let bodySize: CGFloat
     let fontFamily: String
+    let cardContext: IntelligentCardInteractionContext?
 
     var body: some View {
         switch block {
@@ -613,6 +668,17 @@ private struct MarkdownBlockView: View, Equatable {
 
         case .htmlBlock(_, let html, let isSVG, _):
             HTMLArtifactCard(rawHTML: html, isSVG: isSVG, accent: accent, isZh: isZh, isStreaming: isStreamingHTML)
+
+        case .intelligentCard(_, let source, let isMermaid, _):
+            IntelligentCardBlockView(
+                source: source,
+                isMermaid: isMermaid,
+                isStreaming: isStreamingHTML,
+                accent: accent,
+                isZh: isZh,
+                fontSize: bodySize,
+                cardContext: cardContext
+            )
 
         case .divider:
             Rectangle()

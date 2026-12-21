@@ -704,6 +704,8 @@ public final class CompanionStore: ObservableObject {
                 if sid == mainSession?.id { setIfChanged(\.isSendingMain, true) }
                 else if isTrackedSide(sid) { setSendingSide(true, for: sid) }
             }
+        case .messageUpdated(let sid, let msg):
+            upsertMessage(sessionId: sid, message: msg)
         case .messageDelta(let sid, let mid, let delta):
             enqueueTextDelta(sessionId: sid, messageId: mid, delta: delta)
         case .messageReasoningDelta(let sid, let mid, let delta):

@@ -298,6 +298,7 @@ public final class AssistantAPIClient: @unchecked Sendable {
         let traceId = http.value(forHTTPHeaderField: "X-Trace-Id") ?? http.value(forHTTPHeaderField: "X-Mori-Trace-Id")
         recordServerTraceId(traceId)
         if http.statusCode == 409,
+           !allowNon2xxStatusCodes.contains(409),
            let payload = try? JSONDecoder().decode(ConflictPayloadDTO.self, from: data),
            payload.conflict == true {
             throw AssistantAPIError.conflict(payload)
@@ -384,6 +385,48 @@ public final class AssistantAPIClient: @unchecked Sendable {
     public func abortSession(baseURL: String, sessionId: String) async throws -> Bool {
         let res: AbortSessionResponseDTO = try await request(baseURL: baseURL, path: "/api/sessions/\(encodePath(sessionId))/abort", method: "POST")
         return res.aborted == true
+    }
+
+    public func updateCardValues(
+        baseURL: String,
+        sessionId: String,
+        messageId: String,
+        digest: String,
+        values: [String: Any],
+        version: Int? = nil
+    ) async throws -> (statusCode: Int, response: CardValuesUpdateResponseDTO) {
+        var body: [String: Any] = ["values": values]
+        if let version { body["version"] = version }
+        let res = try await authorizedRequestWithMeta(
+            baseURL: baseURL,
+            path: "/api/sessions/\(encodePath(sessionId))/messages/\(encodePath(messageId))/cards/\(encodePath(digest))/values",
+            method: "PATCH",
+            body: body,
+            allowNon2xxStatusCodes: [400, 404, 409]
+        )
+        let decoded = try JSONDecoder().decode(CardValuesUpdateResponseDTO.self, from: res.data)
+        return (res.statusCode, decoded)
+    }
+
+    public func submitCardAction(
+        baseURL: String,
+        sessionId: String,
+        messageId: String,
+        digest: String,
+        actionPayload: [String: Any],
+        locale: String
+    ) async throws -> (statusCode: Int, response: CardActionSubmitResponseDTO) {
+        var body = actionPayload
+        body["locale"] = locale
+        let res = try await authorizedRequestWithMeta(
+            baseURL: baseURL,
+            path: "/api/sessions/\(encodePath(sessionId))/messages/\(encodePath(messageId))/cards/\(encodePath(digest))/action",
+            method: "POST",
+            body: body,
+            allowNon2xxStatusCodes: [400, 404, 409]
+        )
+        let decoded = try JSONDecoder().decode(CardActionSubmitResponseDTO.self, from: res.data)
+        return (res.statusCode, decoded)
     }
 
     // MARK: - Side Chats
@@ -1154,6 +1197,9 @@ public final class AssistantWebSocketClient: @unchecked Sendable {
         case "message.created":
             guard let sid = root["sessionId"] as? String, let msg = decode("message", as: MessageDTO.self) else { return nil }
             return .messageCreated(sessionId: sid, message: msg)
+        case "message.updated":
+            guard let sid = root["sessionId"] as? String, let msg = decode("message", as: MessageDTO.self) else { return nil }
+            return .messageUpdated(sessionId: sid, message: msg)
         case "message.delta":
             guard let sid = root["sessionId"] as? String, let mid = root["messageId"] as? String, let d = root["delta"] as? String else { return nil }
             return .messageDelta(sessionId: sid, messageId: mid, delta: d)

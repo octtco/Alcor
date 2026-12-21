@@ -1,0 +1,92 @@
+/* Mori Porcelain Design Tokens mapped onto simple-intelligent-ui (--siu-*) */
+:root {
+  color-scheme: light;
+  --siu-font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+  --siu-bg: transparent;
+  --siu-panel: #f7f6f3;
+  --siu-card: #fbfaf8;
+  --siu-surface: #f2f1ed;
+  --siu-field: #ffffff;
+  --siu-input-bg: #ffffff;
+  --siu-inner-bg: #f6f5f2;
+  --siu-line: rgba(29, 29, 36, 0.08);
+  --siu-border: rgba(29, 29, 36, 0.09);
+  --siu-divider: rgba(29, 29, 36, 0.07);
+  --siu-inner-line: rgba(29, 29, 36, 0.07);
+  --siu-text: #1c1c1e;
+  --siu-text2: rgba(28, 28, 30, 0.68);
+  --siu-text3: rgba(28, 28, 30, 0.44);
+  --siu-r-card: 16px;
+  --siu-r-lg: 12px;
+  --siu-r-md: 10px;
+  --siu-card-width: 100%;
+  --siu-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.03), 0 0 0 0.5px rgba(28, 28, 30, 0.07);
+  --siu-accent: #5b6ee1;
+  --siu-control: #5b6ee1;
+  --siu-slider-fill: #5b6ee1;
+  --siu-focus: rgba(91, 110, 225, 0.32);
+}
+
+html.dark,
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --siu-bg: transparent;
+  --siu-panel: #1c1c1f;
+  --siu-card: #1f1f23;
+  --siu-surface: #27272c;
+  --siu-field: #1a1a1d;
+  --siu-input-bg: #1a1a1d;
+  --siu-inner-bg: #25252a;
+  --siu-line: rgba(255, 255, 255, 0.09);
+  --siu-border: rgba(255, 255, 255, 0.11);
+  --siu-divider: rgba(255, 255, 255, 0.08);
+  --siu-inner-line: rgba(255, 255, 255, 0.08);
+  --siu-text: #f3f3f5;
+  --siu-text2: rgba(243, 243, 245, 0.72);
+  --siu-text3: rgba(243, 243, 245, 0.46);
+  --siu-card-shadow: 0 2px 8px rgba(0, 0, 0, 0.24), 0 0 0 0.5px rgba(255, 255, 255, 0.09);
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  background: transparent;
+  color: var(--siu-text);
+  font-family: var(--siu-font-family);
+  -webkit-font-smoothing: antialiased;
+  -webkit-text-size-adjust: 100%;
+  overscroll-behavior: none;
+}
+
+body.mori-inline {
+  overflow: hidden;
+}
+
+body.mori-expanded {
+  padding: 16px;
+  box-sizing: border-box;
+  overflow: auto;
+}
+
+#root {
+  width: 100%;
+  padding: 2px 1px 4px 1px;
+  box-sizing: border-box;
+}
+
+.mori-siu-root {
+  width: 100%;
+}
+
+.mori-siu-root .hc {
+  width: 100%;
+  max-width: 100%;
+  margin: 0;
+}
+
+/* Keep scrollbars invisible on macOS/iOS WKWebView matching Mori aesthetic */
+::-webkit-scrollbar {
+  display: none;
+}

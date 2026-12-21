@@ -23,6 +23,11 @@ targets:
     sources:
       - path: MacApp
       - path: CompanionKit
+        excludes:
+          - "Resources/SimpleIntelligentUI/**"
+      - path: CompanionKit/Resources/SimpleIntelligentUI
+        type: folder
+        buildPhase: resources
     info:
       path: MacApp/Info.plist
       properties:
@@ -58,6 +63,11 @@ targets:
     sources:
       - path: CompanionApp
       - path: CompanionKit
+        excludes:
+          - "Resources/SimpleIntelligentUI/**"
+      - path: CompanionKit/Resources/SimpleIntelligentUI
+        type: folder
+        buildPhase: resources
       - path: Shared
     info:
       path: CompanionApp/Info.plist

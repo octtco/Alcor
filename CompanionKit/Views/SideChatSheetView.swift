@@ -700,7 +700,8 @@ public struct SideChatSheetView: View {
                         isStreaming: streaming,
                         compact: true,
                         fontSize: CGFloat(moriFontSize),
-                        fontFamily: moriFontFamily
+                        fontFamily: moriFontFamily,
+                        cardContext: inlineCardContext(for: msg, store: store)
                     )
                         .equatable()
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1048,7 +1049,8 @@ private struct SideChatMessageRowView: View, Equatable {
                         isStreaming: streaming,
                         compact: false,
                         fontSize: fontSize,
-                        fontFamily: fontFamily
+                        fontFamily: fontFamily,
+                        cardContext: inlineCardContext(for: message, store: store)
                     )
                     .equatable()
                     .frame(maxWidth: .infinity, alignment: .leading)

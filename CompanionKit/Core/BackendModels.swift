@@ -664,6 +664,16 @@ public struct MessageDTO: Codable, Identifiable, Equatable, Sendable {
     public var isProactive: Bool { metadata?["proactive"]?.boolValue == true }
     public var isWorkerDigest: Bool { metadata?["workerDigest"] != nil }
 
+    /// Serialized JSON dictionary of `metadata["cardRecords"]` keyed by card digest for offline `simple-intelligent-ui` host.
+    public var cardRecordsJSONString: String? {
+        guard let val = metadata?["cardRecords"],
+              let data = try? JSONEncoder().encode(val),
+              let str = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return str
+    }
+
     public var workClarificationSessionId: String? { metadata?["workClarification"]?.objectValue?["workSessionId"]?.stringValue }
     public var workerDigestSessionId: String? { metadata?["workerDigest"]?.objectValue?["workSessionId"]?.stringValue }
     public var workerDigestStatus: String? {
@@ -1792,6 +1802,25 @@ public struct LiveToolActivityItem: Identifiable, Equatable, Sendable {
     public var stepStatus: TraceStepStatus { TraceStepStatus.fromBackend(status) }
 }
 
+public struct CardValuesUpdateResponseDTO: Codable, Sendable {
+    public let record: JSONValue?
+    public let message: MessageDTO?
+    public let conflict: Bool?
+    public let conflictRecord: JSONValue?
+    public let error: String?
+}
+
+public struct CardActionSubmitResponseDTO: Codable, Sendable {
+    public let record: JSONValue?
+    public let message: MessageDTO?
+    public let userMessage: MessageDTO?
+    public let answerText: String?
+    public let traceId: String?
+    public let conflict: Bool?
+    public let conflictRecord: JSONValue?
+    public let error: String?
+}
+
 // MARK: - Core WebSocket Runtime Stream Events
 
 public enum RuntimeStreamEvent: Sendable {
@@ -1799,6 +1828,7 @@ public enum RuntimeStreamEvent: Sendable {
     case toolCompleted(sessionId: String, messageId: String, callId: String, toolName: String, status: String, detail: String?, approval: ApprovalDTO?)
     case messagesSuperseded(sessionId: String, messageIds: [String])
     case messageCreated(sessionId: String, message: MessageDTO)
+    case messageUpdated(sessionId: String, message: MessageDTO)
     case messageDelta(sessionId: String, messageId: String, delta: String)
     case messageReasoningDelta(sessionId: String, messageId: String, delta: String)
     case messageCompleted(sessionId: String, message: MessageDTO)

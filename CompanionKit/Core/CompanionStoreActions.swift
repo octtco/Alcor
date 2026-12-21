@@ -292,6 +292,76 @@ public extension CompanionStore {
         return await dispatchMessage(raw, sessionId: sid, isSide: true)
     }
 
+    func updateInlineCardValues(sessionId: String, messageId: String, digest: String, values: [String: Any], version: Int?) async {
+        let expectedServer = serverURL
+        do {
+            let (status, res) = try await api.updateCardValues(
+                baseURL: expectedServer,
+                sessionId: sessionId,
+                messageId: messageId,
+                digest: digest,
+                values: values,
+                version: version
+            )
+            guard serverURL == expectedServer else { return }
+            if status == 200, let updated = res.message {
+                upsertMessage(sessionId: sessionId, message: updated)
+            } else if status == 400, let err = res.error {
+                showToast(err)
+            }
+        } catch {
+            // Silent draft save failure should never interrupt reading.
+        }
+    }
+
+    func submitInlineCardAction(sessionId: String, messageId: String, digest: String, req: [String: Any]) async -> IntelligentCardActionOutcome {
+        let expectedServer = serverURL
+        let locale = language == .zh ? "zh" : "en"
+        do {
+            let (status, res) = try await api.submitCardAction(
+                baseURL: expectedServer,
+                sessionId: sessionId,
+                messageId: messageId,
+                digest: digest,
+                actionPayload: req,
+                locale: locale
+            )
+            guard serverURL == expectedServer else {
+                return IntelligentCardActionOutcome(ok: false, message: language == .zh ? "服务地址已切换" : "Server changed")
+            }
+            if let updated = res.message {
+                upsertMessage(sessionId: sessionId, message: updated)
+            }
+            if status == 200 || status == 202 {
+                if let userMsg = res.userMessage {
+                    upsertMessage(sessionId: sessionId, message: userMsg)
+                }
+                if sessionId == mainSession?.id {
+                    isSendingMain = true
+                } else {
+                    setSendingSide(true, for: sessionId)
+                }
+                return IntelligentCardActionOutcome(ok: true)
+            }
+            if status == 409 {
+                let conflictJSON: String? = res.conflictRecord.flatMap { val in
+                    (try? JSONEncoder().encode(val)).flatMap { String(data: $0, encoding: .utf8) }
+                }
+                return IntelligentCardActionOutcome(
+                    ok: false,
+                    message: res.error ?? (language == .zh ? "卡片状态已更新" : "Card already updated"),
+                    conflictRecordJSON: conflictJSON
+                )
+            }
+            return IntelligentCardActionOutcome(
+                ok: false,
+                message: res.error ?? (language == .zh ? "提交失败，请重试" : "Submission failed")
+            )
+        } catch {
+            return IntelligentCardActionOutcome(ok: false, message: error.localizedDescription)
+        }
+    }
+
     private func mergeRestored<T>(_ items: [T], into target: inout [T], key: (T) -> String) {
         for item in items.reversed() where !target.contains(where: { key($0) == key(item) }) { target.insert(item, at: 0) }
     }

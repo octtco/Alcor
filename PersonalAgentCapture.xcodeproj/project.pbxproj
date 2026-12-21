@@ -22,6 +22,7 @@
 		1FBC5D7A1705876BE79F56D1 /* MoriIOSWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8D113510B300F098A54803D /* MoriIOSWorkspace.swift */; };
 		214000393CC3835997222493 /* MoriIOSDeviceSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 506098B2C147BF58752CD67B /* MoriIOSDeviceSettings.swift */; };
 		218A8C6764FD7349F512B6B7 /* MoriMacShell.swift in Sources */ = {isa = PBXBuildFile; fileRef = 375149E5324C3AF842C2E07F /* MoriMacShell.swift */; };
+		2526730EEC2E564470D87D7E /* SimpleIntelligentUI in Resources */ = {isa = PBXBuildFile; fileRef = C81139DF2D33060195EE0BAC /* SimpleIntelligentUI */; };
 		25C5E91863556FFD5034FE71 /* CompanionContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5C25A71E497FA7C31F878D8 /* CompanionContentView.swift */; };
 		25F3B8C89E95FA5147027D87 /* PhoneConnectivityManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 55E94DE38F8C3D78FE9DA6E3 /* PhoneConnectivityManager.swift */; };
 		265E3279796F0ED2330996A9 /* DialogueStreamView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7805DD8ED9C7ECE674A1DB6D /* DialogueStreamView.swift */; };
@@ -35,6 +36,7 @@
 		2DC87E877E9CDAFDEF6BDE17 /* FamilyTraceCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD9FC9596A4EBB2FDA50D74A /* FamilyTraceCard.swift */; };
 		2ED577888E8AEB462AF569A8 /* MoriMotion.swift in Sources */ = {isa = PBXBuildFile; fileRef = CEC311EF2410A5A33D331EA2 /* MoriMotion.swift */; };
 		3460FFD48A1BA6BC0A75FAD6 /* CompanionStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F073EADBAAF1E5A22DC373E4 /* CompanionStore.swift */; };
+		381647D1B75C93C94C77612A /* IntelligentCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8FE51DF3D7DB53CC7827F3CB /* IntelligentCardView.swift */; };
 		38769FAC564FF7E2CE9DE39A /* MoriAcpPoolSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5AF683983513864F143AABDB /* MoriAcpPoolSection.swift */; };
 		3A4AAD2E5505973319125D1D /* MoriIOSDrawers.swift in Sources */ = {isa = PBXBuildFile; fileRef = 31C64869BE7D0E6DB20B8420 /* MoriIOSDrawers.swift */; };
 		3D3CBBEB4AB5B99C6F80BAEA /* MoriIOSSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBAF1F54D3B20DDA0BBA3C15 /* MoriIOSSettings.swift */; };
@@ -71,6 +73,7 @@
 		7FFE81BE9F3D325D8C025535 /* CaptureModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 450F9A992E2278512DEB84B5 /* CaptureModels.swift */; };
 		83220DCD9DA54D2BD0047288 /* SandboxedHTMLPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 12F45A54F7C7FE45D53315D1 /* SandboxedHTMLPreview.swift */; };
 		844B28D30B477D27829F7144 /* HealthKitManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3D0E09B2D6B1EA0BBF23DB48 /* HealthKitManager.swift */; };
+		86E21FF50B01C7119A4D6097 /* IntelligentCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8FE51DF3D7DB53CC7827F3CB /* IntelligentCardView.swift */; };
 		87F7A96B6BB767922395111F /* MoriIOSMessageActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF148B0A79BEA2EE7FB77E16 /* MoriIOSMessageActions.swift */; };
 		88BC662E917C2655AFF0B9C6 /* MoriMark.swift in Sources */ = {isa = PBXBuildFile; fileRef = 595584EB92A8943F29C511C6 /* MoriMark.swift */; };
 		899E25F2136237291956127B /* SandboxedHTMLPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 12F45A54F7C7FE45D53315D1 /* SandboxedHTMLPreview.swift */; };
@@ -88,6 +91,7 @@
 		AC97EA137EA31130801CC3EA /* MoriContextWorkspaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 606B7920E095BFECC93F500B /* MoriContextWorkspaceView.swift */; };
 		ACF357D41C1694AA0527D17A /* ChromaticTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = D68BDD9FB1DD964627FDF62D /* ChromaticTheme.swift */; };
 		AF839239963F240863CF296C /* MoriIOSComposer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6AA6BF9CA6D94A5A22BF93D6 /* MoriIOSComposer.swift */; };
+		B5B6529ADA6BF89472126B17 /* SimpleIntelligentUI in Resources */ = {isa = PBXBuildFile; fileRef = C81139DF2D33060195EE0BAC /* SimpleIntelligentUI */; };
 		B7BBDDEA5D5022633B41AD07 /* MoriIOSDrawers.swift in Sources */ = {isa = PBXBuildFile; fileRef = 31C64869BE7D0E6DB20B8420 /* MoriIOSDrawers.swift */; };
 		B98C6744235C4966DEFB68C0 /* MoriStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE0D5C992A0CA48ACEC36132 /* MoriStyle.swift */; };
 		BC516832CBEBE99181308F6C /* CompanionHubView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 46E9450C247213184B1809BF /* CompanionHubView.swift */; };
@@ -179,17 +183,18 @@
 		5F47CDC46A00B12619FA4D72 /* PersonalAgentMac.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = PersonalAgentMac.entitlements; sourceTree = "<group>"; };
 		606B7920E095BFECC93F500B /* MoriContextWorkspaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoriContextWorkspaceView.swift; sourceTree = "<group>"; };
 		62088154A592E2B0033B83AA /* CompanionStoreActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanionStoreActions.swift; sourceTree = "<group>"; };
+		64EBE6C689AF49B2C9BCECAD /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
 		6571D955B026A79EBEE07395 /* InlineApprovalCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InlineApprovalCard.swift; sourceTree = "<group>"; };
 		6590AD031896B7FEB851BEAF /* WatchConnectivityManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchConnectivityManager.swift; sourceTree = "<group>"; };
 		692CFD11EA4D5E2D24C82554 /* MessageImageStrip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageImageStrip.swift; sourceTree = "<group>"; };
 		6AA6BF9CA6D94A5A22BF93D6 /* MoriIOSComposer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoriIOSComposer.swift; sourceTree = "<group>"; };
 		6B8D418548A332919FBDA4C7 /* OutboxStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutboxStore.swift; sourceTree = "<group>"; };
 		6E05E06143C53736AE5E1DE4 /* MoriReminder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoriReminder.swift; sourceTree = "<group>"; };
-		7488FEB68B6E4F4DFF6F72FC /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
 		7805DD8ED9C7ECE674A1DB6D /* DialogueStreamView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DialogueStreamView.swift; sourceTree = "<group>"; };
 		88CE48D12FC117E9059D4E75 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		89307EC0C70130C62F9F1D1F /* MoriDeviceNodesSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoriDeviceNodesSection.swift; sourceTree = "<group>"; };
 		8B9FC45B964F58A982B9F857 /* CosmosSegmentedTabs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CosmosSegmentedTabs.swift; sourceTree = "<group>"; };
+		8FE51DF3D7DB53CC7827F3CB /* IntelligentCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IntelligentCardView.swift; sourceTree = "<group>"; };
 		9196B61F06FA2984D9F090DB /* CustomPromptModals.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CustomPromptModals.swift; sourceTree = "<group>"; };
 		96BC3C786E015A824C9252A8 /* ThinkingSummaryPill.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThinkingSummaryPill.swift; sourceTree = "<group>"; };
 		97015088D4194C3D3B0483C8 /* MoriWorkspace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoriWorkspace.swift; sourceTree = "<group>"; };
@@ -211,6 +216,7 @@
 		C5C25A71E497FA7C31F878D8 /* CompanionContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanionContentView.swift; sourceTree = "<group>"; };
 		C61804E2E01CDCAAAFC9A436 /* PersonalAgentCompanionApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PersonalAgentCompanionApp.swift; sourceTree = "<group>"; };
 		C6BAD6930D0D6CE153D35BD1 /* MoriLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoriLibrary.swift; sourceTree = "<group>"; };
+		C81139DF2D33060195EE0BAC /* SimpleIntelligentUI */ = {isa = PBXFileReference; lastKnownFileType = folder; name = SimpleIntelligentUI; path = CompanionKit/Resources/SimpleIntelligentUI; sourceTree = SOURCE_ROOT; };
 		CEC311EF2410A5A33D331EA2 /* MoriMotion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoriMotion.swift; sourceTree = "<group>"; };
 		D1D25046F3A7D08F74031A16 /* SyncUploader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncUploader.swift; sourceTree = "<group>"; };
 		D578213A631D76B27617CB74 /* RichMarkdownView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RichMarkdownView.swift; sourceTree = "<group>"; };
@@ -237,6 +243,7 @@
 				975BC4AB0E43B1BA03A0701A /* DiaMiniStack.swift */,
 				AD9FC9596A4EBB2FDA50D74A /* FamilyTraceCard.swift */,
 				6571D955B026A79EBEE07395 /* InlineApprovalCard.swift */,
+				8FE51DF3D7DB53CC7827F3CB /* IntelligentCardView.swift */,
 				692CFD11EA4D5E2D24C82554 /* MessageImageStrip.swift */,
 				D578213A631D76B27617CB74 /* RichMarkdownView.swift */,
 				12F45A54F7C7FE45D53315D1 /* SandboxedHTMLPreview.swift */,
@@ -255,15 +262,6 @@
 				9AE3B241DE49FAF297FDEADE /* PersonalAgentWatch.app */,
 			);
 			name = Products;
-			sourceTree = "<group>";
-		};
-		1D66D9A022E33A23BA8F3594 /* personal-agent-apps-standalone */ = {
-			isa = PBXGroup;
-			children = (
-				7488FEB68B6E4F4DFF6F72FC /* Signing.xcconfig */,
-			);
-			name = "personal-agent-apps-standalone";
-			path = .;
 			sourceTree = "<group>";
 		};
 		21AADEE26A86A88D59780350 /* CompanionKit */ = {
@@ -321,10 +319,11 @@
 		58F04C19B1869D89F98C1171 = {
 			isa = PBXGroup;
 			children = (
+				C81139DF2D33060195EE0BAC /* SimpleIntelligentUI */,
 				C7AC73382B10DE6CE0C678B9 /* CompanionApp */,
 				21AADEE26A86A88D59780350 /* CompanionKit */,
 				45FD589E643499C172EB922F /* MacApp */,
-				1D66D9A022E33A23BA8F3594 /* personal-agent-apps-standalone */,
+				A95756159BED571BD6796AF8 /* personal-agent-apps */,
 				9E6D1D90DDE01477128EE45E /* Shared */,
 				A66BFDBA79E99B72BC2CA109 /* WatchApp */,
 				0FB729A4E35298D65E9AE059 /* Products */,
@@ -381,6 +380,15 @@
 			path = WatchApp;
 			sourceTree = "<group>";
 		};
+		A95756159BED571BD6796AF8 /* personal-agent-apps */ = {
+			isa = PBXGroup;
+			children = (
+				64EBE6C689AF49B2C9BCECAD /* Signing.xcconfig */,
+			);
+			name = "personal-agent-apps";
+			path = .;
+			sourceTree = "<group>";
+		};
 		C7AC73382B10DE6CE0C678B9 /* CompanionApp */ = {
 			isa = PBXGroup;
 			children = (
@@ -416,6 +424,13 @@
 				A8D113510B300F098A54803D /* MoriIOSWorkspace.swift */,
 			);
 			path = iOS;
+			sourceTree = "<group>";
+		};
+		"TEMP_9EA47D97-3179-4678-ABEB-852FD3945D25" /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+			);
+			path = Resources;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -527,6 +542,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A95ABDF8489E413E6C14C791 /* Assets.xcassets in Resources */,
+				B5B6529ADA6BF89472126B17 /* SimpleIntelligentUI in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -543,6 +559,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				6519F6463FA0AEDA0E99D5C1 /* Assets.xcassets in Resources */,
+				2526730EEC2E564470D87D7E /* SimpleIntelligentUI in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -572,6 +589,7 @@
 				04E8C963EE6D031C2F1A7D1F /* HubCognitiveView.swift in Sources */,
 				CAAA028D604816D468C4A6BB /* HubSettingsView.swift in Sources */,
 				E3476C8BF4F97A195C006AB2 /* InlineApprovalCard.swift in Sources */,
+				86E21FF50B01C7119A4D6097 /* IntelligentCardView.swift in Sources */,
 				667DD4C1F7D5D2A802CC783E /* MessageImageStrip.swift in Sources */,
 				7D9B627AC5265D55FADC00A0 /* MoriAcpPoolSection.swift in Sources */,
 				66684A1D17516D89E1792151 /* MoriContextWorkspaceView.swift in Sources */,
@@ -638,6 +656,7 @@
 				43718E0EB7697C518CD48C3B /* HubCognitiveView.swift in Sources */,
 				CB74B0A4C39F271A86FDC880 /* HubSettingsView.swift in Sources */,
 				5E1A5627CED8FF677846A411 /* InlineApprovalCard.swift in Sources */,
+				381647D1B75C93C94C77612A /* IntelligentCardView.swift in Sources */,
 				2B3C761282E91E40635C7217 /* MessageImageStrip.swift in Sources */,
 				38769FAC564FF7E2CE9DE39A /* MoriAcpPoolSection.swift in Sources */,
 				AC97EA137EA31130801CC3EA /* MoriContextWorkspaceView.swift in Sources */,
@@ -693,7 +712,7 @@
 /* Begin XCBuildConfiguration section */
 		3647989F50967147DC33FC17 /* Debug */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = 7488FEB68B6E4F4DFF6F72FC /* Signing.xcconfig */;
+			baseConfigurationReference = 64EBE6C689AF49B2C9BCECAD /* Signing.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;
@@ -760,7 +779,7 @@
 		};
 		3F78066002A52C90A5DD2D8A /* Release */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = 7488FEB68B6E4F4DFF6F72FC /* Signing.xcconfig */;
+			baseConfigurationReference = 64EBE6C689AF49B2C9BCECAD /* Signing.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;

@@ -19,3 +19,9 @@ LocalSigning.xcconfig
 *.pem
 *.p12
 *.mobileprovision
+
+# WebBundle build tooling (compiled static assets live in CompanionKit/Resources/SimpleIntelligentUI/)
+WebBundle/node_modules/
+WebBundle/bun.lock
+WebBundle/package-lock.json
+

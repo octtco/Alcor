@@ -1706,7 +1706,8 @@ private struct MessageRowView: View, Equatable {
                     isStreaming: streaming,
                     compact: false,
                     fontSize: fontSize,
-                    fontFamily: fontFamily
+                    fontFamily: fontFamily,
+                    cardContext: inlineCardContext(for: message, store: store)
                 )
                     .equatable()
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1801,7 +1802,8 @@ private struct MessageRowView: View, Equatable {
                     isStreaming: streaming,
                     compact: false,
                     fontSize: fontSize,
-                    fontFamily: fontFamily
+                    fontFamily: fontFamily,
+                    cardContext: inlineCardContext(for: message, store: store)
                 )
                     .equatable()
                     .frame(maxWidth: .infinity, alignment: .leading)
