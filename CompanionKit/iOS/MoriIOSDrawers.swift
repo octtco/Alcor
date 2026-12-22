@@ -705,7 +705,7 @@ struct MoriIOSDrawerSwipeHost: UIViewRepresentable {
     }
 }
 
-// MARK: - Left Navigation Drawer (79% width, 32pt trailing corners — Mac 59 & iPhone 05 Language)
+// MARK: - Left Navigation Drawer (79% width, 32pt trailing corners — Compact Nav + Live Routines & Tasks)
 
 struct MoriIOSLeftDrawer: View {
     @ObservedObject var store: CompanionStore
@@ -725,7 +725,8 @@ struct MoriIOSLeftDrawer: View {
     private var zh: Bool { store.language == .zh }
     private var narrow: Bool { containerWidth < 375 }
     private var horizontalPadding: CGFloat { narrow ? 14 : 16 }
-    private var rowLeadingPadding: CGFloat { narrow ? 6 : 10 }
+    private var rowLeadingPadding: CGFloat { narrow ? 6 : 8 }
+    private var sectionLeadingPadding: CGFloat { rowLeadingPadding + 4 }
 
     private var resolvedMood: (mood: MoriMark.Mood, label: String) {
         MoriMoodResolver.resolve(
@@ -752,8 +753,61 @@ struct MoriIOSLeftDrawer: View {
         return "\(connectionLabel) · \(model)"
     }
 
+    private enum LiveActivityItem: Identifiable {
+        case approval(ApprovalDTO)
+        case work(SessionDTO)
+
+        var id: String {
+            switch self {
+            case .approval(let app): return "approval:\(app.id)"
+            case .work(let work): return "work:\(work.id)"
+            }
+        }
+    }
+
+    private var liveActivityItems: [LiveActivityItem] {
+        let pending = store.approvals
+            .filter { $0.status == "pending" }
+            .sorted { lhs, rhs in
+                let lhsReminder = lhs.reminderDraft != nil
+                let rhsReminder = rhs.reminderDraft != nil
+                if lhsReminder != rhsReminder { return lhsReminder }
+                return (lhs.createdAt ?? "") > (rhs.createdAt ?? "")
+            }
+        let running = store.workSessions
+            .filter { ["active", "running", "paused"].contains($0.status) }
+            .sorted { ($0.updatedAt ?? $0.createdAt ?? "") > ($1.updatedAt ?? $1.createdAt ?? "") }
+
+        var items: [LiveActivityItem] = []
+        let approvalLimit = running.isEmpty ? 3 : 2
+        for app in pending.prefix(approvalLimit) {
+            items.append(.approval(app))
+        }
+        let remaining = max(0, 3 - items.count)
+        for work in running.prefix(remaining) {
+            items.append(.work(work))
+        }
+        return items
+    }
+
+    private var orderedRoutines: [RoutineDTO] {
+        store.routines
+            .sorted { lhs, rhs in
+                if lhs.enabled != rhs.enabled { return lhs.enabled }
+                return lhs.updatedAt > rhs.updatedAt
+            }
+            .prefix(4)
+            .map { $0 }
+    }
+
+    private var hasPendingApproval: Bool {
+        store.approvals.contains { $0.status == "pending" }
+    }
+
     var body: some View {
         let state = resolvedMood
+        let liveItems = liveActivityItems
+        let routines = orderedRoutines
         let shape = UnevenRoundedRectangle(
             topLeadingRadius: 0,
             bottomLeadingRadius: 0,
@@ -763,26 +817,26 @@ struct MoriIOSLeftDrawer: View {
         )
 
         VStack(alignment: .leading, spacing: 0) {
-            // Alcor Profile Header — borderless editorial identity, opens Mood Sheet on tap
+            // 1. Compact Borderless Alcor Header — opens Mood Sheet on tap
             Button {
                 ChromaticHaptics.soft()
                 onOpenMoodSheet()
             } label: {
-                HStack(spacing: 2) {
+                HStack(spacing: 3) {
                     MoriMark(mood: state.mood, accent: store.accent.color, orbital: true)
-                        .frame(width: narrow ? 74 : 88)
-                        .padding(.leading, -6)
-                    VStack(alignment: .leading, spacing: 5) {
+                        .frame(width: narrow ? 66 : 74)
+                        .padding(.leading, -5)
+                    VStack(alignment: .leading, spacing: 3.5) {
                         Text("Alcor")
-                            .font(.system(size: narrow ? 22 : 24, weight: .semibold))
-                            .tracking(-0.7)
+                            .font(.system(size: narrow ? 20 : 21.5, weight: .semibold))
+                            .tracking(-0.6)
                             .foregroundStyle(MoriStyle.ink)
-                        HStack(spacing: 5.5) {
+                        HStack(spacing: 5) {
                             Circle()
                                 .fill(state.mood == .resting ? MoriStyle.quiet : store.accent.color)
-                                .frame(width: 4.5, height: 4.5)
+                                .frame(width: 4, height: 4)
                             Text(state.label)
-                                .font(.system(size: 12.5, weight: .regular))
+                                .font(.system(size: 12, weight: .regular))
                                 .foregroundStyle(MoriStyle.quiet)
                                 .lineLimit(1)
                         }
@@ -794,20 +848,79 @@ struct MoriIOSLeftDrawer: View {
             .buttonStyle(MoriIOSQuietPressStyle())
             .accessibilityLabel("Alcor · \(state.label)")
             .accessibilityHint(zh ? "轻点查看或切换 Alcor 状态" : "Tap to choose Alcor mood")
-            .padding(.top, safeAreaInsets.top + 22)
-            .padding(.bottom, 26)
+            .padding(.top, safeAreaInsets.top + 14)
+            .padding(.bottom, 16)
 
-            // 4 Primary Navigation Items (50pt height, vertical jumping MoriMark on leading axis)
-            VStack(spacing: 4) {
+            // 2. Compact Primary Navigation (44pt height, 2pt spacing, vertical jumping MoriMark)
+            VStack(spacing: 2) {
                 ForEach(MoriIOSPage.allCases) { target in
                     navItem(target)
                 }
             }
             .moriJump(accent: store.accent.color, vertical: true)
 
-            Spacer(minLength: 20)
+            // 3. Lower Live Zone: In-Progress / Pending Reminders & Scheduled Routines (Pure Mori Typography)
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 20) {
+                    if !liveItems.isEmpty {
+                        VStack(alignment: .leading, spacing: 2) {
+                            drawerSectionHeader(
+                                title: hasPendingApproval
+                                    ? (zh ? "待处理" : "Up Next")
+                                    : (zh ? "进行中" : "In Progress"),
+                                actionLabel: zh ? "全部" : "All"
+                            ) {
+                                pageState.page = .workspace
+                                router.switchPage(.workspace)
+                                onClose()
+                            }
 
-            // Grounded Footer: Quiet Single-Line Status (Left) & Borderless Gear Icon Only (Bottom-Right)
+                            ForEach(liveItems) { item in
+                                liveActivityRow(item)
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        drawerSectionHeader(
+                            title: zh ? "定时例行" : "Routines",
+                            actionLabel: zh ? "管理" : "Manage"
+                        ) {
+                            onClose()
+                            router.presentSheet(.routines)
+                        }
+
+                        if routines.isEmpty {
+                            quietActionRow(
+                                symbol: "clock",
+                                title: zh ? "新建定时例行" : "Add a routine"
+                            ) {
+                                onClose()
+                                router.presentSheet(.routines)
+                            }
+                            if liveItems.isEmpty {
+                                quietActionRow(
+                                    symbol: "bell",
+                                    title: zh ? "设一个提醒" : "Set a reminder"
+                                ) {
+                                    onClose()
+                                    router.presentSheet(.newReminder)
+                                }
+                            }
+                        } else {
+                            ForEach(routines) { routine in
+                                routineRow(routine)
+                            }
+                        }
+                    }
+                }
+                .padding(.top, 22)
+                .padding(.bottom, 12)
+            }
+            .scrollIndicators(.hidden)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+
+            // 4. Grounded Footer: Quiet Single-Line Status (Left) & Borderless Gear Icon Only (Bottom-Right)
             HStack(spacing: 10) {
                 HStack(spacing: 6) {
                     Circle()
@@ -819,7 +932,7 @@ struct MoriIOSLeftDrawer: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
-                .padding(.leading, rowLeadingPadding + 2)
+                .padding(.leading, sectionLeadingPadding)
 
                 Spacer(minLength: 8)
 
@@ -828,7 +941,8 @@ struct MoriIOSLeftDrawer: View {
                 }
                 .padding(.trailing, 2)
             }
-            .padding(.bottom, max(safeAreaInsets.bottom, 16) + 8)
+            .padding(.top, 6)
+            .padding(.bottom, max(safeAreaInsets.bottom, 14) + 6)
         }
         .padding(.horizontal, horizontalPadding)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -839,6 +953,13 @@ struct MoriIOSLeftDrawer: View {
                 .fill(MoriStyle.canvas)
                 .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.42 : 0.09), radius: 18, x: 7, y: 0)
         )
+        .task(id: "\(store.serverURL)|\(store.connectionState.isConnected)") {
+            guard store.connectionState.isConnected else { return }
+            guard store.routines.isEmpty else { return }
+            try? await Task.sleep(for: .milliseconds(320))
+            guard !Task.isCancelled else { return }
+            await store.refreshRoutines()
+        }
     }
 
     private func navItem(_ target: MoriIOSPage) -> some View {
@@ -854,28 +975,235 @@ struct MoriIOSLeftDrawer: View {
             HStack(spacing: 0) {
                 MoriTabStop(active: active)
                 Image(systemName: target.symbol)
-                    .font(.system(size: 17.5, weight: .light))
+                    .font(.system(size: 16.5, weight: .light))
                     .foregroundStyle(active ? MoriStyle.ink : MoriStyle.secondary)
-                    .frame(width: 30)
+                    .frame(width: 26)
                 Text(target.title(zh))
-                    .font(.system(size: 15.5, weight: active ? .medium : .regular))
+                    .font(.system(size: 15, weight: active ? .medium : .regular))
                     .foregroundStyle(active ? MoriStyle.ink : MoriStyle.secondary)
-                    .padding(.leading, 7)
+                    .padding(.leading, 6)
                 Spacer(minLength: 8)
                 if target == .workspace && store.inboxBadgeCount > 0 {
                     Text("\(store.inboxBadgeCount)")
-                        .font(.system(size: 13.5, weight: .medium))
+                        .font(.system(size: 13, weight: .medium))
                         .monospacedDigit()
                         .foregroundStyle(store.accent.textColor)
                 }
             }
             .padding(.leading, rowLeadingPadding)
-            .padding(.trailing, 16)
-            .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
-            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .padding(.trailing, 14)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
-        .buttonStyle(MoriIOSDrawerRowStyle(active: active, cornerRadius: 14))
+        .buttonStyle(MoriIOSDrawerRowStyle(active: active, cornerRadius: 12))
         .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    private func drawerSectionHeader(
+        title: String,
+        actionLabel: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 6) {
+            Text(title)
+                .font(.system(size: 12, weight: .regular))
+                .foregroundStyle(MoriStyle.quiet)
+            Spacer(minLength: 8)
+            Button {
+                ChromaticHaptics.soft()
+                action()
+            } label: {
+                HStack(spacing: 2.5) {
+                    Text(actionLabel)
+                        .font(.system(size: 12, weight: .regular))
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .medium))
+                }
+                .foregroundStyle(MoriStyle.quiet)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.leading, sectionLeadingPadding)
+        .padding(.trailing, 14)
+        .padding(.bottom, 4)
+    }
+
+    private func liveActivityRow(_ item: LiveActivityItem) -> some View {
+        Button {
+            ChromaticHaptics.soft()
+            onClose()
+            switch item {
+            case .approval(let app):
+                if app.reminderDraft != nil {
+                    router.presentSheet(.reminderDetail(approvalId: app.id))
+                } else {
+                    router.presentSheet(.approval(id: app.id))
+                }
+            case .work(let work):
+                router.presentSheet(.workTask(id: work.id))
+            }
+        } label: {
+            HStack(spacing: 10) {
+                liveActivityLeadingIcon(item)
+                Text(liveActivityTitle(item))
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundStyle(MoriStyle.ink)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 8)
+                liveActivityTrailingLabel(item)
+            }
+            .padding(.leading, sectionLeadingPadding)
+            .padding(.trailing, 14)
+            .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(MoriRowStyle())
+    }
+
+    @ViewBuilder
+    private func liveActivityLeadingIcon(_ item: LiveActivityItem) -> some View {
+        switch item {
+        case .approval(let app) where app.reminderDraft != nil:
+            Image(systemName: "bell")
+                .font(.system(size: 14.5, weight: .light))
+                .foregroundStyle(store.accent.color)
+                .frame(width: 18)
+        case .approval:
+            Image(systemName: "exclamationmark.circle")
+                .font(.system(size: 14.5, weight: .light))
+                .foregroundStyle(store.accent.color)
+                .frame(width: 18)
+        case .work(let work) where work.waitingDeviceStatusLabel(zh) != nil:
+            Image(systemName: "laptopcomputer")
+                .font(.system(size: 14, weight: .light))
+                .foregroundStyle(Color.orange)
+                .frame(width: 18)
+        case .work(let work):
+            ZStack {
+                Circle()
+                    .stroke(MoriStyle.line, lineWidth: 1.75)
+                Circle()
+                    .trim(from: 0, to: work.status == "paused" ? 0.35 : 0.72)
+                    .stroke(
+                        work.status == "paused" ? MoriStyle.quiet : store.accent.color,
+                        style: StrokeStyle(lineWidth: 1.75, lineCap: .round)
+                    )
+                    .rotationEffect(.degrees(-90))
+            }
+            .frame(width: 14.5, height: 14.5)
+            .frame(width: 18)
+        }
+    }
+
+    private func liveActivityTitle(_ item: LiveActivityItem) -> String {
+        switch item {
+        case .approval(let app):
+            let primary = app.reminderDraft != nil ? app.summary : app.title
+            let clean = primary.trimmingCharacters(in: .whitespacesAndNewlines)
+            return clean.isEmpty ? (zh ? "待确认事项" : "Pending item") : clean
+        case .work(let work):
+            let clean = (work.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return clean.isEmpty ? (zh ? "后台任务" : "Background task") : clean
+        }
+    }
+
+    @ViewBuilder
+    private func liveActivityTrailingLabel(_ item: LiveActivityItem) -> some View {
+        switch item {
+        case .approval(let app):
+            Text(shortApprovalDueOrStatus(app))
+                .font(.system(size: 11.5, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(store.accent.textColor)
+                .lineLimit(1)
+        case .work(let work):
+            let waitLabel = work.waitingDeviceStatusLabel(zh)
+            Text(waitLabel ?? workStatus(work.status, zh))
+                .font(.system(size: 11.5, weight: .regular))
+                .monospacedDigit()
+                .foregroundStyle(waitLabel != nil ? Color.orange : MoriStyle.quiet)
+                .lineLimit(1)
+        }
+    }
+
+    private func shortApprovalDueOrStatus(_ app: ApprovalDTO) -> String {
+        if let draft = app.reminderDraft,
+           let due = store.reminderDates[app.id] ?? LocalTimestampFormatter.parse(draft["dueIso"]?.stringValue) {
+            let cal = Calendar.current
+            let hhmm = LocalTimestampFormatter.clockHHMM(from: due)
+            if cal.isDateInToday(due) {
+                return hhmm
+            }
+            if cal.isDateInTomorrow(due) {
+                return zh ? "明天 \(hhmm)" : "Tmr \(hhmm)"
+            }
+        }
+        return zh ? "待确认" : "Review"
+    }
+
+    private func routineRow(_ routine: RoutineDTO) -> some View {
+        Button {
+            ChromaticHaptics.soft()
+            onClose()
+            router.presentSheet(.routines)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: routine.enabled ? "clock" : "pause.circle")
+                    .font(.system(size: 14.5, weight: .light))
+                    .foregroundStyle(routine.enabled ? MoriStyle.secondary : MoriStyle.dim)
+                    .frame(width: 18)
+                Text(routine.title)
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundStyle(routine.enabled ? MoriStyle.ink : MoriStyle.quiet)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 8)
+                Text(routine.schedule.summary(zh))
+                    .font(.system(size: 11.5, weight: .regular))
+                    .monospacedDigit()
+                    .foregroundStyle(routine.enabled ? MoriStyle.quiet : MoriStyle.dim)
+                    .lineLimit(1)
+            }
+            .padding(.leading, sectionLeadingPadding)
+            .padding(.trailing, 14)
+            .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(MoriRowStyle())
+    }
+
+    private func quietActionRow(
+        symbol: String,
+        title: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            ChromaticHaptics.soft()
+            action()
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: symbol)
+                    .font(.system(size: 14.5, weight: .light))
+                    .foregroundStyle(MoriStyle.quiet)
+                    .frame(width: 18)
+                Text(title)
+                    .font(.system(size: 13.5, weight: .regular))
+                    .foregroundStyle(MoriStyle.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(MoriStyle.dim)
+            }
+            .padding(.leading, sectionLeadingPadding)
+            .padding(.trailing, 14)
+            .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(MoriRowStyle())
     }
 }
 
