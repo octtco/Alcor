@@ -1731,6 +1731,7 @@ struct MoriTabs: View {
     let titles: [String]
     let index: Int
     let accent: Color
+    var badgeIndices: Set<Int> = []
     let select: (Int) -> Void
     @Environment(\.accessibilityReduceMotion) private var sysReduce
     @AppStorage("mori.reduceMotion") private var appReduce = false
@@ -1751,6 +1752,9 @@ struct MoriTabs: View {
                             }
                         Text(titles[i]).font(.system(size: 13, weight: active ? .medium : .regular))
                             .lineLimit(1).foregroundStyle(active ? MoriStyle.ink : MoriStyle.secondary)
+                        if badgeIndices.contains(i) {
+                            Circle().fill(Color.orange).frame(width: 5, height: 5).padding(.leading, 4)
+                        }
                     }.frame(height: 32, alignment: .leading).contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
             }

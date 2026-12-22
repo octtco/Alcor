@@ -46,6 +46,7 @@ struct MoriIOSJumpTabs<Trailing: View>: View {
     var gutter: CGFloat = 23
     var narrow: Bool = false
     var veryNarrow: Bool = false
+    var badgeIndices: Set<Int> = []
     @ViewBuilder let trailing: () -> Trailing
 
     @Environment(\.accessibilityReduceMotion) private var sysReduce
@@ -90,6 +91,12 @@ struct MoriIOSJumpTabs<Trailing: View>: View {
                                     .foregroundStyle(active ? MoriStyle.ink : MoriStyle.quiet)
                                     .lineLimit(1)
                                     .fixedSize(horizontal: true, vertical: false)
+                                if badgeIndices.contains(index) {
+                                    Circle()
+                                        .fill(Color.orange)
+                                        .frame(width: 5.5, height: 5.5)
+                                        .padding(.leading, 4)
+                                }
                             }
                             .frame(minWidth: veryNarrow ? 37 : 42, minHeight: 44, alignment: .leading)
                             .contentShape(Rectangle())
@@ -142,7 +149,8 @@ extension MoriIOSJumpTabs where Trailing == EmptyView {
         compactSpacing: Bool = false,
         gutter: CGFloat = 23,
         narrow: Bool = false,
-        veryNarrow: Bool = false
+        veryNarrow: Bool = false,
+        badgeIndices: Set<Int> = []
     ) {
         self.titles = titles
         self._selection = selection
@@ -151,6 +159,7 @@ extension MoriIOSJumpTabs where Trailing == EmptyView {
         self.gutter = gutter
         self.narrow = narrow
         self.veryNarrow = veryNarrow
+        self.badgeIndices = badgeIndices
         self.trailing = { EmptyView() }
     }
 }

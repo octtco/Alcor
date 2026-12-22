@@ -10,9 +10,10 @@ struct MoriRecents: View {
     @State private var files: [WorkspaceFileItemDTO] = []
     @State private var groups = Groups()
     @State private var activeTab: RightPanelTab = .sides
+    @State private var isSearchingSides = false
     @State private var sideQuery = ""
     @State private var showDistilledSides = true
-    @Namespace private var tabNamespace
+    @FocusState private var sideSearchFocused: Bool
 
     private enum RightPanelTab: String, CaseIterable {
         case sides
@@ -26,6 +27,10 @@ struct MoriRecents: View {
             case .context: return zh ? "上下文" : "Context"
             }
         }
+    }
+
+    private var activeTabIndex: Int {
+        RightPanelTab.allCases.firstIndex(of: activeTab) ?? 0
     }
 
     private struct Groups {
@@ -161,19 +166,16 @@ struct MoriRecents: View {
                     }
                     Text(headerTitle).font(.system(size: 13.5, weight: .medium))
                 } else {
-                    HStack(spacing: 2) {
-                        ForEach(RightPanelTab.allCases, id: \.self) { tab in
-                            panelTabButton(
-                                tab.title(zh),
-                                active: activeTab == tab,
-                                badgeHigh: tab == .context && (store.mainContextOutline?.occupancyRatio ?? 0) >= 0.80
-                            ) {
-                                selectTab(tab)
-                            }
-                        }
+                    let highOccupancy = (store.mainContextOutline?.occupancyRatio ?? 0) >= 0.80
+                    MoriTabs(
+                        titles: RightPanelTab.allCases.map { $0.title(zh) },
+                        index: activeTabIndex,
+                        accent: store.accent.color,
+                        badgeIndices: highOccupancy ? [2] : []
+                    ) { nextIndex in
+                        guard RightPanelTab.allCases.indices.contains(nextIndex) else { return }
+                        selectTab(RightPanelTab.allCases[nextIndex])
                     }
-                    .padding(2)
-                    .background(MoriStyle.mixed(0.055), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 Spacer(minLength: 0)
                 if hasDetail {
@@ -201,7 +203,22 @@ struct MoriRecents: View {
                             }
                         }
                     }
-                } else if activeTab != .context {
+                } else if activeTab == .sides {
+                    MoriIconButton(symbol: isSearchingSides ? "xmark" : "magnifyingglass", label: zh ? "筛选旁聊" : "Filter side chats") {
+                        if isSearchingSides {
+                            sideQuery = ""
+                            isSearchingSides = false
+                            sideSearchFocused = false
+                        } else {
+                            isSearchingSides = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { sideSearchFocused = true }
+                        }
+                    }
+                    MoriIconButton(symbol: "plus", label: zh ? "新建旁聊" : "New side chat") {
+                        store.presentNewSideChat(anchorMessageId: nil, anchorQuote: nil)
+                    }
+                    .disabled(store.isCreatingSideChat)
+                } else if activeTab == .recent {
                     Button(managing ? (zh ? "完成" : "Done") : (zh ? "管理" : "Manage")) { managing.toggle() }
                         .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(managing ? store.accent.textColor : MoriStyle.quiet)
                 }
@@ -273,36 +290,13 @@ struct MoriRecents: View {
 
     private func selectTab(_ next: RightPanelTab) {
         guard activeTab != next else { return }
-        let apply = {
-            activeTab = next
-            showContextTab = (next == .context)
+        if next != .sides && isSearchingSides {
+            sideQuery = ""
+            isSearchingSides = false
+            sideSearchFocused = false
         }
-        if reduceMotion { apply() }
-        else { withAnimation(.snappy(duration: 0.22, extraBounce: 0)) { apply() } }
-    }
-
-    private func panelTabButton(_ title: String, active: Bool, badgeHigh: Bool = false, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                Text(title)
-                    .font(.system(size: 12, weight: active ? .medium : .regular))
-                    .foregroundStyle(active ? MoriStyle.ink : MoriStyle.secondary)
-                if badgeHigh {
-                    Circle().fill(Color.orange).frame(width: 5, height: 5)
-                }
-            }
-            .padding(.horizontal, 9)
-            .frame(height: 24)
-            .background {
-                if active {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(MoriStyle.elevated)
-                        .matchedGeometryEffect(id: "macRightPanelTabPill", in: tabNamespace)
-                }
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
+        activeTab = next
+        showContextTab = (next == .context)
     }
 
     private var fileRequest: String {
@@ -366,14 +360,15 @@ struct MoriRecents: View {
         let visibleCount = pinned.count + active.count + distilled.count
 
         return LazyVStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 6) {
-                HStack(spacing: 6) {
+            if isSearchingSides {
+                HStack(spacing: 7) {
                     Image(systemName: "magnifyingglass")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(MoriStyle.quiet)
+                        .font(.system(size: 12, weight: .light))
+                        .foregroundStyle(store.accent.textColor)
                     TextField(zh ? "筛选旁聊…" : "Filter side chats…", text: $sideQuery)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12.5))
+                        .focused($sideSearchFocused)
                     if !sideQuery.isEmpty {
                         Button { sideQuery = "" } label: {
                             Image(systemName: "xmark.circle.fill")
@@ -383,24 +378,10 @@ struct MoriRecents: View {
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(.horizontal, 9)
-                .frame(height: 30)
-                .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                Button {
-                    store.presentNewSideChat(anchorMessageId: nil, anchorQuote: nil)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "plus").font(.system(size: 11, weight: .semibold))
-                        Text(zh ? "新建" : "New").font(.system(size: 12, weight: .medium))
-                    }
-                    .foregroundStyle(MoriStyle.canvas)
-                    .padding(.horizontal, 10)
-                    .frame(height: 30)
-                    .background(MoriStyle.ink, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .padding(.bottom, 8)
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(MoriStyle.line).frame(height: 0.5)
                 }
-                .buttonStyle(.plain)
-                .disabled(store.isCreatingSideChat)
             }
 
             if groups.totalSideCount == 0 {
