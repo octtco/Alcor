@@ -1496,6 +1496,45 @@ public struct AuditEventDTO: Codable, Identifiable, Equatable, Sendable {
     public let dataClass: String?
     public let payload: [String: JSONValue]?
     public let createdAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, eventType, actor, sessionId, dataClass, payload, createdAt
+    }
+
+    public init(
+        id: String,
+        eventType: String,
+        actor: String? = nil,
+        sessionId: String? = nil,
+        dataClass: String? = nil,
+        payload: [String: JSONValue]? = nil,
+        createdAt: String
+    ) {
+        self.id = id
+        self.eventType = eventType
+        self.actor = actor
+        self.sessionId = sessionId
+        self.dataClass = dataClass
+        self.payload = payload
+        self.createdAt = createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let stringId = try? container.decode(String.self, forKey: .id) {
+            self.id = stringId
+        } else if let intId = try? container.decode(Int64.self, forKey: .id) {
+            self.id = String(intId)
+        } else {
+            self.id = try container.decode(String.self, forKey: .id)
+        }
+        self.eventType = try container.decode(String.self, forKey: .eventType)
+        self.actor = try container.decodeIfPresent(String.self, forKey: .actor)
+        self.sessionId = try container.decodeIfPresent(String.self, forKey: .sessionId)
+        self.dataClass = try container.decodeIfPresent(String.self, forKey: .dataClass)
+        self.payload = try container.decodeIfPresent([String: JSONValue].self, forKey: .payload)
+        self.createdAt = try container.decode(String.self, forKey: .createdAt)
+    }
 }
 
 public struct AuditEventsResponseDTO: Codable, Sendable {
