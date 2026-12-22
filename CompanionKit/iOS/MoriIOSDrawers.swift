@@ -1122,7 +1122,7 @@ struct MoriIOSMoodSheetContent: View {
     }
 }
 
-// MARK: - Right 「最近使用」 Drawer (86% width, 32pt leading corners)
+// MARK: - Right 「旁聊 / 最近 / 上下文」 Drawer (86% width, 32pt leading corners)
 
 struct MoriIOSRecentsDrawer: View {
     @ObservedObject var store: CompanionStore
@@ -1135,17 +1135,50 @@ struct MoriIOSRecentsDrawer: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var sysReduce
     @AppStorage("mori.reduceMotion") private var appReduce = false
+    @AppStorage("mori.ios.rightDrawerTab") private var savedTabRaw = RightDrawerTab.sides.rawValue
 
     @State private var files: [WorkspaceFileItemDTO] = []
     @State private var loadFailed = false
     @State private var refreshNonce = 0
     @State private var groupCache = RecentsGroupCache()
-    @State private var showContextTab = false
+    @State private var sideQuery = ""
+    @State private var showDistilledSides = true
+    @Namespace private var tabNamespace
+
+    private enum RightDrawerTab: String, CaseIterable {
+        case sides
+        case recent
+        case context
+
+        func title(_ zh: Bool) -> String {
+            switch self {
+            case .sides: return zh ? "旁聊" : "Chats"
+            case .recent: return zh ? "最近" : "Recent"
+            case .context: return zh ? "上下文" : "Context"
+            }
+        }
+    }
+
+    private var activeTab: RightDrawerTab {
+        RightDrawerTab(rawValue: savedTabRaw) ?? .sides
+    }
+
+    private func selectTab(_ next: RightDrawerTab) {
+        guard activeTab != next else { return }
+        ChromaticHaptics.soft()
+        if still {
+            savedTabRaw = next.rawValue
+        } else {
+            withAnimation(.snappy(duration: 0.24, extraBounce: 0)) {
+                savedTabRaw = next.rawValue
+            }
+        }
+    }
 
     private var still: Bool { sysReduce || appReduce }
     private var zh: Bool { store.language == .zh }
     private var narrow: Bool { containerWidth < 375 }
-    private var inset: CGFloat { narrow ? 17 : 23 }
+    private var inset: CGFloat { narrow ? 17 : 21 }
 
     private enum RecentItem: Identifiable, Equatable {
         case file(WorkspaceFileItemDTO)
@@ -1243,11 +1276,16 @@ struct MoriIOSRecentsDrawer: View {
     private struct GroupedRecents: Equatable {
         var pins: [RecentItem] = []
         var files: [RecentItem] = []
-        var sides: [RecentItem] = []
+        var pinnedSides: [SideChatDTO] = []
+        var activeSides: [SideChatDTO] = []
+        var distilledSides: [SideChatDTO] = []
         var tasks: [RecentItem] = []
         var memories: [RecentItem] = []
-        var isEmpty: Bool {
-            pins.isEmpty && files.isEmpty && sides.isEmpty && tasks.isEmpty && memories.isEmpty
+        var isRecentEmpty: Bool {
+            pins.isEmpty && files.isEmpty && tasks.isEmpty && memories.isEmpty
+        }
+        var totalSideCount: Int {
+            pinnedSides.count + activeSides.count + distilledSides.count
         }
     }
 
@@ -1297,20 +1335,17 @@ struct MoriIOSRecentsDrawer: View {
         )
 
         VStack(spacing: 0) {
-            // Header: 最近使用 / 上下文 switcher + circular close button
+            // Header: 旁聊 / 最近 / 上下文 3-tab switcher + circular close button
             HStack(spacing: 8) {
                 HStack(spacing: 2) {
-                    drawerTabPill(zh ? "最近" : "Recent", active: !showContextTab) {
-                        ChromaticHaptics.soft()
-                        showContextTab = false
-                    }
-                    drawerTabPill(
-                        zh ? "上下文" : "Context",
-                        active: showContextTab,
-                        highOccupancy: (store.mainContextOutline?.occupancyRatio ?? 0) >= 0.80
-                    ) {
-                        ChromaticHaptics.soft()
-                        showContextTab = true
+                    ForEach(RightDrawerTab.allCases, id: \.self) { tab in
+                        drawerTabPill(
+                            tab.title(zh),
+                            active: activeTab == tab,
+                            highOccupancy: tab == .context && (store.mainContextOutline?.occupancyRatio ?? 0) >= 0.80
+                        ) {
+                            selectTab(tab)
+                        }
                     }
                 }
                 .padding(3)
@@ -1339,115 +1374,35 @@ struct MoriIOSRecentsDrawer: View {
             .padding(.top, safeAreaInsets.top + 4)
 
             ScrollView(.vertical, showsIndicators: false) {
-                if showContextTab, let mainId = store.mainSession?.id {
-                    MoriContextWorkspaceView(store: store, sessionId: mainId)
+                switch activeTab {
+                case .sides:
+                    sideChatsTabContent(grouped: grouped)
                         .padding(.horizontal, inset)
-                        .padding(.top, 10)
+                        .padding(.top, 8)
                         .padding(.bottom, max(safeAreaInsets.bottom, 16) + 16)
-                } else {
-                VStack(alignment: .leading, spacing: 0) {
-                    // 1. 已固定 (only if non-empty)
-                    if !grouped.pins.isEmpty {
-                        groupHeader(zh ? "已固定" : "Pinned", first: true)
-                        ForEach(grouped.pins) { item in
-                            recentRow(item, isPinnedSection: true)
-                        }
-                    }
-
-                    // 2. 文件 (4-card overlapping fan + 全部 >)
-                    if !grouped.files.isEmpty {
-                        groupHeader(zh ? "文件" : "Files", first: grouped.pins.isEmpty) {
-                            allLink(zh ? "全部" : "All") {
-                                onClose()
-                                router.filesTab = 0
-                                router.switchPage(.files)
-                            }
-                        }
-                        fileFan(grouped.files)
+                case .context:
+                    if let mainId = store.mainSession?.id {
+                        MoriContextWorkspaceView(store: store, sessionId: mainId)
+                            .padding(.horizontal, inset)
                             .padding(.top, 10)
-                            .padding(.bottom, 19)
-                    } else if loadFailed {
-                        Button(zh ? "文件加载失败 · 重试" : "Retry loading files") {
-                            refreshNonce &+= 1
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 13))
-                        .foregroundStyle(store.accent.textColor)
-                        .padding(.vertical, 8)
+                            .padding(.bottom, max(safeAreaInsets.bottom, 16) + 16)
+                    } else {
+                        Text(zh ? "暂无主对话上下文" : "No active context yet")
+                            .font(.system(size: 14))
+                            .foregroundStyle(MoriStyle.quiet)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, inset)
+                            .padding(.top, 20)
                     }
-
-                    // 3. 旁聊 (top 3 + search & new buttons)
-                    if !grouped.sides.isEmpty {
-                        groupHeader(zh ? "旁聊" : "Side chats", first: grouped.pins.isEmpty && grouped.files.isEmpty) {
-                            HStack(spacing: 0) {
-                                MoriIconButton(symbol: "magnifyingglass", label: zh ? "搜索全部旁聊" : "Search side chats") {
-                                    onClose()
-                                    router.push(.search(sideOnly: true))
-                                }
-                                MoriIconButton(symbol: "plus", label: zh ? "新建旁聊" : "New side chat") {
-                                    onClose()
-                                    MoriIOSSideChatHelper.startDirect(in: store, router: router)
-                                }
-                                .disabled(store.isCreatingSideChat)
-                            }
-                            .padding(.trailing, -12)
-                        }
-                        ForEach(grouped.sides) { item in
-                            recentRow(item)
-                        }
-                    }
-
-                    // 4. 任务 (priority pending approvals + active work, max 3 + 全部 >)
-                    if !grouped.tasks.isEmpty {
-                        groupHeader(zh ? "任务" : "Tasks", first: grouped.pins.isEmpty && grouped.files.isEmpty && grouped.sides.isEmpty) {
-                            allLink(zh ? "全部" : "All") {
-                                onClose()
-                                router.workspaceTab = 0
-                                router.switchPage(.workspace)
-                            }
-                        }
-                        ForEach(grouped.tasks) { item in
-                            recentRow(item)
-                        }
-                    }
-
-                    // 5. 记忆 (top 2 + 全部 >)
-                    if !grouped.memories.isEmpty {
-                        groupHeader(zh ? "记忆" : "Memory", first: grouped.pins.isEmpty && grouped.files.isEmpty && grouped.sides.isEmpty && grouped.tasks.isEmpty) {
-                            allLink(zh ? "全部" : "All") {
-                                onClose()
-                                router.memoryTab = 2
-                                router.switchPage(.memory)
-                            }
-                        }
-                        ForEach(grouped.memories) { item in
-                            recentRow(item)
-                        }
-                    }
-
-                    if grouped.isEmpty {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text(zh ? "暂无最近使用" : "Nothing recent yet")
-                                .font(.system(size: 14))
-                                .foregroundStyle(MoriStyle.quiet)
-                            if store.connectionState.isConnected {
-                                Button(zh ? "浏览文件" : "Browse files") {
-                                    onClose()
-                                    router.switchPage(.files)
-                                }
-                                .buttonStyle(.plain)
-                                .font(.system(size: 13.5, weight: .medium))
-                                .foregroundStyle(store.accent.textColor)
-                            }
-                        }
-                        .padding(.top, 20)
-                    }
-                }
-                .padding(.horizontal, inset)
-                .padding(.bottom, max(safeAreaInsets.bottom, 16) + 16)
+                case .recent:
+                    recentOverviewTabContent(grouped: grouped)
+                        .padding(.horizontal, inset)
+                        .padding(.top, 2)
+                        .padding(.bottom, max(safeAreaInsets.bottom, 16) + 16)
                 }
             }
             .scrollIndicators(.hidden)
+            .scrollDismissesKeyboard(.interactively)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .clipShape(shape)
@@ -1489,20 +1444,386 @@ struct MoriIOSRecentsDrawer: View {
 
     private func drawerTabPill(_ title: String, active: Bool, highOccupancy: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 5) {
+            HStack(spacing: 4) {
                 Text(title)
-                    .font(.system(size: 14, weight: active ? .semibold : .regular))
+                    .font(.system(size: narrow ? 13 : 13.5, weight: active ? .semibold : .regular))
                     .foregroundStyle(active ? MoriStyle.ink : MoriStyle.secondary)
+                    .lineLimit(1)
                 if highOccupancy {
-                    Circle().fill(Color.orange).frame(width: 6, height: 6)
+                    Circle().fill(Color.orange).frame(width: 5.5, height: 5.5)
                 }
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, narrow ? 9 : 11)
             .frame(height: 30)
-            .background(active ? MoriStyle.elevated : .clear, in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+            .background {
+                if active {
+                    RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                        .fill(MoriStyle.elevated)
+                        .matchedGeometryEffect(id: "iosRightDrawerTabPill", in: tabNamespace)
+                }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    // MARK: - Tab 1: Complete Uncapped Side Chats
+
+    @ViewBuilder
+    private func sideChatsTabContent(grouped: GroupedRecents) -> some View {
+        let trimmedQuery = sideQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches: (SideChatDTO) -> Bool = { side in
+            guard !trimmedQuery.isEmpty else { return true }
+            let draft = store.sideDraftTextBySession[side.sessionId] ?? ""
+            let lastMsg = store.sideMessagesBySession[side.sessionId]?.last?.content ?? ""
+            let haystack = "\(side.topic) \(side.distilledSummary ?? "") \(draft) \(lastMsg)"
+            return haystack.localizedCaseInsensitiveContains(trimmedQuery)
+        }
+        let pinnedSides = grouped.pinnedSides.filter(matches)
+        let activeSides = grouped.activeSides.filter(matches)
+        let distilledSides = grouped.distilledSides.filter(matches)
+        let visibleCount = pinnedSides.count + activeSides.count + distilledSides.count
+
+        VStack(alignment: .leading, spacing: 0) {
+            // Compact search + instant "+ New" bar
+            HStack(spacing: 8) {
+                HStack(spacing: 7) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(MoriStyle.quiet)
+                    TextField(zh ? "筛选旁聊…" : "Filter side chats…", text: $sideQuery)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 14))
+                        .foregroundStyle(MoriStyle.ink)
+                        .autocorrectionDisabled()
+                    if !sideQuery.isEmpty {
+                        Button {
+                            sideQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 14))
+                                .foregroundStyle(MoriStyle.quiet)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 11)
+                .frame(height: 38)
+                .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+                Button {
+                    ChromaticHaptics.soft()
+                    onClose()
+                    MoriIOSSideChatHelper.startDirect(in: store, router: router)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 13.5, weight: .semibold))
+                        Text(zh ? "新建" : "New")
+                            .font(.system(size: 13.5, weight: .medium))
+                    }
+                    .foregroundStyle(MoriStyle.canvas)
+                    .padding(.horizontal, 12)
+                    .frame(height: 38)
+                    .background(MoriStyle.ink, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(store.isCreatingSideChat)
+                .opacity(store.isCreatingSideChat ? 0.55 : 1)
+                .accessibilityLabel(zh ? "新建旁聊" : "New side chat")
+            }
+            .padding(.bottom, 10)
+
+            if grouped.totalSideCount == 0 {
+                VStack(alignment: .leading, spacing: 10) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 22, weight: .light))
+                        .foregroundStyle(MoriStyle.quiet)
+                    Text(zh ? "还没有旁聊分支" : "No side chats yet")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(MoriStyle.ink)
+                    Text(zh ? "随时从主对话分叉探讨细节，不会打乱主线，聊完可一键带回结论。" : "Branch off to explore details freely, then bring key takeaways back to main chat.")
+                        .font(.system(size: 13))
+                        .lineSpacing(3.5)
+                        .foregroundStyle(MoriStyle.quiet)
+                    Button {
+                        ChromaticHaptics.soft()
+                        onClose()
+                        MoriIOSSideChatHelper.startDirect(in: store, router: router)
+                    } label: {
+                        Text(zh ? "开启第一个旁聊" : "Start first side chat")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(store.accent.textColor)
+                            .padding(.top, 4)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(store.isCreatingSideChat)
+                }
+                .padding(.top, 22)
+            } else if visibleCount == 0 {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(zh ? "没有匹配的旁聊标题" : "No matching side chats")
+                        .font(.system(size: 14))
+                        .foregroundStyle(MoriStyle.quiet)
+                    Button {
+                        ChromaticHaptics.soft()
+                        onClose()
+                        router.push(.search(sideOnly: true))
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 12.5, weight: .medium))
+                            Text(zh ? "搜索旁聊消息全文" : "Search inside side-chat messages")
+                                .font(.system(size: 13.5, weight: .medium))
+                        }
+                        .foregroundStyle(store.accent.textColor)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.top, 18)
+            } else {
+                if !pinnedSides.isEmpty {
+                    groupHeader(zh ? "已固定" : "Pinned", first: true)
+                    VStack(spacing: 2) {
+                        ForEach(pinnedSides) { side in
+                            sideChatRow(side, isPinned: true)
+                        }
+                    }
+                }
+
+                if !activeSides.isEmpty {
+                    groupHeader(
+                        zh ? "进行中 · \(activeSides.count)" : "Active · \(activeSides.count)",
+                        first: pinnedSides.isEmpty
+                    ) {
+                        MoriIconButton(symbol: "magnifyingglass", label: zh ? "全文搜索旁聊" : "Full-text search side chats") {
+                            onClose()
+                            router.push(.search(sideOnly: true))
+                        }
+                        .padding(.trailing, -10)
+                    }
+                    VStack(spacing: 2) {
+                        ForEach(activeSides) { side in
+                            sideChatRow(side, isPinned: false)
+                        }
+                    }
+                }
+
+                if !distilledSides.isEmpty {
+                    let isFirstSection = pinnedSides.isEmpty && activeSides.isEmpty
+                    Button {
+                        ChromaticHaptics.soft()
+                        if still {
+                            showDistilledSides.toggle()
+                        } else {
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                showDistilledSides.toggle()
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(zh ? "已带回主对话 · \(distilledSides.count)" : "Brought back · \(distilledSides.count)")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(MoriStyle.quiet)
+                            Spacer(minLength: 0)
+                            Image(systemName: showDistilledSides ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(MoriStyle.quiet)
+                        }
+                        .frame(minHeight: 40)
+                        .padding(.top, isFirstSection ? 0 : 14)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if showDistilledSides {
+                        VStack(spacing: 2) {
+                            ForEach(distilledSides) { side in
+                                sideChatRow(side, isPinned: false)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func sideChatRow(_ side: SideChatDTO, isPinned: Bool) -> some View {
+        let item = RecentItem.side(side)
+        let isStreaming = store.sendingSideSessionIds.contains(side.sessionId)
+        let draft = (store.sideDraftTextBySession[side.sessionId] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let titleText: String = {
+            let raw = side.topic.trimmingCharacters(in: .whitespacesAndNewlines)
+            if raw.isEmpty || raw == "新旁聊" {
+                return zh ? "新旁聊" : "New Side Chat"
+            }
+            return raw
+        }()
+        let subtitle: (prefix: String?, text: String)? = {
+            if !draft.isEmpty {
+                return (zh ? "草稿" : "Draft", draft)
+            }
+            if let summary = side.distilledSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+                return (nil, summary)
+            }
+            if let last = store.sideMessagesBySession[side.sessionId]?.last?.content.trimmingCharacters(in: .whitespacesAndNewlines), !last.isEmpty {
+                return (nil, last.replacingOccurrences(of: "\n", with: " "))
+            }
+            if let anchorId = side.anchorMessageId,
+               let anchor = store.mainMessages.first(where: { $0.id == anchorId }) {
+                let clean = anchor.content.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\n", with: " ")
+                if !clean.isEmpty {
+                    return (zh ? "引用" : "From", clean)
+                }
+            }
+            return nil
+        }()
+
+        return Button {
+            ChromaticHaptics.soft()
+            openItem(item)
+        } label: {
+            HStack(alignment: .top, spacing: narrow ? 9 : 11) {
+                Group {
+                    if isStreaming {
+                        Circle()
+                            .fill(store.accent.color)
+                            .frame(width: 7, height: 7)
+                            .padding(.top, 7)
+                    } else if side.isDistilled {
+                        Image(systemName: "checkmark.seal")
+                            .font(.system(size: 14, weight: .light))
+                            .foregroundStyle(MoriStyle.quiet)
+                            .padding(.top, 3)
+                    } else {
+                        Image(systemName: isPinned ? "pin.fill" : "arrow.triangle.branch")
+                            .font(.system(size: isPinned ? 12 : 14, weight: .light))
+                            .foregroundStyle(isPinned ? store.accent.textColor : MoriStyle.secondary)
+                            .padding(.top, isPinned ? 4 : 3)
+                    }
+                }
+                .frame(width: 18, alignment: .center)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(titleText)
+                            .font(.system(size: containerWidth < 337 ? 14 : 14.5, weight: side.isDistilled ? .regular : .medium))
+                            .foregroundStyle(side.isDistilled ? MoriStyle.secondary : MoriStyle.ink)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                        Text(shortTimeLabel(side.updatedAt ?? side.createdAt))
+                            .font(.system(size: 11.5))
+                            .monospacedDigit()
+                            .foregroundStyle(MoriStyle.quiet)
+                            .lineLimit(1)
+                    }
+
+                    if let subtitle {
+                        HStack(spacing: 4) {
+                            if let prefix = subtitle.prefix {
+                                Text(prefix)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(draft.isEmpty ? MoriStyle.secondary : store.accent.textColor)
+                                Text("·")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(MoriStyle.quiet)
+                            }
+                            Text(subtitle.text)
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(MoriStyle.quiet)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
+            .frame(minHeight: subtitle == nil ? 44 : 56, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(MoriRowStyle())
+        .padding(.horizontal, -10)
+        .contextMenu { itemContextMenu(item) }
+    }
+
+    // MARK: - Tab 2: Clean Recent Workspace Overview
+
+    @ViewBuilder
+    private func recentOverviewTabContent(grouped: GroupedRecents) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if !grouped.pins.isEmpty {
+                groupHeader(zh ? "已固定" : "Pinned", first: true)
+                ForEach(grouped.pins) { item in
+                    recentRow(item, isPinnedSection: true)
+                }
+            }
+
+            if !grouped.files.isEmpty {
+                groupHeader(zh ? "文件" : "Files", first: grouped.pins.isEmpty) {
+                    allLink(zh ? "全部" : "All") {
+                        onClose()
+                        router.filesTab = 0
+                        router.switchPage(.files)
+                    }
+                }
+                fileFan(grouped.files)
+                    .padding(.top, 10)
+                    .padding(.bottom, 19)
+            } else if loadFailed {
+                Button(zh ? "文件加载失败 · 重试" : "Retry loading files") {
+                    refreshNonce &+= 1
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 13))
+                .foregroundStyle(store.accent.textColor)
+                .padding(.vertical, 8)
+            }
+
+            if !grouped.tasks.isEmpty {
+                groupHeader(zh ? "任务" : "Tasks", first: grouped.pins.isEmpty && grouped.files.isEmpty) {
+                    allLink(zh ? "全部" : "All") {
+                        onClose()
+                        router.workspaceTab = 0
+                        router.switchPage(.workspace)
+                    }
+                }
+                ForEach(grouped.tasks) { item in
+                    recentRow(item)
+                }
+            }
+
+            if !grouped.memories.isEmpty {
+                groupHeader(zh ? "记忆" : "Memory", first: grouped.pins.isEmpty && grouped.files.isEmpty && grouped.tasks.isEmpty) {
+                    allLink(zh ? "全部" : "All") {
+                        onClose()
+                        router.memoryTab = 2
+                        router.switchPage(.memory)
+                    }
+                }
+                ForEach(grouped.memories) { item in
+                    recentRow(item)
+                }
+            }
+
+            if grouped.isRecentEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(zh ? "暂无最近使用" : "Nothing recent yet")
+                        .font(.system(size: 14))
+                        .foregroundStyle(MoriStyle.quiet)
+                    if store.connectionState.isConnected {
+                        Button(zh ? "浏览文件" : "Browse files") {
+                            onClose()
+                            router.switchPage(.files)
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(store.accent.textColor)
+                    }
+                }
+                .padding(.top, 20)
+            }
+        }
     }
 
     private func computeGroups(sourceFiles: [WorkspaceFileItemDTO]) -> GroupedRecents {
@@ -1511,7 +1832,7 @@ struct MoriIOSRecentsDrawer: View {
         var pinnedById: [String: RecentItem] = [:]
         var globalSeen: Set<String> = []
 
-        func filterAndSort(_ raw: [RecentItem], limit: Int) -> [RecentItem] {
+        func filterAndSort(_ raw: [RecentItem], limit: Int?) -> [RecentItem] {
             var local: [RecentItem] = []
             for item in raw {
                 guard globalSeen.insert(item.stableObjectId).inserted else { continue }
@@ -1529,12 +1850,40 @@ struct MoriIOSRecentsDrawer: View {
                 let lb = b.visitKey.flatMap { visitRank[$0] } ?? .max
                 return la == lb ? a.date > b.date : la < lb
             }
-            return Array(local.prefix(limit))
+            if let limit {
+                return Array(local.prefix(limit))
+            }
+            return local
         }
 
         var out = GroupedRecents()
         out.files = filterAndSort(sourceFiles.map(RecentItem.file), limit: 4)
-        out.sides = filterAndSort(store.sideChats.map(RecentItem.side), limit: 3)
+
+        // All side chats (uncapped!): separate pinned, active, and brought-back while keeping recent order.
+        var seenSideIds: Set<String> = []
+        var pinnedSideById: [String: SideChatDTO] = [:]
+        var unpinnedSides: [SideChatDTO] = []
+        for side in store.sideChats {
+            let oid = "side_chat:\(side.sessionId)"
+            guard seenSideIds.insert(oid).inserted else { continue }
+            if pinSet.contains(oid) {
+                pinnedSideById[oid] = side
+                pinnedById[oid] = .side(side)
+                continue
+            }
+            if order.isHidden(oid) { continue }
+            unpinnedSides.append(side)
+        }
+        unpinnedSides.sort { a, b in
+            let la = visitRank[.side(a.sessionId)] ?? .max
+            let lb = visitRank[.side(b.sessionId)] ?? .max
+            let da = a.updatedAt ?? a.createdAt ?? ""
+            let db = b.updatedAt ?? b.createdAt ?? ""
+            return la == lb ? da > db : la < lb
+        }
+        out.pinnedSides = order.pinnedObjectIds.compactMap { pinnedSideById[$0] }
+        out.activeSides = unpinnedSides.filter { !$0.isDistilled }
+        out.distilledSides = unpinnedSides.filter { $0.isDistilled }
 
         // Tasks: pending approvals first, then active/paused work, max 3 total
         let pendingApprovals = store.approvals.filter { $0.status == "pending" }.map(RecentItem.approval)

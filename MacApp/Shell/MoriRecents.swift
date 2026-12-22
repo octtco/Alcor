@@ -9,14 +9,35 @@ struct MoriRecents: View {
     let navigate: (HubSection?) -> Void
     @State private var files: [WorkspaceFileItemDTO] = []
     @State private var groups = Groups()
+    @State private var activeTab: RightPanelTab = .sides
+    @State private var sideQuery = ""
+    @State private var showDistilledSides = true
+    @Namespace private var tabNamespace
+
+    private enum RightPanelTab: String, CaseIterable {
+        case sides
+        case recent
+        case context
+
+        func title(_ zh: Bool) -> String {
+            switch self {
+            case .sides: return zh ? "旁聊" : "Chats"
+            case .recent: return zh ? "最近" : "Recent"
+            case .context: return zh ? "上下文" : "Context"
+            }
+        }
+    }
 
     private struct Groups {
         var pins: [Item] = []
         var files: [Item] = []
-        var sides: [Item] = []
+        var pinnedSides: [Item] = []
+        var activeSides: [Item] = []
+        var distilledSides: [Item] = []
         var work: [Item] = []
         var memory: [Item] = []
-        var empty: Bool { pins.isEmpty && files.isEmpty && sides.isEmpty && work.isEmpty && memory.isEmpty }
+        var empty: Bool { pins.isEmpty && files.isEmpty && work.isEmpty && memory.isEmpty }
+        var totalSideCount: Int { pinnedSides.count + activeSides.count + distilledSides.count }
     }
     @State private var loadFailed = false
     @State private var refresh = 0
@@ -141,11 +162,14 @@ struct MoriRecents: View {
                     Text(headerTitle).font(.system(size: 13.5, weight: .medium))
                 } else {
                     HStack(spacing: 2) {
-                        panelTabButton(zh ? "最近" : "Recent", active: !showContextTab) {
-                            showContextTab = false
-                        }
-                        panelTabButton(zh ? "上下文" : "Context", active: showContextTab, badgeHigh: (store.mainContextOutline?.occupancyRatio ?? 0) >= 0.80) {
-                            showContextTab = true
+                        ForEach(RightPanelTab.allCases, id: \.self) { tab in
+                            panelTabButton(
+                                tab.title(zh),
+                                active: activeTab == tab,
+                                badgeHigh: tab == .context && (store.mainContextOutline?.occupancyRatio ?? 0) >= 0.80
+                            ) {
+                                selectTab(tab)
+                            }
                         }
                     }
                     .padding(2)
@@ -177,7 +201,7 @@ struct MoriRecents: View {
                             }
                         }
                     }
-                } else if !showContextTab {
+                } else if activeTab != .context {
                     Button(managing ? (zh ? "完成" : "Done") : (zh ? "管理" : "Manage")) { managing.toggle() }
                         .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(managing ? store.accent.textColor : MoriStyle.quiet)
                 }
@@ -198,15 +222,27 @@ struct MoriRecents: View {
                         memoryDetail(memoryID)
                     } else if let approval = inspectedApproval {
                         approvalDetail(approval)
-                    } else if showContextTab, let mainId = store.mainSession?.id {
+                    } else if activeTab == .context, let mainId = store.mainSession?.id {
                         MoriContextWorkspaceView(store: store, sessionId: mainId)
                             .padding(.horizontal, 18)
                             .padding(.top, 10)
                             .padding(.bottom, 24)
+                    } else if activeTab == .sides {
+                        sideChatsListing.padding(.horizontal, 18).padding(.top, 10).padding(.bottom, 24)
                     } else {
                         listing.padding(.horizontal, 20).padding(.top, 13).padding(.bottom, 24)
                     }
                 }
+            }
+        }
+        .onAppear {
+            if showContextTab { activeTab = .context }
+        }
+        .onChange(of: showContextTab) { _, wantsContext in
+            if wantsContext && activeTab != .context {
+                selectTab(.context)
+            } else if !wantsContext && activeTab == .context {
+                selectTab(.sides)
             }
         }
         .onChange(of: store.inspectorPath) { _, p in if p != nil { inspectingTaskId = nil; inspectingApprovalId = nil } }
@@ -235,6 +271,16 @@ struct MoriRecents: View {
         }
     }
 
+    private func selectTab(_ next: RightPanelTab) {
+        guard activeTab != next else { return }
+        let apply = {
+            activeTab = next
+            showContextTab = (next == .context)
+        }
+        if reduceMotion { apply() }
+        else { withAnimation(.snappy(duration: 0.22, extraBounce: 0)) { apply() } }
+    }
+
     private func panelTabButton(_ title: String, active: Bool, badgeHigh: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 4) {
@@ -247,7 +293,13 @@ struct MoriRecents: View {
             }
             .padding(.horizontal, 9)
             .frame(height: 24)
-            .background(active ? MoriStyle.elevated : .clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .background {
+                if active {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(MoriStyle.elevated)
+                        .matchedGeometryEffect(id: "macRightPanelTabPill", in: tabNamespace)
+                }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -263,7 +315,7 @@ struct MoriRecents: View {
         let rank = Dictionary(uniqueKeysWithValues: order.visits.enumerated().map { ($1, $0) })
         let pins = Set(order.pinnedObjectIds)
         var pinned: [String: Item] = [:]
-        func recent(_ items: [Item], limit: Int) -> [Item] {
+        func recent(_ items: [Item], limit: Int?) -> [Item] {
             var seen: Set<String> = []
             let visible = items.filter {
                 guard seen.insert($0.stableObjectId).inserted else { return false }
@@ -275,15 +327,138 @@ struct MoriRecents: View {
                 let lhs = rank[a.id] ?? .max, rhs = rank[b.id] ?? .max
                 return lhs == rhs ? a.date > b.date : lhs < rhs
             }
-            return managing ? sorted : Array(sorted.prefix(limit))
+            if managing || limit == nil { return sorted }
+            return Array(sorted.prefix(limit!))
         }
         var next = Groups()
         next.files = recent(files.map(Item.file), limit: 4)
-        next.sides = recent(store.sideChats.map(Item.side), limit: 3)
+        // All side chats (uncapped!) grouped into pinned, active, and distilled.
+        let unpinnedSides = recent(store.sideChats.map(Item.side), limit: nil)
+        next.pinnedSides = order.pinnedObjectIds.compactMap { oid in
+            if case .side = pinned[oid] { return pinned[oid] }
+            return nil
+        }
+        next.activeSides = unpinnedSides.filter { item in
+            if case .side(let s) = item { return !s.isDistilled }
+            return false
+        }
+        next.distilledSides = unpinnedSides.filter { item in
+            if case .side(let s) = item { return s.isDistilled }
+            return false
+        }
         next.work = recent(store.workSessions.map(Item.work), limit: 4)
         next.memory = recent(store.memories.map(Item.memory), limit: 2)
         next.pins = order.pinnedObjectIds.compactMap { pinned[$0] }
         groups = next
+    }
+
+    private var sideChatsListing: some View {
+        let q = sideQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches: (Item) -> Bool = { item in
+            guard !q.isEmpty, case .side(let s) = item else { return true }
+            let draft = store.sideDraftTextBySession[s.sessionId] ?? ""
+            let lastMsg = store.sideMessagesBySession[s.sessionId]?.last?.content ?? ""
+            return "\(s.topic) \(s.distilledSummary ?? "") \(draft) \(lastMsg)".localizedCaseInsensitiveContains(q)
+        }
+        let pinned = groups.pinnedSides.filter(matches)
+        let active = groups.activeSides.filter(matches)
+        let distilled = groups.distilledSides.filter(matches)
+        let visibleCount = pinned.count + active.count + distilled.count
+
+        return LazyVStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(MoriStyle.quiet)
+                    TextField(zh ? "筛选旁聊…" : "Filter side chats…", text: $sideQuery)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12.5))
+                    if !sideQuery.isEmpty {
+                        Button { sideQuery = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(MoriStyle.quiet)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 9)
+                .frame(height: 30)
+                .background(MoriStyle.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                Button {
+                    store.presentNewSideChat(anchorMessageId: nil, anchorQuote: nil)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus").font(.system(size: 11, weight: .semibold))
+                        Text(zh ? "新建" : "New").font(.system(size: 12, weight: .medium))
+                    }
+                    .foregroundStyle(MoriStyle.canvas)
+                    .padding(.horizontal, 10)
+                    .frame(height: 30)
+                    .background(MoriStyle.ink, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(store.isCreatingSideChat)
+            }
+
+            if groups.totalSideCount == 0 {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(zh ? "还没有旁聊分支" : "No side chats yet")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(MoriStyle.ink)
+                    Text(zh ? "随时从主对话分叉探讨细节，聊完可一键带回结论。" : "Branch off to explore details, then bring key takeaways back.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(MoriStyle.quiet)
+                    Button(zh ? "开启第一个旁聊" : "Start first side chat") {
+                        store.presentNewSideChat(anchorMessageId: nil, anchorQuote: nil)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(store.accent.textColor)
+                    .padding(.top, 2)
+                }
+                .padding(.top, 10)
+            } else if visibleCount == 0 {
+                Text(zh ? "没有匹配的旁聊" : "No matching side chats")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(MoriStyle.quiet)
+                    .padding(.top, 8)
+            } else {
+                if !pinned.isEmpty {
+                    group(zh ? "已固定" : "Pinned", pinned)
+                }
+                if !active.isEmpty {
+                    group(zh ? "进行中 · \(active.count)" : "Active · \(active.count)", active)
+                }
+                if !distilled.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Button {
+                            if reduceMotion { showDistilledSides.toggle() }
+                            else { withAnimation(.easeOut(duration: 0.16)) { showDistilledSides.toggle() } }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text(zh ? "已带回主对话 · \(distilled.count)" : "Brought back · \(distilled.count)")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(MoriStyle.quiet)
+                                Spacer(minLength: 0)
+                                Image(systemName: showDistilledSides ? "chevron.down" : "chevron.right")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(MoriStyle.quiet)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.bottom, 2)
+
+                        if showDistilledSides {
+                            ForEach(distilled) { row($0) }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private var listing: some View {
@@ -303,13 +478,6 @@ struct MoriRecents: View {
             }
             if loadFailed {
                 Button(zh ? "文件加载失败 · 重试" : "Retry loading files") { refresh += 1 }.buttonStyle(.plain).foregroundStyle(store.accent.textColor)
-            }
-            let chats = groups.sides
-            if !chats.isEmpty {
-                VStack(alignment: .leading, spacing: 5) {
-                    heading(zh ? "旁聊" : "Side chats") { store.openSideChat() }
-                    ForEach(chats) { row($0) }
-                }
             }
             let work = groups.work
             if !work.isEmpty || !pendingApprovals.isEmpty {

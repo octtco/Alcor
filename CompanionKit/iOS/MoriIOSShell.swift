@@ -283,7 +283,7 @@ private struct MoriIOSTopBarContent: View, Equatable {
 
                     MoriIconButton(
                         symbol: "sidebar.right",
-                        label: zh ? "最近与上下文" : "Recent & Context",
+                        label: zh ? "旁聊与最近" : "Side chats & recent",
                         size: narrow ? 39 : 44,
                         action: onOpenRight
                     )
