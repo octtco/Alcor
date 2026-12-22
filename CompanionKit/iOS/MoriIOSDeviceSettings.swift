@@ -335,7 +335,7 @@ private struct MoriIOSConnectionFormSection: View {
         guard !cleanURL.isEmpty else { return }
         NativeKeyboard.dismiss()
         let newToken = tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !newToken.isEmpty || store.serverURL != cleanURL {
+        if !newToken.isEmpty {
             store.apiToken = newToken
         }
         tokenDraft = ""

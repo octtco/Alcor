@@ -1,4 +1,7 @@
 import Foundation
+#if os(iOS)
+import Security
+#endif
 
 /// Shared ISO8601 date formatting utilities across WatchOS and iOS.
 public enum ISO8601Helper {
@@ -162,20 +165,77 @@ public struct SyncConfig: Codable, Equatable, Sendable {
     }
 
     private static let storageKey = "personal_agent.sync_config.v1"
+    #if os(iOS)
+    private static let keychainService = "com.local.personalagent.companion"
+    private static let keychainAccount = "capture_sync_config_v1"
+    #endif
+
+    private var isUnconfiguredPlaceholder: Bool {
+        endpointURL.trimmingCharacters(in: .whitespacesAndNewlines) == "http://100.x.y.z:8765"
+            && bearerToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && encryptionKeyBase64.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     public static func load() -> SyncConfig {
-        guard let data = UserDefaults.standard.data(forKey: storageKey),
-              let decoded = try? JSONDecoder().decode(SyncConfig.self, from: data) else {
-            return SyncConfig()
+        if let data = UserDefaults.standard.data(forKey: storageKey),
+           let decoded = try? JSONDecoder().decode(SyncConfig.self, from: data) {
+            #if os(iOS)
+            if !decoded.isUnconfiguredPlaceholder && loadFromKeychain() == nil {
+                saveToKeychain(data)
+            }
+            #endif
+            return decoded
         }
-        return decoded
+        #if os(iOS)
+        if let data = loadFromKeychain(),
+           let decoded = try? JSONDecoder().decode(SyncConfig.self, from: data) {
+            UserDefaults.standard.set(data, forKey: storageKey)
+            return decoded
+        }
+        #endif
+        return SyncConfig()
     }
 
     public func save() {
-        if let data = try? JSONEncoder().encode(self) {
-            UserDefaults.standard.set(data, forKey: Self.storageKey)
+        guard let data = try? JSONEncoder().encode(self) else { return }
+        UserDefaults.standard.set(data, forKey: Self.storageKey)
+        #if os(iOS)
+        if !isUnconfiguredPlaceholder {
+            Self.saveToKeychain(data)
+        }
+        #endif
+    }
+
+    #if os(iOS)
+    private static func loadFromKeychain() -> Data? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: keychainAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data, !data.isEmpty else { return nil }
+        return data
+    }
+
+    private static func saveToKeychain(_ data: Data) {
+        let base: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: keychainAccount,
+        ]
+        let status = SecItemUpdate(base as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if status == errSecItemNotFound {
+            var addQuery = base
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            SecItemAdd(addQuery as CFDictionary, nil)
         }
     }
+    #endif
 }
 
 /// Keys used in WatchConnectivity metadata & userInfo dictionaries.

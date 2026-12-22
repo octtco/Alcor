@@ -7,6 +7,19 @@ public enum KeychainTokenStore {
     private static let account = "backend_api_token"
 
     public static func load() -> String {
+        loadString(account: account) ?? ""
+    }
+
+    public static func save(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            delete(account: account)
+            return
+        }
+        saveString(trimmed, account: account)
+    }
+
+    fileprivate static func loadString(account: String) -> String? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -17,21 +30,19 @@ public enum KeychainTokenStore {
         var result: AnyObject?
         guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
               let data = result as? Data,
-              let value = String(data: data, encoding: .utf8) else { return "" }
-        return value.trimmingCharacters(in: .whitespacesAndNewlines)
+              let value = String(data: data, encoding: .utf8) else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
-    public static func save(_ raw: String) {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    fileprivate static func saveString(_ value: String, account: String) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
         let base: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
-        if trimmed.isEmpty {
-            SecItemDelete(base as CFDictionary)
-            return
-        }
         let data = Data(trimmed.utf8)
         let updateStatus = SecItemUpdate(base as CFDictionary, [kSecValueData as String: data] as CFDictionary)
         if updateStatus == errSecItemNotFound {
@@ -41,13 +52,144 @@ public enum KeychainTokenStore {
             SecItemAdd(addQuery as CFDictionary, nil)
         }
     }
+
+    fileprivate static func delete(account: String) {
+        let base: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(base as CFDictionary)
+    }
+}
+
+/// Persists the backend server URL across app updates and iOS reinstalls without ever
+/// overwriting a previously saved configuration with the localhost fallback.
+/// - iOS: mirrored into OS Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`),
+///   which survives app deletion & reinstallation under the same Bundle ID.
+/// - macOS: mirrored into `~/Library/Application Support/Alcor/connection.json` (zero Keychain prompts)
+///   with one-time read-only migration from the legacy `com.local.personalagent.mac` domain.
+public enum ConnectionConfigStore {
+    public static let defaultServerURL = "http://127.0.0.1:3789"
+    private static let defaultsKey = "pa.beta.serverURL"
+    private static let syncLock = NSLock()
+    private static var didVerifyDurableBackup = false
+    #if os(iOS)
+    private static let keychainURLAccount = "backend_server_url"
+    #endif
+
+    private struct BackupPayload: Codable {
+        let serverURL: String
+    }
+
+    public static func loadServerURL() -> String {
+        if let raw = UserDefaults.standard.string(forKey: defaultsKey) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                // Ensure existing installs gain a durable backup once per launch without repeated Keychain queries.
+                let needsCheck: Bool = {
+                    syncLock.lock()
+                    defer { syncLock.unlock() }
+                    if didVerifyDurableBackup { return false }
+                    didVerifyDurableBackup = true
+                    return true
+                }()
+                if needsCheck && loadDurableBackup() == nil {
+                    saveDurableBackup(trimmed)
+                }
+                return trimmed
+            }
+        }
+
+        if let restored = loadDurableBackup() {
+            UserDefaults.standard.set(restored, forKey: defaultsKey)
+            syncLock.lock()
+            didVerifyDurableBackup = true
+            syncLock.unlock()
+            return restored
+        }
+
+        return defaultServerURL
+    }
+
+    public static func saveServerURL(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        UserDefaults.standard.set(trimmed, forKey: defaultsKey)
+        saveDurableBackup(trimmed)
+        syncLock.lock()
+        didVerifyDurableBackup = true
+        syncLock.unlock()
+    }
+
+    private static func loadDurableBackup() -> String? {
+        #if os(iOS)
+        return KeychainTokenStore.loadString(account: keychainURLAccount)
+        #elseif os(macOS)
+        if let url = macBackupFileURL(),
+           let data = try? Data(contentsOf: url),
+           let decoded = try? JSONDecoder().decode(BackupPayload.self, from: data) {
+            let trimmed = decoded.serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        // One-time read-only migration if macOS Bundle ID switched from com.local.personalagent.mac.
+        if Bundle.main.bundleIdentifier != "com.local.personalagent.mac",
+           let legacy = UserDefaults(suiteName: "com.local.personalagent.mac")?.string(forKey: defaultsKey) {
+            let trimmed = legacy.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                saveDurableBackup(trimmed)
+                return trimmed
+            }
+        }
+        return nil
+        #else
+        return nil
+        #endif
+    }
+
+    private static func saveDurableBackup(_ urlString: String) {
+        #if os(iOS)
+        KeychainTokenStore.saveString(urlString, account: keychainURLAccount)
+        #elseif os(macOS)
+        guard let url = macBackupFileURL() else { return }
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(BackupPayload(serverURL: urlString)) {
+            try? data.write(to: url, options: .atomic)
+        }
+        #endif
+    }
+
+    #if os(macOS)
+    private static func macBackupFileURL() -> URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("Alcor", isDirectory: true)
+            .appendingPathComponent("connection.json")
+    }
+    #endif
 }
 
 public enum ClientDeviceIdentity {
     private static let key = "mori.client.deviceId"
+    #if os(iOS)
+    private static let keychainAccount = "client_device_id"
+    #endif
 
     public static var deviceId: String {
-        if let saved = UserDefaults.standard.string(forKey: key), !saved.isEmpty { return saved }
+        if let saved = UserDefaults.standard.string(forKey: key), !saved.isEmpty {
+            #if os(iOS)
+            if KeychainTokenStore.loadString(account: keychainAccount) == nil {
+                KeychainTokenStore.saveString(saved, account: keychainAccount)
+            }
+            #endif
+            return saved
+        }
+        #if os(iOS)
+        if let restored = KeychainTokenStore.loadString(account: keychainAccount) {
+            UserDefaults.standard.set(restored, forKey: key)
+            return restored
+        }
+        #endif
         #if os(macOS)
         let prefix = "cli_mac_"
         #elseif os(iOS)
@@ -57,6 +199,9 @@ public enum ClientDeviceIdentity {
         #endif
         let generated = prefix + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
         UserDefaults.standard.set(generated, forKey: key)
+        #if os(iOS)
+        KeychainTokenStore.saveString(generated, account: keychainAccount)
+        #endif
         return generated
     }
 
@@ -189,8 +334,7 @@ public final class AssistantAPIClient: @unchecked Sendable {
     }
 
     public static var savedServerURL: String {
-        if let saved = UserDefaults.standard.string(forKey: "pa.beta.serverURL"), !saved.isEmpty { return saved }
-        return "http://127.0.0.1:3789"
+        ConnectionConfigStore.loadServerURL()
     }
 
     private func normalizedBase(_ raw: String) throws -> URL {

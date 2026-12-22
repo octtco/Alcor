@@ -11,7 +11,7 @@ public struct SideChatSheetView: View {
 
     @State private var editingMessage: MessageDTO?
     @State private var expandedContinuationIds: Set<String> = []
-    @StateObject private var scrollTracker = DialogueScrollTracker()
+    @State private var scrollTracker = DialogueScrollTracker()
     @AppStorage("mori.fontSize") private var moriFontSize: Double = Double(MoriStyle.replySize)
     @AppStorage("mori.fontFamily") private var moriFontFamily: String = "system"
     #if os(iOS)
@@ -131,6 +131,8 @@ public struct SideChatSheetView: View {
         .onChange(of: store.activeSideChatId) { _, _ in
             sideQuotedText = nil
             heldMessage = nil
+            scrollTracker.autoFollowBottom = true
+            scrollTracker.didInitialScroll = false
         }
         #endif
     }
@@ -203,7 +205,8 @@ public struct SideChatSheetView: View {
 
         return ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: false) {
-                LazyVStack(alignment: .leading, spacing: 0) {
+                // Keep eager VStack on iOS (never LazyVStack) to prevent blank viewport on open / keyboard rise.
+                VStack(alignment: .leading, spacing: 0) {
                     if store.activeSideChat == nil {
                         VStack(spacing: 10) {
                             Spacer().frame(height: 96)
@@ -269,7 +272,7 @@ public struct SideChatSheetView: View {
             .scrollIndicators(.hidden)
             .scrollDismissesKeyboard(.interactively)
             .streamingScrollTracking(tracker: scrollTracker)
-            .defaultScrollAnchor(messages.isEmpty ? .top : .bottom)
+            .dialogueChatScrollAnchoring(isEmpty: messages.isEmpty)
             .background(
                 GeometryReader { geo in
                     Color.clear
@@ -287,15 +290,25 @@ public struct SideChatSheetView: View {
                 )
             }
             .onAppear {
+                guard !store.activeSideMessages.isEmpty else { return }
                 DispatchQueue.main.async {
                     var tx = Transaction(); tx.disablesAnimations = true
                     withTransaction(tx) { proxy.scrollTo("side-bottom-anchor", anchor: .bottom) }
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
-                guard scrollTracker.autoFollowBottom else { return }
+                if #available(iOS 18.0, *) { return }
+                guard scrollTracker.autoFollowBottom && !scrollTracker.isUserScrolling && !store.activeSideMessages.isEmpty else { return }
                 DispatchQueue.main.async {
                     withAnimation(still ? nil : .easeOut(duration: 0.22)) {
+                        proxy.scrollTo("side-bottom-anchor", anchor: .bottom)
+                    }
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
+                guard scrollTracker.autoFollowBottom && !scrollTracker.isUserScrolling && scrollTracker.isAwayFromBottom && !store.activeSideMessages.isEmpty else { return }
+                DispatchQueue.main.async {
+                    withAnimation(still ? nil : .easeOut(duration: 0.18)) {
                         proxy.scrollTo("side-bottom-anchor", anchor: .bottom)
                     }
                 }

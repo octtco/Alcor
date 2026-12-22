@@ -60,7 +60,10 @@ public final class CompanionStore: ObservableObject {
     // MARK: - Persistent Preferences
     @Published public var serverURL: String {
         didSet {
-            UserDefaults.standard.set(serverURL, forKey: "pa.beta.serverURL")
+            let clean = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty {
+                ConnectionConfigStore.saveServerURL(clean)
+            }
             if serverURL != oldValue {
                 reminderDates.removeAll()
                 conversationOptions.removeAll(); quotedText = nil; inspectorPath = nil; takeawayDrafts.removeAll()

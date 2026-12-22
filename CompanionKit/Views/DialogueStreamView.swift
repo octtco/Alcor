@@ -34,6 +34,7 @@ public struct DialogueStreamView: View {
     @AppStorage("mori.fontFamily") private var moriFontFamily: String = "system"
     @AppStorage("mori.hideStarterChips") private var hideStarterChips = false
     #if os(iOS)
+    @Environment(\.moriSurfaceVisible) private var isSurfaceVisible
     @AppStorage("mori.reduceMotion") private var appReduceMotion = false
     private let iosRouter: MoriIOSRouter?
     private let iosSheetHub: MoriIOSComposerSheetHub?
@@ -43,7 +44,7 @@ public struct DialogueStreamView: View {
     #endif
     @State private var editingMessage: MessageDTO?
     @State private var traceInspectTarget: TraceInspectTarget?
-    @StateObject private var scrollTracker = DialogueScrollTracker()
+    @State private var scrollTracker = DialogueScrollTracker()
     @State private var scrollToBottomTrigger: Int = 0
     @State private var focusComposerNonce: Int = 0
     @State private var dismissFocusNonce: Int = 0
@@ -247,7 +248,12 @@ public struct DialogueStreamView: View {
                     snapToBottom(proxy: proxy, animated: true)
                 }
                 .onChange(of: store.mainMessages.count) { _, count in
-                    guard count > 0, store.highlightedMessageId == nil else { return }
+                    if count == 0 {
+                        scrollTracker.didInitialScroll = false
+                        scrollTracker.autoFollowBottom = true
+                        return
+                    }
+                    guard store.highlightedMessageId == nil else { return }
                     if !scrollTracker.didInitialScroll { snapToBottom(proxy: proxy, animated: false) }
                 }
                 .onChange(of: store.mainMessages.last?.id) { _, lastId in
@@ -269,10 +275,27 @@ public struct DialogueStreamView: View {
                 }
                 .onChange(of: store.approvals.count) { _, _ in if !scrollTracker.didInitialScroll { snapToBottom(proxy: proxy, animated: false) } }
                 .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
-                    guard scrollTracker.autoFollowBottom && !store.mainMessages.isEmpty else { return }
+                    // iOS 18+ handles keyboard viewport shrink natively via `.defaultScrollAnchor(.bottom, for: .sizeChanges)`.
+                    if #available(iOS 18.0, *) { return }
+                    guard isSurfaceVisible && scrollTracker.autoFollowBottom && !scrollTracker.isUserScrolling && !store.mainMessages.isEmpty else { return }
                     DispatchQueue.main.async {
-                        var tx = Transaction(); tx.disablesAnimations = true
-                        withTransaction(tx) { proxy.scrollTo("bottom-anchor", anchor: .bottom) }
+                        if still || appReduceMotion {
+                            var tx = Transaction(); tx.disablesAnimations = true
+                            withTransaction(tx) { proxy.scrollTo("bottom-anchor", anchor: .bottom) }
+                        } else {
+                            withAnimation(.easeOut(duration: 0.22)) { proxy.scrollTo("bottom-anchor", anchor: .bottom) }
+                        }
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
+                    guard isSurfaceVisible && scrollTracker.autoFollowBottom && !scrollTracker.isUserScrolling && scrollTracker.isAwayFromBottom && !store.mainMessages.isEmpty else { return }
+                    DispatchQueue.main.async {
+                        if still || appReduceMotion {
+                            var tx = Transaction(); tx.disablesAnimations = true
+                            withTransaction(tx) { proxy.scrollTo("bottom-anchor", anchor: .bottom) }
+                        } else {
+                            withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo("bottom-anchor", anchor: .bottom) }
+                        }
                     }
                 }
         }
@@ -285,7 +308,10 @@ public struct DialogueStreamView: View {
         let hasLiveApprovals = store.streamingTurn.hasLiveApprovals
 
         return ScrollView(.vertical, showsIndicators: false) {
-            LazyVStack(alignment: .leading, spacing: messageSpacing) {
+            // Keep eager VStack on iOS (never LazyVStack): ScrollView + LazyVStack + bottom anchor
+            // blanks out on cold launch and keyboard rise until dragged. Page size is bounded (50)
+            // and rows are Equatable + streaming-isolated, preserving 120Hz scrolling.
+            VStack(alignment: .leading, spacing: messageSpacing) {
                 if store.mainHasMoreMessages { olderMessagesButton(proxy: proxy) }
                 if messages.isEmpty && store.connectionState.isConnected {
                     calmEmptyDialogue
@@ -329,7 +355,7 @@ public struct DialogueStreamView: View {
         .scrollIndicators(.hidden)
         .scrollDismissesKeyboard(.interactively)
         .streamingScrollTracking(tracker: scrollTracker)
-        .defaultScrollAnchor(store.mainMessages.isEmpty ? .top : .bottom)
+        .dialogueChatScrollAnchoring(isEmpty: messages.isEmpty)
     }
 
     private func iosTopApprovalDock(pending: [ApprovalDTO]) -> some View {
@@ -945,7 +971,7 @@ public struct DialogueStreamView: View {
 
 #if os(iOS)
 struct DialogueIOSScrollBottomOverlay: View {
-    @ObservedObject var tracker: DialogueScrollTracker
+    let tracker: DialogueScrollTracker
     let hasMessages: Bool
     let veilHeight: CGFloat
     let reduceMotion: Bool
@@ -986,7 +1012,7 @@ struct DialogueIOSScrollBottomOverlay: View {
 }
 #else
 private struct DialogueMacScrollBottomButton: View {
-    @ObservedObject var tracker: DialogueScrollTracker
+    let tracker: DialogueScrollTracker
     let hasMessages: Bool
     let reduceMotion: Bool
     let onScrollToBottom: () -> Void

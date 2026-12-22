@@ -1,3 +1,4 @@
+import Observation
 import SwiftUI
 #if os(iOS)
 import UIKit
@@ -344,9 +345,11 @@ public enum NativeKeyboard {
 // MARK: - Isolated Scroll Bottom Tracker (Zero Stream Re-Evaluation During 120Hz Scroll)
 
 @MainActor
-public final class DialogueScrollTracker: ObservableObject {
-    @Published public private(set) var showScrollToBottomButton: Bool = false
+@Observable
+public final class DialogueScrollTracker {
+    public private(set) var showScrollToBottomButton: Bool = false
 
+    @ObservationIgnored
     public var autoFollowBottom: Bool = true {
         didSet {
             let shouldShow = !autoFollowBottom
@@ -356,11 +359,11 @@ public final class DialogueScrollTracker: ObservableObject {
         }
     }
 
-    public var isUserScrolling: Bool = false
-    public var lastFollowScrollAt: TimeInterval = 0
-    public var didInitialScroll: Bool = false
-    public var onUserScrollBegan: (() -> Void)?
-    fileprivate var isAwayFromBottom: Bool = false
+    @ObservationIgnored public var isUserScrolling: Bool = false
+    @ObservationIgnored public var lastFollowScrollAt: TimeInterval = 0
+    @ObservationIgnored public var didInitialScroll: Bool = false
+    @ObservationIgnored public var onUserScrollBegan: (() -> Void)?
+    @ObservationIgnored public internal(set) var isAwayFromBottom: Bool = false
 
     public init() {}
 }
@@ -376,9 +379,26 @@ private struct ScrollGeometryTrackerSnapshot: Equatable {
     let distanceFromBottom: Int
     let offsetY: Int
     let contentHeight: Int
+    let viewportHeight: Int
 }
 
 public extension View {
+    /// Stable chat scroll anchoring on iOS 18+ / macOS 15+:
+    /// keeps empty/short conversations top-aligned without a `minHeight` spacer hack,
+    /// starts tall conversations at the bottom on Frame 0, and pins the bottom edge
+    /// natively across keyboard / composer / banner size changes without dynamic anchor flips.
+    @ViewBuilder
+    func dialogueChatScrollAnchoring(isEmpty: Bool) -> some View {
+        if #available(iOS 18.0, macOS 15.0, *) {
+            self
+                .defaultScrollAnchor(.top, for: .alignment)
+                .defaultScrollAnchor(.bottom, for: .initialOffset)
+                .defaultScrollAnchor(.bottom, for: .sizeChanges)
+        } else {
+            self.defaultScrollAnchor(isEmpty ? .top : .bottom)
+        }
+    }
+
     /// Tracks bottom proximity and user scroll interaction via an isolated tracker so streaming
     /// never fights manual scrolling (including discrete macOS scroll wheels, scrollbar drags,
     /// and keyboard PageUp) and crossing the bottom threshold never re-evaluates the stream.
@@ -412,7 +432,8 @@ public extension View {
                         zone: zone,
                         distanceFromBottom: Int((distance / 4).rounded()),
                         offsetY: Int((geo.visibleRect.minY / 4).rounded()),
-                        contentHeight: Int((geo.contentSize.height / 4).rounded())
+                        contentHeight: Int((geo.contentSize.height / 4).rounded()),
+                        viewportHeight: Int((geo.visibleRect.height / 4).rounded())
                     )
                 }, action: { oldSnap, newSnap in
                     tracker.isAwayFromBottom = (newSnap.zone == .away)
@@ -420,10 +441,13 @@ public extension View {
                     case .nearBottom:
                         if !tracker.autoFollowBottom { tracker.autoFollowBottom = true }
                     case .away:
+                        // Ignore viewport-height resizes (iOS keyboard rise/dismiss, composer expand,
+                        // approval/offline banners) so shrinking the scroll frame never falsely kills autoFollowBottom.
+                        let viewportUnchanged = abs(newSnap.viewportHeight - oldSnap.viewportHeight) <= 1
                         let scrolledUp = newSnap.offsetY < oldSnap.offsetY
                         let contentUnchanged = abs(newSnap.contentHeight - oldSnap.contentHeight) <= 1
                         let grewAway = newSnap.distanceFromBottom > oldSnap.distanceFromBottom
-                        if tracker.autoFollowBottom && (tracker.isUserScrolling || scrolledUp || (contentUnchanged && grewAway)) {
+                        if tracker.autoFollowBottom && (tracker.isUserScrolling || (viewportUnchanged && (scrolledUp || (contentUnchanged && grewAway)))) {
                             tracker.autoFollowBottom = false
                         }
                     case .buffer:

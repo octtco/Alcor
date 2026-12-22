@@ -1007,7 +1007,7 @@ struct MoriSettings: View {
                 Button {
                     let url = server.trimmingCharacters(in: .whitespacesAndNewlines)
                     let newToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !newToken.isEmpty || store.serverURL != url { store.apiToken = newToken }
+                    if !newToken.isEmpty { store.apiToken = newToken }
                     token = ""; store.serverURL = url
                     Task { await store.bootstrapAndConnect() }
                 } label: {
