@@ -143,7 +143,7 @@ public struct SideChatSheetView: View {
             MoriIconButton(symbol: "chevron.left", label: isZh ? "返回" : "Back") {
                 onClose()
             }
-            Text(store.activeSideChat?.topic ?? (isZh ? "旁聊" : "Side Chat"))
+            Text(displayTopic)
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(MoriStyle.ink)
                 .lineLimit(1)
@@ -265,7 +265,6 @@ public struct SideChatSheetView: View {
                 .contentShape(Rectangle())
                 .onTapGesture {
                     if heldMessage != nil { heldMessage = nil }
-                    dismissFocusNonce &+= 1
                     NativeKeyboard.dismiss()
                 }
             }
@@ -567,13 +566,37 @@ public struct SideChatSheetView: View {
         }
     }
 
+    #if os(iOS)
+    private var displayTopic: String {
+        let raw = store.activeSideChat?.topic.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if raw.isEmpty || raw == "新旁聊" {
+            return isZh ? "新旁聊" : "New Side Chat"
+        }
+        return raw
+    }
+    #endif
+
     private func followSideBottomIfNeeded(proxy: ScrollViewProxy) {
         guard scrollTracker.autoFollowBottom && !scrollTracker.isUserScrolling else { return }
+        #if os(iOS)
+        if #available(iOS 18.0, *) {
+            guard scrollTracker.isAwayFromBottom else { return }
+        }
+        let reduce = still
+        let minInterval: TimeInterval = 0.06
+        #else
+        let reduce = false
+        let minInterval: TimeInterval = 0.05
+        #endif
         let now = ProcessInfo.processInfo.systemUptime
-        guard now - scrollTracker.lastFollowScrollAt >= 0.09 else { return }
+        guard now - scrollTracker.lastFollowScrollAt >= minInterval else { return }
         scrollTracker.lastFollowScrollAt = now
-        var tx = Transaction(); tx.disablesAnimations = true
-        withTransaction(tx) { proxy.scrollTo("side-bottom-anchor", anchor: .bottom) }
+        if reduce {
+            var tx = Transaction(); tx.disablesAnimations = true
+            withTransaction(tx) { proxy.scrollTo("side-bottom-anchor", anchor: .bottom) }
+        } else {
+            withAnimation(.easeOut(duration: 0.14)) { proxy.scrollTo("side-bottom-anchor", anchor: .bottom) }
+        }
     }
 
     @ViewBuilder

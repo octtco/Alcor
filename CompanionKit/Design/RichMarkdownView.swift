@@ -516,7 +516,9 @@ public struct RichMarkdownContentView: View, Equatable {
         let blocks = RichMarkdownParser.parseCached(content, cacheable: !isStreaming)
         let resolvedSize = max(13, min(18, fontSize))
         VStack(alignment: .leading, spacing: compact ? 8 : 11) {
+            let lastBlockId = blocks.last?.id
             ForEach(blocks) { block in
+                let isStreamingTail = isStreaming && block.id == lastBlockId
                 let streamingBlock: Bool = {
                     if case .htmlBlock(_, _, _, let isClosed) = block { return isStreaming && !isClosed }
                     if case .intelligentCard = block { return isStreaming }
@@ -527,6 +529,7 @@ public struct RichMarkdownContentView: View, Equatable {
                     accent: accent,
                     isZh: isZh,
                     isStreamingHTML: streamingBlock,
+                    cacheInline: !isStreamingTail,
                     compact: compact,
                     bodySize: resolvedSize,
                     fontFamily: fontFamily,
@@ -574,6 +577,7 @@ private struct MarkdownBlockView: View, Equatable {
     let accent: ChromaticAccent
     let isZh: Bool
     let isStreamingHTML: Bool
+    let cacheInline: Bool
     let compact: Bool
     let bodySize: CGFloat
     let fontFamily: String
@@ -707,7 +711,8 @@ private struct MarkdownBlockView: View, Equatable {
             accent: accent.textColor,
             fontFamily: fontFamily,
             colorTag: colorTag,
-            accentTag: accent.rawValue
+            accentTag: accent.rawValue,
+            cacheable: cacheInline
         ))
     }
 }
@@ -764,12 +769,13 @@ public enum RichInlineMarkdown {
         accent: Color,
         fontFamily: String = "system",
         colorTag: String? = nil,
-        accentTag: String? = nil
+        accentTag: String? = nil,
+        cacheable: Bool = true
     ) -> AttributedString {
         let cTag = colorTag ?? color.description
         let aTag = accentTag ?? accent.description
-        let cacheKey = "\(size)|\(weightTag(weight))|\(fontFamily)|\(cTag)|\(aTag)|\(raw)" as NSString
-        if let cached = inlineCache.object(forKey: cacheKey) {
+        let cacheKey: NSString? = cacheable ? ("\(size)|\(weightTag(weight))|\(fontFamily)|\(cTag)|\(aTag)|\(raw)" as NSString) : nil
+        if let cacheKey, let cached = inlineCache.object(forKey: cacheKey) {
             return cached.value
         }
         let baseStyle = InlineStyle(
@@ -786,7 +792,9 @@ public enum RichInlineMarkdown {
             let chars = Array(raw)
             parseSegment(chars, from: 0, to: chars.count, style: baseStyle, into: &result)
         }
-        inlineCache.setObject(MarkdownCacheBox(result), forKey: cacheKey)
+        if let cacheKey {
+            inlineCache.setObject(MarkdownCacheBox(result), forKey: cacheKey)
+        }
         return result
     }
 

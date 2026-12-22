@@ -1082,8 +1082,8 @@ public final class CompanionStore: ObservableObject {
     private func scheduleDeltaFlush() {
         guard deltaFlushTask == nil else { return }
         deltaFlushTask = Task { @MainActor [weak self] in
-            // Coalesce high-frequency token chunks into smooth ~30fps UI batches.
-            try? await Task.sleep(nanoseconds: 33_000_000)
+            // Short 12ms coalesce window feeds the 60Hz VSync reveal pacer with minimal latency.
+            try? await Task.sleep(nanoseconds: 12_000_000)
             guard !Task.isCancelled else { return }
             self?.flushPendingDeltas()
         }

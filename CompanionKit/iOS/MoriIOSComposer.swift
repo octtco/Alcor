@@ -15,8 +15,9 @@ enum MoriIOSSideChatHelper {
                 return firstLine.count <= 18 ? firstLine : String(firstLine.prefix(18)) + "…"
             }
         }
-        let clock = LocalTimestampFormatter.clockHHMM(from: Date())
-        return zh ? "旁聊 · \(clock)" : "Side chat · \(clock)"
+        // Leave blank so the backend starts with the canonical placeholder ("新旁聊")
+        // and automatically summarizes a concise title after the first turn.
+        return ""
     }
 
     static func startDirect(
@@ -406,6 +407,7 @@ struct MoriIOSComposer: View {
                             isExpanded: expanded,
                             enterSends: sendModeIsEnterSend,
                             canQueueFollowUp: isSending && canSubmit,
+                            reduceMotion: still,
                             onSubmit: {
                                 if !isSending || canSubmit {
                                     onSubmit()
@@ -450,6 +452,7 @@ struct MoriIOSComposer: View {
                         y: expanded ? 3 : 0
                     )
             )
+            .geometryGroup()
             .zIndex(1)
         }
         .background(
@@ -459,8 +462,9 @@ struct MoriIOSComposer: View {
                     .onChange(of: geo.size.width) { _, w in composerWidth = w }
             }
         )
-        .animation(still ? nil : .timingCurve(0.24, 0.84, 0.23, 1.0, duration: 0.26), value: expanded)
-        .animation(still ? nil : .easeOut(duration: 0.24), value: hasDraftContent)
+        // Critically-damped keyboard-matched spring keeps card height & toolbar locked to keyboard motion.
+        .animation(still ? nil : .snappy(duration: 0.25, extraBounce: 0), value: expanded)
+        .animation(still ? nil : .easeOut(duration: 0.18), value: hasDraftContent)
         .onChange(of: draftText) { oldValue, newValue in
             guard !still, newValue.count > oldValue.count else { return }
             if let last = newValue.last, last == "?" || last == "？" || last == "!" || last == "！" {
@@ -583,6 +587,7 @@ struct MoriIOSComposer: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .geometryGroup()
                 .accessibilityLabel((zh ? "选择模型 · " : "Model · ") + controls.activeModelName)
                 .transition(.opacity)
             }
@@ -609,12 +614,14 @@ struct MoriIOSComposer: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .geometryGroup()
                 .accessibilityLabel((zh ? "思考深度 · " : "Thinking depth · ") + controls.activeEffortLabel)
             }
 
             sendControls
         }
         .frame(height: 44)
+        .geometryGroup()
     }
 
     private var attachSheetButton: some View {
@@ -712,6 +719,7 @@ private struct MoriIOSComposerTextView: UIViewRepresentable {
     let isExpanded: Bool
     let enterSends: Bool
     let canQueueFollowUp: Bool
+    let reduceMotion: Bool
     let onSubmit: () -> Void
     let onQueueFollowUp: () -> Void
 
@@ -741,14 +749,17 @@ private struct MoriIOSComposerTextView: UIViewRepresentable {
         tv.onHardwareEscape = { tv.resignFirstResponder() }
         tv.typingAttributes = Self.textAttributes(fontSize: fontSize)
         tv.text = text
+        context.coordinator.textView = tv
         context.coordinator.lastAppliedFontSize = fontSize
         context.coordinator.lastAppliedAccent = accentColor
+        context.coordinator.lastSyncedFocus = isFocused
         return tv
     }
 
     func updateUIView(_ tv: MoriGrowingUITextView, context: Context) {
         let coordinator = context.coordinator
         coordinator.parent = self
+        coordinator.textView = tv
         if coordinator.lastAppliedAccent != accentColor {
             tv.tintColor = accentColor
             coordinator.lastAppliedAccent = accentColor
@@ -774,16 +785,21 @@ private struct MoriIOSComposerTextView: UIViewRepresentable {
             coordinator.lastAppliedFontSize = fontSize
         }
 
-        if isFocused && !tv.isFirstResponder && tv.window != nil {
-            DispatchQueue.main.async {
-                if self.isFocused && !tv.isFirstResponder && tv.window != nil {
-                    tv.becomeFirstResponder()
+        // Only drive UIKit first-responder transitions when `isFocused` changed programmatically
+        // from SwiftUI (never fight UIKit's own interactive swipe-to-dismiss animation).
+        if coordinator.lastSyncedFocus != isFocused {
+            coordinator.lastSyncedFocus = isFocused
+            if isFocused && !tv.isFirstResponder && tv.window != nil {
+                DispatchQueue.main.async {
+                    if self.isFocused && !tv.isFirstResponder && tv.window != nil {
+                        tv.becomeFirstResponder()
+                    }
                 }
-            }
-        } else if !isFocused && tv.isFirstResponder {
-            DispatchQueue.main.async {
-                if !self.isFocused && tv.isFirstResponder {
-                    tv.resignFirstResponder()
+            } else if !isFocused && tv.isFirstResponder {
+                DispatchQueue.main.async {
+                    if !self.isFocused && tv.isFirstResponder {
+                        tv.resignFirstResponder()
+                    }
                 }
             }
         }
@@ -814,10 +830,13 @@ private struct MoriIOSComposerTextView: UIViewRepresentable {
         return attrs
     }
 
+    @MainActor
     final class Coordinator: NSObject, UITextViewDelegate {
         var parent: MoriIOSComposerTextView
+        weak var textView: MoriGrowingUITextView?
         var lastAppliedFontSize: CGFloat = -1
         var lastAppliedAccent: UIColor?
+        var lastSyncedFocus: Bool = false
         private var lastMeasuredText: String?
         private var lastMeasuredWidth: CGFloat = -1
         private var lastMeasuredFontSize: CGFloat = -1
@@ -825,18 +844,59 @@ private struct MoriIOSComposerTextView: UIViewRepresentable {
 
         init(parent: MoriIOSComposerTextView) {
             self.parent = parent
+            super.init()
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleKeyboardWillHide(_:)),
+                name: UIResponder.keyboardWillHideNotification,
+                object: nil
+            )
+        }
+
+        deinit {
+            NotificationCenter.default.removeObserver(self)
+        }
+
+        @objc private func handleKeyboardWillHide(_ note: Notification) {
+            // Only collapse synchronously when UIKit commits to a timed hide animation (duration > 0),
+            // leaving 0-duration interactive finger-scrub frames completely undisturbed.
+            guard let tv = textView, tv.isFirstResponder, parent.isFocused else { return }
+            let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0
+            guard duration > 0.01 else { return }
+            lastSyncedFocus = false
+            if parent.reduceMotion {
+                parent.isFocused = false
+            } else {
+                withAnimation(.snappy(duration: min(0.28, max(0.16, duration)), extraBounce: 0)) {
+                    parent.isFocused = false
+                }
+            }
         }
 
         func textViewDidBeginEditing(_ textView: UITextView) {
+            lastSyncedFocus = true
             if !parent.isFocused {
-                DispatchQueue.main.async { self.parent.isFocused = true }
+                if parent.reduceMotion {
+                    parent.isFocused = true
+                } else {
+                    withAnimation(.snappy(duration: 0.25, extraBounce: 0)) {
+                        parent.isFocused = true
+                    }
+                }
             }
             recalculateHeight(for: textView)
         }
 
         func textViewDidEndEditing(_ textView: UITextView) {
+            lastSyncedFocus = false
             if parent.isFocused {
-                DispatchQueue.main.async { self.parent.isFocused = false }
+                if parent.reduceMotion {
+                    parent.isFocused = false
+                } else {
+                    withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
+                        parent.isFocused = false
+                    }
+                }
             }
             recalculateHeight(for: textView)
         }

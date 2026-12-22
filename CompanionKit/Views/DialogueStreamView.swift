@@ -341,7 +341,6 @@ public struct DialogueStreamView: View {
             .contentShape(Rectangle())
             .onTapGesture {
                 if heldMessage != nil { heldMessage = nil }
-                dismissFocusNonce &+= 1
                 NativeKeyboard.dismiss()
             }
         }
@@ -760,11 +759,27 @@ public struct DialogueStreamView: View {
 
     private func followBottomIfNeeded(proxy: ScrollViewProxy) {
         guard scrollTracker.autoFollowBottom && !scrollTracker.isUserScrolling else { return }
+        #if os(iOS)
+        // On iOS 18+, `.defaultScrollAnchor(.bottom, for: .sizeChanges)` tracks smooth line wraps
+        // natively at 120Hz; only nudge gently if content jumped far enough to drift away from bottom.
+        if #available(iOS 18.0, *) {
+            guard scrollTracker.isAwayFromBottom else { return }
+        }
+        let reduce = still || appReduceMotion
+        let minInterval: TimeInterval = 0.06
+        #else
+        let reduce = still
+        let minInterval: TimeInterval = 0.05
+        #endif
         let now = ProcessInfo.processInfo.systemUptime
-        guard now - scrollTracker.lastFollowScrollAt >= 0.09 else { return }
+        guard now - scrollTracker.lastFollowScrollAt >= minInterval else { return }
         scrollTracker.lastFollowScrollAt = now
-        var tx = Transaction(); tx.disablesAnimations = true
-        withTransaction(tx) { proxy.scrollTo("bottom-anchor", anchor: .bottom) }
+        if reduce {
+            var tx = Transaction(); tx.disablesAnimations = true
+            withTransaction(tx) { proxy.scrollTo("bottom-anchor", anchor: .bottom) }
+        } else {
+            withAnimation(.easeOut(duration: 0.14)) { proxy.scrollTo("bottom-anchor", anchor: .bottom) }
+        }
     }
 
     private func snapToBottom(proxy: ScrollViewProxy, animated: Bool) {

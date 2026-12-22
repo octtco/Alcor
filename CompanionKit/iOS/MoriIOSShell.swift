@@ -1,6 +1,12 @@
 #if os(iOS)
 import SwiftUI
 
+private struct MoriIOSShellMetrics: Equatable {
+    var width: CGFloat = 393
+    var height: CGFloat = 852
+    var safeInsets: EdgeInsets = EdgeInsets()
+}
+
 struct MoriIOSShell<CaptureSection: View>: View {
     let store: CompanionStore
     @ViewBuilder let captureSection: () -> CaptureSection
@@ -14,6 +20,7 @@ struct MoriIOSShell<CaptureSection: View>: View {
     @State private var celebrationState = MoriIOSCelebrationState()
     @State private var modalState = MoriIOSModalState()
     @State private var pageState = MoriIOSPageHostState()
+    @State private var shellMetrics = MoriIOSShellMetrics()
 
     @Environment(\.accessibilityReduceMotion) private var sysReduce
     @AppStorage("mori.reduceMotion") private var appReduce = false
@@ -21,85 +28,103 @@ struct MoriIOSShell<CaptureSection: View>: View {
     private var still: Bool { sysReduce || appReduce }
 
     var body: some View {
-        GeometryReader { geo in
-            let width = geo.size.width
-            let height = geo.size.height
-            let safeInsets = geo.safeAreaInsets
+        let width = shellMetrics.width
+        let height = shellMetrics.height
+        let safeInsets = shellMetrics.safeInsets
 
-            ZStack {
-                // 1 & 2. Isolated 120fps Drawer Stage + Primary Shell
-                MoriIOSDrawerStage(
-                    controller: drawerController,
-                    store: store,
-                    router: router,
-                    recentStore: recentStore,
-                    celebrationState: celebrationState,
-                    pageState: pageState,
-                    containerWidth: width,
-                    safeAreaInsets: safeInsets,
-                    still: still,
-                    onOpenMoodSheet: { modalState.isMoodSheetPresented = true },
-                    onOpenSettings: {
-                        // Open Settings directly without a competing 300ms drawer-close animation;
-                        // MoriIOSSettingsHost silently resets the drawer once the cover is presented.
-                        router.openSettings()
-                    },
-                    primaryContent: MoriIOSPrimaryShellView(
-                        store: store,
-                        router: router,
-                        drawerController: drawerController,
-                        composerSheetHub: composerSheetHub,
-                        pageState: pageState,
-                        celebrationState: celebrationState,
-                        containerWidth: width,
-                        still: still
-                    )
-                )
-
-                // 3, 4, 5, 6. Fully Isolated Sibling Modal Layer
-                MoriIOSModalLayer(
+        ZStack {
+            // 1 & 2. Isolated 120fps Drawer Stage + Primary Shell
+            MoriIOSDrawerStage(
+                controller: drawerController,
+                store: store,
+                router: router,
+                recentStore: recentStore,
+                celebrationState: celebrationState,
+                pageState: pageState,
+                containerWidth: width,
+                safeAreaInsets: safeInsets,
+                still: still,
+                onOpenMoodSheet: { modalState.isMoodSheetPresented = true },
+                onOpenSettings: {
+                    // Open Settings directly without a competing 300ms drawer-close animation;
+                    // MoriIOSSettingsHost silently resets the drawer once the cover is presented.
+                    router.openSettings()
+                },
+                primaryContent: MoriIOSPrimaryShellView(
                     store: store,
                     router: router,
                     drawerController: drawerController,
                     composerSheetHub: composerSheetHub,
-                    recentStore: recentStore,
-                    celebrationState: celebrationState,
-                    modalState: modalState,
-                    containerWidth: width,
-                    containerHeight: height,
-                    safeBottom: safeInsets.bottom,
-                    still: still,
-                    captureSection: captureSection
-                )
-                .zIndex(20)
-
-                // 7. Zero-Size Sibling Store/Router Bridge (never re-evaluates DialogueStreamView!)
-                MoriIOSShellBridgeHost(
-                    store: store,
-                    router: router,
-                    drawerController: drawerController,
-                    composerSheetHub: composerSheetHub,
-                    recentStore: recentStore,
-                    celebrationState: celebrationState,
-                    modalState: modalState,
                     pageState: pageState,
+                    celebrationState: celebrationState,
+                    containerWidth: width,
                     still: still
                 )
-            }
-            .background(
-                MoriIOSDrawerSwipeHost(
-                    controller: drawerController,
-                    router: router,
-                    isEnabled: {
-                        router.overlayStack.isEmpty
-                            && router.activeSheet == nil
-                            && composerSheetHub.attachMenu == nil
-                            && !modalState.isMoodSheetPresented
-                            && !router.isSettingsPresented
-                    },
-                    reduceMotion: still
-                )
             )
+
+            // 3, 4, 5, 6. Fully Isolated Sibling Modal Layer
+            MoriIOSModalLayer(
+                store: store,
+                router: router,
+                drawerController: drawerController,
+                composerSheetHub: composerSheetHub,
+                recentStore: recentStore,
+                celebrationState: celebrationState,
+                modalState: modalState,
+                containerWidth: width,
+                containerHeight: height,
+                safeBottom: safeInsets.bottom,
+                still: still,
+                captureSection: captureSection
+            )
+            .zIndex(20)
+
+            // 7. Zero-Size Sibling Store/Router Bridge (never re-evaluates DialogueStreamView!)
+            MoriIOSShellBridgeHost(
+                store: store,
+                router: router,
+                drawerController: drawerController,
+                composerSheetHub: composerSheetHub,
+                recentStore: recentStore,
+                celebrationState: celebrationState,
+                modalState: modalState,
+                pageState: pageState,
+                still: still
+            )
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(
+            MoriIOSDrawerSwipeHost(
+                controller: drawerController,
+                router: router,
+                isEnabled: {
+                    router.overlayStack.isEmpty
+                        && router.activeSheet == nil
+                        && composerSheetHub.attachMenu == nil
+                        && !modalState.isMoodSheetPresented
+                        && !router.isSettingsPresented
+                },
+                reduceMotion: still
+            )
+        )
+        .background {
+            // Measure screen dimensions IGNORING the keyboard safe area so interactive
+            // keyboard swipe-to-dismiss never triggers 120Hz full-shell SwiftUI rebuilds.
+            GeometryReader { geo in
+                let next = MoriIOSShellMetrics(
+                    width: geo.size.width > 0 ? geo.size.width : shellMetrics.width,
+                    height: geo.size.height > 0 ? geo.size.height : shellMetrics.height,
+                    safeInsets: geo.safeAreaInsets
+                )
+                Color.clear
+                    .onAppear {
+                        if shellMetrics != next { shellMetrics = next }
+                    }
+                    .onChange(of: next) { _, updated in
+                        if shellMetrics != updated { shellMetrics = updated }
+                    }
+            }
+            .ignoresSafeArea(.keyboard)
         }
         .background(MoriStyle.canvas.ignoresSafeArea())
         .foregroundStyle(MoriStyle.ink)
