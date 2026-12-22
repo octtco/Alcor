@@ -1,5 +1,8 @@
 import Foundation
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 
 public extension CompanionStore {
     // MARK: - Conversation history
@@ -731,10 +734,10 @@ public extension CompanionStore {
             if approval.isSelfEvolutionMerge {
                 var resolvedProposal = res?.proposal
                 if let prop = resolvedProposal {
-                    evolutionProposalsById[prop.id] = prop
+                    syncEvolutionProposalCache(prop)
                 } else if let pid = res?.evolutionProposalId ?? approval.evolutionProposalId {
                     if let fetched = try? await api.getEvolutionProposal(baseURL: source, id: pid), source == serverURL {
-                        evolutionProposalsById[fetched.id] = fetched
+                        syncEvolutionProposalCache(fetched)
                         resolvedProposal = fetched
                     }
                 }
@@ -838,7 +841,7 @@ public extension CompanionStore {
             await refreshInbox()
             if approval.isSelfEvolutionMerge, let pid = approval.evolutionProposalId {
                 if let fetched = try? await api.getEvolutionProposal(baseURL: source, id: pid), source == serverURL {
-                    evolutionProposalsById[fetched.id] = fetched
+                    syncEvolutionProposalCache(fetched)
                 }
             }
             showToast(language == .zh ? "请求异常（\(error.localizedDescription)），请稍后重试" : "Request error (\(error.localizedDescription))")
@@ -846,44 +849,347 @@ public extension CompanionStore {
         }
     }
 
-    @discardableResult
-    func applyEvolutionProposal(id: String, approvalId: String? = nil) async -> SelfEvolutionProposalDTO? {
+    internal func syncEvolutionProposalCache(_ proposal: SelfEvolutionProposalDTO) {
+        evolutionProposalsById[proposal.id] = proposal
+        var next = evolutionProposals
+        if let idx = next.firstIndex(where: { $0.id == proposal.id }) {
+            next[idx] = proposal
+        } else {
+            next.append(proposal)
+        }
+        next.sort { lhs, rhs in
+            let lt = lhs.updatedAt ?? lhs.createdAt ?? ""
+            let rt = rhs.updatedAt ?? rhs.createdAt ?? ""
+            if lt != rt { return lt > rt }
+            return lhs.id > rhs.id
+        }
+        setIfChanged(\.evolutionProposals, next)
+    }
+
+    func refreshEvolutionProposals(silent: Bool = false) async {
         let base = serverURL
-        let lockKey = approvalId ?? "evo:\(id)"
-        guard !busyApprovalIds.contains(lockKey) else { return nil }
-        busyApprovalIds.insert(lockKey)
-        defer { busyApprovalIds.remove(lockKey) }
-        do {
-            let prop = try await api.applyEvolutionProposal(baseURL: base, id: id, approvalId: approvalId)
-            guard base == serverURL else { return nil }
-            evolutionProposalsById[prop.id] = prop
-            if prop.needsManualIntervention {
-                showToast(language == .zh ? "自动回滚失败，请人工检查仓库状态" : "Rollback failed — manual inspection required")
-            } else if prop.status == "rolled_back" {
-                showToast(language == .zh ? "合入后检查未通过，已自动回滚" : "Health check failed; rolled back")
-            } else if prop.status == "applied" {
-                showToast(language == .zh ? "自进化提案已合入" : "Proposal merged")
+        evolutionRefreshSeq &+= 1
+        let seq = evolutionRefreshSeq
+        if !silent { isLoadingEvolutionProposals = true }
+        defer { if !silent && seq == evolutionRefreshSeq { isLoadingEvolutionProposals = false } }
+
+        async let proposalsTask: [SelfEvolutionProposalDTO]? = try? await api.listEvolutionProposals(baseURL: base)
+        async let settingsTask: AutoEvolutionSettingsDTO? = try? await api.getAutoEvolutionSettings(baseURL: base)
+        let (fetchedProposals, fetchedSettings) = await (proposalsTask, settingsTask)
+        guard base == serverURL, seq == evolutionRefreshSeq else { return }
+
+        if let fetchedProposals {
+            hasLoadedEvolutionPanel = true
+            let sorted = fetchedProposals.sorted { lhs, rhs in
+                let lt = lhs.updatedAt ?? lhs.createdAt ?? ""
+                let rt = rhs.updatedAt ?? rhs.createdAt ?? ""
+                if lt != rt { return lt > rt }
+                return lhs.id > rhs.id
             }
+            var nextMap = evolutionProposalsById
+            for prop in sorted { nextMap[prop.id] = prop }
+            evolutionProposalsById = nextMap
+            setIfChanged(\.evolutionProposals, sorted)
+        }
+        if let fetchedSettings {
+            setIfChanged(\.autoEvolutionSettings, fetchedSettings)
+        }
+    }
+
+    func refreshAutoEvolutionSettings() async {
+        let base = serverURL
+        if let settings = try? await api.getAutoEvolutionSettings(baseURL: base), base == serverURL {
+            setIfChanged(\.autoEvolutionSettings, settings)
+        }
+    }
+
+    @discardableResult
+    func updateAutoEvolutionSettings(enabled: Bool? = nil, maxProposalsPerDay: Int? = nil) async -> Bool {
+        guard !isSavingAutoEvolutionSettings else { return false }
+        let base = serverURL
+        isSavingAutoEvolutionSettings = true
+        defer { isSavingAutoEvolutionSettings = false }
+        do {
+            let updated = try await api.updateAutoEvolutionSettings(
+                baseURL: base,
+                enabled: enabled,
+                maxProposalsPerDay: maxProposalsPerDay
+            )
+            guard base == serverURL else { return false }
+            setIfChanged(\.autoEvolutionSettings, updated)
+            if let enabled {
+                showToast(
+                    enabled
+                        ? (language == .zh ? "已开启夜间自动进化" : "Auto self-evolution enabled")
+                        : (language == .zh ? "已暂停夜间自动进化" : "Auto self-evolution paused")
+                )
+            } else if let maxProposalsPerDay {
+                showToast(
+                    language == .zh
+                        ? "已将每日进化提案上限调整为 \(maxProposalsPerDay) 次"
+                        : "Daily proposal limit updated to \(maxProposalsPerDay)"
+                )
+            }
+            return true
+        } catch {
+            showToast(error.localizedDescription)
+            return false
+        }
+    }
+
+    @discardableResult
+    func retryEvolutionProposal(
+        id: String,
+        implementerAgentId: String? = nil,
+        reviewerAgentId: String? = nil
+    ) async -> SelfEvolutionProposalDTO? {
+        let base = serverURL
+        guard !busyEvolutionProposalIds.contains(id) else { return nil }
+        busyEvolutionProposalIds.insert(id)
+        defer { busyEvolutionProposalIds.remove(id) }
+        do {
+            let res = try await api.retrySelfEvolutionProposal(
+                baseURL: base,
+                token: apiToken.isEmpty ? nil : apiToken,
+                id: id,
+                implementerAgentId: implementerAgentId,
+                reviewerAgentId: reviewerAgentId
+            )
+            guard base == serverURL else { return nil }
+            if res.started {
+                if let prop = res.proposal {
+                    syncEvolutionProposalCache(prop)
+                }
+                let swapped = (implementerAgentId?.isEmpty == false) || (reviewerAgentId?.isEmpty == false)
+                let fallbackMsg = swapped
+                    ? (language == .zh ? "已更换代理重新运行进化提案，完成后会在主对话通知你" : "Retrying evolution proposal with new agents")
+                    : (language == .zh ? "已重新启动进化任务，完成后会在主对话通知你" : "Evolution proposal re-run started")
+                showToast((res.message?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? res.message! : fallbackMsg)
+                await refreshEvolutionProposals(silent: true)
+                return res.proposal
+            }
+            let detail = friendlyEvolutionSkipMessage(
+                skippedReason: res.skippedReason,
+                rawError: res.error ?? res.message
+            )
+            showToast(detail)
+            return nil
+        } catch {
+            showToast(error.localizedDescription)
+            return nil
+        }
+    }
+
+    private func friendlyEvolutionSkipMessage(skippedReason: String?, rawError: String?) -> String {
+        let zh = language == .zh
+        switch skippedReason {
+        case "in_flight":
+            return zh ? "当前已有进化任务正在运行，请等待本次完成后再试" : "Another evolution run is already in progress"
+        case "restore_paused":
+            return zh ? "系统当前处于恢复暂停状态，请先在通用设置中解除暂停" : "Background work is paused after restore"
+        case "insufficient_distinct_agents":
+            return zh ? "至少需要两个可用的外部编码代理，才能完成独立实现与评审" : "At least two ready coding agents are required for independent review"
+        case "invalid_proposal_state":
+            return zh ? "该提案当前状态不支持重新运行" : "This proposal cannot be retried in its current state"
+        case "path_fence_violation":
+            return zh ? "目标文件超出安全修改范围，无法自动重试" : "Target files are outside the allowed safety fence"
+        default:
+            if let clean = rawError?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty {
+                return clean
+            }
+            return zh ? "未能启动重试，请稍后再试" : "Could not start retry"
+        }
+    }
+
+    @discardableResult
+    func rejectEvolutionProposal(id: String, reason: String? = nil) async -> SelfEvolutionProposalDTO? {
+        let base = serverURL
+        let lockKey = "evo:\(id)"
+        guard !busyEvolutionProposalIds.contains(id), !busyApprovalIds.contains(lockKey) else { return nil }
+        busyEvolutionProposalIds.insert(id)
+        busyApprovalIds.insert(lockKey)
+        defer {
+            busyEvolutionProposalIds.remove(id)
+            busyApprovalIds.remove(lockKey)
+        }
+        do {
+            let prop = try await api.rejectEvolutionProposal(baseURL: base, id: id, reason: reason)
+            guard base == serverURL else { return nil }
+            syncEvolutionProposalCache(prop)
+            showToast(language == .zh ? "已驳回该自主进化提案" : "Self-evolution proposal rejected")
             await refreshInbox()
+            await refreshEvolutionProposals(silent: true)
             return prop
         } catch {
             if let fetched = try? await api.getEvolutionProposal(baseURL: base, id: id), base == serverURL {
-                evolutionProposalsById[fetched.id] = fetched
+                syncEvolutionProposalCache(fetched)
             }
             showToast(error.localizedDescription)
             return nil
         }
     }
 
+    @discardableResult
+    func applyEvolutionProposal(id: String, approvalId: String? = nil) async -> SelfEvolutionProposalDTO? {
+        let base = serverURL
+        let effectiveApprovalId = approvalId ?? evolutionProposalsById[id]?.approvalId
+        let lockKey = effectiveApprovalId ?? "evo:\(id)"
+        guard !busyEvolutionProposalIds.contains(id), !busyApprovalIds.contains(lockKey) else { return nil }
+
+        // If the linked Inbox approval is still pending in local state, route through resolveApproval(..., applyNow: true)
+        // so the server transitions the approval to "approved" and applies the patch atomically.
+        if let aid = effectiveApprovalId,
+           let pendingApproval = approvals.first(where: { $0.id == aid && $0.status == "pending" }) {
+            busyEvolutionProposalIds.insert(id)
+            defer { busyEvolutionProposalIds.remove(id) }
+            _ = await resolveApproval(pendingApproval, approve: true, applyNow: true)
+            await refreshEvolutionProposals(silent: true)
+            return evolutionProposalsById[id]
+        }
+
+        busyEvolutionProposalIds.insert(id)
+        busyApprovalIds.insert(lockKey)
+        defer {
+            busyEvolutionProposalIds.remove(id)
+            busyApprovalIds.remove(lockKey)
+        }
+
+        // If approval wasn't loaded locally yet, try atomic approve+apply first; if already approved (409), fall through to direct apply.
+        if let aid = effectiveApprovalId,
+           approvals.first(where: { $0.id == aid })?.status != "approved" {
+            do {
+                let res = try await api.approveEvolutionMergeApproval(baseURL: base, approvalId: aid, applyNow: true)
+                guard base == serverURL else { return nil }
+                var resolved = res.proposal
+                if resolved == nil {
+                    resolved = try? await api.getEvolutionProposal(baseURL: base, id: id)
+                }
+                if let prop = resolved {
+                    syncEvolutionProposalCache(prop)
+                    notifyEvolutionApplyOutcome(prop, explicitError: res.error)
+                } else if let errText = res.error?.trimmingCharacters(in: .whitespacesAndNewlines), !errText.isEmpty {
+                    showToast(language == .zh ? "合入失败：\(errText)" : "Merge failed: \(errText)")
+                } else {
+                    showToast(language == .zh ? "自进化提案已合入" : "Proposal merged")
+                }
+                await refreshInbox()
+                await refreshEvolutionProposals(silent: true)
+                return resolved
+            } catch let AssistantAPIError.httpError(statusCode, _) where statusCode == 409 {
+                // Linked approval was already resolved to approved; proceed to direct /apply below.
+            } catch {
+                if let fetched = try? await api.getEvolutionProposal(baseURL: base, id: id), base == serverURL {
+                    syncEvolutionProposalCache(fetched)
+                }
+                showToast(error.localizedDescription)
+                return nil
+            }
+        }
+
+        do {
+            let prop = try await api.applyEvolutionProposal(baseURL: base, id: id, approvalId: effectiveApprovalId)
+            guard base == serverURL else { return nil }
+            syncEvolutionProposalCache(prop)
+            notifyEvolutionApplyOutcome(prop, explicitError: nil)
+            await refreshInbox()
+            await refreshEvolutionProposals(silent: true)
+            return prop
+        } catch {
+            if let fetched = try? await api.getEvolutionProposal(baseURL: base, id: id), base == serverURL {
+                syncEvolutionProposalCache(fetched)
+            }
+            showToast(error.localizedDescription)
+            return nil
+        }
+    }
+
+    private func notifyEvolutionApplyOutcome(_ prop: SelfEvolutionProposalDTO, explicitError: String?) {
+        let cleanErr = explicitError?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if prop.needsManualIntervention {
+            let reason = prop.rollbackBlockedReason ?? prop.rollbackReason ?? cleanErr ?? (language == .zh ? "请人工检查仓库状态" : "Manual inspection required")
+            showToast(language == .zh ? "自动回滚失败：\(reason)" : "Rollback failed: \(reason)")
+        } else if prop.status == "rolled_back" {
+            let reason = prop.rollbackReason ?? cleanErr ?? (language == .zh ? "合入后检查未通过" : "Post-merge check failed")
+            showToast(language == .zh ? "合入后检查未通过，已自动回滚：\(reason)" : "Health check failed; rolled back: \(reason)")
+        } else if let cleanErr, !cleanErr.isEmpty {
+            showToast(language == .zh ? "合入失败：\(cleanErr)" : "Merge failed: \(cleanErr)")
+        } else if prop.status == "applied" {
+            showToast(language == .zh ? "自进化提案已批准并合入" : "Proposal approved & merged")
+        }
+    }
+
+    @discardableResult
+    func askAlcorToDiagnoseEvolutionProposal(
+        _ proposal: SelfEvolutionProposalDTO,
+        sendImmediately: Bool = true
+    ) async -> Bool {
+        let zh = language == .zh
+        let statusText: String = {
+            switch proposal.status {
+            case "failed": return zh ? "已中止" : "failed"
+            case "rejected": return zh ? "未通过" : "rejected"
+            case "rolled_back": return zh ? "已自动回滚" : "rolled back"
+            case "rollback_failed": return zh ? "回滚失败（需人工介入）" : "rollback failed"
+            case "awaiting_approval": return zh ? "待审批" : "awaiting approval"
+            default: return proposal.status
+            }
+        }()
+        let imp = proposal.implementerAgentId ?? (zh ? "未指定" : "unset")
+        let rev = proposal.reviewerAgentId ?? proposal.crossReview?.reviewerAgentId ?? (zh ? "未指定" : "unset")
+        let rawReason = proposal.rollbackBlockedReason
+            ?? proposal.rollbackReason
+            ?? proposal.failureReason
+            ?? proposal.rejectionReason
+            ?? proposal.crossReview?.summary
+            ?? (zh ? "暂无明确说明" : "not specified")
+
+        let prompt: String = zh
+            ? "帮我诊断一下自主进化提案「\(proposal.title)」（提案编号 \(proposal.id)）的情况：目前状态是「\(statusText)」，执行代理为 \(imp) → \(rev)，记录的原因是「\(rawReason)」。请帮我查一下对应的运行轨迹和真实根因，并用通俗的话告诉我下一步应该直接重试、更换代理重跑，还是先修复什么问题。"
+            : "Please diagnose self-evolution proposal \"\(proposal.title)\" (ID: \(proposal.id)). Current status: \(statusText), agents: \(imp) -> \(rev), recorded reason: \"\(rawReason)\". Check the related execution trace and root cause, and tell me in plain language whether I should retry, swap agents, or fix something first."
+
+        isHubOpen = false
+        isSideChatOpen = false
+
+        if sendImmediately, connectionState.isConnected, mainSession != nil {
+            let sent = await sendMainMessage(prompt)
+            if sent {
+                showToast(zh ? "已让 Alcor 在主对话开始诊断" : "Asked Alcor to diagnose in Main Chat")
+                #if os(macOS)
+                bringMainChatWindowToFront()
+                #endif
+                return true
+            }
+        }
+
+        pendingComposerRestore = prompt
+        requestComposerFocus()
+        showToast(zh ? "已填入主对话输入框" : "Drafted diagnosis prompt in Main Chat")
+        #if os(macOS)
+        bringMainChatWindowToFront()
+        #endif
+        return false
+    }
+
+    #if os(macOS)
+    private func bringMainChatWindowToFront() {
+        for win in NSApp.windows where win.canBecomeMain && win.isVisible {
+            let id = win.identifier?.rawValue ?? ""
+            if id.localizedCaseInsensitiveContains("settings") { continue }
+            win.makeKeyAndOrderFront(nil)
+            break
+        }
+    }
+    #endif
+
     func refreshEvolutionAlerts() async {
         let base = serverURL
         if let failed = try? await api.listEvolutionProposals(baseURL: base, status: "rollback_failed"), base == serverURL {
-            for prop in failed { evolutionProposalsById[prop.id] = prop }
+            for prop in failed { syncEvolutionProposalCache(prop) }
         }
         let linkedIds = Set(approvals.compactMap(\.evolutionProposalId))
         for pid in linkedIds where evolutionProposalsById[pid] == nil {
             if let prop = try? await api.getEvolutionProposal(baseURL: base, id: pid), base == serverURL {
-                evolutionProposalsById[prop.id] = prop
+                syncEvolutionProposalCache(prop)
             }
         }
     }

@@ -697,6 +697,19 @@ struct MoriSettings: View {
                     Image(systemName: "chevron.right").font(.system(size: 10, weight: .medium)).foregroundStyle(MoriStyle.quiet)
                 }.padding(.horizontal, 8).contentShape(Rectangle())
             }.buttonStyle(MoriRowStyle()).padding(.horizontal, -8)
+
+            heading(zh ? "自主进化与反思" : "Self-Evolution & Reflection", top: 22)
+            MoriSelfEvolutionSection(store: store)
+                .padding(.top, 2)
+        }
+        .onAppear {
+            guard store.connectionState.isConnected else { return }
+            Task {
+                await store.refreshEvolutionProposals(silent: !store.evolutionProposals.isEmpty)
+                if store.acpRoster == nil {
+                    await store.refreshExecutorRoster()
+                }
+            }
         }
     }
 

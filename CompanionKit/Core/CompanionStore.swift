@@ -78,6 +78,13 @@ public final class CompanionStore: ObservableObject {
                 executorSettings = nil; acpExecutorStatus = nil; acpStatuses = [:]; acpPresets = []; acpRoster = nil
                 traceDegraded = false; traceHealth = nil; manifestBackups = []
                 evolutionProposalsById.removeAll()
+                evolutionProposals = []
+                autoEvolutionSettings = nil
+                isLoadingEvolutionProposals = false
+                isSavingAutoEvolutionSettings = false
+                busyEvolutionProposalIds.removeAll()
+                evolutionRefreshSeq &+= 1
+                hasLoadedEvolutionPanel = false
                 nodesSnapshot = nil; contextOutlineBySession.removeAll(); workingStateBySession.removeAll()
                 isLoadingContextBySession.removeAll(); isRefreshingAcpRoster = false; probingAcpAgentIds.removeAll()
                 deviceUpdatedDebounceTask?.cancel(); deviceUpdatedDebounceTask = nil
@@ -205,6 +212,11 @@ public final class CompanionStore: ObservableObject {
     @Published public var traceHealth: TraceHealthSnapshotDTO?
     @Published public var manifestBackups: [ManifestBackupSnapshotDTO] = []
     @Published public var evolutionProposalsById: [String: SelfEvolutionProposalDTO] = [:]
+    @Published public var evolutionProposals: [SelfEvolutionProposalDTO] = []
+    @Published public var autoEvolutionSettings: AutoEvolutionSettingsDTO?
+    @Published public var isLoadingEvolutionProposals = false
+    @Published public var isSavingAutoEvolutionSettings = false
+    @Published public var busyEvolutionProposalIds: Set<String> = []
     @Published public var nodesSnapshot: NodesListResponseDTO?
     @Published public var isLoadingNodes = false
     @Published public var isMutatingNodes = false
@@ -350,6 +362,8 @@ public final class CompanionStore: ObservableObject {
     var latestCardVersionByKey: [String: Int] = [:]
     var nodesRefreshSeq: Int = 0
     var rosterRefreshSeq: Int = 0
+    var evolutionRefreshSeq: Int = 0
+    var hasLoadedEvolutionPanel: Bool = false
     private var pendingTextDeltas: [String: (sessionId: String, messageId: String, text: String)] = [:]
     private var pendingReasoningDeltas: [String: (sessionId: String, messageId: String, text: String)] = [:]
     private var deltaFlushTask: Task<Void, Never>?
@@ -818,7 +832,10 @@ public final class CompanionStore: ObservableObject {
                 }
             }
         case .inboxUpdated:
-            Task { await self.refreshInbox() }
+            Task {
+                await self.refreshInbox()
+                await self.refreshEvolutionProposals(silent: true)
+            }
         case .workUpdated(let id, _):
             Task { await refreshWork(id) }
         case .deviceUpdated(let nodeId, let online, let label, _, _):

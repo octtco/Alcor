@@ -1147,7 +1147,7 @@ struct MoriIOSSettingsRoot<CaptureSection: View>: View {
                     .frame(minHeight: 79)
 
                     // Remaining 6 airy rows in exact iPhone 05 order (whitespace-grouped before 通知)
-                    airyHomeRow(.memory, summary: zh ? "个人档案与长期记忆" : "Profiles & long-term memory", narrow: narrow)
+                    airyHomeRow(.memory, summary: memorySummary, narrow: narrow)
                     airyHomeRow(.appearance, summary: appearanceSummary, narrow: narrow, showSwatch: true)
                     airyHomeRow(.general, summary: zh ? "对话、输入与吉祥物" : "Chat, input & mascot", narrow: narrow)
 
@@ -1209,6 +1209,14 @@ struct MoriIOSSettingsRoot<CaptureSection: View>: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(MoriSettingsPressStyle())
+    }
+
+    private var memorySummary: String {
+        let pendingEvo = store.evolutionProposals.filter { $0.status == "awaiting_approval" }.count
+        if pendingEvo > 0 {
+            return zh ? "档案与记忆 · \(pendingEvo) 条进化待审批" : "Profiles & memory · \(pendingEvo) awaiting approval"
+        }
+        return zh ? "档案、长期记忆与自主进化" : "Profiles, memory & self-evolution"
     }
 
     private var appearanceSummary: String {
@@ -1294,7 +1302,13 @@ struct MoriIOSSettingsRoot<CaptureSection: View>: View {
                     store: store,
                     onBack: popOneLevel,
                     onOpenProfile: { path.append(.profile($0)) },
-                    onOpenChanges: { path.append(.memoryChanges) }
+                    onOpenChanges: { path.append(.memoryChanges) },
+                    onReturnToChat: {
+                        router.closeDrawers()
+                        router.dismissOverlays()
+                        router.closeSettings()
+                        router.page = .chat
+                    }
                 )
             case .appearance:
                 MoriIOSAppearanceSettingsView(
@@ -1345,6 +1359,7 @@ private struct MoriIOSMemorySettingsView: View {
     let onBack: () -> Void
     let onOpenProfile: (MoriProfile) -> Void
     let onOpenChanges: () -> Void
+    let onReturnToChat: () -> Void
 
     @Environment(\.moriSettingsInset) private var inset
     private var zh: Bool { store.language == .zh }
@@ -1447,6 +1462,14 @@ private struct MoriIOSMemorySettingsView: View {
                             onOpenChanges()
                         }
                     }
+
+                    MoriSettingsGroup(
+                        title: zh ? "自主进化与反思" : "Self-Evolution & Reflection",
+                        topSpacing: 35
+                    ) {
+                        MoriSelfEvolutionSection(store: store, onDiagnoseSent: onReturnToChat)
+                            .padding(.top, 2)
+                    }
                 }
                 .padding(.horizontal, inset)
                 .padding(.bottom, 32)
@@ -1460,6 +1483,11 @@ private struct MoriIOSMemorySettingsView: View {
             await store.refreshLearningSettings()
             guard !Task.isCancelled, store.connectionState.isConnected else { return }
             await store.refreshCognitiveVault()
+            guard !Task.isCancelled, store.connectionState.isConnected else { return }
+            await store.refreshEvolutionProposals()
+            if store.acpRoster == nil, !Task.isCancelled, store.connectionState.isConnected {
+                await store.refreshExecutorRoster()
+            }
         }
     }
 }

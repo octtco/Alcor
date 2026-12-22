@@ -545,6 +545,53 @@ public struct SelfEvolutionProposalsListResponseDTO: Codable, Sendable {
     public let proposals: [SelfEvolutionProposalDTO]
 }
 
+public struct SelfEvolutionRetryResponseDTO: Codable, Equatable, Sendable {
+    public let started: Bool
+    public let proposal: SelfEvolutionProposalDTO?
+    public let message: String?
+    public let error: String?
+    public let skippedReason: String?
+
+    public init(
+        started: Bool,
+        proposal: SelfEvolutionProposalDTO? = nil,
+        message: String? = nil,
+        error: String? = nil,
+        skippedReason: String? = nil
+    ) {
+        self.started = started
+        self.proposal = proposal
+        self.message = message
+        self.error = error
+        self.skippedReason = skippedReason
+    }
+}
+
+public struct AutoEvolutionSettingsDTO: Codable, Equatable, Sendable {
+    public let enabled: Bool
+    public let maxProposalsPerDay: Int
+    public let todayCount: Int?
+    public let inFlight: Bool?
+    public let lastRunAt: String?
+    public let lastSummary: String?
+
+    public init(
+        enabled: Bool,
+        maxProposalsPerDay: Int,
+        todayCount: Int? = nil,
+        inFlight: Bool? = nil,
+        lastRunAt: String? = nil,
+        lastSummary: String? = nil
+    ) {
+        self.enabled = enabled
+        self.maxProposalsPerDay = maxProposalsPerDay
+        self.todayCount = todayCount
+        self.inFlight = inFlight
+        self.lastRunAt = lastRunAt
+        self.lastSummary = lastSummary
+    }
+}
+
 // MARK: - Phase 2B Segmented Context Compression & Working State
 
 public struct ContextOutlineEntryDTO: Codable, Identifiable, Equatable, Sendable {

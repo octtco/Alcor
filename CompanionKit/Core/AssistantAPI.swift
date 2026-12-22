@@ -431,8 +431,10 @@ public final class AssistantAPIClient: @unchecked Sendable {
         req.setValue(ClientDeviceIdentity.clientVersion, forHTTPHeaderField: "X-Mori-Client-Version")
         req.setValue(clientRequestId, forHTTPHeaderField: "X-Client-Request-Id")
         for (k, v) in extraHeaders where !v.isEmpty { req.setValue(v, forHTTPHeaderField: k) }
-        let tok = currentToken()
-        if !tok.isEmpty { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
+        if extraHeaders["Authorization"] == nil {
+            let tok = currentToken()
+            if !tok.isEmpty { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
+        }
         if let body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [])
@@ -1068,6 +1070,88 @@ public final class AssistantAPIClient: @unchecked Sendable {
         var body: [String: Any] = [:]
         if let reason, !reason.isEmpty { body["reason"] = reason }
         return (try await request(baseURL: baseURL, path: "/api/evolution/proposals/\(encodePath(id))/reject", method: "POST", body: body) as SelfEvolutionProposalEnvelopeDTO).proposal
+    }
+
+    public func retrySelfEvolutionProposal(
+        baseURL: String,
+        token: String? = nil,
+        id: String,
+        implementerAgentId: String? = nil,
+        reviewerAgentId: String? = nil
+    ) async throws -> SelfEvolutionRetryResponseDTO {
+        var body: [String: Any] = [:]
+        if let imp = implementerAgentId?.trimmingCharacters(in: .whitespacesAndNewlines), !imp.isEmpty {
+            body["implementerAgentId"] = imp
+        }
+        if let rev = reviewerAgentId?.trimmingCharacters(in: .whitespacesAndNewlines), !rev.isEmpty {
+            body["reviewerAgentId"] = rev
+        }
+        var extraHeaders: [String: String] = [:]
+        if let tok = token?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty {
+            extraHeaders["Authorization"] = "Bearer \(tok)"
+        }
+        let res = try await authorizedRequestWithMeta(
+            baseURL: baseURL,
+            path: "/api/evolution/proposals/\(encodePath(id))/retry",
+            method: "POST",
+            body: body,
+            extraHeaders: extraHeaders,
+            allowNon2xxStatusCodes: [400, 409]
+        )
+        if let decoded = try? JSONDecoder().decode(SelfEvolutionRetryResponseDTO.self, from: res.data) {
+            return decoded
+        }
+        let parsed = try? JSONSerialization.jsonObject(with: res.data) as? [String: Any]
+        let msg = parsed?["error"] as? String
+            ?? parsed?["message"] as? String
+            ?? String(data: res.data, encoding: .utf8)
+            ?? "HTTP \(res.statusCode)"
+        if (200..<300).contains(res.statusCode) {
+            throw AssistantAPIError.decodingError(msg)
+        }
+        return SelfEvolutionRetryResponseDTO(
+            started: false,
+            proposal: nil,
+            message: nil,
+            error: msg,
+            skippedReason: parsed?["skippedReason"] as? String
+        )
+    }
+
+    public func getAutoEvolutionSettings(baseURL: String) async throws -> AutoEvolutionSettingsDTO {
+        try await request(baseURL: baseURL, path: "/api/evolution/settings")
+    }
+
+    public func updateAutoEvolutionSettings(
+        baseURL: String,
+        enabled: Bool? = nil,
+        maxProposalsPerDay: Int? = nil
+    ) async throws -> AutoEvolutionSettingsDTO {
+        var body: [String: Any] = [:]
+        if let enabled { body["enabled"] = enabled }
+        if let maxProposalsPerDay { body["maxProposalsPerDay"] = maxProposalsPerDay }
+        return try await request(baseURL: baseURL, path: "/api/evolution/settings", method: "PUT", body: body)
+    }
+
+    public func approveEvolutionMergeApproval(
+        baseURL: String,
+        approvalId: String,
+        applyNow: Bool = true
+    ) async throws -> ApproveInboxResponseDTO {
+        let res = try await authorizedRequestWithMeta(
+            baseURL: baseURL,
+            path: "/api/inbox/\(encodePath(approvalId))/approve",
+            method: "POST",
+            body: ["applyNow": applyNow],
+            allowNon2xxStatusCodes: [400]
+        )
+        if let decoded = try? JSONDecoder().decode(ApproveInboxResponseDTO.self, from: res.data),
+           res.statusCode < 300 || decoded.approval != nil || decoded.evolutionProposalId != nil || decoded.proposal != nil {
+            return decoded
+        }
+        let msg = (try? JSONSerialization.jsonObject(with: res.data) as? [String: Any])?["error"] as? String
+            ?? String(data: res.data, encoding: .utf8) ?? "HTTP \(res.statusCode)"
+        throw AssistantAPIError.httpError(statusCode: res.statusCode, message: msg)
     }
 
     // MARK: - Phase 1 & 2 Unified ACP Multi-Agent Pool & Roster
