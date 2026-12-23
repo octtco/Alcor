@@ -1465,7 +1465,9 @@ public final class AssistantWebSocketClient: @unchecked Sendable {
                 guard let self, self.isCurrent(myId), !Task.isCancelled else { break }
                 wsTask.sendPing { [weak self] error in
                     guard error != nil, let self, self.isCurrent(myId) else { return }
-                    wsTask.cancel(with: .goingAway, reason: nil)
+                    // Abort transport without sending a clean 1000/1001 close frame so genuine
+                    // ping/network failures remain distinguishable from deliberate background close.
+                    wsTask.cancel()
                 }
             }
         }
