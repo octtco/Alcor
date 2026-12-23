@@ -160,7 +160,7 @@ struct MoriIOSModelsSettingsView: View {
     }
 
     private enum ModelsPicker: String, Identifiable {
-        case budget, acpPreset, acpMode, acpEffort
+        case acpPreset, acpMode, acpEffort
         var id: String { rawValue }
     }
 
@@ -425,15 +425,10 @@ struct MoriIOSModelsSettingsView: View {
     // MARK: - Group 3: 数据范围与成本
 
     private var dataScopeAndCostGroup: some View {
-        let spent = store.status?.budget?.settledUsd
-        let budgetSub: String? = spent.map {
-            zh ? String(format: "今日已用 $%.2f", $0) : String(format: "Used $%.2f today", $0)
-        }
-        let budgetText = String(format: "$%.0f / %@", store.researchDailyBudgetUsd, zh ? "天" : "day")
         let workerCustom = workerInfo?.inherited == false
         let utilityCustom = utilityInfo?.inherited == false
 
-        return MoriSettingsGroup(title: zh ? "数据范围与成本" : "Data scope & cost", topSpacing: 34) {
+        return MoriSettingsGroup(title: zh ? "数据范围与摘要" : "Data scope & distillation", topSpacing: 34) {
             ForEach(MoriIOSModelRole.allCases) { role in
                 let slotInfo = store.modelSlots[role.id]
                 let inherited = role != .companion && (slotInfo?.inherited != false)
@@ -481,15 +476,6 @@ struct MoriIOSModelsSettingsView: View {
                 )
             }
 
-            MoriSettingsNavRow(
-                title: zh ? "每日研究预算上限" : "Daily research budget",
-                subtitle: budgetSub,
-                value: budgetText,
-                disabled: !store.connectionState.isConnected || store.isSavingModelPreferences
-            ) {
-                activePicker = .budget
-            }
-
             MoriSettingsToggleRow(
                 title: zh ? "网页内容由辅助模型摘要" : "Distill web pages with utility model",
                 subtitle: zh ? "检索网页时优先使用辅助模型提炼正文，节省主对话上下文" : "Summarize fetched web pages with the utility slot",
@@ -519,7 +505,7 @@ struct MoriIOSModelsSettingsView: View {
                 title: zh ? "启用外部编程执行器 (ACP)" : "Enable ACP coding executor",
                 subtitle: acpEnabled
                     ? (zh ? "编码任务路由到统一 ACP 外部代理" : "Routing coding tasks to ACP agent")
-                    : (zh ? "当前使用内置 Worker（硬美元预算）" : "Currently using built-in Worker"),
+                    : (zh ? "当前使用内置 Worker" : "Currently using built-in Worker"),
                 isOn: Binding(
                     get: { acpEnabled },
                     set: { next in
@@ -646,7 +632,6 @@ struct MoriIOSModelsSettingsView: View {
 
     private func pickerDetent(for kind: ModelsPicker) -> PresentationDetent {
         switch kind {
-        case .budget: return .height(430)
         case .acpPreset: return .height(410)
         case .acpMode: return .height(360)
         case .acpEffort: return .height(420)
@@ -656,23 +641,6 @@ struct MoriIOSModelsSettingsView: View {
     @ViewBuilder
     private func pickerSheet(for kind: ModelsPicker) -> some View {
         switch kind {
-        case .budget:
-            let options = ["1", "2", "5", "10", "20", "50"].map {
-                MoriPickerOption(id: $0, title: "$\($0) / " + (zh ? "天" : "day"))
-            }
-            let current = String(Int(store.researchDailyBudgetUsd.rounded()))
-            MoriSettingsPickerSheet(
-                title: zh ? "每日研究预算上限" : "Daily research budget",
-                options: options,
-                selectedId: current,
-                accent: store.accent,
-                zh: zh
-            ) { val in
-                if let num = Double(val) {
-                    Task { await store.updateModelPreferences(researchDailyBudgetUsd: num) }
-                }
-            }
-
         case .acpPreset:
             let presets: [MoriPickerOption] = store.acpPresets.isEmpty
                 ? [

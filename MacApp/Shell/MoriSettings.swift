@@ -457,21 +457,7 @@ struct MoriSettings: View {
                 }
             }
 
-            heading(zh ? "预算与网页摘要" : "Budget & Distillation", top: 22)
-            let spent = store.status?.budget?.settledUsd
-            let budgetSubtitle: String? = spent.map {
-                zh ? String(format: "今日已用 $%.2f", $0) : String(format: "Used $%.2f today", $0)
-            }
-            let budgetOptions: [(String, String)] = ["1", "2", "5", "10", "20", "50"].map { ($0, "$\($0) / " + (zh ? "天" : "day")) }
-            let currentBudgetKey = String(Int(store.researchDailyBudgetUsd.rounded()))
-            row(zh ? "每日研究预算上限" : "Daily research budget", subtitle: budgetSubtitle) {
-                choice(budgetOptions.contains(where: { $0.0 == currentBudgetKey }) ? currentBudgetKey : String(format: "%.0f", store.researchDailyBudgetUsd), budgetOptions) { val in
-                    if let num = Double(val) {
-                        Task { await store.updateModelPreferences(researchDailyBudgetUsd: num) }
-                    }
-                }
-            }.disabled(!store.connectionState.isConnected || store.isSavingModelPreferences)
-
+            heading(zh ? "网页摘要" : "Web Distillation", top: 22)
             row(zh ? "网页内容由辅助模型摘要" : "Distill web pages with utility model", subtitle: zh ? "检索网页时优先使用辅助模型提炼正文，节省主对话上下文" : "Summarize fetched pages using the utility model") {
                 Toggle("", isOn: Binding(
                     get: { store.webUtilityDistillationEnabled },
@@ -483,7 +469,7 @@ struct MoriSettings: View {
             let execSettings = store.executorSettings
             let acpStatus = store.acpExecutorStatus
             let execOptions: [(String, String)] = [
-                ("internal", zh ? "内置 Worker（硬美元预算）" : "Built-in Worker (hard cap)"),
+                ("internal", zh ? "内置 Worker" : "Built-in Worker"),
                 ("acp", zh ? "外部编码助手（Claude Code / Codex 等）" : "External Coding Agents (Claude Code / Codex)"),
             ]
             row(
