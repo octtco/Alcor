@@ -641,16 +641,84 @@ public extension CompanionStore {
         }
     }
 
+    private static func isBlankSideChatTopic(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "新旁聊" { return true }
+        let lowered = trimmed.lowercased()
+        if lowered == "new side chat" { return true }
+        return trimmed.range(
+            of: #"^(?:旁聊|side chat)\s*[·•\-]\s*\d{1,2}:\d{2}$"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
+    }
+
+    private func isReusableBlankSideChatCandidate(_ sc: SideChatDTO) -> Bool {
+        guard sc.status == "active", !sc.isDistilled, sc.anchorMessageId == nil else { return false }
+        if let mainId = mainSession?.id, sc.parentSessionId != mainId { return false }
+        guard !sendingSideSessionIds.contains(sc.sessionId) else { return false }
+        return Self.isBlankSideChatTopic(sc.topic)
+    }
+
+    private func findReusableBlankSideChat() async -> (sideChat: SideChatDTO, alreadyLoaded: Bool)? {
+        // 1. Prefer an active, undistilled, un-anchored blank side chat already known to have 0 messages.
+        if let cached = sideChats.first(where: { sc in
+            isReusableBlankSideChatCandidate(sc) && (sideMessagesBySession[sc.sessionId]?.isEmpty == true)
+        }) {
+            return (cached, false)
+        }
+
+        // 2. Verify up to 3 most recent unloaded blank candidates against the server so existing
+        //    0-message "新旁聊" sessions from earlier runs are reused instead of duplicated on disk.
+        let base = serverURL
+        let unloadedCandidates = sideChats.filter { sc in
+            isReusableBlankSideChatCandidate(sc) && sideMessagesBySession[sc.sessionId] == nil
+        }.prefix(3)
+
+        for candidate in unloadedCandidates {
+            guard base == serverURL, !Task.isCancelled else { return nil }
+            guard let res = try? await api.getSessionMessages(baseURL: base, sessionId: candidate.sessionId),
+                  base == serverURL else { continue }
+            for message in sideMessagesBySession[candidate.sessionId] ?? [] where message.systemErrorCode == "CLIENT_ERROR" {
+                failedSends[message.id] = nil
+            }
+            sideMessagesBySession[candidate.sessionId] = res.messages
+            applyActiveTurnSnapshot(sessionId: candidate.sessionId, active: res.active, snapshot: res.activeTurn)
+            if res.messages.isEmpty && res.active != true && res.activeTurn == nil {
+                if let latest = sideChats.first(where: { $0.sessionId == candidate.sessionId }),
+                   isReusableBlankSideChatCandidate(latest) {
+                    return (latest, true)
+                }
+            }
+        }
+        return nil
+    }
+
+    private func focusSideChat(_ sc: SideChatDTO) {
+        if !sideChats.contains(where: { $0.sessionId == sc.sessionId }) { sideChats.insert(sc, at: 0) }
+        sideHistoryVisible = false; inspectorPath = nil
+        activeSideChatId = sc.sessionId; isHubOpen = false; isSideChatOpen = true; isDistillOpen = false
+    }
+
     func createSideChat(topic raw: String = "", anchorMessageId: String? = nil) async {
         guard !isCreatingSideChat else { return }
         isCreatingSideChat = true
         defer { isCreatingSideChat = false }
         let topic = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = serverURL
+        if topic.isEmpty && anchorMessageId == nil,
+           let reusable = await findReusableBlankSideChat() {
+            guard base == serverURL else { return }
+            focusSideChat(reusable.sideChat)
+            if !reusable.alreadyLoaded {
+                await loadSideChatMessages(sessionId: reusable.sideChat.sessionId)
+            }
+            return
+        }
+        guard base == serverURL else { return }
         do {
-            let sc = try await api.createSideChat(baseURL: serverURL, parentSessionId: mainSession?.id, topic: topic, anchorMessageId: anchorMessageId)
-            if !sideChats.contains(where: { $0.sessionId == sc.sessionId }) { sideChats.insert(sc, at: 0) }
-            sideHistoryVisible = false; inspectorPath = nil
-            activeSideChatId = sc.sessionId; isHubOpen = false; isSideChatOpen = true; isDistillOpen = false
+            let sc = try await api.createSideChat(baseURL: base, parentSessionId: mainSession?.id, topic: topic, anchorMessageId: anchorMessageId)
+            guard base == serverURL else { return }
+            focusSideChat(sc)
             await loadSideChatMessages(sessionId: sc.sessionId)
         } catch { showToast(error.localizedDescription) }
     }

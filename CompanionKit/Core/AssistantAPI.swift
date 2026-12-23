@@ -1346,11 +1346,13 @@ public final class AssistantAPIClient: @unchecked Sendable {
 // MARK: - Live WebSocket Event Stream
 
 public final class AssistantWebSocketClient: @unchecked Sendable {
+    private static let keepalivePingIntervalNs: UInt64 = 45_000_000_000
     private let lock = NSLock()
     private var task: URLSessionWebSocketTask?
     private let directSession: URLSession
     private let remoteSession: URLSession
     private var listenTask: Task<Void, Never>?
+    private var pingTask: Task<Void, Never>?
     private var activeConnectionId: UInt64 = 0
     private var lastEventSeq: Int = 0
 
@@ -1361,11 +1363,25 @@ public final class AssistantWebSocketClient: @unchecked Sendable {
         self.remoteSession = URLSession(configuration: URLSessionConfiguration.default)
     }
 
+    deinit {
+        listenTask?.cancel()
+        pingTask?.cancel()
+        task?.cancel(with: .goingAway, reason: nil)
+    }
+
     private func session(for url: URL) -> URLSession {
         BackendSessionRouter.isDirectLocalHost(url) ? directSession : remoteSession
     }
 
     private func isCurrent(_ id: UInt64) -> Bool { lock.lock(); defer { lock.unlock() }; return activeConnectionId == id }
+
+    private func cancelPingIfCurrent(_ id: UInt64) {
+        lock.lock()
+        let oldPing = (activeConnectionId == id) ? pingTask : nil
+        if activeConnectionId == id { pingTask = nil }
+        lock.unlock()
+        oldPing?.cancel()
+    }
 
     private func recordEventSeq(_ seq: Int) {
         lock.lock()
@@ -1418,7 +1434,7 @@ public final class AssistantWebSocketClient: @unchecked Sendable {
         lock.lock()
         activeConnectionId &+= 1
         let myId = activeConnectionId
-        let oldListen = listenTask, oldTask = task
+        let oldListen = listenTask, oldPing = pingTask, oldTask = task
         let wsTask = session(for: url).webSocketTask(with: wsRequest)
         self.task = wsTask
         self.listenTask = Task { [weak self] in
@@ -1435,13 +1451,27 @@ public final class AssistantWebSocketClient: @unchecked Sendable {
                         if let event = Self.parseEvent(root: root, decoder: decoder) { onEvent(event) }
                     }
                 } catch {
-                    if self.isCurrent(myId) { onDisconnect() }
+                    if self.isCurrent(myId) {
+                        self.cancelPingIfCurrent(myId)
+                        onDisconnect()
+                    }
                     break
+                }
+            }
+        }
+        self.pingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: Self.keepalivePingIntervalNs)
+                guard let self, self.isCurrent(myId), !Task.isCancelled else { break }
+                wsTask.sendPing { [weak self] error in
+                    guard error != nil, let self, self.isCurrent(myId) else { return }
+                    wsTask.cancel(with: .goingAway, reason: nil)
                 }
             }
         }
         lock.unlock()
         oldListen?.cancel()
+        oldPing?.cancel()
         oldTask?.cancel(with: .normalClosure, reason: nil)
         wsTask.resume()
     }
@@ -1459,14 +1489,15 @@ public final class AssistantWebSocketClient: @unchecked Sendable {
         return nil
     }
 
-    public func disconnect() {
+    public func disconnect(closeCode: URLSessionWebSocketTask.CloseCode = .goingAway) {
         lock.lock()
         activeConnectionId &+= 1
-        let oldListen = listenTask, oldTask = task
-        listenTask = nil; task = nil
+        let oldListen = listenTask, oldPing = pingTask, oldTask = task
+        listenTask = nil; pingTask = nil; task = nil
         lock.unlock()
         oldListen?.cancel()
-        oldTask?.cancel(with: .normalClosure, reason: nil)
+        oldPing?.cancel()
+        oldTask?.cancel(with: closeCode, reason: nil)
     }
 
     private static func parseEvent(root: [String: Any], decoder: JSONDecoder) -> RuntimeStreamEvent? {

@@ -3,6 +3,8 @@ import SwiftUI
 #if os(macOS)
 import AppKit
 import UserNotifications
+#elseif os(iOS)
+import UIKit
 #endif
 
 public enum ConnectionState: Equatable {
@@ -352,6 +354,12 @@ public final class CompanionStore: ObservableObject {
     private var toastTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var deviceUpdatedDebounceTask: Task<Void, Never>?
+    private var isSuspendedForBackground: Bool = false
+    nonisolated(unsafe) private var defaultCenterObservers: [NSObjectProtocol] = []
+    #if os(macOS)
+    nonisolated(unsafe) private var workspaceCenterObservers: [NSObjectProtocol] = []
+    private var wakeReconnectTask: Task<Void, Never>?
+    #endif
     private var scopeGeneration: Int = 0
     private var reconnectAttempt: Int = 0
     private var wsResumeAttempts: Int = 0
@@ -380,6 +388,18 @@ public final class CompanionStore: ObservableObject {
         self.language = UserDefaults.standard.string(forKey: "pa.beta.lang").flatMap(AppLanguage.init(rawValue:)) ?? .zh
         self.api.setApiToken(savedToken)
         WorkspaceImageCache.shared.setApiToken(savedToken)
+        installLifecycleObservers()
+    }
+
+    deinit {
+        for token in defaultCenterObservers {
+            NotificationCenter.default.removeObserver(token)
+        }
+        #if os(macOS)
+        for token in workspaceCenterObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(token)
+        }
+        #endif
     }
 
     public var activeSideChatCount: Int { sideChats.filter { !$0.isDistilled }.count }
@@ -422,11 +442,15 @@ public final class CompanionStore: ObservableObject {
     // MARK: - Lifecycle & Sync
 
     public func bootstrapAndConnect() async {
+        isSuspendedForBackground = false
         scopeGeneration &+= 1
         let myGen = scopeGeneration, base = serverURL, token = apiToken
         api.setApiToken(token)
         WorkspaceImageCache.shared.setApiToken(token)
         reconnectTask?.cancel(); reconnectTask = nil
+        #if os(macOS)
+        wakeReconnectTask?.cancel(); wakeReconnectTask = nil
+        #endif
         deviceUpdatedDebounceTask?.cancel(); deviceUpdatedDebounceTask = nil
         deltaFlushTask?.cancel(); deltaFlushTask = nil
         pendingTextDeltas.removeAll(); pendingReasoningDeltas.removeAll()
@@ -436,7 +460,7 @@ public final class CompanionStore: ObservableObject {
         nodesRefreshSeq &+= 1
         rosterRefreshSeq &+= 1
         connectionState = .connecting
-        ws.disconnect()
+        ws.disconnect(closeCode: .normalClosure)
         do {
             async let statusReq = api.getStatus(baseURL: base)
             async let sideReq = api.listSideChats(baseURL: base)
@@ -511,6 +535,8 @@ public final class CompanionStore: ObservableObject {
             startWebSocket(generation: myGen, baseURL: base, apiToken: token)
             #if os(macOS)
             ws.sendPresence(focused: NSApp?.isActive == true, activeSessionId: main.session.id)
+            #elseif os(iOS)
+            ws.sendPresence(focused: UIApplication.shared.applicationState == .active, activeSessionId: main.session.id)
             #endif
             Task { await refreshRoutines() }
             Task { await refreshRailPrefs() }
@@ -634,7 +660,7 @@ public final class CompanionStore: ObservableObject {
             },
             onDisconnect: { [weak self] in
                 Task { @MainActor in
-                    guard let self, self.scopeGeneration == generation else { return }
+                    guard let self, self.scopeGeneration == generation, !self.isSuspendedForBackground else { return }
                     guard self.connectionState.isConnected || self.connectionState == .connecting else { return }
                     self.api.reportClientDiagnosticThrottled(
                         baseURL: baseURL,
@@ -662,12 +688,14 @@ public final class CompanionStore: ObservableObject {
         let token = apiToken
         reconnectTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            guard let self, !Task.isCancelled, self.scopeGeneration == gen else { return }
+            guard let self, !Task.isCancelled, self.scopeGeneration == gen, !self.isSuspendedForBackground else { return }
             if lightweightResume, self.hasBootstrappedOnce, self.ws.currentEventSeq > 0, self.wsResumeAttempts < 2 {
                 self.wsResumeAttempts += 1
                 self.startWebSocket(generation: gen, baseURL: base, apiToken: token)
                 #if os(macOS)
                 self.ws.sendPresence(focused: NSApp?.isActive == true, activeSessionId: self.mainSession?.id)
+                #elseif os(iOS)
+                self.ws.sendPresence(focused: UIApplication.shared.applicationState == .active, activeSessionId: self.mainSession?.id)
                 #endif
             } else {
                 self.wsResumeAttempts = 0
@@ -693,13 +721,112 @@ public final class CompanionStore: ObservableObject {
     }
     #endif
 
+    private func installLifecycleObservers() {
+        #if os(iOS)
+        let bgToken = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.suspendWebSocketForBackground()
+            }
+        }
+        let termToken = NotificationCenter.default.addObserver(
+            forName: UIApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.suspendWebSocketForBackground()
+            }
+        }
+        defaultCenterObservers.append(contentsOf: [bgToken, termToken])
+        #elseif os(macOS)
+        let termToken = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.suspendWebSocketForBackground()
+            }
+        }
+        defaultCenterObservers.append(termToken)
+
+        let sleepToken = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.suspendWebSocketForBackground()
+            }
+        }
+        let wakeToken = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.scheduleWakeReconnect()
+            }
+        }
+        workspaceCenterObservers.append(contentsOf: [sleepToken, wakeToken])
+        #endif
+    }
+
+    #if os(macOS)
+    private func scheduleWakeReconnect() {
+        wakeReconnectTask?.cancel()
+        wakeReconnectTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard let self, !Task.isCancelled else { return }
+            guard self.isSuspendedForBackground || !self.connectionState.isConnected else { return }
+            await self.bootstrapAndConnect()
+        }
+    }
+    #endif
+
+    public func suspendWebSocketForBackground() {
+        let wasAlreadySuspended = isSuspendedForBackground
+        isSuspendedForBackground = true
+        if !wasAlreadySuspended {
+            scopeGeneration &+= 1
+        }
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        #if os(macOS)
+        wakeReconnectTask?.cancel()
+        wakeReconnectTask = nil
+        #endif
+        ws.disconnect(closeCode: .goingAway)
+        if connectionState.isConnected {
+            connectionState = .connecting
+        }
+    }
+
     public func handleAppFocusChanged(isFocused: Bool) {
+        #if os(iOS)
+        if isFocused {
+            isSuspendedForBackground = false
+            ws.sendPresence(focused: true, activeSessionId: mainSession?.id)
+        } else {
+            // iOS transitions to .background right before process suspension; send a clean
+            // RFC 6455 1001 (goingAway) close so the backend never records a 1006 abnormal close.
+            suspendWebSocketForBackground()
+        }
+        #else
+        // On macOS, losing window focus still keeps the app alive in the background for live
+        // streaming and local notifications, so only presence changes here; termination and
+        // system sleep perform the clean 1001 close via lifecycle observers.
         ws.sendPresence(focused: isFocused, activeSessionId: mainSession?.id)
         #if os(macOS)
         if isFocused {
             for task in pendingMacNotifications.values { task.cancel() }
             pendingMacNotifications.removeAll()
         }
+        #endif
         #endif
     }
 
